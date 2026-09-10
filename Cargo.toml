@@ -1,0 +1,14 @@
+[workspace]
+resolver = "3"
+members = ["crates/core", "crates/wgpu", "crates/fx", "crates/cli"]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+repository = "https://codeberg.org/sacrilegewastaken/motionforge"
+
+[workspace.dependencies]
+motionforge-core = { path = "crates/core", version = "0.1.0" }
+motionforge-wgpu = { path = "crates/wgpu", version = "0.1.0" }
+motionforge-fx = { path = "crates/fx", version = "0.1.0" }

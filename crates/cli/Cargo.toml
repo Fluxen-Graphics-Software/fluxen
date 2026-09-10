@@ -1,0 +1,15 @@
+[package]
+name = "motionforge-cli"
+description = "Command line front end for MotionForge."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "motionforge"
+path = "main.rs"
+
+[dependencies]
+motionforge-core.workspace = true
+motionforge-fx.workspace = true
+motionforge-wgpu.workspace = true
