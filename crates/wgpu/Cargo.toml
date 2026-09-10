@@ -4,10 +4,13 @@ description = "GPU rendering backend for MotionForge, built on wgpu."
 version.workspace = true
 edition.workspace = true
 license.workspace = true
+repository.workspace = true
 
 [lib]
 name = "motionforge_wgpu"
 path = "lib.rs"
 
 [dependencies]
-motionforge-core.workspace = true
+motionforge.workspace = true
+motionforge-gpu.workspace = true
+wgpu.workspace = true

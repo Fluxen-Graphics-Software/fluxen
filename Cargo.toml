@@ -1,6 +1,6 @@
 [workspace]
 resolver = "3"
-members = ["crates/core", "crates/wgpu", "crates/fx", "crates/cli"]
+members = ["crates/motionforge", "crates/gpu", "crates/wgpu", "crates/fx", "crates/io", "crates/cli"]
 
 [workspace.package]
 version = "0.1.0"
@@ -9,6 +9,10 @@ license = "MIT"
 repository = "https://codeberg.org/sacrilegewastaken/motionforge"
 
 [workspace.dependencies]
-motionforge-core = { path = "crates/core", version = "0.1.0" }
+motionforge = { path = "crates/motionforge", version = "0.1.0" }
+motionforge-gpu = { path = "crates/gpu", version = "0.1.0" }
 motionforge-wgpu = { path = "crates/wgpu", version = "0.1.0" }
 motionforge-fx = { path = "crates/fx", version = "0.1.0" }
+motionforge-io = { path = "crates/io", version = "0.1.0" }
+wgpu = "*"
+ffmpeg-next = "9.0"

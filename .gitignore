@@ -2,3 +2,6 @@
 .sl/
 .git/
 .DS_Store
+result
+result-*
+.direnv/

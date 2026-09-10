@@ -1,6 +1,6 @@
 //! GPU rendering backend for MotionForge, built on wgpu.
 
-use motionforge_core::{Composition, Timecode};
+use motionforge::{Composition, Timecode};
 
 /// Everything needed to draw compositions on a single GPU device.
 #[derive(Debug, Default)]

@@ -1,12 +1,13 @@
 [package]
-name = "motionforge-core"
+name = "motionforge"
 description = "Core data model and timeline primitives for MotionForge."
 version.workspace = true
 edition.workspace = true
 license.workspace = true
+repository.workspace = true
 
 [lib]
-name = "motionforge_core"
+name = "motionforge"
 path = "lib.rs"
 
 [dependencies]
