@@ -16,3 +16,5 @@ motionforge-fx = { path = "crates/fx", version = "0.1.0" }
 motionforge-io = { path = "crates/io", version = "0.1.0" }
 wgpu = "*"
 ffmpeg-next = "9.0"
+thiserror = "2"
+half = "2"

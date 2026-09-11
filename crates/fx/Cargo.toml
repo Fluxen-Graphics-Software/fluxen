@@ -12,3 +12,4 @@ path = "lib.rs"
 
 [dependencies]
 motionforge.workspace = true
+ffmpeg-next.workspace = true

@@ -520,6 +520,7 @@ dependencies = [
 name = "motionforge-fx"
 version = "0.1.0"
 dependencies = [
+ "ffmpeg-next",
  "motionforge",
 ]
 
@@ -532,6 +533,8 @@ name = "motionforge-io"
 version = "0.1.0"
 dependencies = [
  "ffmpeg-next",
+ "half",
+ "thiserror",
 ]
 
 [[package]]

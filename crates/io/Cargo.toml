@@ -12,3 +12,5 @@ path = "lib.rs"
 
 [dependencies]
 ffmpeg-next.workspace = true
+thiserror.workspace = true
+half.workspace = true
