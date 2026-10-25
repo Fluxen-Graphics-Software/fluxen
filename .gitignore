@@ -5,3 +5,9 @@
 result
 result-*
 .direnv/
+examples/blur/output/frame-*.png
+examples/blur/output/*.mfdata
+examples/blur/output/*.mfindex
+examples/sobel/output/frame-*.png
+examples/sobel/output/*.mfdata
+examples/sobel/output/*.mfindex

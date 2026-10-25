@@ -1,0 +1,18 @@
+[package]
+name = "motionforge-examples"
+description = "Direct library examples for MotionForge processing pipelines."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[[bin]]
+name = "blur"
+path = "blur/main.rs"
+
+[[bin]]
+name = "sobel"
+path = "sobel/main.rs"
+
+[dependencies]
+motionforge.workspace = true

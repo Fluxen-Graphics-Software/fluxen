@@ -15,24 +15,30 @@ CLI accepts `--blur` and `--sobel` GPU processing options. The wgpu backend now 
 reuses transient textures by complete descriptor after readback and exposes a non-blocking
 submission completion ticket. `motionforge-algorithms` also contains a Sobel graph primitive,
 WGSL shader, and host reference implementation.
+The CLI now uses typed `clap` arguments and writes processed video or image-sequence output.
+Nix provides the FFmpeg development environment, and the repository has integration tests for
+algorithm references, raw-frame cache streams, CLI parsing, and the public facade. Direct library
+examples now live under `examples/blur/` and `examples/sobel/`; they contain source code and
+input/output fixture locations only, while executable media validation belongs outside the
+examples tree.
 
 ## Active slice
 
-Move CLI readback behind the new non-blocking ticket API. Then add output encoding and continue
-building temporal primitives on the same graph contract. The working roadmap is in
-`docs/roadmap.md`.
+Move CLI readback behind the new non-blocking ticket API and define frame-slot ownership for
+overlap. Then continue building temporal primitives on the same graph contract. The working
+roadmap is in `docs/roadmap.md`.
 
 ## Deferred decisions
 
 - GPU integration tests need a CI or developer machine policy for adapters and headless mode.
 - The exact physical split between `motionforge-graph` and `motionforge-backend` may wait until
   the first vertical slice proves the boundary.
-- Full workspace tests currently require a system FFmpeg installation for `ffmpeg-sys-next`;
-  focused neutral/backend tests do not require it.
+- Full workspace tests require the repository Nix devShell because `ffmpeg-sys-next` needs FFmpeg
+  headers, libraries, and pkg-config metadata.
 
 ## Next actions
 
 1. Move CLI readback behind `ReadbackTicket` and define frame-slot ownership for overlap.
-2. Wire CLI output encoding once the FFmpeg environment is available.
-3. Add phase-correlation and image-warp graph primitives.
-4. Measure copies, submissions, allocations, and readback stalls.
+2. Add phase-correlation and image-warp graph primitives.
+3. Measure copies, submissions, allocations, and readback stalls.
+4. Expand temporal effects and add benchmark/regression datasets.

@@ -5,7 +5,7 @@
 
 use std::{collections::HashMap, error::Error, fmt};
 
-pub use motionforge::{
+pub use motionforge_core::{
     AlphaMode, ColorMetadata, ColorSpace, DescriptorError, Extent, FrameDesc, PixelFormat,
     ResourceDimension, TextureDesc, TextureUsage, Timestamp,
 };

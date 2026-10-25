@@ -8,7 +8,7 @@ use crate::{Error, Frame, FrameDecoder, FrameStream, Input, PixelFormat, Result}
 
 const CACHE_MAGIC: [u8; 8] = *b"MFCACHE\0";
 const CACHE_VERSION: u32 = 2;
-const CACHE_HEADER_LEN: u64 = 36;
+const CACHE_HEADER_LEN: u64 = 40;
 
 /// Paths to the pixel and index files that make up a raw-frame cache.
 #[derive(Debug, Clone)]
@@ -247,6 +247,7 @@ impl CacheWriter {
                     actual_height: frame.height,
                 });
             }
+            (Some(_), Some(_)) => {}
             (None, None) => {
                 self.width = Some(frame.width);
                 self.height = Some(frame.height);
@@ -326,13 +327,17 @@ fn write_cache_header(
     pixel_format: PixelFormat,
     frame_count: u64,
 ) -> Result<()> {
+    let bytes_per_pixel = cache_bytes_per_pixel(pixel_format);
+    let row_bytes = width
+        .checked_mul(bytes_per_pixel)
+        .ok_or_else(|| Error::InvalidArgument("cache row size exceeds u32 limits".into()))?;
     file.write_all(&CACHE_MAGIC)?;
     write_u32(file, CACHE_VERSION)?;
     write_u32(file, pixel_format.cache_code())?;
     write_u32(file, width)?;
     write_u32(file, height)?;
-    write_u32(file, pixel_format.bytes_per_pixel())?;
-    write_u32(file, width * pixel_format.bytes_per_pixel())?;
+    write_u32(file, bytes_per_pixel)?;
+    write_u32(file, row_bytes)?;
     write_u64(file, frame_count)?;
     Ok(())
 }
@@ -352,14 +357,28 @@ fn read_cache_header(file: &mut File, path: &Path) -> Result<(u32, u32, PixelFor
     })?;
     let width = read_u32(file)?;
     let height = read_u32(file)?;
-    if read_u32(file)? != pixel_format.bytes_per_pixel()
-        || read_u32(file)? != width * pixel_format.bytes_per_pixel()
-    {
+    let bytes_per_pixel = u32::try_from(pixel_format.bytes_per_pixel()).map_err(|_| {
+        Error::UnsupportedCacheFormat {
+            path: path.to_owned(),
+        }
+    })?;
+    let row_bytes =
+        width
+            .checked_mul(bytes_per_pixel)
+            .ok_or_else(|| Error::UnsupportedCacheFormat {
+                path: path.to_owned(),
+            })?;
+    if read_u32(file)? != bytes_per_pixel || read_u32(file)? != row_bytes {
         return Err(Error::UnsupportedCacheFormat {
             path: path.to_owned(),
         });
     }
     Ok((width, height, pixel_format, read_u64(file)?))
+}
+
+fn cache_bytes_per_pixel(pixel_format: PixelFormat) -> u32 {
+    u32::try_from(pixel_format.bytes_per_pixel())
+        .expect("MotionForge pixel formats must fit in a cache header u32")
 }
 
 fn write_u32(file: &mut File, value: u32) -> Result<()> {

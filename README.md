@@ -6,15 +6,16 @@
 [![Built with wgpu](https://img.shields.io/badge/gpu-wgpu-40b4c4?style=flat-square)](https://wgpu.rs)
 
 <!-- Add once the crate is published and CI runs:
-[![crates.io](https://img.shields.io/crates/v/motionforge-cli?style=flat-square)](https://crates.io/crates/motionforge-cli)
-[![docs.rs](https://img.shields.io/docsrs/motionforge-core?style=flat-square)](https://docs.rs/motionforge-core)
+[![crates.io](https://img.shields.io/crates/v/motionforge?style=flat-square)](https://crates.io/crates/motionforge)
+[![docs.rs](https://img.shields.io/docsrs/motionforge?style=flat-square)](https://docs.rs/motionforge)
 -->
 
 GPU-accelerated **temporal** video processing in Rust — stabilization, denoising,
 deflicker, frame interpolation — as a library and an ffmpeg-style CLI.
 
-> **Status: early development.** The crate skeleton is in place; no effect is
-> implemented yet. APIs will break without warning until `0.2`.
+> **Status: early development.** The first GPU effects (Gaussian blur and Sobel), CLI output,
+> cache streaming, and media validation path are implemented. APIs will break without warning
+> until `0.2`.
 
 ## What it is
 

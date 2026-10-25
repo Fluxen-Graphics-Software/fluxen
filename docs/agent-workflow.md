@@ -9,6 +9,10 @@ strict scope, not autonomous owners of the entire repository.
 brief → challenger → architect → implementer(s) → verifier → checkpoint
 ```
 
+The implementer must use a test-first loop inside the slice: failing contract test or fixture,
+minimal implementation, focused verification, then broader verification. The verifier rejects a
+change when the behavior could have been tested but no test or reproducible fixture was added.
+
 Each stage reads the root `AGENTS.md`, `docs/status.md`, the active brief, and only the
 architecture routes relevant to its claimed scope. Each stage leaves a concise record of
 assumptions, changed files, commands, and unresolved questions.
@@ -60,6 +64,8 @@ always runs after integration, never against an uncommitted claim from a single 
 
 - Public API is documented in English and has an explicit error contract.
 - At least one focused correctness test exists.
+- The behavior was introduced test-first, with a contract test or fixture committed alongside the
+  implementation.
 - No effect submits independently of the scheduler.
 - No new dependency on a concrete backend leaks into neutral crates.
 - `cargo fmt --check` and `cargo test --workspace` pass, or the failure is recorded.

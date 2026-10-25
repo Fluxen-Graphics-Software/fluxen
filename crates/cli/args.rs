@@ -1,0 +1,102 @@
+use std::path::PathBuf;
+
+use clap::{Args, Parser, Subcommand};
+
+/// Command-line interface definition for MotionForge.
+#[derive(Debug, Parser)]
+#[command(
+    name = "motionforge",
+    version,
+    about = "GPU-accelerated temporal video processing"
+)]
+pub struct Cli {
+    /// Selected input mode and its processing options.
+    #[command(subcommand)]
+    pub command: Command,
+}
+
+/// Supported media input modes.
+#[derive(Debug, Subcommand)]
+pub enum Command {
+    /// Decode a video file and write a processed video.
+    Video {
+        /// Input video path.
+        input: PathBuf,
+        /// Raw-frame cache stem.
+        cache_stem: PathBuf,
+        /// Output video path.
+        #[arg(short, long)]
+        output: PathBuf,
+        /// Effect options.
+        #[command(flatten)]
+        effects: EffectArgs,
+    },
+    /// Decode an image sequence and write a processed image sequence.
+    Sequence {
+        /// Input pattern, such as `frames/frame_%05d.png`.
+        pattern: PathBuf,
+        /// Input frame rate, such as `24/1`.
+        fps: String,
+        /// First input frame number.
+        start_number: u32,
+        /// Raw-frame cache stem.
+        cache_stem: PathBuf,
+        /// Output pattern, such as `out/frame_%05d.png`.
+        #[arg(short, long)]
+        output: PathBuf,
+        /// Effect options.
+        #[command(flatten)]
+        effects: EffectArgs,
+    },
+}
+
+/// Effects accepted by the first CLI vertical slice.
+#[derive(Debug, Args)]
+pub struct EffectArgs {
+    /// Apply a Sobel gradient.
+    #[arg(long)]
+    pub sobel: bool,
+    /// Apply Gaussian blur with radius and sigma.
+    #[arg(long, value_names = ["RADIUS", "SIGMA"], num_args = 2)]
+    pub blur: Option<Vec<String>>,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_sequence_output_and_effects() {
+        let cli = Cli::try_parse_from([
+            "motionforge",
+            "sequence",
+            "before/%03d.png",
+            "24/1",
+            "1",
+            "cache/stem",
+            "--output",
+            "after/%03d.png",
+            "--sobel",
+            "--blur",
+            "2",
+            "1.2",
+        ])
+        .unwrap();
+
+        let Command::Sequence {
+            output, effects, ..
+        } = cli.command
+        else {
+            panic!("expected sequence command");
+        };
+        assert_eq!(output, PathBuf::from("after/%03d.png"));
+        assert!(effects.sobel);
+        assert_eq!(effects.blur, Some(vec!["2".into(), "1.2".into()]));
+    }
+
+    #[test]
+    fn requires_an_output_path() {
+        let result = Cli::try_parse_from(["motionforge", "video", "input.mkv", "cache/stem"]);
+        assert!(result.is_err());
+    }
+}

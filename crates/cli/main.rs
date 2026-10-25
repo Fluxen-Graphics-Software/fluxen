@@ -1,35 +1,64 @@
 //! Command line front end for MotionForge.
 
-use motionforge_algorithms::GaussianBlur;
-use motionforge_fx::{EffectChain, GaussianBlurEffect, SobelEffect};
-use motionforge_gpu::{Executor, RenderGraph};
-use motionforge_io::{
-    CachePaths, Error, Frame, FrameRate, FrameSequence, FrameStream, Input, Result,
+mod args;
+
+use args::{Cli, Command, EffectArgs};
+use clap::Parser;
+use motionforge::CachePaths;
+use motionforge::{
+    EffectChain, Error, Executor, Frame, FrameRate, FrameSequence, FrameSink, FrameStream,
+    GaussianBlur, GaussianBlurEffect, Input, Output, RenderGraph, Result, SequenceFormat,
+    SobelEffect, VideoCodec, WgpuBackend,
 };
-use motionforge_wgpu::WgpuBackend;
 
 fn main() -> Result<()> {
-    let mut args = std::env::args().skip(1);
-    let input_kind = required_argument(&mut args, "input kind (`video` or `sequence`)")?;
+    let command = Cli::parse().command;
+    let (input, output_frame_rate, output_start_number, cache_stem, output, effect_args) =
+        match command {
+            Command::Video {
+                input,
+                cache_stem,
+                output,
+                effects,
+            } => (
+                Input::video(input),
+                FrameRate::new(30, 1)?,
+                0,
+                cache_stem,
+                Output::Video {
+                    path: output,
+                    frame_rate: FrameRate::new(30, 1)?,
+                    codec: VideoCodec::Auto,
+                },
+                effects,
+            ),
+            Command::Sequence {
+                pattern,
+                fps,
+                start_number,
+                cache_stem,
+                output,
+                effects,
+            } => {
+                let frame_rate = parse_frame_rate(&fps)?;
+                (
+                    Input::sequence(pattern, frame_rate, start_number),
+                    frame_rate,
+                    start_number,
+                    cache_stem,
+                    Output::Sequence {
+                        pattern: output,
+                        format: SequenceFormat::Png,
+                        frame_rate,
+                        start_number,
+                    },
+                    effects,
+                )
+            }
+        };
 
-    let input = match input_kind.as_str() {
-        "video" => Input::video(required_argument(&mut args, "video path")?),
-        "sequence" => Input::sequence(
-            required_argument(&mut args, "sequence pattern")?,
-            parse_frame_rate(&required_argument(&mut args, "sequence fps")?)?,
-            required_argument(&mut args, "sequence start number")?
-                .parse()
-                .map_err(|_| {
-                    Error::InvalidArgument("sequence start number must be a u32".into())
-                })?,
-        ),
-        _ => {
-            return Err(Error::InvalidArgument(usage().into()));
-        }
-    };
-
-    let cache = CachePaths::from_stem(required_argument(&mut args, "cache stem")?);
-    let effects = parse_effects(&mut args)?;
+    let effects = parse_effects(effect_args)?;
+    let cache = CachePaths::from_stem(cache_stem);
     let cache_hit = cache.exists();
     let mut frames = FrameSequence::open_auto(input, Some(cache))?;
     let mut executor = effects
@@ -41,23 +70,38 @@ fn main() -> Result<()> {
                 })
         })
         .transpose()?;
+    let mut writer = None;
     let mut frame_count = 0_u64;
 
     while let Some(mut frame) = frames.next_frame()? {
         if frame_count == 0 {
             println!(
-                "{} cache: {}x{}, {:?}",
+                "{} cache: {}x{}, {:?}, output fps {}/{} start {}",
                 if cache_hit { "read" } else { "streaming into" },
                 frame.width,
                 frame.height,
                 frame.pixel_format,
+                output_frame_rate.numerator(),
+                output_frame_rate.denominator(),
+                output_start_number,
             );
         }
 
         if let Some((gpu, effects)) = executor.as_mut() {
             process_frame(&mut frame, gpu, effects)?;
         }
+        if writer.is_none() {
+            writer = Some(motionforge::FrameWriter::open(output.clone())?);
+        }
+        writer
+            .as_mut()
+            .expect("writer initialized before writing")
+            .write_frame(&frame)?;
         frame_count += 1;
+    }
+
+    if let Some(writer) = writer {
+        writer.finish()?;
     }
 
     println!("processed {frame_count} frames");
@@ -93,39 +137,29 @@ fn process_frame(
     Ok(())
 }
 
-fn parse_effects(args: &mut impl Iterator<Item = String>) -> Result<Option<EffectChain>> {
+fn parse_effects(args: EffectArgs) -> Result<Option<EffectChain>> {
     let mut chain = EffectChain::new();
-    while let Some(flag) = args.next() {
-        match flag.as_str() {
-            "--sobel" => {
-                chain.push(SobelEffect);
-            }
-            "--blur" => {
-                let radius = required_argument(args, "blur radius")?
-                    .parse()
-                    .map_err(|_| Error::InvalidArgument("blur radius must be a u32".into()))?;
-                let sigma = required_argument(args, "blur sigma")?
-                    .parse()
-                    .map_err(|_| Error::InvalidArgument("blur sigma must be a number".into()))?;
-                chain.push(GaussianBlurEffect::new(
-                    GaussianBlur::new(radius, sigma)
-                        .map_err(|error| Error::InvalidArgument(error.to_string()))?,
-                ));
-            }
-            unknown => {
-                return Err(Error::InvalidArgument(format!(
-                    "unknown option {unknown}; {}",
-                    usage()
-                )));
-            }
-        }
+    if args.sobel {
+        chain.push(SobelEffect);
+    }
+    if let Some(values) = args.blur {
+        let [radius, sigma] = values.as_slice() else {
+            return Err(Error::InvalidArgument(
+                "blur requires radius and sigma".into(),
+            ));
+        };
+        let radius = radius
+            .parse()
+            .map_err(|_| Error::InvalidArgument("blur radius must be a u32".into()))?;
+        let sigma = sigma
+            .parse()
+            .map_err(|_| Error::InvalidArgument("blur sigma must be a number".into()))?;
+        chain.push(GaussianBlurEffect::new(
+            GaussianBlur::new(radius, sigma)
+                .map_err(|error| Error::InvalidArgument(error.to_string()))?,
+        ));
     }
     Ok((!chain.is_empty()).then_some(chain))
-}
-
-fn required_argument(args: &mut impl Iterator<Item = String>, name: &str) -> Result<String> {
-    args.next()
-        .ok_or_else(|| Error::InvalidArgument(format!("missing {name}; {}", usage())))
 }
 
 fn parse_frame_rate(value: &str) -> Result<FrameRate> {
@@ -139,8 +173,4 @@ fn parse_frame_rate(value: &str) -> Result<FrameRate> {
         .parse()
         .map_err(|_| Error::InvalidArgument("fps denominator must be a u32".into()))?;
     FrameRate::new(numerator, denominator)
-}
-
-fn usage() -> &'static str {
-    "usage: motionforge video <path> <cache-stem> [--sobel] [--blur <radius> <sigma>] | motionforge sequence <pattern> <fps> <start-number> <cache-stem> [--sobel] [--blur <radius> <sigma>]"
 }

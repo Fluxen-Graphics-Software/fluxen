@@ -11,7 +11,7 @@ name = "motionforge_wgpu"
 path = "lib.rs"
 
 [dependencies]
-motionforge.workspace = true
+motionforge-core.workspace = true
 motionforge-gpu.workspace = true
 motionforge-algorithms.workspace = true
 wgpu.workspace = true

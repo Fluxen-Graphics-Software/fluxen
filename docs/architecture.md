@@ -10,6 +10,10 @@ must also support 3D textures, volumes, compute workloads, and future compositin
 MotionForge is not a general computer-vision framework and is not a 3D game post-processing
 stack. It owns temporal processing semantics and a backend-neutral execution graph.
 
+The `motionforge` package is the sole application-facing crate. The other workspace packages are
+private implementation layers behind its re-exports; CLI code, examples, and downstream users do
+not depend on those package names directly.
+
 ## Architectural principles
 
 1. Core crates contain no wgpu, FFmpeg, window-system, or platform-specific types.

@@ -1,6 +1,6 @@
 use crate::{GraphicsContext, GraphicsContextError};
-use motionforge::{FrameDesc, PixelFormat, ResourceDimension, TextureDesc};
 use motionforge_algorithms::{GAUSSIAN_HORIZONTAL_WGSL, GAUSSIAN_VERTICAL_WGSL, SOBEL_WGSL};
+use motionforge_core::{FrameDesc, PixelFormat, ResourceDimension, TextureDesc};
 use motionforge_gpu::{Backend, Pass, RenderPlan, SubmissionStatus, TextureId};
 use std::{collections::HashMap, error::Error, fmt};
 
@@ -481,7 +481,7 @@ pub enum WgpuBackendError {
     /// The wgpu context could not be created.
     Context(GraphicsContextError),
     /// The input frame descriptor is invalid.
-    InvalidFrame(motionforge::DescriptorError),
+    InvalidFrame(motionforge_core::DescriptorError),
     /// A graph resource is not available to the backend.
     UnknownTexture { texture: TextureId },
     /// A graph pass requires an operation not supported by this initial backend slice.
@@ -531,8 +531,8 @@ impl Error for WgpuBackendError {}
 #[cfg(test)]
 mod tests {
     use super::*;
-    use motionforge::{AlphaMode, ColorMetadata, ColorSpace, TextureUsage, Timestamp};
     use motionforge_algorithms::{GaussianBlur, blur_rgba8};
+    use motionforge_core::{AlphaMode, ColorMetadata, ColorSpace, TextureUsage, Timestamp};
     use motionforge_gpu::{Executor, RenderGraph};
 
     #[test]

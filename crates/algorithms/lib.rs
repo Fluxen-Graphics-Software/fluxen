@@ -3,7 +3,7 @@
 //! Algorithms in this crate describe work in terms of neutral MotionForge resources. They do
 //! not own a wgpu device and can provide a deterministic host reference for validation.
 
-use motionforge::{Extent, PixelFormat, ResourceDimension, TextureUsage};
+use motionforge_core::{Extent, PixelFormat, ResourceDimension, TextureUsage};
 use motionforge_gpu::{ComputePass, GraphError, RenderGraph, ShaderId, TextureId};
 
 /// Configuration for a separable Gaussian blur.
@@ -70,12 +70,12 @@ impl GaussianBlur {
             return Err(GraphError::UnsupportedTextureFormat { texture: input });
         }
 
-        let intermediate = graph.create_texture(motionforge::TextureDesc::rgba8_2d(
+        let intermediate = graph.create_texture(motionforge_core::TextureDesc::rgba8_2d(
             input_desc.extent.width,
             input_desc.extent.height,
             TextureUsage::SAMPLED | TextureUsage::STORAGE,
         ))?;
-        let output = graph.create_texture(motionforge::TextureDesc::rgba8_2d(
+        let output = graph.create_texture(motionforge_core::TextureDesc::rgba8_2d(
             input_desc.extent.width,
             input_desc.extent.height,
             TextureUsage::SAMPLED | TextureUsage::STORAGE,
@@ -192,7 +192,7 @@ impl Sobel {
         {
             return Err(GraphError::UnsupportedTextureFormat { texture: input });
         }
-        let output = graph.create_texture(motionforge::TextureDesc::rgba8_2d(
+        let output = graph.create_texture(motionforge_core::TextureDesc::rgba8_2d(
             input_desc.extent.width,
             input_desc.extent.height,
             TextureUsage::SAMPLED | TextureUsage::STORAGE,
@@ -460,7 +460,7 @@ mod tests {
     fn blur_builds_two_pass_graph() {
         let mut graph = RenderGraph::new();
         let input = graph
-            .import_texture(motionforge::TextureDesc::rgba8_2d(
+            .import_texture(motionforge_core::TextureDesc::rgba8_2d(
                 32,
                 24,
                 TextureUsage::SAMPLED | TextureUsage::COPY_DST,
@@ -494,7 +494,7 @@ mod tests {
     fn sobel_builds_one_pass_graph() {
         let mut graph = RenderGraph::new();
         let input = graph
-            .import_texture(motionforge::TextureDesc::rgba8_2d(
+            .import_texture(motionforge_core::TextureDesc::rgba8_2d(
                 32,
                 24,
                 TextureUsage::SAMPLED | TextureUsage::COPY_DST,

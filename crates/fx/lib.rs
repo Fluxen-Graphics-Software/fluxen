@@ -111,7 +111,7 @@ impl EffectNode for SobelEffect {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use motionforge::{TextureDesc, TextureUsage};
+    use motionforge_core::{TextureDesc, TextureUsage};
 
     #[test]
     fn chain_builds_heterogeneous_effect_storage() {

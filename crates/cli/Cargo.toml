@@ -11,9 +11,5 @@ name = "motionforge"
 path = "main.rs"
 
 [dependencies]
+clap.workspace = true
 motionforge.workspace = true
-motionforge-algorithms.workspace = true
-motionforge-fx.workspace = true
-motionforge-gpu.workspace = true
-motionforge-io.workspace = true
-motionforge-wgpu.workspace = true
