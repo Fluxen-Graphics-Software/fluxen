@@ -1,6 +1,7 @@
 /target
 .sl/
 .git/
+.serena/
 **/.DS_Store
 result
 result-*
