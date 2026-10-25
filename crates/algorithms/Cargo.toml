@@ -1,0 +1,15 @@
+[package]
+name = "motionforge-algorithms"
+description = "Backend-neutral image algorithms and shader assets for MotionForge."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[lib]
+name = "motionforge_algorithms"
+path = "lib.rs"
+
+[dependencies]
+motionforge.workspace = true
+motionforge-gpu.workspace = true

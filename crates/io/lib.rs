@@ -14,7 +14,7 @@ mod writer;
 pub use cache::{CachePaths, CacheReader, CachingFrameStream, FrameSequence};
 pub use decoder::FrameDecoder;
 pub use error::{Error, Result};
-pub use frame::{Frame, PixelFormat};
+pub use frame::{CorePixelFormat as PixelFormat, Frame};
 pub use input::{FrameRate, Input};
 pub use output::{Output, SequenceFormat, VideoCodec};
 pub use stream::FrameStream;

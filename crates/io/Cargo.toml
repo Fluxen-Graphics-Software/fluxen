@@ -11,6 +11,7 @@ name = "motionforge_io"
 path = "lib.rs"
 
 [dependencies]
+motionforge.workspace = true
 ffmpeg-next.workspace = true
 thiserror.workspace = true
 half.workspace = true

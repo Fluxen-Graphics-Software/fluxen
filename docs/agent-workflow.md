@@ -1,0 +1,66 @@
+# Agent Workflow
+
+MotionForge uses small, evidence-producing agent roles. Agents are collaborators with a
+strict scope, not autonomous owners of the entire repository.
+
+## Operating loop
+
+```text
+brief → challenger → architect → implementer(s) → verifier → checkpoint
+```
+
+Each stage reads the root `AGENTS.md`, `docs/status.md`, the active brief, and only the
+architecture routes relevant to its claimed scope. Each stage leaves a concise record of
+assumptions, changed files, commands, and unresolved questions.
+
+## Roles
+
+- `challenger`: attacks the proposed API and performance claims. It looks for hidden runtime
+  dispatch, unnecessary copies, synchronization, lifetime traps, object-safety mistakes,
+  backend leakage, and scope creep. It may propose alternatives but does not edit production
+  code.
+- `architect`: converts an accepted brief into contracts, crate boundaries, invariants, and
+  ADRs. It resolves conflicts between the user goal and existing code. It does not implement
+  a speculative framework.
+- `core-implementer`: owns neutral handles, descriptors, graph contracts, errors, and tests in
+  the core/graph/backend crates defined by the target architecture.
+- `wgpu-implementer`: owns the concrete wgpu executor, pooling, shader/pipeline cache, and
+  GPU validation tests in `motionforge-wgpu`.
+- `algorithm-implementer`: owns compute algorithms and WGSL, with no dependency on wgpu
+  implementation types beyond an explicitly approved escape hatch.
+- `effects-implementer`: owns temporal state and standard effects in `motionforge-fx`.
+- `io-cli-implementer`: owns streaming decode/encode integration and CLI composition; it does
+  not redefine GPU contracts.
+- `verifier`: runs formatting, checks, tests, benchmarks, GPU validation, and API inspection.
+  It can reject a change; it does not silently repair a failed implementation.
+- `coordinator`: assigns one logical slice, prevents overlapping edits, records decisions, and
+  produces the next brief.
+
+## Evidence protocol
+
+An agent handoff must include:
+
+1. Goal and non-goals.
+2. Files inspected and files changed.
+3. Contract or behavior added.
+4. Commands run and their results.
+5. Performance or correctness evidence when relevant.
+6. Open risks and the exact next decision needed.
+
+No agent may claim a GPU path works from compilation alone. A GPU claim needs an executable
+validation or a documented reason why the environment cannot provide one.
+
+## Parallelism rules
+
+Agents may work in parallel only when their file scopes do not overlap and their contracts are
+already written. Core contracts precede backend and algorithm implementation. The verifier
+always runs after integration, never against an uncommitted claim from a single implementer.
+
+## Definition of done for a slice
+
+- Public API is documented in English and has an explicit error contract.
+- At least one focused correctness test exists.
+- No effect submits independently of the scheduler.
+- No new dependency on a concrete backend leaks into neutral crates.
+- `cargo fmt --check` and `cargo test --workspace` pass, or the failure is recorded.
+- A benchmark or profiling note exists for any claimed performance improvement.

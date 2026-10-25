@@ -11,3 +11,4 @@ name = "motionforge_gpu"
 path = "lib.rs"
 
 [dependencies]
+motionforge.workspace = true

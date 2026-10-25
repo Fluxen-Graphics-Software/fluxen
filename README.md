@@ -1,6 +1,6 @@
 # MotionForge
 
-[![License: MIT](https://img.shields.io/badge/license-MIT-blue?style=flat-square)](LICENSE)
+[![License: GPLv3](https://img.shields.io/badge/license-GPLv3-blue?style=flat-square)](LICENSE)
 ![Status: experimental](https://img.shields.io/badge/status-experimental-orange?style=flat-square)
 [![Rust: 2024 edition](https://img.shields.io/badge/rust-2024%20edition-dea584?style=flat-square&logo=rust&logoColor=white)](https://doc.rust-lang.org/edition-guide/rust-2024/index.html)
 [![Built with wgpu](https://img.shields.io/badge/gpu-wgpu-40b4c4?style=flat-square)](https://wgpu.rs)
@@ -30,4 +30,9 @@ on the CPU, where they belong.
 
 ## License
 
-MIT — see [LICENSE](LICENSE).
+MotionForge is available under the GNU General Public License v3.0; see [LICENSE](LICENSE).
+
+The copyright holder also offers a separate commercial license for proprietary products and
+closed-source distribution. See [LICENSE-COMMERCIAL.md](LICENSE-COMMERCIAL.md) for the current
+commercial licensing terms and contact [Levchishin Leonid](mailto:leonidwastaken@gmail.com) for a
+signed agreement.

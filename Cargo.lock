@@ -506,27 +506,40 @@ name = "motionforge"
 version = "0.1.0"
 
 [[package]]
+name = "motionforge-algorithms"
+version = "0.1.0"
+dependencies = [
+ "motionforge",
+ "motionforge-gpu",
+]
+
+[[package]]
 name = "motionforge-cli"
 version = "0.1.0"
 dependencies = [
  "motionforge",
+ "motionforge-algorithms",
  "motionforge-fx",
+ "motionforge-gpu",
  "motionforge-io",
  "motionforge-wgpu",
- "wgpu",
 ]
 
 [[package]]
 name = "motionforge-fx"
 version = "0.1.0"
 dependencies = [
- "ffmpeg-next",
  "motionforge",
+ "motionforge-algorithms",
+ "motionforge-gpu",
 ]
 
 [[package]]
 name = "motionforge-gpu"
 version = "0.1.0"
+dependencies = [
+ "motionforge",
+]
 
 [[package]]
 name = "motionforge-io"
@@ -534,6 +547,7 @@ version = "0.1.0"
 dependencies = [
  "ffmpeg-next",
  "half",
+ "motionforge",
  "thiserror",
 ]
 
@@ -542,7 +556,9 @@ name = "motionforge-wgpu"
 version = "0.1.0"
 dependencies = [
  "motionforge",
+ "motionforge-algorithms",
  "motionforge-gpu",
+ "pollster",
  "wgpu",
 ]
 
@@ -758,6 +774,12 @@ name = "pkg-config"
 version = "0.3.34"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "f6b464fbc74e149a392436b17d523f769e057cb6877f6a5c4618bc6f11800548"
+
+[[package]]
+name = "pollster"
+version = "0.4.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "2f3a9f18d041e6d0e102a0a46750538147e5e8992d3b4873aaafee2520b00ce3"
 
 [[package]]
 name = "portable-atomic"

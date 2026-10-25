@@ -12,7 +12,8 @@ path = "main.rs"
 
 [dependencies]
 motionforge.workspace = true
+motionforge-algorithms.workspace = true
 motionforge-fx.workspace = true
+motionforge-gpu.workspace = true
 motionforge-io.workspace = true
 motionforge-wgpu.workspace = true
-wgpu.workspace = true
