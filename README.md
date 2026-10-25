@@ -78,11 +78,13 @@ effect chain.
 use motionforge::{GaussianBlur, GaussianBlurEffect, ImageBuffer, Pipeline};
 
 let mut pipeline = Pipeline::wgpu()?;
-pipeline.push(GaussianBlurEffect::new(GaussianBlur::new(3, 1.2)?));
+pipeline.push(GaussianBlurEffect::new(
+    GaussianBlur::new(3, 1.2).expect("literal blur configuration is valid"),
+));
 
 // One frame: latency-oriented and immediately blocking.
 let output: ImageBuffer = pipeline.process(input_frame)?;
-# Ok::<(), Box<dyn std::error::Error>>(())
+# Ok::<(), motionforge::PipelineError>(())
 ```
 
 For a sequence, use `process_frames`:
@@ -110,12 +112,14 @@ decoder integration, or direct control over submission order.
 use motionforge::{EffectChain, GaussianBlur, GaussianBlurEffect, WgpuProcessingSession};
 
 let mut effects = EffectChain::new();
-effects.push(GaussianBlurEffect::new(GaussianBlur::new(3, 1.2)?));
+effects.push(GaussianBlurEffect::new(
+    GaussianBlur::new(3, 1.2).expect("literal blur configuration is valid"),
+));
 
 let mut session = WgpuProcessingSession::new(effects, 3)?;
 session.submit(frame_descriptor, rgba8_pixels)?;
 let completed_frames = session.finish()?;
-# Ok::<(), Box<dyn std::error::Error>>(())
+# Ok::<(), motionforge::ProcessingSessionError>(())
 ```
 
 ### Low-level: graph and backend contracts
@@ -127,13 +131,17 @@ inspecting plans, controlling optimization, or integrating an application-owned 
 use motionforge::{gpu::RenderGraph, Executor, WgpuBackend};
 
 let mut graph = RenderGraph::new();
-let input = graph.import_texture(frame_descriptor.image)?;
-graph.add_upload(input, rgba8_pixels)?;
-let plan = graph.finish()?;
+let input = graph
+    .import_texture(frame_descriptor.image)
+    .expect("frame descriptor is valid");
+graph
+    .add_upload(input, rgba8_pixels)
+    .expect("upload matches the imported texture");
+let plan = graph.finish().expect("graph is valid");
 
-let mut executor = Executor::new(WgpuBackend::new()?);
+let mut executor = Executor::new(WgpuBackend::new().expect("wgpu backend is available"));
 executor.execute(&frame_descriptor, &plan)?;
-# Ok::<(), Box<dyn std::error::Error>>(())
+# Ok::<(), motionforge::WgpuBackendError>(())
 ```
 
 The levels are additive: high-level code can move down to the graph API for a specialized pass,
@@ -165,7 +173,7 @@ pipeline.push(
         .with_workgroup_size([16, 16, 1]),
 );
 let output: ImageBuffer = pipeline.process(input)?;
-# Ok::<(), Box<dyn std::error::Error>>(())
+# Ok::<(), motionforge::PipelineError>(())
 ```
 
 Custom nodes may also implement the public `EffectNode` trait when they need more control over

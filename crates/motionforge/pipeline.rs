@@ -38,17 +38,7 @@ impl fmt::Display for PipelineError {
     }
 }
 
-impl Error for PipelineError {
-    fn source(&self) -> Option<&(dyn Error + 'static)> {
-        match self {
-            Self::Input(error) => Some(error),
-            Self::Effect(error) => Some(error),
-            Self::Graph(error) => Some(error),
-            Self::Backend(error) => Some(error),
-            Self::UnsupportedInputFormat(_) => None,
-        }
-    }
-}
+impl Error for PipelineError {}
 
 impl From<BufferError> for PipelineError {
     fn from(error: BufferError) -> Self {
