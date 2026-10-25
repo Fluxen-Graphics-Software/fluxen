@@ -2,13 +2,19 @@ use std::{
     fs::{self, File},
     io::{Read, Seek, SeekFrom, Write},
     path::{Path, PathBuf},
+    sync::atomic::{AtomicU64, Ordering},
 };
 
-use crate::{Error, Frame, FrameDecoder, FrameStream, Input, PixelFormat, Result};
+use crate::{
+    Error, FrameDecoder, FrameEnvelope, FramePayload, FrameStream, Input, PackedImage, PixelFormat,
+    Result,
+};
+use motionforge_core::{AlphaMode, ColorMetadata, ColorSpace};
 
 const CACHE_MAGIC: [u8; 8] = *b"MFCACHE\0";
-const CACHE_VERSION: u32 = 2;
-const CACHE_HEADER_LEN: u64 = 40;
+const CACHE_VERSION: u32 = 4;
+const CACHE_HEADER_LEN: u64 = 56;
+static CACHE_TEMP_COUNTER: AtomicU64 = AtomicU64::new(0);
 
 /// Paths to the pixel and index files that make up a raw-frame cache.
 #[derive(Debug, Clone)]
@@ -39,6 +45,8 @@ pub struct CacheReader {
     width: u32,
     height: u32,
     pixel_format: PixelFormat,
+    color: ColorMetadata,
+    frame_rate: Option<crate::FrameRate>,
     cursor: usize,
 }
 
@@ -46,18 +54,54 @@ impl CacheReader {
     /// Opens an existing raw-frame cache.
     pub fn open(paths: &CachePaths) -> Result<Self> {
         let mut data = File::open(&paths.data)?;
-        let (width, height, pixel_format, frame_count) = read_cache_header(&mut data, &paths.data)?;
+        let (width, height, pixel_format, color, frame_rate, frame_count) =
+            read_cache_header(&mut data, &paths.data)?;
         let mut index = File::open(&paths.index)?;
-        let mut entries = Vec::with_capacity(frame_count as usize);
+        let expected_frame_len = u64::from(width)
+            .checked_mul(u64::from(height))
+            .and_then(|pixels| pixels.checked_mul(pixel_format.bytes_per_pixel() as u64))
+            .ok_or_else(|| Error::InvalidCacheHeader {
+                path: paths.data.clone(),
+            })?;
+        let index_len = index.metadata()?.len();
+        let expected_index_len =
+            frame_count
+                .checked_mul(40)
+                .ok_or_else(|| Error::InvalidCacheHeader {
+                    path: paths.index.clone(),
+                })?;
+        if index_len != expected_index_len {
+            return Err(Error::InvalidCacheHeader {
+                path: paths.index.clone(),
+            });
+        }
+        let data_len = data.metadata()?.len();
+        let mut entries = Vec::with_capacity(usize::try_from(frame_count).map_err(|_| {
+            Error::InvalidCacheHeader {
+                path: paths.index.clone(),
+            }
+        })?);
 
         for _ in 0..frame_count {
-            entries.push(CacheIndexEntry {
+            let entry = CacheIndexEntry {
                 index: read_u64(&mut index)?,
                 pts_seconds: read_f64(&mut index)?,
                 offset: read_u64(&mut index)?,
                 len: read_u64(&mut index)?,
-            });
+            };
             let _reserved = read_u64(&mut index)?;
+            if entry.len != expected_frame_len
+                || entry.offset < CACHE_HEADER_LEN
+                || entry
+                    .offset
+                    .checked_add(entry.len)
+                    .is_none_or(|end| end > data_len)
+            {
+                return Err(Error::InvalidCacheHeader {
+                    path: paths.data.clone(),
+                });
+            }
+            entries.push(entry);
         }
 
         Ok(Self {
@@ -66,6 +110,8 @@ impl CacheReader {
             width,
             height,
             pixel_format,
+            color,
+            frame_rate,
             cursor: 0,
         })
     }
@@ -77,7 +123,7 @@ impl CacheReader {
 }
 
 impl FrameStream for CacheReader {
-    fn next_frame(&mut self) -> Result<Option<Frame>> {
+    fn next_envelope(&mut self) -> Result<Option<FrameEnvelope>> {
         let Some(entry) = self.entries.get(self.cursor) else {
             return Ok(None);
         };
@@ -86,14 +132,21 @@ impl FrameStream for CacheReader {
         self.data.read_exact(&mut rgba)?;
         self.cursor += 1;
 
-        Ok(Some(Frame {
-            index: entry.index,
-            pts_seconds: entry.pts_seconds,
-            width: self.width,
-            height: self.height,
-            pixel_format: self.pixel_format,
-            pixels: rgba,
-        }))
+        Ok(Some(FrameEnvelope::new(
+            entry.index,
+            entry.pts_seconds,
+            FramePayload::Packed(PackedImage {
+                width: self.width,
+                height: self.height,
+                pixel_format: self.pixel_format,
+                color: self.color,
+                pixels: rgba,
+            }),
+        )?))
+    }
+
+    fn frame_rate(&self) -> Option<crate::FrameRate> {
+        self.frame_rate
     }
 }
 
@@ -106,22 +159,23 @@ pub struct CachingFrameStream<S> {
 impl<S: FrameStream> CachingFrameStream<S> {
     /// Starts a new cache while preserving streaming behaviour from `source`.
     pub fn new(source: S, paths: &CachePaths) -> Result<Self> {
+        let frame_rate = source.frame_rate();
         Ok(Self {
             source,
-            writer: Some(CacheWriter::create(paths)?),
+            writer: Some(CacheWriter::create(paths, frame_rate)?),
         })
     }
 }
 
 impl<S: FrameStream> FrameStream for CachingFrameStream<S> {
-    fn next_frame(&mut self) -> Result<Option<Frame>> {
-        match self.source.next_frame()? {
-            Some(frame) => {
+    fn next_envelope(&mut self) -> Result<Option<FrameEnvelope>> {
+        match self.source.next_envelope()? {
+            Some(envelope) => {
                 self.writer
                     .as_mut()
                     .expect("cache writer must exist before end of stream")
-                    .push(&frame)?;
-                Ok(Some(frame))
+                    .push(&envelope)?;
+                Ok(Some(envelope))
             }
             None => {
                 if let Some(writer) = self.writer.take() {
@@ -130,6 +184,10 @@ impl<S: FrameStream> FrameStream for CachingFrameStream<S> {
                 Ok(None)
             }
         }
+    }
+
+    fn frame_rate(&self) -> Option<crate::FrameRate> {
+        self.source.frame_rate()
     }
 }
 
@@ -191,11 +249,19 @@ impl FrameSequence {
 }
 
 impl FrameStream for FrameSequence {
-    fn next_frame(&mut self) -> Result<Option<Frame>> {
+    fn next_envelope(&mut self) -> Result<Option<FrameEnvelope>> {
         match self {
-            Self::Decoder(stream) => stream.next_frame(),
-            Self::Cache(stream) => stream.next_frame(),
-            Self::DecodeAndCache(stream) => stream.next_frame(),
+            Self::Decoder(stream) => stream.next_envelope(),
+            Self::Cache(stream) => stream.next_envelope(),
+            Self::DecodeAndCache(stream) => stream.next_envelope(),
+        }
+    }
+
+    fn frame_rate(&self) -> Option<crate::FrameRate> {
+        match self {
+            Self::Decoder(stream) => stream.frame_rate(),
+            Self::Cache(stream) => stream.frame_rate(),
+            Self::DecodeAndCache(stream) => stream.frame_rate(),
         }
     }
 }
@@ -210,17 +276,26 @@ struct CacheWriter {
     width: Option<u32>,
     height: Option<u32>,
     pixel_format: Option<PixelFormat>,
+    color: Option<ColorMetadata>,
     frame_count: u64,
+    frame_rate: Option<crate::FrameRate>,
     offset: u64,
+    committed: bool,
 }
 
 impl CacheWriter {
-    fn create(paths: &CachePaths) -> Result<Self> {
+    fn create(paths: &CachePaths, frame_rate: Option<crate::FrameRate>) -> Result<Self> {
         if let Some(parent) = paths.data.parent() {
             fs::create_dir_all(parent)?;
         }
-        let data_temporary_path = paths.data.with_extension("mfdata.part");
-        let index_temporary_path = paths.index.with_extension("mfindex.part");
+        let suffix = CACHE_TEMP_COUNTER.fetch_add(1, Ordering::Relaxed);
+        let process_id = std::process::id();
+        let data_temporary_path = paths
+            .data
+            .with_extension(format!("mfdata.part.{process_id}.{suffix}"));
+        let index_temporary_path = paths
+            .index
+            .with_extension(format!("mfindex.part.{process_id}.{suffix}"));
 
         Ok(Self {
             data: File::create(&data_temporary_path)?,
@@ -232,12 +307,17 @@ impl CacheWriter {
             width: None,
             height: None,
             pixel_format: None,
+            color: None,
             frame_count: 0,
+            frame_rate,
             offset: CACHE_HEADER_LEN,
+            committed: false,
         })
     }
 
-    fn push(&mut self, frame: &Frame) -> Result<()> {
+    fn push(&mut self, envelope: &FrameEnvelope) -> Result<()> {
+        let frame = envelope.packed()?;
+        frame.validate()?;
         match (self.width, self.height) {
             (Some(width), Some(height)) if (width, height) != (frame.width, frame.height) => {
                 return Err(Error::FrameDimensionsChanged {
@@ -256,6 +336,8 @@ impl CacheWriter {
                     frame.width,
                     frame.height,
                     frame.pixel_format,
+                    frame.color,
+                    self.frame_rate,
                     0,
                 )?;
             }
@@ -272,10 +354,13 @@ impl CacheWriter {
             None => self.pixel_format = Some(frame.pixel_format),
             Some(_) => {}
         }
+        if self.color.is_none() {
+            self.color = Some(frame.color);
+        }
 
         self.data.write_all(&frame.pixels)?;
-        write_u64(&mut self.index, frame.index)?;
-        write_f64(&mut self.index, frame.pts_seconds)?;
+        write_u64(&mut self.index, envelope.index)?;
+        write_f64(&mut self.index, envelope.pts_seconds)?;
         write_u64(&mut self.index, self.offset)?;
         write_u64(&mut self.index, frame.pixels.len() as u64)?;
         write_u64(&mut self.index, 0)?;
@@ -284,32 +369,36 @@ impl CacheWriter {
         Ok(())
     }
 
-    fn finish(self) -> Result<()> {
-        let Self {
-            mut data,
-            index,
-            data_path,
-            index_path,
-            data_temporary_path,
-            index_temporary_path,
-            width,
-            height,
-            pixel_format,
-            frame_count,
-            ..
-        } = self;
-
-        if let (Some(width), Some(height), Some(pixel_format)) = (width, height, pixel_format) {
-            data.seek(SeekFrom::Start(0))?;
-            write_cache_header(&mut data, width, height, pixel_format, frame_count)?;
+    fn finish(mut self) -> Result<()> {
+        if let (Some(width), Some(height), Some(pixel_format), Some(color)) =
+            (self.width, self.height, self.pixel_format, self.color)
+        {
+            self.data.seek(SeekFrom::Start(0))?;
+            write_cache_header(
+                &mut self.data,
+                width,
+                height,
+                pixel_format,
+                color,
+                self.frame_rate,
+                self.frame_count,
+            )?;
         }
-        data.sync_all()?;
-        index.sync_all()?;
-        drop(data);
-        drop(index);
-        fs::rename(data_temporary_path, data_path)?;
-        fs::rename(index_temporary_path, index_path)?;
+        self.data.sync_all()?;
+        self.index.sync_all()?;
+        fs::rename(&self.data_temporary_path, &self.data_path)?;
+        fs::rename(&self.index_temporary_path, &self.index_path)?;
+        self.committed = true;
         Ok(())
+    }
+}
+
+impl Drop for CacheWriter {
+    fn drop(&mut self) {
+        if !self.committed {
+            let _ = fs::remove_file(&self.data_temporary_path);
+            let _ = fs::remove_file(&self.index_temporary_path);
+        }
     }
 }
 
@@ -325,6 +414,8 @@ fn write_cache_header(
     width: u32,
     height: u32,
     pixel_format: PixelFormat,
+    color: ColorMetadata,
+    frame_rate: Option<crate::FrameRate>,
     frame_count: u64,
 ) -> Result<()> {
     let bytes_per_pixel = cache_bytes_per_pixel(pixel_format);
@@ -338,11 +429,25 @@ fn write_cache_header(
     write_u32(file, height)?;
     write_u32(file, bytes_per_pixel)?;
     write_u32(file, row_bytes)?;
+    write_u32(file, color_space_code(color.color_space))?;
+    write_u32(file, alpha_mode_code(color.alpha_mode))?;
+    write_u32(file, frame_rate.map_or(0, crate::FrameRate::numerator))?;
+    write_u32(file, frame_rate.map_or(0, crate::FrameRate::denominator))?;
     write_u64(file, frame_count)?;
     Ok(())
 }
 
-fn read_cache_header(file: &mut File, path: &Path) -> Result<(u32, u32, PixelFormat, u64)> {
+fn read_cache_header(
+    file: &mut File,
+    path: &Path,
+) -> Result<(
+    u32,
+    u32,
+    PixelFormat,
+    ColorMetadata,
+    Option<crate::FrameRate>,
+    u64,
+)> {
     let mut magic = [0; 8];
     file.read_exact(&mut magic)?;
     if magic != CACHE_MAGIC || read_u32(file)? != CACHE_VERSION {
@@ -373,7 +478,68 @@ fn read_cache_header(file: &mut File, path: &Path) -> Result<(u32, u32, PixelFor
             path: path.to_owned(),
         });
     }
-    Ok((width, height, pixel_format, read_u64(file)?))
+    let color = ColorMetadata {
+        color_space: color_space_from_code(read_u32(file)?).ok_or_else(|| {
+            Error::UnsupportedCacheFormat {
+                path: path.to_owned(),
+            }
+        })?,
+        alpha_mode: alpha_mode_from_code(read_u32(file)?).ok_or_else(|| {
+            Error::UnsupportedCacheFormat {
+                path: path.to_owned(),
+            }
+        })?,
+    };
+    let numerator = read_u32(file)?;
+    let denominator = read_u32(file)?;
+    let frame_rate = match (numerator, denominator) {
+        (0, 0) => None,
+        (numerator, denominator) => Some(crate::FrameRate::new(numerator, denominator)?),
+    };
+    Ok((
+        width,
+        height,
+        pixel_format,
+        color,
+        frame_rate,
+        read_u64(file)?,
+    ))
+}
+
+fn color_space_code(color_space: ColorSpace) -> u32 {
+    match color_space {
+        ColorSpace::Srgb => 1,
+        ColorSpace::Linear => 2,
+        ColorSpace::Rec709 => 3,
+        ColorSpace::Rec2020 => 4,
+    }
+}
+
+fn color_space_from_code(code: u32) -> Option<ColorSpace> {
+    match code {
+        1 => Some(ColorSpace::Srgb),
+        2 => Some(ColorSpace::Linear),
+        3 => Some(ColorSpace::Rec709),
+        4 => Some(ColorSpace::Rec2020),
+        _ => None,
+    }
+}
+
+fn alpha_mode_code(alpha_mode: AlphaMode) -> u32 {
+    match alpha_mode {
+        AlphaMode::Straight => 1,
+        AlphaMode::Premultiplied => 2,
+        AlphaMode::Opaque => 3,
+    }
+}
+
+fn alpha_mode_from_code(code: u32) -> Option<AlphaMode> {
+    match code {
+        1 => Some(AlphaMode::Straight),
+        2 => Some(AlphaMode::Premultiplied),
+        3 => Some(AlphaMode::Opaque),
+        _ => None,
+    }
 }
 
 fn cache_bytes_per_pixel(pixel_format: PixelFormat) -> u32 {

@@ -5,17 +5,25 @@
 mod cache;
 mod decoder;
 mod error;
+mod exr;
 mod frame;
 mod input;
 mod output;
+mod packet_writer;
 mod stream;
 mod writer;
 
 pub use cache::{CachePaths, CacheReader, CachingFrameStream, FrameSequence};
 pub use decoder::FrameDecoder;
 pub use error::{Error, Result};
-pub use frame::{CorePixelFormat as PixelFormat, Frame};
-pub use input::{FrameRate, Input};
-pub use output::{Output, SequenceFormat, VideoCodec};
-pub use stream::FrameStream;
+pub use exr::{
+    DeepImageChannel, DeepImageLayer, ExrBlock, ExrCapabilities, ExrFeaturePolicy, ExrLayout,
+    ExrPartSpec, ExrSampleType, ImageChannel, ImageDocument, ImageLayer, ImageMetadata, ImagePart,
+    ImagePlane, MultipartImageDocument, PlaneSelection,
+};
+pub use frame::{CorePixelFormat as PixelFormat, FrameEnvelope, FramePayload, PackedImage};
+pub use input::{FrameRate, FrameRateSpec, Input};
+pub use output::{Output, SequenceFormat, TimeBase, VideoCodec};
+pub use packet_writer::VideoPacketWriter;
+pub use stream::{FrameStream, TimelineStream};
 pub use writer::{FrameSink, FrameWriter};

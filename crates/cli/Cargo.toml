@@ -12,4 +12,4 @@ path = "main.rs"
 
 [dependencies]
 clap.workspace = true
-motionforge.workspace = true
+motionforge = { workspace = true, features = ["wgpu", "ffmpeg"] }

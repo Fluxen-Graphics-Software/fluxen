@@ -3,9 +3,12 @@ use ffmpeg_next::{
     software::scaling::{context::Context as ScalingContext, flag::Flags},
     util::error::EAGAIN,
 };
-use half::f16;
+use motionforge_core::{AlphaMode, ColorMetadata, ColorSpace};
 
-use crate::{Frame, FrameRate, FrameStream, Input, PixelFormat, Result, error::decode_error};
+use crate::{
+    FrameEnvelope, FramePayload, FrameRate, FrameRateSpec, FrameStream, Input, PackedImage,
+    PixelFormat, Result, error::decode_error,
+};
 
 /// A sequential decoder that normalizes media inputs into a requested packed pixel format.
 pub struct FrameDecoder {
@@ -17,6 +20,8 @@ pub struct FrameDecoder {
     decoded: frame::Video,
     rgba: frame::Video,
     pixel_format: PixelFormat,
+    color: ColorMetadata,
+    frame_rate: Option<FrameRate>,
     next_index: u64,
     sent_eof: bool,
 }
@@ -43,6 +48,13 @@ impl FrameDecoder {
     ) -> Result<Self> {
         ffmpeg_next::init().map_err(decode_error)?;
 
+        let sequence_frame_rate = match &source {
+            Input::Sequence { frame_rate, .. } => match frame_rate {
+                FrameRateSpec::Constant(frame_rate) => Some(*frame_rate),
+                FrameRateSpec::Auto => None,
+            },
+            Input::Video { .. } => None,
+        };
         let input = match source {
             Input::Video { path } => format::input(&path).map_err(decode_error)?,
             Input::Sequence {
@@ -58,6 +70,7 @@ impl FrameDecoder {
             .ok_or_else(|| decode_error(ffmpeg_next::Error::StreamNotFound))?;
         let stream_index = stream.index();
         let time_base = stream.time_base();
+        let frame_rate = sequence_frame_rate.or_else(|| stream_frame_rate(&stream));
         let decoder = codec::context::Context::from_parameters(stream.parameters())
             .map_err(decode_error)?
             .decoder()
@@ -65,6 +78,15 @@ impl FrameDecoder {
             .map_err(decode_error)?;
         let pixel_format =
             requested_pixel_format.unwrap_or_else(|| choose_auto_format(decoder.format()));
+        let color = ColorMetadata {
+            color_space: match decoder.color_space() {
+                ffmpeg_next::util::color::Space::BT2020NCL
+                | ffmpeg_next::util::color::Space::BT2020CL => ColorSpace::Rec2020,
+                ffmpeg_next::util::color::Space::BT709 => ColorSpace::Rec709,
+                _ => ColorSpace::Srgb,
+            },
+            alpha_mode: AlphaMode::Straight,
+        };
         let scaler = ScalingContext::get(
             decoder.format(),
             decoder.width(),
@@ -85,10 +107,18 @@ impl FrameDecoder {
             decoded: frame::Video::empty(),
             rgba: frame::Video::empty(),
             pixel_format,
+            color,
+            frame_rate,
             next_index: 0,
             sent_eof: false,
         })
     }
+}
+
+fn stream_frame_rate(stream: &format::stream::Stream<'_>) -> Option<FrameRate> {
+    [stream.avg_frame_rate(), stream.rate()]
+        .into_iter()
+        .find_map(|rate| FrameRate::new(rate.numerator() as u32, rate.denominator() as u32).ok())
 }
 
 fn choose_auto_format(source_format: ffmpeg_next::format::Pixel) -> PixelFormat {
@@ -110,7 +140,7 @@ fn choose_auto_format(source_format: ffmpeg_next::format::Pixel) -> PixelFormat 
 }
 
 impl FrameStream for FrameDecoder {
-    fn next_frame(&mut self) -> Result<Option<Frame>> {
+    fn next_envelope(&mut self) -> Result<Option<FrameEnvelope>> {
         let FrameDecoder {
             input,
             decoder,
@@ -120,6 +150,8 @@ impl FrameStream for FrameDecoder {
             decoded,
             rgba,
             pixel_format,
+            color,
+            frame_rate: _,
             next_index,
             sent_eof,
         } = self;
@@ -133,6 +165,7 @@ impl FrameStream for FrameDecoder {
                         rgba,
                         *time_base,
                         *pixel_format,
+                        *color,
                         next_index,
                     )
                     .map(Some);
@@ -157,19 +190,25 @@ impl FrameStream for FrameDecoder {
             }
         }
     }
+
+    fn frame_rate(&self) -> Option<FrameRate> {
+        self.frame_rate
+    }
 }
 
 fn open_sequence(
     pattern: std::path::PathBuf,
-    frame_rate: FrameRate,
+    frame_rate: FrameRateSpec,
     start_number: u32,
 ) -> Result<format::context::Input> {
     let mut options = Dictionary::new();
-    let frame_rate = Rational::new(
-        frame_rate.numerator() as i32,
-        frame_rate.denominator() as i32,
-    );
-    options.set("framerate", &frame_rate.to_string());
+    if let FrameRateSpec::Constant(frame_rate) = frame_rate {
+        let frame_rate = Rational::new(
+            frame_rate.numerator() as i32,
+            frame_rate.denominator() as i32,
+        );
+        options.set("framerate", &frame_rate.to_string());
+    }
     options.set("start_number", &start_number.to_string());
     format::input_with_dictionary(&pattern, options).map_err(decode_error)
 }
@@ -180,8 +219,9 @@ fn make_frame(
     rgba: &mut frame::Video,
     time_base: Rational,
     pixel_format: PixelFormat,
+    color: ColorMetadata,
     next_index: &mut u64,
-) -> Result<Frame> {
+) -> Result<FrameEnvelope> {
     scaler.run(decoded, rgba).map_err(decode_error)?;
 
     let width = rgba.width();
@@ -196,51 +236,72 @@ fn make_frame(
         scaler_pixels.extend_from_slice(&row[..row_bytes]);
     }
 
-    let frame = Frame {
-        index: *next_index,
-        pts_seconds: decoded.timestamp().unwrap_or(0) as f64 * f64::from(time_base),
+    let index = *next_index;
+    let pts_seconds = decoded.timestamp().unwrap_or(0) as f64 * f64::from(time_base);
+    let packed = PackedImage {
         width,
         height,
         pixel_format,
+        color,
         pixels: convert_pixels(scaler_pixels, pixel_format),
     };
     *next_index += 1;
-    Ok(frame)
+    FrameEnvelope::new(index, pts_seconds, FramePayload::Packed(packed))
 }
 
 fn ffmpeg_pixel_format(pixel_format: PixelFormat) -> ffmpeg_next::format::Pixel {
     match pixel_format {
         PixelFormat::Rgba8 => ffmpeg_next::format::Pixel::RGBA,
         PixelFormat::Rgba16 => ffmpeg_next::format::Pixel::RGBA64LE,
-        PixelFormat::Rgba16Float | PixelFormat::Rgba32Float => ffmpeg_next::format::Pixel::RGBA64LE,
+        PixelFormat::Rgba16Float => ffmpeg_next::format::Pixel::RGBAF16LE,
+        PixelFormat::Rgba32Float => ffmpeg_next::format::Pixel::RGBAF32LE,
     }
 }
 
 fn scaler_bytes_per_pixel(pixel_format: PixelFormat) -> usize {
     match pixel_format {
         PixelFormat::Rgba8 => 4,
-        PixelFormat::Rgba16 | PixelFormat::Rgba16Float | PixelFormat::Rgba32Float => 8,
+        PixelFormat::Rgba16 | PixelFormat::Rgba16Float => 8,
+        PixelFormat::Rgba32Float => 16,
     }
 }
 
 fn convert_pixels(pixels: Vec<u8>, pixel_format: PixelFormat) -> Vec<u8> {
     match pixel_format {
-        PixelFormat::Rgba8 | PixelFormat::Rgba16 => pixels,
-        PixelFormat::Rgba16Float => pixels
-            .chunks_exact(2)
-            .flat_map(|component| {
-                let normalized =
-                    u16::from_le_bytes([component[0], component[1]]) as f32 / u16::MAX as f32;
-                f16::from_f32(normalized).to_le_bytes()
-            })
-            .collect(),
-        PixelFormat::Rgba32Float => pixels
-            .chunks_exact(2)
-            .flat_map(|component| {
-                let normalized =
-                    u16::from_le_bytes([component[0], component[1]]) as f32 / u16::MAX as f32;
-                normalized.to_le_bytes()
-            })
-            .collect(),
+        PixelFormat::Rgba8 | PixelFormat::Rgba16 | PixelFormat::Rgba16Float => pixels,
+        PixelFormat::Rgba32Float => pixels,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn preserves_native_float_sample_bytes() {
+        let half_pixels = [0x00, 0x3c, 0x00, 0x3c];
+        assert_eq!(
+            convert_pixels(half_pixels.to_vec(), PixelFormat::Rgba16Float),
+            half_pixels
+        );
+
+        let float_pixels = 1.5f32.to_le_bytes().repeat(4);
+        assert_eq!(
+            convert_pixels(float_pixels.clone(), PixelFormat::Rgba32Float),
+            float_pixels
+        );
+    }
+
+    #[test]
+    fn selects_matching_ffmpeg_storage_formats() {
+        assert_eq!(
+            ffmpeg_pixel_format(PixelFormat::Rgba16Float),
+            ffmpeg_next::format::Pixel::RGBAF16LE
+        );
+        assert_eq!(
+            ffmpeg_pixel_format(PixelFormat::Rgba32Float),
+            ffmpeg_next::format::Pixel::RGBAF32LE
+        );
+        assert_eq!(scaler_bytes_per_pixel(PixelFormat::Rgba32Float), 16);
     }
 }

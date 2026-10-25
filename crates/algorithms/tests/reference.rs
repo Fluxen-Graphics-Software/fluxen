@@ -5,7 +5,7 @@ use motionforge_gpu::RenderGraph;
 #[test]
 fn reference_algorithms_preserve_image_shape_and_alpha() {
     let mut input = vec![0_u8; 8 * 6 * 4];
-    for (index, pixel) in input.chunks_exact_mut(4).enumerate() {
+    for (index, pixel) in input.as_chunks_mut::<4>().0.iter_mut().enumerate() {
         pixel[0] = (index * 11) as u8;
         pixel[1] = 80;
         pixel[2] = 160;
@@ -19,11 +19,15 @@ fn reference_algorithms_preserve_image_shape_and_alpha() {
     assert_eq!(sobel.len(), input.len());
     assert_eq!(
         sobel
-            .chunks_exact(4)
+            .as_chunks::<4>()
+            .0
+            .iter()
             .map(|pixel| pixel[3])
             .collect::<Vec<_>>(),
         input
-            .chunks_exact(4)
+            .as_chunks::<4>()
+            .0
+            .iter()
             .map(|pixel| pixel[3])
             .collect::<Vec<_>>()
     );
@@ -53,4 +57,16 @@ fn algorithms_emit_backend_neutral_graph_passes() {
             .workgroups(Extent::new_2d(31, 19), [16, 16]),
         [2, 2, 1]
     );
+}
+
+#[test]
+fn reference_algorithms_cover_single_pixel_and_reject_wrong_lengths() {
+    let pixel = [17_u8, 29, 43, 211];
+    assert_eq!(
+        blur_rgba8(&pixel, 1, 1, GaussianBlur::new(2, 1.0).unwrap()).unwrap(),
+        pixel
+    );
+    assert_eq!(sobel_rgba8(&pixel, 1, 1).unwrap(), [0, 0, 0, 211]);
+    assert!(blur_rgba8(&[0; 3], 1, 1, GaussianBlur::new(1, 1.0).unwrap()).is_err());
+    assert!(sobel_rgba8(&[0; 3], 1, 1).is_err());
 }

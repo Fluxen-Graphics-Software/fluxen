@@ -25,7 +25,7 @@
             pkgs.rustPlatform.bindgenHook
           ];
 
-          buildInputs = [ pkgs.ffmpeg ];
+          buildInputs = [ pkgs.ffmpeg pkgs.openexr ];
 
           shellHook = ''
             echo "motionforge dev shell — ffmpeg $(pkg-config --modversion libavcodec 2>/dev/null || echo '?') (libavcodec)"

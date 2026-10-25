@@ -1,13 +1,26 @@
 [package]
-name = "motionforge-core"
-description = "Internal semantic data model and timeline primitives for MotionForge."
+name = "motionforge"
+description = "GPU-powered temporal image and video processing library."
 version.workspace = true
 edition.workspace = true
 license.workspace = true
 repository.workspace = true
 
 [lib]
-name = "motionforge_core"
+name = "motionforge"
 path = "lib.rs"
 
+[features]
+default = ["wgpu", "ffmpeg"]
+wgpu = ["dep:motionforge-wgpu"]
+ffmpeg = ["dep:motionforge-io"]
+metal = ["dep:motionforge-metal"]
+
 [dependencies]
+motionforge-core.workspace = true
+motionforge-algorithms.workspace = true
+motionforge-fx.workspace = true
+motionforge-gpu.workspace = true
+motionforge-io = { workspace = true, optional = true }
+motionforge-wgpu = { workspace = true, optional = true }
+motionforge-metal = { workspace = true, optional = true }

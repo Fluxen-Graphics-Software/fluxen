@@ -1,0 +1,16 @@
+[package]
+name = "motionforge-exr-sys"
+description = "Internal OpenEXR C++ bridge for MotionForge."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+build = "build.rs"
+
+[lib]
+name = "motionforge_exr_sys"
+path = "lib.rs"
+
+[build-dependencies]
+cc.workspace = true
+pkg-config = "0.3"

@@ -4,6 +4,50 @@ use ffmpeg_next::{codec, encoder};
 
 use crate::{Error, FrameRate, Result};
 
+/// Rational time base used by packet-level media writers.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct TimeBase {
+    numerator: u32,
+    denominator: u32,
+}
+
+impl TimeBase {
+    /// Creates a positive rational timestamp unit in seconds.
+    pub fn new(numerator: u32, denominator: u32) -> Result<Self> {
+        if numerator == 0 || denominator == 0 {
+            return Err(Error::InvalidArgument(
+                "timestamp time-base values must be non-zero".into(),
+            ));
+        }
+        Ok(Self {
+            numerator,
+            denominator,
+        })
+    }
+
+    /// Returns the time-base numerator.
+    pub const fn numerator(self) -> u32 {
+        self.numerator
+    }
+
+    /// Returns the time-base denominator.
+    pub const fn denominator(self) -> u32 {
+        self.denominator
+    }
+
+    /// Converts seconds to the nearest representable timestamp tick.
+    pub fn ticks(self, seconds: f64) -> Result<i64> {
+        if !seconds.is_finite() || seconds < 0.0 {
+            return Err(Error::InvalidFrameTimestamp);
+        }
+        let ticks = seconds * f64::from(self.denominator) / f64::from(self.numerator);
+        if ticks > i64::MAX as f64 {
+            return Err(Error::InvalidArgument("timestamp tick overflow".into()));
+        }
+        Ok(ticks.round() as i64)
+    }
+}
+
 /// A video codec selected independently of the media backend's API.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum VideoCodec {
@@ -99,6 +143,8 @@ pub enum Output {
         frame_rate: FrameRate,
         codec: VideoCodec,
     },
+    /// A timestamp-preserving video output for irregular presentation timestamps.
+    VideoVfr { path: PathBuf, codec: VideoCodec },
     Sequence {
         pattern: PathBuf,
         format: SequenceFormat,

@@ -1,0 +1,883 @@
+use motionforge::{
+    AffineWarp, AffineWarpEffect, AlphaMode, BilinearTranslationWarp,
+    BilinearTranslationWarpEffect, Blend, BlendEffect, BlendMode, ColorMetadata, ColorSpace,
+    EffectChain, EffectContext, EffectNode, Executor, Exposure, ExposureEffect, FlareAnimation,
+    FlareColor, FlareElement, FlareElementId, FlareElementSpec, FlareFrame, FlareOcclusion,
+    FlareOcclusionChannel, FlareSource, FlareSourceSet, FrameDesc, Gamma, GammaEffect,
+    GaussianBlur, GaussianBlurEffect, ImageDesc, ImageKind, LensFlare, LensFlareEffect,
+    LuminanceTracking, ProjectiveWarp, ProjectiveWarpEffect, RenderGraph, Roi, ShaderEffect,
+    ShaderId, SobelEffect, SourceConfidenceReduction, StabilizationCrop, StabilizationEffect,
+    StabilizationTransform, TemporalBlend, TemporalBlendEffect, TemporalDenoise,
+    TemporalDenoiseEffect, TextureDesc, TextureUsage, Timestamp, TrajectoryPoint, TranslationWarp,
+    TranslationWarpEffect,
+};
+use motionforge::{
+    ExrSampleType, FrameEnvelope, FramePayload, ImageChannel, ImageDocument, ImageLayer,
+    PackedImage, PlaneSelection,
+};
+use std::time::{SystemTime, UNIX_EPOCH};
+
+const COPY_SHADER: &str = "test shader source";
+
+#[test]
+fn lens_flare_is_available_through_the_public_facade() {
+    let flare = LensFlare::new(
+        FlareSource::new(0.5, 0.5).unwrap(),
+        vec![FlareElement::Glow {
+            radius: 0.2,
+            intensity: 0.5,
+            color: FlareColor::WARM_WHITE,
+        }],
+    )
+    .unwrap();
+    let mut graph = RenderGraph::new();
+    let input = graph
+        .import_texture(TextureDesc::rgba8_2d(
+            17,
+            9,
+            TextureUsage::SAMPLED | TextureUsage::COPY_DST,
+        ))
+        .unwrap();
+    let mut chain = EffectChain::new();
+    chain.push(LensFlareEffect::new(flare));
+    let output = chain.build(&mut graph, input).unwrap();
+    let plan = graph.finish().unwrap();
+
+    assert_eq!(plan.passes().len(), 1);
+    assert_ne!(output, input);
+}
+
+#[test]
+fn facade_exposes_external_flare_occlusion_without_internal_crates() {
+    let flare = LensFlare::new(
+        FlareSource::new(0.5, 0.5).unwrap(),
+        vec![FlareElement::Glow {
+            radius: 0.2,
+            intensity: 1.0,
+            color: FlareColor::WARM_WHITE,
+        }],
+    )
+    .unwrap();
+    let policy = FlareOcclusion::new(0.5, 0.25, FlareOcclusionChannel::Alpha).unwrap();
+    let mut graph = RenderGraph::new();
+    let input = graph
+        .import_texture(TextureDesc::rgba8_2d(
+            8,
+            8,
+            TextureUsage::SAMPLED | TextureUsage::COPY_DST,
+        ))
+        .unwrap();
+    let matte = graph
+        .import_texture(TextureDesc::rgba8_2d(
+            8,
+            8,
+            TextureUsage::SAMPLED | TextureUsage::COPY_DST,
+        ))
+        .unwrap();
+    let mut chain = EffectChain::new();
+    chain.push(LensFlareEffect::new(flare).with_occlusion_texture(matte, policy));
+    chain.build(&mut graph, input).unwrap();
+    let plan = graph.finish().unwrap();
+
+    assert!(matches!(
+        &plan.passes()[0],
+        motionforge::Pass::Compute(pass) if pass.reads == vec![input, matte]
+    ));
+}
+
+#[test]
+fn facade_exposes_stable_flare_ids_and_deterministic_animation() {
+    let flare = LensFlare::new_with_ids(
+        FlareSource::new(0.5, 0.5).unwrap(),
+        vec![FlareElementSpec {
+            id: FlareElementId::new(17),
+            element: FlareElement::Glow {
+                radius: 0.2,
+                intensity: 0.5,
+                color: FlareColor::WARM_WHITE,
+            },
+        }],
+    )
+    .unwrap();
+    let animation = FlareAnimation::new(99);
+    let frame = FlareFrame::new(3, 0.125).unwrap();
+    assert_eq!(flare.element_ids(), &[FlareElementId::new(17)]);
+    assert_eq!(
+        flare.animated(animation, frame),
+        flare.animated(animation, frame)
+    );
+}
+
+#[test]
+fn facade_exposes_luminance_tracking_without_internal_crates() {
+    let mut pixels = vec![0; 8 * 8 * 4];
+    pixels[(4 * 8 + 4) * 4..(4 * 8 + 4) * 4 + 4].copy_from_slice(&[255, 255, 255, 255]);
+    let config = LuminanceTracking::new(0.5, 0.1, 1, 2, 0.25).unwrap();
+    let mut tracker = motionforge::LuminanceTracker::new(config);
+    let sources = tracker.track(&pixels, 8, 8).unwrap();
+
+    assert_eq!(sources.len(), 1);
+    assert!(sources[0].confidence > 0.0);
+}
+
+#[test]
+fn facade_exposes_multi_source_flare_configuration() {
+    let flare = LensFlare::new(
+        FlareSource::new(0.5, 0.5).unwrap(),
+        vec![FlareElement::Glow {
+            radius: 0.2,
+            intensity: 0.5,
+            color: FlareColor::WARM_WHITE,
+        }],
+    )
+    .unwrap()
+    .with_sources(
+        FlareSourceSet::new(vec![
+            FlareSource::new(0.2, 0.2).unwrap(),
+            FlareSource::new(0.8, 0.8).unwrap(),
+        ])
+        .unwrap(),
+    );
+
+    assert_eq!(flare.sources().len(), 2);
+}
+
+#[test]
+fn facade_exposes_source_confidence_reduction_contract() {
+    let reduction = SourceConfidenceReduction::new(0.5, 0.25).unwrap();
+    assert_eq!(reduction.threshold, 0.5);
+    assert_eq!(reduction.softness, 0.25);
+}
+
+#[test]
+fn facade_graph_executes_through_the_public_trace_backend() {
+    let mut graph = RenderGraph::new();
+    let input = graph
+        .import_texture(TextureDesc::rgba8_2d(
+            17,
+            9,
+            TextureUsage::SAMPLED | TextureUsage::COPY_DST,
+        ))
+        .unwrap();
+    let mut effects = EffectChain::new();
+    effects.push(GaussianBlurEffect::new(GaussianBlur::new(1, 1.0).unwrap()));
+    let output = effects.build(&mut graph, input).unwrap();
+    let plan = graph.finish().unwrap();
+
+    let frame = FrameDesc {
+        image: TextureDesc::rgba8_2d(17, 9, TextureUsage::SAMPLED),
+        color: ColorMetadata {
+            color_space: ColorSpace::Srgb,
+            alpha_mode: AlphaMode::Opaque,
+        },
+        timestamp: Timestamp(0.0),
+        index: 0,
+    };
+    let mut executor = Executor::new(motionforge::testing::TraceBackend::new());
+    let mut submission = executor.execute(&frame, &plan).unwrap();
+    assert_eq!(
+        executor.poll_submission(&mut submission).unwrap(),
+        motionforge::SubmissionStatus::Ready
+    );
+    assert_eq!(output, plan.textures().last().unwrap().id);
+    assert!(matches!(
+        executor.backend().events(),
+        [
+            motionforge::testing::TraceEvent::BeginFrame { index: 0 },
+            motionforge::testing::TraceEvent::EncodePass {
+                kind: "compute",
+                ..
+            },
+            motionforge::testing::TraceEvent::EncodePass {
+                kind: "compute",
+                ..
+            },
+            motionforge::testing::TraceEvent::Submit { index: 0 },
+        ]
+    ));
+}
+
+#[test]
+fn facade_exposes_stabilization_as_a_graph_effect() {
+    let transform = StabilizationTransform::new(
+        TrajectoryPoint { x: 1.0, y: -2.0 },
+        StabilizationCrop::Zoom(1.05),
+    )
+    .unwrap();
+    let mut graph = RenderGraph::new();
+    let input = graph
+        .import_texture(TextureDesc::rgba8_2d(
+            17,
+            13,
+            TextureUsage::SAMPLED | TextureUsage::COPY_DST,
+        ))
+        .unwrap();
+    let mut context = EffectContext::new(&mut graph);
+    let mut effect = StabilizationEffect::new(transform);
+    let output = effect.build(&mut context, input).unwrap();
+    let plan = graph.finish().unwrap();
+    assert_ne!(input, output);
+    assert_eq!(plan.passes().len(), 1);
+    match &plan.passes()[0] {
+        motionforge::Pass::Compute(pass) => {
+            assert_eq!(pass.shader.as_str(), "motionforge.warp.affine");
+            assert_eq!(pass.workgroups, [2, 1, 1]);
+        }
+        motionforge::Pass::Upload { .. } => panic!("stabilization must emit a compute pass"),
+    }
+}
+
+#[test]
+fn facade_blend_supports_a_reusable_alpha_mask() {
+    let mut graph = RenderGraph::new();
+    let descriptor = TextureDesc::rgba8_2d(
+        17,
+        13,
+        TextureUsage::SAMPLED | TextureUsage::STORAGE | TextureUsage::COPY_DST,
+    );
+    let background = graph.import_texture(descriptor).unwrap();
+    let foreground = graph.import_texture(descriptor).unwrap();
+    let mask = graph.import_texture(descriptor).unwrap();
+    let mut effect = BlendEffect::new(Blend::new(BlendMode::Screen, 0.8).unwrap());
+    let output = effect
+        .build_layers_with_mask(
+            &mut EffectContext::new(&mut graph),
+            background,
+            foreground,
+            mask,
+        )
+        .unwrap();
+    let plan = graph.finish().unwrap();
+    assert_ne!(output, foreground);
+    assert_eq!(plan.passes().len(), 2);
+    assert!(
+        plan.shader_sources()
+            .any(|(id, _)| id.as_str() == "motionforge.apply-mask")
+    );
+}
+
+#[test]
+fn facade_temporal_denoise_declares_history_and_threshold_parameters() {
+    let mut graph = RenderGraph::new();
+    let descriptor = TextureDesc::rgba8_2d(
+        17,
+        13,
+        TextureUsage::SAMPLED | TextureUsage::STORAGE | TextureUsage::COPY_DST,
+    );
+    let input = graph.import_texture(descriptor).unwrap();
+    let history = graph.import_history_texture(descriptor).unwrap();
+    let mut effect = TemporalDenoiseEffect::new(TemporalDenoise::new(0.6, 0.1).unwrap());
+    let output = effect
+        .build(
+            &mut EffectContext::new(&mut graph).with_history_texture(history),
+            input,
+        )
+        .unwrap();
+    assert_ne!(input, output);
+    let plan = graph.finish().unwrap();
+    assert_eq!(plan.history_textures(), &[history]);
+    assert_eq!(plan.passes().len(), 1);
+}
+
+#[test]
+fn application_code_can_build_a_graph_through_motionforge_only() {
+    let mut graph = RenderGraph::new();
+    let input = graph
+        .import_texture(TextureDesc::rgba8_2d(
+            32,
+            24,
+            TextureUsage::SAMPLED | TextureUsage::COPY_DST,
+        ))
+        .unwrap();
+
+    let mut effects = EffectChain::new();
+    effects.push(GaussianBlurEffect::new(GaussianBlur::new(1, 1.0).unwrap()));
+    effects.push(SobelEffect);
+    let output = effects.build(&mut graph, input).unwrap();
+    let plan = graph.finish().unwrap();
+
+    assert_eq!(plan.textures().last().unwrap().id, output);
+    assert_eq!(
+        ShaderId::new("motionforge.test").as_str(),
+        "motionforge.test"
+    );
+    assert_eq!(plan.passes().len(), 3);
+    assert!(matches!(
+        &plan.passes()[0],
+        motionforge::Pass::Compute(pass)
+            if pass.shader.as_str() == "motionforge.gaussian.horizontal"
+                && pass.reads == vec![input]
+                && pass.writes.len() == 1
+                && pass.workgroups == [2, 2, 1]
+    ));
+    assert!(matches!(
+        &plan.passes()[2],
+        motionforge::Pass::Compute(pass)
+            if pass.shader.as_str() == "motionforge.sobel.gradient"
+                && pass.reads.len() == 1
+                && pass.writes == vec![output]
+    ));
+}
+
+#[test]
+fn facade_round_trips_a_multichannel_exr_document() {
+    let pixels = 4usize;
+    let document = ImageDocument::new(
+        2,
+        2,
+        vec![ImageLayer::new(
+            "beauty",
+            2,
+            2,
+            vec![
+                ImageChannel::new("R", ExrSampleType::Half, vec![0.0, 1.0, 2.0, 3.0]),
+                ImageChannel::new("G", ExrSampleType::Float, vec![1.0; pixels]),
+                ImageChannel::new("B", ExrSampleType::Float, vec![0.25; pixels]),
+                ImageChannel::new("A", ExrSampleType::Half, vec![1.0; pixels]),
+            ],
+        )],
+    )
+    .unwrap();
+
+    let path = std::env::temp_dir().join(format!(
+        "motionforge-exr-{}.exr",
+        SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    document.write(&path).unwrap();
+    let decoded = ImageDocument::read(&path).unwrap();
+    std::fs::remove_file(path).unwrap();
+
+    assert_eq!(decoded, document);
+}
+
+#[test]
+fn facade_exposes_one_temporal_envelope_for_packed_and_document_payloads() {
+    let packed = FrameEnvelope::new(
+        3,
+        0.125,
+        FramePayload::Packed(
+            PackedImage::rgba8(
+                1,
+                1,
+                vec![10, 20, 30, 255],
+                ColorMetadata {
+                    color_space: ColorSpace::Srgb,
+                    alpha_mode: AlphaMode::Straight,
+                },
+            )
+            .unwrap(),
+        ),
+    )
+    .unwrap();
+    let document = ImageDocument::new(
+        1,
+        1,
+        vec![ImageLayer::new(
+            "beauty",
+            1,
+            1,
+            vec![ImageChannel::new("R", ExrSampleType::Float, vec![2.0])],
+        )],
+    )
+    .unwrap();
+    let document_frame = FrameEnvelope::new(4, 0.25, FramePayload::Document(document)).unwrap();
+
+    assert!(matches!(packed.payload, FramePayload::Packed(_)));
+    assert!(matches!(document_frame.payload, FramePayload::Document(_)));
+    assert_eq!(packed.index, 3);
+}
+
+#[test]
+fn packed_envelope_exposes_processing_descriptor() {
+    let envelope = FrameEnvelope::new(
+        7,
+        1.5,
+        FramePayload::Packed(
+            PackedImage::rgba8(
+                1,
+                1,
+                vec![1, 2, 3, 255],
+                ColorMetadata {
+                    color_space: ColorSpace::Srgb,
+                    alpha_mode: AlphaMode::Opaque,
+                },
+            )
+            .unwrap(),
+        ),
+    )
+    .unwrap();
+    let descriptor = envelope.descriptor().unwrap();
+    assert_eq!(descriptor.index, 7);
+    assert_eq!(descriptor.timestamp, motionforge::Timestamp(1.5));
+}
+
+#[test]
+fn document_envelope_rejects_packed_processing_without_flattening() {
+    let document = ImageDocument::new(
+        1,
+        1,
+        vec![ImageLayer::new(
+            "beauty",
+            1,
+            1,
+            vec![ImageChannel::new("R", ExrSampleType::Float, vec![2.0])],
+        )],
+    )
+    .unwrap();
+    let envelope = FrameEnvelope::new(0, 0.0, FramePayload::Document(document)).unwrap();
+
+    assert!(matches!(
+        envelope.descriptor(),
+        Err(motionforge::Error::PackedFrameRequired)
+    ));
+}
+
+#[test]
+fn facade_selects_named_exr_channels_for_explicit_gpu_upload() {
+    let document = ImageDocument::new(
+        2,
+        1,
+        vec![ImageLayer::new(
+            "beauty",
+            2,
+            1,
+            vec![
+                ImageChannel::new("R", ExrSampleType::Float, vec![2.0, 3.0]),
+                ImageChannel::new("G", ExrSampleType::Float, vec![4.0, 5.0]),
+                ImageChannel::new("B", ExrSampleType::Float, vec![6.0, 7.0]),
+            ],
+        )],
+    )
+    .unwrap();
+    let plane = document
+        .select_plane(PlaneSelection::new("beauty", ["R", "G", "B"]))
+        .unwrap();
+
+    assert_eq!(plane.channel_names(), &["R", "G", "B"]);
+    assert_eq!(
+        plane.texture_desc().format,
+        motionforge::PixelFormat::Rgba32Float
+    );
+    assert_eq!(plane.rgba32_float_bytes().len(), 2 * 4 * 4);
+
+    let mut graph = RenderGraph::new();
+    let texture = graph.import_texture(plane.texture_desc()).unwrap();
+    graph
+        .add_upload(texture, plane.rgba32_float_bytes())
+        .unwrap();
+    graph.finish().unwrap();
+}
+
+#[test]
+fn selected_exr_plane_round_trips_through_wgpu_float_readback() {
+    let backend = match motionforge::WgpuBackend::new() {
+        Ok(backend) => backend,
+        Err(_) => return,
+    };
+    let plane_document = ImageDocument::new(
+        1,
+        1,
+        vec![ImageLayer::new(
+            "beauty",
+            1,
+            1,
+            vec![ImageChannel::new("R", ExrSampleType::Float, vec![2.0])],
+        )],
+    )
+    .unwrap();
+    let plane = plane_document
+        .select_plane(PlaneSelection::new("beauty", ["R"]))
+        .unwrap();
+    let descriptor = plane.texture_desc();
+    let mut graph = RenderGraph::new();
+    let texture = graph.import_texture(descriptor).unwrap();
+    graph
+        .add_upload(texture, plane.rgba32_float_bytes())
+        .unwrap();
+    let plan = graph.finish().unwrap();
+    let frame = FrameDesc {
+        image: descriptor,
+        color: ColorMetadata {
+            color_space: ColorSpace::Linear,
+            alpha_mode: AlphaMode::Straight,
+        },
+        timestamp: Timestamp(0.0),
+        index: 0,
+    };
+    let mut executor = Executor::new(backend);
+    let _submission = executor.execute(&frame, &plan).unwrap();
+    let bytes = executor
+        .backend_mut()
+        .readback_rgba32_float(texture, 1, 1)
+        .unwrap();
+    assert_eq!(f32::from_ne_bytes(bytes[0..4].try_into().unwrap()), 2.0);
+    assert_eq!(f32::from_ne_bytes(bytes[12..16].try_into().unwrap()), 1.0);
+}
+
+#[test]
+fn gaussian_blur_executes_on_rgba32_float_without_clamping_hdr_values() {
+    let backend = match motionforge::WgpuBackend::new() {
+        Ok(backend) => backend,
+        Err(_) => return,
+    };
+    let descriptor = TextureDesc {
+        dimension: motionforge::ResourceDimension::D2,
+        extent: motionforge::Extent::new_2d(2, 1),
+        format: motionforge::PixelFormat::Rgba32Float,
+        usage: TextureUsage::SAMPLED | TextureUsage::COPY_DST,
+        mip_levels: 1,
+        array_layers: 1,
+    };
+    let mut input_bytes = Vec::new();
+    for value in [2.0_f32, 4.0, 8.0, 1.0, 2.0, 4.0, 8.0, 1.0] {
+        input_bytes.extend_from_slice(&value.to_ne_bytes());
+    }
+    let mut graph = RenderGraph::new();
+    let input = graph.import_texture(descriptor).unwrap();
+    graph.add_upload(input, input_bytes).unwrap();
+    let mut chain = EffectChain::new();
+    chain.push(GaussianBlurEffect::new(GaussianBlur::new(1, 1.0).unwrap()));
+    let output = chain.build(&mut graph, input).unwrap();
+    let plan = graph.finish().unwrap();
+    let frame = FrameDesc {
+        image: descriptor,
+        color: ColorMetadata {
+            color_space: ColorSpace::Linear,
+            alpha_mode: AlphaMode::Straight,
+        },
+        timestamp: Timestamp(0.0),
+        index: 0,
+    };
+    let mut executor = Executor::new(backend);
+    let _submission = executor.execute(&frame, &plan).unwrap();
+    let bytes = executor
+        .backend_mut()
+        .readback_rgba32_float(output, 2, 1)
+        .unwrap();
+    let values = bytes
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .map(|chunk| f32::from_ne_bytes(*chunk))
+        .collect::<Vec<_>>();
+    assert!(values.iter().all(|value| value.is_finite()));
+    assert!(values.iter().any(|value| *value > 1.0));
+}
+
+#[test]
+fn exposure_executes_on_rgba32_float_without_unexpected_clamping() {
+    let backend = match motionforge::WgpuBackend::new() {
+        Ok(backend) => backend,
+        Err(_) => return,
+    };
+    let descriptor = TextureDesc {
+        dimension: motionforge::ResourceDimension::D2,
+        extent: motionforge::Extent::new_2d(1, 1),
+        format: motionforge::PixelFormat::Rgba32Float,
+        usage: TextureUsage::SAMPLED | TextureUsage::COPY_DST,
+        mip_levels: 1,
+        array_layers: 1,
+    };
+    let input_bytes = [0.5_f32, 1.0, 2.0, 1.0]
+        .into_iter()
+        .flat_map(f32::to_ne_bytes)
+        .collect::<Vec<_>>();
+    let mut graph = RenderGraph::new();
+    let input = graph.import_texture(descriptor).unwrap();
+    graph.add_upload(input, input_bytes).unwrap();
+    let mut chain = EffectChain::new();
+    chain.push(ExposureEffect::new(Exposure::new(1.0).unwrap()));
+    let output = chain.build(&mut graph, input).unwrap();
+    let plan = graph.finish().unwrap();
+    let frame = FrameDesc {
+        image: descriptor,
+        color: ColorMetadata {
+            color_space: ColorSpace::Linear,
+            alpha_mode: AlphaMode::Straight,
+        },
+        timestamp: Timestamp(0.0),
+        index: 0,
+    };
+    let mut executor = Executor::new(backend);
+    executor.execute(&frame, &plan).unwrap();
+    let bytes = executor
+        .backend_mut()
+        .readback_rgba32_float(output, 1, 1)
+        .unwrap();
+    let values = bytes
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .map(|chunk| f32::from_ne_bytes(*chunk))
+        .collect::<Vec<_>>();
+    assert!(values.iter().all(|value| value.is_finite()));
+    assert!(values[0] > 0.5);
+    assert!(values[2] > 2.0);
+}
+
+#[test]
+fn gamma_executes_on_rgba32_float_without_normalizing_hdr_input() {
+    let backend = match motionforge::WgpuBackend::new() {
+        Ok(backend) => backend,
+        Err(_) => return,
+    };
+    let descriptor = TextureDesc {
+        dimension: motionforge::ResourceDimension::D2,
+        extent: motionforge::Extent::new_2d(1, 1),
+        format: motionforge::PixelFormat::Rgba32Float,
+        usage: TextureUsage::SAMPLED | TextureUsage::COPY_DST,
+        mip_levels: 1,
+        array_layers: 1,
+    };
+    let input_bytes = [4.0_f32, 2.0, 1.0, 1.0]
+        .into_iter()
+        .flat_map(f32::to_ne_bytes)
+        .collect::<Vec<_>>();
+    let mut graph = RenderGraph::new();
+    let input = graph.import_texture(descriptor).unwrap();
+    graph.add_upload(input, input_bytes).unwrap();
+    let mut chain = EffectChain::new();
+    chain.push(GammaEffect::new(Gamma::new(2.0).unwrap()));
+    let output = chain.build(&mut graph, input).unwrap();
+    let plan = graph.finish().unwrap();
+    let frame = FrameDesc {
+        image: descriptor,
+        color: ColorMetadata {
+            color_space: ColorSpace::Linear,
+            alpha_mode: AlphaMode::Straight,
+        },
+        timestamp: Timestamp(0.0),
+        index: 0,
+    };
+    let mut executor = Executor::new(backend);
+    executor.execute(&frame, &plan).unwrap();
+    let bytes = executor
+        .backend_mut()
+        .readback_rgba32_float(output, 1, 1)
+        .unwrap();
+    let red = f32::from_ne_bytes(bytes[0..4].try_into().unwrap());
+    assert!(red > 1.5, "gamma unexpectedly normalized HDR red to {red}");
+}
+
+#[test]
+fn processing_session_bounds_submissions_and_preserves_order() {
+    let mut effects = EffectChain::new();
+    effects.push(GaussianBlurEffect::new(GaussianBlur::new(1, 1.0).unwrap()));
+    let mut session = match motionforge::WgpuProcessingSession::new(effects, 2) {
+        Ok(session) => session,
+        Err(_) => return,
+    };
+    let descriptor = FrameDesc {
+        image: TextureDesc::rgba8_2d(2, 1, TextureUsage::SAMPLED | TextureUsage::COPY_DST),
+        color: ColorMetadata {
+            color_space: ColorSpace::Srgb,
+            alpha_mode: AlphaMode::Straight,
+        },
+        timestamp: Timestamp(0.0),
+        index: 0,
+    };
+    for index in 0..2 {
+        let mut frame = descriptor;
+        frame.index = index;
+        frame.timestamp = Timestamp(index as f64 / 24.0);
+        session
+            .submit(frame, vec![255, 0, 0, 255, 0, 0, 255, 255])
+            .unwrap();
+    }
+    assert!(matches!(
+        session.submit(descriptor, vec![0; 8]),
+        Err(motionforge::ProcessingSessionError::QueueFull { capacity: 2 })
+    ));
+    let completed = session.finish().unwrap();
+    assert_eq!(completed.len(), 2);
+    assert_eq!(completed[0].descriptor.index, 0);
+    assert_eq!(completed[1].descriptor.index, 1);
+    assert_eq!(completed[0].pixels.len(), 8);
+}
+
+#[test]
+fn custom_shader_effect_is_declared_through_the_public_api() {
+    let mut graph = RenderGraph::new();
+    let input = graph
+        .import_texture(TextureDesc::rgba8_2d(
+            32,
+            24,
+            TextureUsage::SAMPLED | TextureUsage::COPY_DST,
+        ))
+        .unwrap();
+    let mut effects = EffectChain::new();
+    effects.push(
+        ShaderEffect::new("motionforge.test.copy", COPY_SHADER)
+            .with_parameters(vec![0; 16])
+            .with_workgroup_size([8, 8, 1]),
+    );
+
+    let output = effects.build(&mut graph, input).unwrap();
+    let plan = graph.finish().unwrap();
+
+    assert_ne!(output, input);
+    assert_eq!(
+        plan.shader_source(&ShaderId::new("motionforge.test.copy")),
+        Some(COPY_SHADER)
+    );
+}
+
+#[test]
+fn translation_warp_is_available_without_internal_crate_dependencies() {
+    let mut graph = RenderGraph::new();
+    let input = graph
+        .import_texture(TextureDesc::rgba8_2d(
+            32,
+            24,
+            TextureUsage::SAMPLED | TextureUsage::COPY_DST,
+        ))
+        .unwrap();
+    let mut effects = EffectChain::new();
+    effects.push(TranslationWarpEffect::new(TranslationWarp::new(2, -1)));
+
+    let output = effects.build(&mut graph, input).unwrap();
+    let plan = graph.finish().unwrap();
+
+    assert_ne!(output, input);
+    assert_eq!(plan.passes().len(), 1);
+    assert!(
+        plan.shader_source(&ShaderId::new("motionforge.warp.translation"))
+            .is_some()
+    );
+}
+
+#[test]
+fn bilinear_translation_warp_is_available_without_internal_crate_dependencies() {
+    let mut graph = RenderGraph::new();
+    let input = graph
+        .import_texture(TextureDesc::rgba8_2d(
+            32,
+            24,
+            TextureUsage::SAMPLED | TextureUsage::COPY_DST,
+        ))
+        .unwrap();
+    let mut effects = EffectChain::new();
+    effects.push(BilinearTranslationWarpEffect::new(
+        BilinearTranslationWarp::new(0.5, -0.25),
+    ));
+
+    let output = effects.build(&mut graph, input).unwrap();
+    let plan = graph.finish().unwrap();
+
+    assert_ne!(output, input);
+    assert_eq!(plan.passes().len(), 1);
+}
+
+#[test]
+fn affine_warp_is_available_without_internal_crate_dependencies() {
+    let mut graph = RenderGraph::new();
+    let input = graph
+        .import_texture(TextureDesc::rgba8_2d(
+            32,
+            24,
+            TextureUsage::SAMPLED | TextureUsage::COPY_DST,
+        ))
+        .unwrap();
+    let mut effects = EffectChain::new();
+    effects.push(AffineWarpEffect::new(AffineWarp::identity()));
+
+    let output = effects.build(&mut graph, input).unwrap();
+    let plan = graph.finish().unwrap();
+
+    assert_ne!(output, input);
+    assert_eq!(plan.passes().len(), 1);
+}
+
+#[test]
+fn projective_warp_is_available_without_internal_crate_dependencies() {
+    let mut graph = RenderGraph::new();
+    let input = graph
+        .import_texture(TextureDesc::rgba8_2d(
+            32,
+            24,
+            TextureUsage::SAMPLED | TextureUsage::COPY_DST,
+        ))
+        .unwrap();
+    let mut effects = EffectChain::new();
+    effects.push(ProjectiveWarpEffect::new(ProjectiveWarp::identity()));
+
+    let output = effects.build(&mut graph, input).unwrap();
+    let plan = graph.finish().unwrap();
+
+    assert_ne!(output, input);
+    assert_eq!(plan.passes().len(), 1);
+}
+
+#[test]
+fn semantic_data_model_is_available_through_the_public_facade() {
+    let image = ImageDesc::rgba8_color(320, 200).unwrap();
+    assert_eq!(image.kind, ImageKind::Color);
+    assert_eq!(
+        Roi::new(8, 8, 32, 24)
+            .unwrap()
+            .clipped_to(image.extent())
+            .unwrap()
+            .width,
+        32
+    );
+}
+
+#[test]
+fn temporal_effect_uses_a_public_history_resource() {
+    let mut graph = RenderGraph::new();
+    let input = graph
+        .import_texture(TextureDesc::rgba8_2d(
+            32,
+            24,
+            TextureUsage::SAMPLED | TextureUsage::COPY_DST,
+        ))
+        .unwrap();
+    let history = graph
+        .import_history_texture(TextureDesc::rgba8_2d(32, 24, TextureUsage::SAMPLED))
+        .unwrap();
+    let mut effects = EffectChain::new();
+    effects.push(TemporalBlendEffect::new(TemporalBlend::new(0.75).unwrap()));
+
+    let output = effects
+        .build_with_history(&mut graph, input, history)
+        .unwrap();
+    let plan = graph.finish().unwrap();
+
+    assert_eq!(effects.temporal_requirements().history, 1);
+    assert_eq!(plan.history_textures(), &[history]);
+    assert!(matches!(
+        plan.passes().last().unwrap(),
+        motionforge::Pass::Compute(pass)
+            if pass.reads == vec![input, history] && pass.writes == vec![output]
+    ));
+}
+
+#[test]
+fn blend_effect_is_available_through_the_public_facade() {
+    let mut graph = RenderGraph::new();
+    let background = graph
+        .import_texture(TextureDesc::rgba8_2d(
+            32,
+            24,
+            TextureUsage::SAMPLED | TextureUsage::COPY_DST,
+        ))
+        .unwrap();
+    let foreground = graph
+        .import_texture(TextureDesc::rgba8_2d(32, 24, TextureUsage::SAMPLED))
+        .unwrap();
+    let mut effect = BlendEffect::new(Blend::new(BlendMode::Screen, 0.8).unwrap());
+    let output = effect
+        .build_layers(
+            &mut motionforge::EffectContext::new(&mut graph),
+            background,
+            foreground,
+        )
+        .unwrap();
+    let plan = graph.finish().unwrap();
+
+    assert_eq!(plan.passes().len(), 1);
+    assert_ne!(output, background);
+}

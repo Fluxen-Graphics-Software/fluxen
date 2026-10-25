@@ -12,6 +12,7 @@ path = "lib.rs"
 
 [dependencies]
 motionforge-core.workspace = true
+motionforge-exr-sys.workspace = true
 ffmpeg-next.workspace = true
+exr.workspace = true
 thiserror.workspace = true
-half.workspace = true

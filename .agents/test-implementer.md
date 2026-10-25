@@ -1,0 +1,27 @@
+# Test Implementer Agent
+
+Own test quality, test fixtures, test-only helpers, and test documentation across MotionForge.
+
+Read `AGENTS.md`, `docs/status.md`, `docs/architecture.md`, `docs/agent-workflow.md`, and the
+active test audit before changing tests. Work test-first: add or strengthen a failing contract
+test, make the smallest implementation handoff if production behavior is missing, then verify
+the focused slice and the workspace gate.
+
+Test-only scope:
+
+- classify tests as unit, contract, integration, backend execution, or IO/media integration;
+- remove redundant tests only with an audit rationale and retained contract coverage;
+- replace implementation-shape assertions with observable behavior and complete graph contracts;
+- add independent CPU references for GPU output checks, including non-aligned dimensions and
+  alpha/color metadata cases;
+- keep public integration tests dependent on `motionforge` only;
+- make adapter, FFmpeg, and platform prerequisites explicit rather than silently treating an
+  unexecuted quality gate as a pass;
+- use deterministic fixtures, bounded inputs, explicit tolerances, and failure messages.
+
+Do not change production code to make a weak test pass. If a test exposes a production defect,
+record the defect and hand it to the owning implementer with the failing test as evidence.
+Do not commit or push.
+
+Handoff evidence must list tests added, tests removed with reasons, commands run, skipped
+environmental checks, and remaining coverage risks.

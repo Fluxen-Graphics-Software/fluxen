@@ -29,6 +29,66 @@ Everything pixel-heavy runs on the GPU through compute shaders. The sparse,
 sequential parts of an algorithm (RANSAC over matched features, for example) stay
 on the CPU, where they belong.
 
+## Choose your API level
+
+MotionForge exposes three deliberately different levels of control. All examples depend only
+on the `motionforge` facade.
+
+### High-level: compose and process frames
+
+Use `Pipeline` when the application owns decoded RGBA8 frames and wants the shortest path to a
+GPU effect chain.
+
+```rust,no_run
+use motionforge::{GaussianBlur, GaussianBlurEffect, ImageBuffer, Pipeline};
+
+let mut pipeline = Pipeline::wgpu()?;
+let blur = GaussianBlur::new(3, 1.2).expect("valid blur configuration");
+pipeline.push(GaussianBlurEffect::new(blur));
+let output: ImageBuffer = pipeline.process(input_frame)?;
+# Ok::<(), motionforge::PipelineError>(())
+```
+
+`Pipeline` owns effect composition and GPU upload/execute/readback. For long-running streams,
+use the bounded `WgpuProcessingSession` instead of blocking on every frame.
+
+### Mid-level: own the session and scheduling
+
+Use `WgpuProcessingSession` when the application needs bounded in-flight work, ordered polling,
+explicit frame descriptors, or its own decode loop.
+
+```rust,no_run
+use motionforge::{EffectChain, GaussianBlurEffect, WgpuProcessingSession};
+
+let mut effects = EffectChain::new();
+effects.push(GaussianBlurEffect::new(/* validated blur config */));
+let mut session = WgpuProcessingSession::new(effects, 3)?;
+session.submit(frame_descriptor, rgba8_pixels)?;
+let completed = session.finish()?;
+# Ok::<(), Box<dyn std::error::Error>>(())
+```
+
+### Low-level: build and inspect the render graph
+
+Use `gpu` when implementing a custom multi-pass effect, importing external resources, controlling
+plan optimization, or integrating a custom backend.
+
+```rust,no_run
+use motionforge::{gpu::RenderGraph, Executor, WgpuBackend};
+
+let mut graph = RenderGraph::new();
+let input = graph.import_texture(frame_descriptor.image)?;
+graph.add_upload(input, rgba8_pixels)?;
+let plan = graph.finish()?;
+let mut executor = Executor::new(WgpuBackend::new()?);
+executor.execute(&frame_descriptor, &plan)?;
+# Ok::<(), Box<dyn std::error::Error>>(())
+```
+
+The levels are additive: high-level code can move down to the graph API for a specialized pass,
+while the neutral `FrameProcessor` contract allows an application-owned runtime without changing
+effect composition.
+
 ## License
 
 MotionForge is available under the GNU General Public License v3.0; see [LICENSE](LICENSE).

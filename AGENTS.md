@@ -42,7 +42,209 @@ Do not present an implementation-only change as complete when a test can express
 For media or GPU work, include an executable fixture or integration test covering the actual
 boundary, not only a unit test of helper math.
 
-The repository's canonical implementation workflow uses Sapling (`sl`) for status, history,
-commits, and pushes. Do not commit or push unless the user explicitly requests it.
+The dedicated test role is `.agents/test-implementer.md`. Its quality gate also requires:
+
+- graph tests to assert resources, shader identity, parameters, workgroups, and metadata rather
+  than only pass count or output identity;
+- backend tests to compare readback with an independent CPU reference on a partial-workgroup or
+  1x1 input and to report environmental skips separately from passes;
+- facade integration tests to import only `motionforge`;
+- IO tests to assert pixels, ordering, rate/timestamps, and artifacts through a real round trip;
+- deterministic fixtures, explicit tolerances, contextual failure messages, and no duplicated
+  implementation logic in expected values;
+- removal of a test only with a written reason and surviving stronger coverage.
+
+If `MOTIONFORGE_REQUIRE_GPU=1` is set, GPU availability is a mandatory quality gate. A normal
+developer run may remain hardware-tolerant, but a green required-resource run must not hide a GPU
+skip.
+
+The repository is pre-1.0 and has no published MotionForge release yet. Public API compatibility
+is not a constraint: breaking changes are allowed when they materially simplify the architecture
+or remove an obsolete compatibility layer. Each breaking change still requires an audit entry,
+updated facade tests, and an explicit migration note. The repository's canonical implementation
+workflow uses Sapling (`sl`) for status, history, commits, and pushes. Do not commit or push unless
+the user explicitly requests it.
+
+The canonical application-facing import paths are the namespaces in `motionforge`: use
+`prelude` for common pipeline types, `algorithms` for reusable algorithms and shader sources,
+`effects` for graph effects, `gpu` for neutral execution contracts, `color` for color management,
+and feature-gated `io`/`wgpu`/`metal` for transport and concrete backends. The historical flat
+re-exports are a pre-1.0 compatibility layer. Examples and CLI code must depend only on the
+`motionforge` facade and should use these namespaces in new code.
 
 All repository content is English-only. Chat communication may use the user's language.
+## Example behavior quality gate
+
+Every visual effect exposed by the public facade must have a runnable example with effect-specific
+input and output fixtures. A graph-construction-only example is insufficient for a visual effect.
+The example must import MotionForge APIs only from `motionforge`, use an observable input, write
+output artifacts into its own directory, document intentional exceptions, and be covered by the
+example verifier run through `make examples-quality`.
+
+The verifier must compare decoded pixels from input and output. A successful process exit or a
+different file hash is not evidence that a shader is correct. Each case needs a semantic assertion,
+such as grayscale output, channel preservation, inversion, first-frame identity, or measured
+luminance/energy change. Adding a visual effect without its example specification and behavior
+assertion is a quality-gate failure.
+
+Generated outputs may remain ignored by Git, but the command that recreates them and the checks
+that validate them must stay in the repository. A verifier failure must not be weakened into a
+pass-only graph test.
+
+## Visual oracle review
+
+Automated pixel checks do not replace visual inspection for image and video effects. Before
+accepting a visual effect change, inspect representative input/output frames with the image viewer
+available to the agent. Compare composition, edge behavior, color, contrast, texture, temporal
+consistency, halos, ringing, banding, clipping, seams, and unexpected blur. Inspect at least one
+representative frame for every changed visual effect; inspect both an ordinary frame and an edge
+case when the effect has borders, history, HDR, masks, or multiple sources.
+
+Record the visual oracle result in the handoff or review report. A visual review is evidence of
+what was observed, not a replacement for CPU references, GPU tests, or the example quality gate.
+
+## Strict delivery pipeline
+
+Every non-trivial MotionForge task uses the pipeline below. A task is not complete because the
+code compiles or because one implementer reports success. The coordinator owns the handoffs and
+must keep the evidence trail in `docs/audits/YYYY-MM-DD/<task>/` when the task changes behavior,
+architecture, shaders, media IO, or public API.
+
+```text
+brief
+  → repository analysis
+  → challenger + test analyst
+  → architect decision and implementation plan
+  → user summary/checkpoint
+  → failing contract test or fixture
+  → scoped implementer(s)
+  → integration
+  → verifier
+  → example quality gate
+  → visual oracle
+  → final report and status update
+```
+
+### 1. Intake and analysis
+
+Before proposing code changes, the coordinator must:
+
+- read `docs/status.md`, `docs/architecture.md`, `docs/agent-workflow.md`, the relevant role
+  files, and the current roadmap slice;
+- inspect the repository with `tree`, `fd`, and targeted `rg` searches;
+- write a concise brief containing the goal, non-goals, affected public contracts, risks, and
+  acceptance criteria;
+- classify the task as API, architecture, algorithm/shader, effect, IO/CLI, performance, test,
+  documentation, or maintenance work.
+
+The analysis pass may use an economical model. It should produce evidence, code references,
+dependency impact, candidate tests, and questions rather than making irreversible architectural
+decisions. Cheap parallel analysis is encouraged when file scopes do not overlap.
+
+### 2. Challenge and test design
+
+Before implementation, run the relevant roles from `.agents/`:
+
+- `challenger` attacks abstraction overhead, synchronization, copies, lifetimes, backend leakage,
+  precision/color semantics, API evolution, and scope creep;
+- `test-implementer` defines the observable contract, test classification, independent reference,
+  fixtures, tolerances, environmental prerequisites, and artifact checks;
+- an analyst pass inspects existing code, tests, examples, benchmarks, and likely regressions.
+
+The challenger and test analyst must report concrete findings with severity, evidence, a smallest
+correction, and a falsifying test. They do not silently edit production code.
+
+### 3. Architecture decision and user checkpoint
+
+The `architect` reconciles the brief, analysis, challenge, and test plan into an implementation
+plan. The plan must identify crate ownership, public API changes, resource/lifetime rules,
+performance invariants, migration risks, files or modules to touch, and the exact verification
+commands. Architecture decisions belong in an ADR or the relevant architecture document.
+
+In normal mode, show the user a concise summary of the findings, chosen design, alternatives
+rejected, implementation phases, and quality gates before production implementation begins.
+
+In autonomous mode, do not pause for approval: the coordinator selects the smallest design that
+meets the contract, records the same summary and decision in the audit trail, and proceeds. A
+materially better architecture may be implemented immediately when it reduces coupling, prevents
+backend leakage, removes duplicated behavior, or makes the stated contract testable. Keep that
+refactor within the task boundary and explicitly report it; do not use autonomy as permission for
+unrelated cleanup or speculative frameworks.
+
+### 4. Test-first implementation
+
+The test role adds or updates a focused failing contract test, integration test, deterministic
+fixture, or reproducible benchmark before production implementation whenever the behavior is
+testable. Run it and preserve the failure evidence when the environment allows it. Then route the
+implementation to the smallest owning role:
+
+- `core-implementer` for neutral contracts and graph/resource semantics;
+- `wgpu-implementer` for the wgpu executor, pooling, caching, readback, and GPU validation;
+- `algorithm-implementer` for algorithms and WGSL;
+- the effects implementer for temporal/effect state;
+- the IO/CLI implementer for decode, encode, streaming, and composition.
+
+Implementers must not widen the public boundary, add runtime backend dispatch, or submit GPU work
+from an effect without an explicit architecture decision. Parallel implementation is allowed only
+after contracts are written and file scopes are disjoint.
+
+### 5. Required verification layers
+
+The coordinator must run every applicable layer and report `passed`, `failed`, or `skipped with
+reason` for each:
+
+1. formatting and linting (`cargo fmt --check`, workspace clippy with warnings denied);
+2. focused unit and contract tests;
+3. public-facade integration tests importing only `motionforge`;
+4. graph/resource/shader metadata tests, including parameters and workgroups;
+5. backend execution tests against an independent CPU reference, including a non-aligned or tiny
+   input where applicable;
+6. IO/media round-trip tests checking pixels, ordering, timestamps/rate, and artifacts;
+7. temporal, streaming, and state-reset tests when history or frame sequencing is involved;
+8. performance or allocation evidence for a claimed optimization;
+9. `make examples-quality` for every affected visual effect;
+10. the visual oracle review described below.
+
+Environmental skips must never be presented as passes. If `MOTIONFORGE_REQUIRE_GPU=1` is set,
+GPU execution is mandatory. FFmpeg, adapter, platform, and codec prerequisites must be named.
+
+### 6. Example and oracle requirement
+
+Every new or materially changed visual effect gets an example under `examples/<effect>/` with
+effect-appropriate input fixtures, generated output policy, public `motionforge` imports only,
+and a semantic verifier rule in `examples/verify.rs`. Effects may share a composed example only
+when the composition still makes each effect's behavior observable and independently checkable.
+
+After the automated example gate passes, invoke the `motionforge-visual-oracle` skill. Inspect
+representative input/output images with the image viewer; inspect neighboring frames for temporal
+effects. Check documented behavior, composition, edges, color/alpha, contrast, texture, clipping,
+halos, ringing, banding, seams, isolated pixels, accidental blur/sharpening, and source/mask
+placement. Distinguish fixture artifacts from newly introduced artifacts.
+
+The visual review must record paths and concrete observations in the implementation or audit
+report. If it finds a defect, add a deterministic assertion when possible, return to the owning
+implementer, and rerun the affected pipeline. A changed hash, successful decode, or process exit
+is never sufficient evidence of visual correctness.
+
+### 7. Completion and handoff
+
+The final report must include the goal, implementation summary, architectural changes, files
+changed, tests and commands with results, environmental skips, visual-oracle evidence, performance
+notes, remaining risks, and the next roadmap update. Update `docs/status.md`, `docs/roadmap.md`,
+or an ADR when the task changes the active slice or an architectural invariant.
+
+Do not commit or push unless the user explicitly asks. A clean handoff means the verifier and
+visual oracle have passed, or every blocker is explicitly documented with its reproduction and
+the exact decision required to continue.
+
+### Model-cost policy
+
+Use the least expensive model that can produce reliable evidence for the stage:
+
+- economical models: repository inventory, targeted code search, test classification, fixture
+  inspection, documentation consistency, and independent first-pass challenge;
+- stronger reasoning: architecture synthesis, public API changes, shader/resource lifetime
+  decisions, performance trade-offs, conflict resolution, and final verification judgment.
+
+Model tier never changes the quality gate. A cheap analysis is input to a stronger synthesis, not
+a substitute for tests, independent references, executable examples, or visual inspection.

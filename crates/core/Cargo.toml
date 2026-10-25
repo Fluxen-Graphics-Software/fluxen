@@ -1,0 +1,13 @@
+[package]
+name = "motionforge-core"
+description = "Internal semantic data model and timeline primitives for MotionForge."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[lib]
+name = "motionforge_core"
+path = "lib.rs"
+
+[dependencies]

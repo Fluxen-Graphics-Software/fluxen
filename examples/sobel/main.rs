@@ -1,7 +1,7 @@
 use std::path::PathBuf;
 
 use motionforge::{
-    CachePaths, EffectChain, Error, Executor, Frame, FrameRate, FrameSequence, FrameSink,
+    CachePaths, EffectChain, Error, Executor, FrameEnvelope, FrameRate, FrameSequence, FrameSink,
     FrameStream, FrameWriter, Input, Output, RenderGraph, Result, SequenceFormat, SobelEffect,
     WgpuBackend,
 };
@@ -23,8 +23,8 @@ fn main() -> Result<()> {
     let mut writer = None;
     let mut count = 0_u64;
 
-    while let Some(mut frame) = stream.next_frame()? {
-        process_frame(&mut frame, &mut executor, &mut effects)?;
+    while let Some(frame) = stream.next_envelope()? {
+        let frame = process_frame(frame, &mut executor, &mut effects)?;
         if writer.is_none() {
             writer = Some(FrameWriter::open(Output::Sequence {
                 pattern: output.clone(),
@@ -36,7 +36,7 @@ fn main() -> Result<()> {
         writer
             .as_mut()
             .expect("writer initialized before writing")
-            .write_frame(&frame)?;
+            .write_envelope(&frame)?;
         count += 1;
     }
 
@@ -48,17 +48,17 @@ fn main() -> Result<()> {
 }
 
 fn process_frame(
-    frame: &mut Frame,
+    frame: FrameEnvelope,
     executor: &mut Executor<WgpuBackend>,
     effects: &mut EffectChain,
-) -> Result<()> {
-    let descriptor = frame.descriptor();
+) -> Result<FrameEnvelope> {
+    let descriptor = frame.descriptor()?;
     let mut graph = RenderGraph::new();
     let input = graph
         .import_texture(descriptor.image)
         .map_err(|error| Error::InvalidArgument(error.to_string()))?;
     graph
-        .add_upload(input, frame.pixels.clone())
+        .add_upload(input, frame.packed()?.pixels.clone())
         .map_err(|error| Error::InvalidArgument(error.to_string()))?;
     let output = effects
         .build(&mut graph, input)
@@ -69,9 +69,14 @@ fn process_frame(
     executor
         .execute(&descriptor, &plan)
         .map_err(|error| Error::InvalidArgument(error.to_string()))?;
-    frame.pixels = executor
+    let pixels = executor
         .backend_mut()
-        .readback_rgba8(output, frame.width, frame.height)
+        .readback_rgba8(output, frame.packed()?.width, frame.packed()?.height)
         .map_err(|error| Error::InvalidArgument(error.to_string()))?;
-    Ok(())
+    let packed = frame.packed()?.clone();
+    FrameEnvelope::new(
+        frame.index,
+        frame.pts_seconds,
+        motionforge::FramePayload::Packed(motionforge::PackedImage { pixels, ..packed }),
+    )
 }

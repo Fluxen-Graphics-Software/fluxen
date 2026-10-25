@@ -35,7 +35,7 @@ pub enum Command {
     Sequence {
         /// Input pattern, such as `frames/frame_%05d.png`.
         pattern: PathBuf,
-        /// Input frame rate, such as `24/1`.
+        /// Input frame rate, such as `24/1`, or `auto` to use the demuxer default.
         fps: String,
         /// First input frame number.
         start_number: u32,
@@ -45,6 +45,23 @@ pub enum Command {
         #[arg(short, long)]
         output: PathBuf,
         /// Effect options.
+        #[command(flatten)]
+        effects: EffectArgs,
+    },
+    /// Read and write a flat EXR document while validating a selected GPU plane.
+    Exr {
+        /// Input EXR document.
+        input: PathBuf,
+        /// Layer to select for validation.
+        #[arg(long)]
+        layer: String,
+        /// Comma-separated channels to select, for example `R,G,B`.
+        #[arg(long)]
+        channels: String,
+        /// Output EXR document.
+        #[arg(short, long)]
+        output: PathBuf,
+        /// Effect options. Only the float-capable blur path is supported for EXR.
         #[command(flatten)]
         effects: EffectArgs,
     },
@@ -98,5 +115,28 @@ mod tests {
     fn requires_an_output_path() {
         let result = Cli::try_parse_from(["motionforge", "video", "input.mkv", "cache/stem"]);
         assert!(result.is_err());
+    }
+
+    #[test]
+    fn parses_exr_plane_selection() {
+        let cli = Cli::try_parse_from([
+            "motionforge",
+            "exr",
+            "input.exr",
+            "--layer",
+            "beauty",
+            "--channels",
+            "R,G,B",
+            "--output",
+            "output.exr",
+            "--blur",
+            "2",
+            "1.2",
+        ])
+        .unwrap();
+
+        assert!(
+            matches!(cli.command, Command::Exr { effects, .. } if effects.blur == Some(vec!["2".into(), "1.2".into()]))
+        );
     }
 }

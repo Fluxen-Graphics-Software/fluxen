@@ -1,0 +1,10 @@
+[package]
+name = "motionforge-benchmarks"
+description = "Reproducible MotionForge performance harness."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+motionforge.workspace = true

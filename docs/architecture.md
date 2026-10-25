@@ -12,7 +12,18 @@ stack. It owns temporal processing semantics and a backend-neutral execution gra
 
 The `motionforge` package is the sole application-facing crate. The other workspace packages are
 private implementation layers behind its re-exports; CLI code, examples, and downstream users do
-not depend on those package names directly.
+not depend on those package names directly. The project is pre-1.0 with no published release, so
+the application-facing API may take breaking steps when they remove a compatibility layer or
+produce a materially cleaner contract. Such changes require an audit, updated facade tests, and
+an explicit migration note.
+
+The facade's canonical public paths are grouped by responsibility: `prelude` for small common
+pipeline imports, `pipeline` for high-level frame composition and processor extension contracts,
+`algorithms` for reusable algorithm contracts and shader assets, `effects` for
+typed graph effects, `gpu` for neutral graph/executor contracts, `color` for color-management
+controls, and feature-gated `io`, `wgpu`, and `metal` modules for media and concrete backends.
+The historical flat re-exports remain as a pre-1.0 compatibility layer; they are not the preferred
+shape for new examples or applications.
 
 ## Architectural principles
 
@@ -37,6 +48,7 @@ motionforge-core       semantic data model, formats, spatial descriptors, timest
 motionforge-graph      logical resources, passes, RenderGraph, RenderPlan, validation
 motionforge-backend    Backend trait, Executor contract, capabilities, tickets, custom passes
 motionforge-wgpu       stock wgpu backend, pools, shader/pipeline cache, async transfers
+motionforge-metal      native macOS Metal backend and MSL escape hatch
 motionforge-algorithms reusable GPU algorithms and WGSL, independent of the wgpu implementation
 motionforge-effects    temporal effects and effect-chain composition
 motionforge-io         FFmpeg and image/video transport adapters
@@ -57,6 +69,21 @@ core ← graph ← backend ← wgpu
 
 `motionforge-core` must not depend on IO. The public facade may offer optional convenience
 features, but the default core build must remain lightweight and backend-neutral.
+
+Image-sequence transport accepts either an explicit `FrameRate` or `FrameRateSpec::Auto`. Auto
+does not infer timing from frame numbers; it omits the explicit demuxer option and reports the
+backend-resolved rate through `FrameStream::frame_rate()`. Timestamp-aware variable-rate output
+remains a separate IO roadmap item.
+
+Long-running consumers use a cloneable `CancellationToken` and a small `Progress` snapshot sent
+to a caller-owned `ProgressReporter`. `FrameStream::next_envelope_controlled` checks cancellation
+between decode operations and reports completed frame indices; it does not introduce a UI,
+threading, or async-runtime dependency into the library.
+
+Temporal host state uses generic bounded `FrameHistory<T>` storage. It evicts oldest entries at a
+fixed capacity and increments a generation on `reset()`, making stream boundaries observable to
+effects and hosts. The type intentionally does not own backend resources; GPU-resident history
+will be represented by a graph/session contract once lifetime and synchronization rules are fixed.
 
 ## Spatial resource model
 
@@ -100,6 +127,81 @@ They are not the only resource kind. Future 3D features can use the same graph w
 textures, 3D views, storage buffers, and depth-aware operations. The first version does not
 need a scene graph, camera system, mesh system, or game-engine material model.
 
+Professional image hosts use `ImageDesc` for semantic metadata above `TextureDesc`. It records an
+`ImageKind`, packed `ChannelRole` values, and color/alpha interpretation without taking ownership
+of a backend allocation. `Roi` is an integer pixel-space region with explicit clipping, while
+`TileShape` records the tile's neighborhood halo. These contracts are inputs to future tiled
+scheduling; they do not imply that every effect must be tiled or that a backend must allocate
+one resource per tile. `TextureDesc::byte_size` provides a checked packed-size estimate, and
+`MemoryBudget` allows hosts to reject oversized descriptors before graph execution.
+Graphs may opt into propagation with `create_image` or `import_image`; texture-only callers retain
+the lightweight `None` metadata path. Backends consume the physical descriptor and may ignore
+semantic metadata, while hosts and future graph optimizers can inspect it from `RenderPlan`.
+The portable `EffectContext` also copies this semantic metadata across unary shader outputs while
+upgrading only the physical usage flags needed for the new pass. Custom effects therefore remain
+backend-neutral without forcing callers to manually rebuild descriptors for every node.
+
+Before execution, hosts may call `RenderPlan::optimize_for` with the logical output they need.
+The optimizer walks dependencies backwards, removes unrelated uploads/dispatches, and preserves
+the original order of retained passes. `RenderPlan::cache_key` is a non-cryptographic cache
+index over the complete plan and backend capability set; it is intentionally not a serialized
+document identifier.
+
+Temporal effects declare scheduling needs through `TemporalRequirements` rather than reaching into
+the executor. The contract covers prior-frame history, future-frame lookahead, output latency, and
+the response to discontinuities. Sequential `EffectChain` composition takes the maximum storage
+window, sums latency, and chooses the strongest discontinuity policy, giving hosts a bounded
+allocation and buffering contract before execution begins.
+
+Spatial resampling progresses from integer translation through bilinear affine transforms to
+`ProjectiveWarp`, which uses an output-to-input 3x3 homography and transparent borders. The
+projective coefficients are validated before host execution, while near-zero per-pixel
+denominators resolve to transparent output in both CPU and WGSL paths.
+
+Stream continuity is tracked separately from pixel storage. `FrameTimeline` consumes only
+`FrameDesc` metadata, checks decode-order increments and either fixed-rate or monotonic timestamp
+progress, and exposes a reset generation. IO users can wrap any `FrameStream` in `TimelineStream`
+to observe the same classification while preserving streaming memory behavior.
+
+Persistent GPU history is deliberately separate from transient frame slots. `GpuHistory` owns a
+bounded ring of physical textures, tracks the newest slot and reset generation, and exposes only
+descriptor/slot metadata through the facade. `WgpuBackend` records explicit copies between an
+active frame resource and the ring, allowing future graph binding contracts to be added without
+making transient pool lifetime or raw wgpu handles part of neutral effects.
+Graphs declare a history input with `import_history_texture`; the resulting logical ID is listed
+in `RenderPlan::history_textures` and cannot be written by a compute pass. The wgpu host binds a
+`GpuHistory` snapshot to that ID before execution. This keeps history lifetime explicit at the
+host/backend boundary while allowing ordinary shader `reads` to consume the newest slot.
+`EffectChain::build_with_history` supplies that logical ID to temporal effects, and
+`TemporalBlendEffect` is the reference implementation; the host still owns ring rotation,
+first-frame policy, and timeline-driven reset orchestration.
+`TemporalScheduler` centralizes the timeline-to-action policy so those host decisions remain
+consistent across the CLI, render services, and future GUI hosts.
+The wgpu-only `GpuTemporalSession` is the concrete host bridge: it owns the persistent ring and
+coordinates bind/commit operations, while neutral effects still see only logical history IDs.
+
+`TileGrid` enumerates regular tiles in row-major order and exposes both the output `core` ROI and
+the in-bounds `source` ROI needed by a halo operation. Missing edge pixels are reported as explicit
+padding; the operation chooses a `BorderPolicy` rather than the scheduler silently inventing one.
+The deterministic `blur_rgba8_tiled` reference validates the contract by requiring a halo at least
+as large as the blur radius and comparing tiled output with the full-frame clamp implementation.
+This is a host correctness oracle, not a claim that production GPU tiling is already complete.
+
+Color boundaries are explicit through `ColorConversion`. The conversion contract separates RGB
+transfer functions from alpha interpretation: premultiplied input is unpremultiplied before
+linear-light conversion, and output premultiplication is applied after encoding. The same
+contract is available as a deterministic RGBA8 host reference and as a graph pass, where an
+existing `ImageDesc` keeps its kind and channel roles while receiving the converted color/alpha
+metadata. This prevents an effect chain from silently mixing encoded and linear values.
+
+Layer compositing is modeled as one two-input graph operation with a typed `BlendMode`, validated
+opacity, explicit alpha mode, and a future optional mask resource. The current RGBA8 blend node
+operates on the channel representation supplied by its inputs; callers can place the existing
+color-conversion node before it when linear-light equations are required. A metadata-aware blend
+overload will enforce that policy at graph construction time. This keeps Photoshop-style layer
+behavior reusable for CLI pipelines and future node hosts without adding one effect type for every
+blend mode.
+
 Logical resources use opaque IDs:
 
 ```rust
@@ -132,11 +234,34 @@ The initial neutral pass vocabulary is intentionally small:
 - composite or raster pass when a real use case requires it;
 - explicitly marked backend-native custom pass.
 
+The resource model already permits D3 textures and the stock wgpu backend executes RGBA8,
+RGBA16, RGBA16Float, and RGBA32Float D2/D3 compute resources with independent input/output
+format-aware bind layouts and layered readback. Additional sampled inputs currently share the
+primary input format. Portable effects still
+use the 2D unary helper until a generalized spatial dispatch contract is introduced; this keeps
+the first volume extension explicit rather than silently changing the video-effect API.
+
 Each pass declares read/write access and resource views. The graph validates hazards and can
 topologically order independent work. The backend may fuse, reorder, alias, or lower passes
 when semantics permit.
 
 Effects never call `submit`, wait for a GPU fence, or directly allocate a backend resource.
+
+The high-level `pipeline::Pipeline<P>` owns effect composition but delegates execution to a
+`FrameProcessor`. `WgpuProcessor` is the first implementation and performs one-frame
+upload/execute/readback; the bounded `WgpuProcessingSession` remains the streaming API. This
+layer is intentionally above the neutral `Backend` trait so custom processors can use different
+transport and synchronization policies without forcing backend-specific methods into core
+contracts.
+
+Portable effect authors normally use the public `EffectNode` and `EffectContext` APIs. The
+context exposes validated unary shader dispatch, typed-bytes parameters, and graph-local output
+creation without requiring direct access to backend objects. `ShaderEffect` registers WGSL in the
+neutral plan; the selected backend owns compilation and pipeline caching. Direct `RenderGraph`
+construction remains available under the advanced facade namespace for multi-pass or unusual
+effects. A `ShaderPass` can declare auxiliary sampled resources for temporal history, masks, or
+LUTs; the stock wgpu backend currently supports up to four additional D2 resources, and one D3
+resource for a 2D-input LUT pass.
 
 ## Backend and execution model
 
@@ -146,9 +271,6 @@ The public backend contract is high-level and statically selected:
 pub trait Backend {
     type Error: std::error::Error + Send + Sync + 'static;
     type Encoder;
-    type Texture;
-    type Buffer;
-    type Pipeline;
     type Submission;
 
     fn begin_frame(&mut self, frame: &FrameDesc) -> Result<Self::Encoder, Self::Error>;
@@ -161,12 +283,34 @@ pub trait Backend {
 }
 ```
 
+Backend-native texture, buffer, and pipeline types remain implementation details of the selected
+backend. They can be exposed by an advanced backend-specific extension without widening the
+neutral execution trait.
+
 `Executor<B>` owns a concrete backend and provides session-level scheduling, frame submission,
-resource lifetime, and completion handling. There is no `dyn Backend` in the hot execution path.
+resource lifetime, and completion handling. The stock wgpu backend assigns every encoder and
+submission an explicit bounded frame slot, so independent frames may remain in flight concurrently;
+readback tickets retain a lease on their owning slot until mapping completes rather than relying on
+an implicit global texture map. The default backend limit is three slots and can be configured by
+the application.
+There is no `dyn Backend` in the hot execution path.
 
 The trait must not mirror every wgpu operation. A backend is free to interpret the plan using
 its own command model. Associated types remain available for backend-native integrations and
 typed algorithms.
+
+Backends also expose a lightweight `BackendCapabilities` value. It describes supported resource
+dimensions, pixel formats, the maximum number of additional sampled resources, and whether
+explicitly registered native shader sources are accepted. Hosts and algorithms can use this
+query before selecting a format or binding shape. The trait provides a conservative default so
+adding the query does not break existing third-party backend implementations.
+
+`TraceBackend` is exposed through `motionforge::testing` for deterministic contract tests. It
+records frame, pass, and submission boundaries without allocating a GPU resource. The native
+Metal backend is an optional macOS implementation that validates the same executor contract through
+`motionforge-metal-sys`, a narrow Objective-C++ C ABI bridge. Rust owns graph orchestration and
+resource lifetimes while the bridge owns Metal objects. WGSL is translated to MSL through Naga by
+default, while explicit native MSL registration remains an escape hatch for tuned kernels.
 
 ## Extension levels
 
@@ -210,7 +354,8 @@ not a requirement imposed on CPU or future backends.
 
 The initial wgpu backend also supports registering custom compute WGSL by logical shader ID.
 Registered sources use the initial three-binding contract (sampled input texture, write-only
-RGBA8 storage output, uniform parameter buffer). Replacing a source invalidates its cached
+storage output matching the resource format, uniform parameter buffer). Uniform payloads are
+rounded to the device's 16-byte binding alignment. Replacing a source invalidates its cached
 pipeline. Broader binding schemas and fully native pass recording remain explicit future
 extensions rather than hidden conventions.
 
@@ -282,6 +427,20 @@ Initial order:
 6. feature matching plus explicit CPU RANSAC boundary;
 7. FFT only when a measured algorithm requires it.
 
+The current temporal warp primitive is intentionally small and composable: `TranslationWarp`
+samples an integer offset with transparent-black border handling. Its CPU implementation is the
+deterministic reference, while its graph builder emits one portable compute pass and registers
+the WGSL asset. `TranslationWarpEffect` exposes the same operation through the effect-chain API;
+neither layer submits GPU work independently of the executor. More general deformation and
+interpolation should build on this contract rather than introduce backend-specific image types.
+`BilinearTranslationWarp` adds subpixel offsets without changing the integer API. It uses explicit
+bilinear sampling with transparent-black out-of-bounds taps, so stabilization and interpolation
+can share a predictable border policy across CPU references and GPU backends.
+`AffineWarp` generalizes the same contract to a 2x3 output-to-input transform and is the intended
+building block for rotation, scale, shear, and crop/scale compensation. Perspective warps remain
+a separate future primitive because they require projective-coordinate validation and a different
+parameter singularity policy.
+
 Shaders are identified by stable logical IDs and source/version hashes. Pipeline compilation is
 lazy. Shader source replacement invalidates dependent pipeline entries.
 
@@ -291,13 +450,45 @@ lazy. Shader source replacement invalidates dependent pipeline entries.
 does not know how a GPU pass works. Upload is represented as an explicit graph operation so the
 runtime can batch and overlap transfers.
 
+Professional EXR IO shares the temporal envelope with `FrameStream` but not the packed payload.
+The public shape is a single `FrameEnvelope` abstraction with specialized payloads:
+
+```rust
+pub struct FrameEnvelope {
+    pub index: u64,
+    pub pts_seconds: f64,
+    pub payload: FramePayload,
+}
+
+pub enum FramePayload {
+    Packed(PackedImage),
+    Document(ImageDocument),
+}
+```
+
+`PackedImage` keeps the allocation-free fast path for ordinary video. `ImageDocument` represents
+explicit image planes, channel names/roles, pixel formats, color/alpha metadata, and deterministic
+layer ordering for EXR and future professional containers. A document-to-packed conversion is
+explicit and may discard layers, channels, precision, or metadata. The EXR adapter must not route
+HDR or multi-layer data through the RGBA8 FFmpeg path. Decoder/writer implementations remain
+private behind `motionforge` re-exports, and the enum branch occurs at the IO/GPU boundary before
+specialized processing paths.
+
+The first implementation slice ships `ImageDocument` through `FrameEnvelope` with
+`FramePayload::{Packed, Document}`. Because MotionForge has no published release, the envelope is
+the only stream and sink transport. The obsolete packed `Frame` compatibility adapter was removed
+before stabilization. Packed caches and FFmpeg writers explicitly reject document payloads until
+dedicated document sinks exist.
+
 The CLI chooses a concrete backend at the application boundary and translates command-line
 effect configuration into an effect chain. The library remains usable without the CLI.
 
 The first CLI execution path accepts a video/sequence source, builds a graph per decoded frame,
 executes a selected effect chain through `Executor<WgpuBackend>`, and reads the processed frame
-back to host memory. Output encoding remains the next IO slice; the graph/runtime boundary is
-already independent of that policy.
+back to host memory. Output encoding currently requires constant frame spacing for the configured
+output rate and rejects variable timestamps instead of silently converting them to CFR. Color-space
+metadata is forwarded to the FFmpeg raw input boundary; timestamp-aware muxing remains a future IO
+slice.
 
 ## First implementation slice
 
@@ -308,11 +499,12 @@ RGBA8 host frame
   → upload
   → horizontal compute blur
   → vertical compute blur
-  → asynchronous readback
+  → asynchronous submission-scoped readback
 ```
 
 It must exercise `FrameDesc`, logical texture IDs, graph construction, plan validation,
-`Executor<motionforge_wgpu::Backend>`, one encoder, one submission, pipeline caching, and
+`Executor<motionforge_wgpu::WgpuBackend>`, one encoder per frame slot, submission completion,
+pipeline caching, and
 transient resource reuse. If this slice exposes a bad abstraction, the baseline is revised
 before temporal effects are added.
 

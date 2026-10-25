@@ -14,5 +14,77 @@ path = "blur/main.rs"
 name = "sobel"
 path = "sobel/main.rs"
 
+[[bin]]
+name = "color"
+path = "color/main.rs"
+
+[[bin]]
+name = "color-management"
+path = "color_management/main.rs"
+
+[[bin]]
+name = "post-correction"
+path = "post_correction/main.rs"
+
+[[bin]]
+name = "custom-shader"
+path = "custom_shader/main.rs"
+
+[[bin]]
+name = "volume"
+path = "volume/main.rs"
+
+[[bin]]
+name = "lut"
+path = "lut/main.rs"
+
+[[bin]]
+name = "temporal-blend"
+path = "temporal_blend/main.rs"
+
+[[bin]]
+name = "blend"
+path = "blend/main.rs"
+
+[[bin]]
+name = "motion"
+path = "motion/main.rs"
+
+[[bin]]
+name = "warp"
+path = "warp/main.rs"
+
+[[bin]]
+name = "tiles"
+path = "tiles/main.rs"
+
+[[bin]]
+name = "optical-flare"
+path = "optical_flare/main.rs"
+
+[[bin]]
+name = "exr"
+path = "exr/main.rs"
+
+[[bin]]
+name = "temporal-effects"
+path = "temporal_effects/main.rs"
+
+[[bin]]
+name = "descriptors"
+path = "descriptors/main.rs"
+
+[[bin]]
+name = "vfr"
+path = "vfr/main.rs"
+
+[[bin]]
+name = "runtime"
+path = "runtime/main.rs"
+
+[[bin]]
+name = "verify-examples"
+path = "verify.rs"
+
 [dependencies]
 motionforge.workspace = true

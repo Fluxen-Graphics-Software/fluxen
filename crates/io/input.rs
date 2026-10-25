@@ -38,6 +38,21 @@ impl FrameRate {
     }
 }
 
+/// Describes how an image-sequence frame rate should be selected.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FrameRateSpec {
+    /// Use the exact constant rate supplied by the caller.
+    Constant(FrameRate),
+    /// Let the media demuxer choose its default and report the resolved rate after opening.
+    Auto,
+}
+
+impl From<FrameRate> for FrameRateSpec {
+    fn from(frame_rate: FrameRate) -> Self {
+        Self::Constant(frame_rate)
+    }
+}
+
 /// A source from which a sequence of video frames can be decoded.
 #[derive(Debug, Clone)]
 pub enum Input {
@@ -46,7 +61,7 @@ pub enum Input {
     /// A numbered image sequence, such as `frame_%05d.png`.
     Sequence {
         pattern: PathBuf,
-        frame_rate: FrameRate,
+        frame_rate: FrameRateSpec,
         start_number: u32,
     },
 }
@@ -58,11 +73,41 @@ impl Input {
     }
 
     /// Creates a numbered image-sequence input.
-    pub fn sequence(pattern: impl Into<PathBuf>, frame_rate: FrameRate, start_number: u32) -> Self {
+    pub fn sequence(
+        pattern: impl Into<PathBuf>,
+        frame_rate: impl Into<FrameRateSpec>,
+        start_number: u32,
+    ) -> Self {
         Self::Sequence {
             pattern: pattern.into(),
-            frame_rate,
+            frame_rate: frame_rate.into(),
             start_number,
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn sequence_accepts_explicit_and_auto_frame_rates() {
+        let explicit = Input::sequence("frame-%03d.png", FrameRate::new(24, 1).unwrap(), 1);
+        let automatic = Input::sequence("frame-%03d.png", FrameRateSpec::Auto, 1);
+
+        assert!(matches!(
+            explicit,
+            Input::Sequence {
+                frame_rate: FrameRateSpec::Constant(_),
+                ..
+            }
+        ));
+        assert!(matches!(
+            automatic,
+            Input::Sequence {
+                frame_rate: FrameRateSpec::Auto,
+                ..
+            }
+        ));
     }
 }

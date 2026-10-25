@@ -1,0 +1,687 @@
+//! Behavioral verifier for the checked-in visual examples.
+
+use std::{
+    fs,
+    path::{Path, PathBuf},
+    process::Command,
+};
+
+use motionforge::{
+    BorderPolicy, FrameInterpolation, FrameRate, FrameSequence, FrameStream, GaussianBlur,
+    ImageDocument, ImagePart, Input, MultipartImageDocument, PackedImage, RollingShutterCorrection,
+    TemporalBlend, TemporalDenoise, TileShape, TranslationWarp, blur_rgba8, blur_rgba8_tiled,
+    interpolate_rgba8, rolling_shutter_rgba8, sobel_rgba8, temporal_blend_rgba8,
+    temporal_denoise_rgba8, warp_rgba8_translation,
+};
+
+#[derive(Clone, Copy)]
+struct SequenceCase {
+    name: &'static str,
+    input: &'static str,
+    output: &'static str,
+    require_color: bool,
+    require_grayscale: bool,
+    require_inversion: bool,
+    require_first_frame_identity: bool,
+    require_luminance_gain: bool,
+    require_flare_source_location: bool,
+    oracle: Option<Oracle>,
+}
+
+#[derive(Clone, Copy)]
+enum Oracle {
+    Blur,
+    Sobel,
+    TiledBlur,
+    TranslationWarp,
+}
+
+const SEQUENCES: &[SequenceCase] = &[
+    SequenceCase {
+        name: "blur",
+        input: "blur/input/frame-%03d.png",
+        output: "blur/output/frame-%03d.png",
+        require_color: true,
+        oracle: Some(Oracle::Blur),
+        ..SequenceCase::empty()
+    },
+    SequenceCase {
+        name: "sobel",
+        input: "sobel/input/frame-%03d.png",
+        output: "sobel/output/frame-%03d.png",
+        require_grayscale: true,
+        oracle: Some(Oracle::Sobel),
+        ..SequenceCase::empty()
+    },
+    SequenceCase {
+        name: "color",
+        input: "color/input/frame-%03d.png",
+        output: "color/output/frame-%03d.png",
+        require_color: true,
+        ..SequenceCase::empty()
+    },
+    SequenceCase {
+        name: "post_correction",
+        input: "post_correction/input/frame-%03d.png",
+        output: "post_correction/output/frame-%03d.png",
+        require_color: true,
+        ..SequenceCase::empty()
+    },
+    SequenceCase {
+        name: "custom_shader",
+        input: "custom_shader/input/frame-%03d.png",
+        output: "custom_shader/output/frame-%03d.png",
+        require_inversion: true,
+        ..SequenceCase::empty()
+    },
+    SequenceCase {
+        name: "lut",
+        input: "lut/input/frame-%03d.png",
+        output: "lut/output/frame-%03d.png",
+        require_color: true,
+        ..SequenceCase::empty()
+    },
+    SequenceCase {
+        name: "temporal_blend",
+        input: "temporal_blend/input/frame-%03d.png",
+        output: "temporal_blend/output/frame-%03d.png",
+        require_first_frame_identity: true,
+        ..SequenceCase::empty()
+    },
+    SequenceCase {
+        name: "blend",
+        input: "blend/input/background-%03d.png",
+        output: "blend/output/frame-%03d.png",
+        require_color: true,
+        ..SequenceCase::empty()
+    },
+    SequenceCase {
+        name: "motion",
+        input: "motion/input/frame-%03d.png",
+        output: "motion/output/frame-%03d.png",
+        require_color: true,
+        ..SequenceCase::empty()
+    },
+    SequenceCase {
+        name: "warp",
+        input: "warp/input/frame-%03d.png",
+        output: "warp/output/frame-%03d.png",
+        require_color: true,
+        oracle: Some(Oracle::TranslationWarp),
+        ..SequenceCase::empty()
+    },
+    SequenceCase {
+        name: "tiles",
+        input: "tiles/input/frame-%03d.png",
+        output: "tiles/output/frame-%03d.png",
+        require_color: true,
+        oracle: Some(Oracle::TiledBlur),
+        ..SequenceCase::empty()
+    },
+    SequenceCase {
+        name: "optical_flare",
+        input: "optical_flare/input/frame-%03d.png",
+        output: "optical_flare/output/frame-%03d.png",
+        require_luminance_gain: true,
+        require_flare_source_location: true,
+        ..SequenceCase::empty()
+    },
+];
+
+impl SequenceCase {
+    const fn empty() -> Self {
+        Self {
+            name: "",
+            input: "",
+            output: "",
+            require_color: false,
+            require_grayscale: false,
+            require_inversion: false,
+            require_first_frame_identity: false,
+            require_luminance_gain: false,
+            require_flare_source_location: false,
+            oracle: None,
+        }
+    }
+}
+
+fn main() -> Result<(), String> {
+    let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+    for case in SEQUENCES {
+        verify_sequence(&root, *case)?;
+    }
+    verify_volume(&root)?;
+    verify_exr(&root)?;
+    verify_color_management(&root)?;
+    verify_temporal_effects(&root)?;
+    verify_descriptors(&root)?;
+    verify_vfr(&root)?;
+    verify_runtime(&root)?;
+    println!("verified {} examples", SEQUENCES.len() + 7);
+    Ok(())
+}
+
+fn verify_temporal_effects(root: &Path) -> Result<(), String> {
+    let current = temporal_gradient(24);
+    let history = temporal_gradient(12);
+    let cases = [
+        (
+            "blend",
+            temporal_blend_rgba8(
+                &current,
+                &history,
+                96,
+                64,
+                TemporalBlend::new(0.65).map_err(|error| error.to_string())?,
+            )
+            .map_err(|error| error.to_string())?,
+        ),
+        (
+            "denoise",
+            temporal_denoise_rgba8(
+                &current,
+                &history,
+                96,
+                64,
+                TemporalDenoise::new(0.7, 0.08).map_err(|error| error.to_string())?,
+            )
+            .map_err(|error| error.to_string())?,
+        ),
+        (
+            "interpolated",
+            interpolate_rgba8(
+                &history,
+                &current,
+                96,
+                64,
+                FrameInterpolation::new(0.5).map_err(|error| error.to_string())?,
+            )
+            .map_err(|error| error.to_string())?,
+        ),
+        (
+            "rolling-shutter",
+            rolling_shutter_rgba8(
+                &current,
+                96,
+                64,
+                RollingShutterCorrection::new(8.0, 2.0, 0.8).map_err(|error| error.to_string())?,
+            )
+            .map_err(|error| error.to_string())?,
+        ),
+    ];
+    for (name, expected) in cases {
+        let path = root.join(format!("temporal_effects/output/{name}-%03d.png"));
+        let actual = decode_sequence(&path, "temporal_effects", name)?;
+        if actual.len() != 1 {
+            return Err(format!(
+                "temporal_effects/{name}: expected one output frame"
+            ));
+        }
+        let (max_error, bad_pixels, _) = compare_to_reference(&expected, &actual[0].pixels);
+        if max_error > 2 || bad_pixels > 0 {
+            return Err(format!(
+                "temporal_effects/{name}: output differs from reference (max error {max_error}, bad pixels {bad_pixels})"
+            ));
+        }
+    }
+    println!("verified temporal_effects (4 operations)");
+    Ok(())
+}
+
+fn temporal_gradient(offset: u8) -> Vec<u8> {
+    let mut pixels = Vec::with_capacity(96 * 64 * 4);
+    for y in 0..64_u32 {
+        for x in 0..96_u32 {
+            pixels.extend_from_slice(&[
+                (x * 255 / 95) as u8,
+                (y * 255 / 63) as u8,
+                80_u8.saturating_add(offset),
+                255,
+            ]);
+        }
+    }
+    pixels
+}
+
+fn verify_descriptors(root: &Path) -> Result<(), String> {
+    let report = fs::read_to_string(root.join("descriptors/output/plan.txt"))
+        .map_err(|error| format!("descriptors: cannot read report: {error}"))?;
+    for marker in ["image=320x180", "roi=", "tiles=", "halo=4"] {
+        if !report.contains(marker) {
+            return Err(format!("descriptors: report is missing {marker}"));
+        }
+    }
+    println!("verified descriptors");
+    Ok(())
+}
+
+fn verify_vfr(root: &Path) -> Result<(), String> {
+    let path = root.join("vfr/output/irregular.nut");
+    let output = Command::new("ffprobe")
+        .args([
+            "-v",
+            "error",
+            "-select_streams",
+            "v:0",
+            "-show_entries",
+            "packet=pts",
+            "-of",
+            "csv=p=0",
+        ])
+        .arg(&path)
+        .output()
+        .map_err(|error| format!("vfr: cannot run ffprobe: {error}"))?;
+    if !output.status.success() {
+        return Err(format!("vfr: ffprobe failed with {}", output.status));
+    }
+    let pts = String::from_utf8_lossy(&output.stdout)
+        .lines()
+        .map(str::trim)
+        .filter(|line| !line.is_empty())
+        .map(str::to_owned)
+        .collect::<Vec<_>>();
+    if pts != ["0", "142857", "714286"] {
+        return Err(format!("vfr: unexpected packet PTS {pts:?}"));
+    }
+    println!("verified vfr packet timestamps {pts:?}");
+    Ok(())
+}
+
+fn verify_runtime(root: &Path) -> Result<(), String> {
+    let report = fs::read_to_string(root.join("runtime/output/progress.txt"))
+        .map_err(|error| format!("runtime: cannot read progress report: {error}"))?;
+    if !report.contains("resolved_rate=25/1")
+        || !report.contains("written=2")
+        || !report.contains("reports=[1, 2]")
+    {
+        return Err(format!("runtime: unexpected progress report {report:?}"));
+    }
+    let frames = decode_sequence(
+        &root.join("runtime/output/frame-%03d.png"),
+        "runtime",
+        "output",
+    )?;
+    if frames.len() != 2 {
+        return Err(format!(
+            "runtime: expected two frames, got {}",
+            frames.len()
+        ));
+    }
+    println!("verified runtime Auto-rate stream and cooperative cancellation");
+    Ok(())
+}
+
+fn verify_exr(root: &Path) -> Result<(), String> {
+    let input = ImageDocument::read(root.join("exr/input/hdr-rgba.exr"))
+        .map_err(|error| format!("exr input: {error}"))?;
+    let output = ImageDocument::read(root.join("exr/output/hdr-rgba-roundtrip.exr"))
+        .map_err(|error| format!("exr output: {error}"))?;
+    if input != output || input.width != 64 || input.height != 32 {
+        return Err("exr: input/output document mismatch".into());
+    }
+    let layer = input
+        .layers
+        .first()
+        .ok_or_else(|| "exr: missing beauty layer".to_owned())?;
+    if layer.name != "beauty"
+        || layer
+            .channels
+            .iter()
+            .map(|channel| channel.name.as_str())
+            .collect::<Vec<_>>()
+            != ["A", "B", "G", "R"]
+        || layer
+            .channels
+            .iter()
+            .all(|channel| channel.samples.iter().all(|sample| *sample <= 1.0))
+    {
+        return Err("exr: HDR channel or layer contract was not preserved".into());
+    }
+    let multipart_input = MultipartImageDocument::read(root.join("exr/input/multipart-deep.exr"))
+        .map_err(|error| format!("multipart EXR input: {error}"))?;
+    let multipart_output =
+        MultipartImageDocument::read(root.join("exr/output/multipart-deep-roundtrip.exr"))
+            .map_err(|error| format!("multipart EXR output: {error}"))?;
+    let has_deep = multipart_input
+        .parts
+        .iter()
+        .any(|part| matches!(part, ImagePart::Deep(_)));
+    if multipart_input != multipart_output || !has_deep || multipart_input.parts.len() != 4 {
+        return Err("exr: multipart/deep topology was not preserved".into());
+    }
+    Ok(())
+}
+
+fn verify_color_management(root: &Path) -> Result<(), String> {
+    let input = ImageDocument::read(root.join("color_management/input/hdr-rgba.exr"))
+        .map_err(|error| format!("color-management input: {error}"))?;
+    let output = ImageDocument::read(root.join("color_management/output/hdr-curves.exr"))
+        .map_err(|error| format!("color-management output: {error}"))?;
+    if input.width != output.width || input.height != output.height {
+        return Err("color-management: EXR dimensions changed".into());
+    }
+    let input_layer = input
+        .layers
+        .iter()
+        .find(|layer| layer.name == "beauty")
+        .ok_or_else(|| "color-management: missing input beauty layer".to_owned())?;
+    let output_layer = output
+        .layers
+        .iter()
+        .find(|layer| layer.name == "beauty")
+        .ok_or_else(|| "color-management: missing output beauty layer".to_owned())?;
+    let input_r = input_layer
+        .channels
+        .iter()
+        .find(|channel| channel.name == "R")
+        .ok_or_else(|| "color-management: missing input R channel".to_owned())?;
+    let output_r = output_layer
+        .channels
+        .iter()
+        .find(|channel| channel.name == "R")
+        .ok_or_else(|| "color-management: missing output R channel".to_owned())?;
+    if input_r.samples.iter().all(|sample| *sample <= 1.0) {
+        return Err("color-management: input is not an HDR float fixture".into());
+    }
+    if input_r.samples.len() != output_r.samples.len()
+        || input_r
+            .samples
+            .iter()
+            .zip(&output_r.samples)
+            .all(|(before, after)| (before - after).abs() < 0.0001)
+    {
+        return Err("color-management: curves did not change float samples".into());
+    }
+    let before_preview = decode_sequence(
+        &root.join("color_management/output/before-%03d.png"),
+        "color_management",
+        "before preview",
+    )?;
+    let preview = decode_sequence(
+        &root.join("color_management/output/preview-%03d.png"),
+        "color_management",
+        "preview",
+    )?;
+    if before_preview.len() != 1
+        || preview.len() != 1
+        || preview[0].pixels.iter().all(|pixel| *pixel == 0)
+        || before_preview[0].pixels == preview[0].pixels
+    {
+        return Err("color-management: missing non-empty display preview".into());
+    }
+    println!("verified color management EXR curves and display preview");
+    Ok(())
+}
+
+fn verify_sequence(root: &Path, case: SequenceCase) -> Result<(), String> {
+    let input = root.join(case.input);
+    let output = root.join(case.output);
+    let inputs = decode_sequence(&input, case.name, "input")?;
+    let outputs = decode_sequence(&output, case.name, "output")?;
+    if inputs.len() != outputs.len() || inputs.is_empty() {
+        return Err(format!(
+            "{name}: input/output frame count mismatch: {} vs {}",
+            inputs.len(),
+            outputs.len(),
+            name = case.name
+        ));
+    }
+
+    let mut changed_frames = 0;
+    let mut total_luminance_delta = 0_i64;
+    let mut brightest_flare_delta = (0.0_f32, 0.0_f32, 0.0_f32);
+    for (index, (before, after)) in inputs.iter().zip(&outputs).enumerate() {
+        if before.width != after.width || before.height != after.height {
+            return Err(format!("{}: frame {index} changed dimensions", case.name));
+        }
+        let stats = compare_pixels(before, after, case.name, index)?;
+        if let Some(oracle) = case.oracle {
+            verify_cpu_oracle(oracle, before, after, case.name, index)?;
+        }
+        if stats.changed_pixels > 0 {
+            changed_frames += 1;
+        }
+        total_luminance_delta += stats.output_luminance - stats.input_luminance;
+        if case.require_flare_source_location {
+            let candidate = brightest_positive_delta(before, after);
+            if candidate.0 > brightest_flare_delta.0 {
+                brightest_flare_delta = candidate;
+            }
+        }
+        if case.require_inversion && stats.inversion_errors > 0 {
+            return Err(format!(
+                "{}: custom shader has {} RGB inversion errors in frame {index}",
+                case.name, stats.inversion_errors
+            ));
+        }
+        if case.require_first_frame_identity && index == 0 && stats.changed_pixels > 0 {
+            return Err(format!(
+                "{}: first temporal frame must remain unchanged",
+                case.name
+            ));
+        }
+        if case.require_grayscale && stats.color_pixels * 100 > stats.pixel_count {
+            return Err(format!(
+                "{}: frame {index} is not grayscale enough",
+                case.name
+            ));
+        }
+        if case.require_color && stats.color_pixels * 100 <= stats.pixel_count {
+            return Err(format!(
+                "{}: frame {index} unexpectedly lost color channels",
+                case.name
+            ));
+        }
+    }
+
+    if changed_frames == 0 || (case.require_first_frame_identity && changed_frames < 1) {
+        return Err(format!("{}: output is not observably changed", case.name));
+    }
+    if case.require_first_frame_identity && inputs.len() > 1 {
+        let later_changed = inputs[1..]
+            .iter()
+            .zip(&outputs[1..])
+            .any(|(before, after)| before.pixels != after.pixels);
+        if !later_changed {
+            return Err(format!("{}: no later temporal frame changed", case.name));
+        }
+    }
+    if case.require_luminance_gain && total_luminance_delta <= 0 {
+        return Err(format!(
+            "{}: effect did not add measurable luminance",
+            case.name
+        ));
+    }
+    if case.require_flare_source_location {
+        let (_, x, y) = brightest_flare_delta;
+        let near_source = ((x - 0.72).powi(2) + (y - 0.38).powi(2)).sqrt() < 0.18
+            || ((x - 0.28).powi(2) + (y - 0.62).powi(2)).sqrt() < 0.18;
+        if !near_source {
+            return Err(format!(
+                "{}: brightest flare emission is centered at ({x:.3}, {y:.3}), away from configured source points",
+                case.name
+            ));
+        }
+    }
+    println!("verified {} ({} frames)", case.name, inputs.len());
+    Ok(())
+}
+
+fn brightest_positive_delta(before: &PackedImage, after: &PackedImage) -> (f32, f32, f32) {
+    let mut brightest = (0.0_f32, 0.0_f32, 0.0_f32);
+    for y in 0..before.height {
+        for x in 0..before.width {
+            let index = ((y * before.width + x) * 4) as usize;
+            let energy = (0..3)
+                .map(|channel| {
+                    after.pixels[index + channel].saturating_sub(before.pixels[index + channel])
+                        as f32
+                })
+                .sum::<f32>();
+            if energy > brightest.0 {
+                brightest = (
+                    energy,
+                    (x as f32 + 0.5) / before.width as f32,
+                    (y as f32 + 0.5) / before.height as f32,
+                );
+            }
+        }
+    }
+    brightest
+}
+
+fn verify_cpu_oracle(
+    oracle: Oracle,
+    before: &PackedImage,
+    after: &PackedImage,
+    name: &str,
+    frame_index: usize,
+) -> Result<(), String> {
+    let expected = match oracle {
+        Oracle::Blur => blur_rgba8(
+            &before.pixels,
+            before.width,
+            before.height,
+            GaussianBlur::new(3, 1.2).map_err(|error| error.to_string())?,
+        )
+        .map_err(|error| error.to_string())?,
+        Oracle::Sobel => sobel_rgba8(&before.pixels, before.width, before.height)
+            .map_err(|error| error.to_string())?,
+        Oracle::TiledBlur => blur_rgba8_tiled(
+            &before.pixels,
+            before.width,
+            before.height,
+            GaussianBlur::new(2, 1.2).map_err(|error| error.to_string())?,
+            TileShape::new(64, 64, 2).map_err(|error| error.to_string())?,
+            BorderPolicy::Clamp,
+        )
+        .map_err(|error| error.to_string())?,
+        Oracle::TranslationWarp => warp_rgba8_translation(
+            &before.pixels,
+            before.width,
+            before.height,
+            TranslationWarp { dx: 1, dy: 0 },
+        )
+        .map_err(|error| error.to_string())?,
+    };
+    let (max_error, bad_pixels, total_error) = compare_to_reference(&expected, &after.pixels);
+    let pixel_count = expected.len() / 4;
+    if max_error > 2 || bad_pixels * 1000 > pixel_count {
+        return Err(format!(
+            "{name}: CPU oracle mismatch in frame {frame_index}: max error {max_error}, bad pixels {bad_pixels}/{pixel_count}, total error {total_error}"
+        ));
+    }
+    Ok(())
+}
+
+fn compare_to_reference(expected: &[u8], actual: &[u8]) -> (u8, usize, u64) {
+    let mut max_error = 0;
+    let mut bad_pixels = 0;
+    let mut total_error = 0;
+    let (expected_pixels, _) = expected.as_chunks::<4>();
+    let (actual_pixels, _) = actual.as_chunks::<4>();
+    for (expected_pixel, actual_pixel) in expected_pixels.iter().zip(actual_pixels) {
+        let mut pixel_error = 0;
+        for (&expected_channel, &actual_channel) in expected_pixel.iter().zip(actual_pixel) {
+            let error = expected_channel.abs_diff(actual_channel);
+            max_error = max_error.max(error);
+            pixel_error = pixel_error.max(error);
+            total_error += u64::from(error);
+        }
+        if pixel_error > 2 {
+            bad_pixels += 1;
+        }
+    }
+    (max_error, bad_pixels, total_error)
+}
+
+fn decode_sequence(path: &PathBuf, name: &str, role: &str) -> Result<Vec<PackedImage>, String> {
+    if !path.parent().is_some_and(|directory| directory.exists()) {
+        return Err(format!(
+            "{name}: missing {role} directory {}",
+            path.display()
+        ));
+    }
+    let mut stream = FrameSequence::open_auto(
+        Input::sequence(
+            path,
+            FrameRate::new(1, 1).map_err(|error| error.to_string())?,
+            1,
+        ),
+        None,
+    )
+    .map_err(|error| format!("{name}: cannot open {role}: {error}"))?;
+    let mut frames = Vec::new();
+    while let Some(frame) = stream
+        .next_envelope()
+        .map_err(|error| format!("{name}: cannot decode {role}: {error}"))?
+    {
+        frames.push(frame.packed().map_err(|error| error.to_string())?.clone());
+    }
+    Ok(frames)
+}
+
+struct PixelStats {
+    pixel_count: usize,
+    changed_pixels: usize,
+    color_pixels: usize,
+    inversion_errors: usize,
+    input_luminance: i64,
+    output_luminance: i64,
+}
+
+fn compare_pixels(
+    before: &PackedImage,
+    after: &PackedImage,
+    name: &str,
+    frame_index: usize,
+) -> Result<PixelStats, String> {
+    if before.pixels.len() != after.pixels.len() || !before.pixels.len().is_multiple_of(4) {
+        return Err(format!(
+            "{name}: frame {frame_index} has incompatible RGBA8 payloads"
+        ));
+    }
+    let mut stats = PixelStats {
+        pixel_count: before.pixels.len() / 4,
+        changed_pixels: 0,
+        color_pixels: 0,
+        inversion_errors: 0,
+        input_luminance: 0,
+        output_luminance: 0,
+    };
+    let (input_pixels, _) = before.pixels.as_chunks::<4>();
+    let (output_pixels, _) = after.pixels.as_chunks::<4>();
+    for (input, output) in input_pixels.iter().zip(output_pixels) {
+        if input != output {
+            stats.changed_pixels += 1;
+        }
+        if output[0].abs_diff(output[1]) > 2 || output[1].abs_diff(output[2]) > 2 {
+            stats.color_pixels += 1;
+        }
+        stats.input_luminance += i64::from(input[0]) + i64::from(input[1]) + i64::from(input[2]);
+        stats.output_luminance +=
+            i64::from(output[0]) + i64::from(output[1]) + i64::from(output[2]);
+        if output[0].abs_diff(255 - input[0]) > 1
+            || output[1].abs_diff(255 - input[1]) > 1
+            || output[2].abs_diff(255 - input[2]) > 1
+            || output[3] != input[3]
+        {
+            stats.inversion_errors += 1;
+        }
+    }
+    Ok(stats)
+}
+
+fn verify_volume(root: &Path) -> Result<(), String> {
+    let path = root.join("volume/output/volume.rgba");
+    let data = fs::read(&path).map_err(|error| format!("volume: cannot read output: {error}"))?;
+    let expected = 32 * 24 * 8 * 4;
+    if data.len() != expected || data.iter().all(|byte| *byte == 0) {
+        return Err(format!(
+            "volume: expected non-empty {expected}-byte RGBA payload, got {} bytes",
+            data.len()
+        ));
+    }
+    println!("verified volume ({} bytes)", data.len());
+    Ok(())
+}

@@ -6,7 +6,7 @@ strict scope, not autonomous owners of the entire repository.
 ## Operating loop
 
 ```text
-brief → challenger → architect → implementer(s) → verifier → checkpoint
+brief → analyst → challenger + test-design → architect → checkpoint → implementer(s) → verifier → example gate → visual oracle → handoff
 ```
 
 The implementer must use a test-first loop inside the slice: failing contract test or fixture,
@@ -19,6 +19,8 @@ assumptions, changed files, commands, and unresolved questions.
 
 ## Roles
 
+- `analyst`: gathers repository evidence, existing coverage, dependencies, risks, and candidate
+  acceptance criteria without editing production code.
 - `challenger`: attacks the proposed API and performance claims. It looks for hidden runtime
   dispatch, unnecessary copies, synchronization, lifetime traps, object-safety mistakes,
   backend leakage, and scope creep. It may propose alternatives but does not edit production
@@ -35,6 +37,9 @@ assumptions, changed files, commands, and unresolved questions.
 - `effects-implementer`: owns temporal state and standard effects in `motionforge-fx`.
 - `io-cli-implementer`: owns streaming decode/encode integration and CLI composition; it does
   not redefine GPU contracts.
+- `test-implementer`: owns test classification, useful reference vectors, graph/facade
+  integration coverage, backend prerequisite reporting, and test quality documentation. It does
+  not weaken production behavior or silently repair a defect exposed by a test.
 - `verifier`: runs formatting, checks, tests, benchmarks, GPU validation, and API inspection.
   It can reject a change; it does not silently repair a failed implementation.
 - `coordinator`: assigns one logical slice, prevents overlapping edits, records decisions, and
@@ -66,6 +71,9 @@ always runs after integration, never against an uncommitted claim from a single 
 - At least one focused correctness test exists.
 - The behavior was introduced test-first, with a contract test or fixture committed alongside the
   implementation.
+- Graph tests protect the complete contract, not only pass count or compilation.
+- GPU and media prerequisites are reported as executed, skipped, or failed; required validation
+  is strict when its environment policy is enabled.
 - No effect submits independently of the scheduler.
 - No new dependency on a concrete backend leaks into neutral crates.
 - `cargo fmt --check` and `cargo test --workspace` pass, or the failure is recorded.
