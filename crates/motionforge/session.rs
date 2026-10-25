@@ -1,6 +1,6 @@
 use std::{collections::VecDeque, error::Error, fmt};
 
-use motionforge_core::FrameDesc;
+use motionforge_core::{FrameDesc, ResourceDimension, TemporalRequirements, TextureDesc};
 use motionforge_fx::EffectChain;
 use motionforge_gpu::{Executor, GraphError, RenderGraph, SubmissionStatus};
 use motionforge_wgpu::{ReadbackTicket, WgpuBackend, WgpuBackendError, WgpuSubmission};
@@ -20,6 +20,13 @@ struct PendingFrame {
     readback: ReadbackTicket,
     pixels: Option<Vec<u8>>,
     submission_ready: bool,
+}
+
+struct CompiledPlan {
+    plan: motionforge_gpu::RenderPlan,
+    input: motionforge_gpu::TextureId,
+    output: motionforge_gpu::TextureId,
+    output_desc: TextureDesc,
 }
 
 /// Errors returned by the bounded wgpu processing session.
@@ -82,7 +89,9 @@ impl From<motionforge_fx::EffectError> for ProcessingSessionError {
 pub struct WgpuProcessingSession {
     executor: Executor<WgpuBackend>,
     effects: EffectChain,
+    compiled_plan: Option<CompiledPlan>,
     pending: VecDeque<PendingFrame>,
+    input_pool: Vec<Vec<u8>>,
     capacity: usize,
 }
 
@@ -96,7 +105,9 @@ impl WgpuProcessingSession {
         Ok(Self {
             executor: Executor::new(backend),
             effects,
+            compiled_plan: None,
             pending: VecDeque::new(),
+            input_pool: Vec::new(),
             capacity,
         })
     }
@@ -109,6 +120,34 @@ impl WgpuProcessingSession {
     /// Returns the number of submissions currently waiting for readback.
     pub fn pending_len(&self) -> usize {
         self.pending.len()
+    }
+
+    /// Returns a reusable host buffer with at least `len` bytes of capacity.
+    ///
+    /// The buffer is intended for [`Self::submit_borrowed`]. Its contents are unspecified.
+    pub fn acquire_input_buffer(&mut self, len: usize) -> Vec<u8> {
+        self.input_pool
+            .iter()
+            .position(|buffer| buffer.capacity() >= len)
+            .map(|index| self.input_pool.swap_remove(index))
+            .unwrap_or_else(|| Vec::with_capacity(len))
+    }
+
+    /// Submits a borrowed frame while reusing the session's host upload allocation.
+    pub fn submit_borrowed(
+        &mut self,
+        descriptor: FrameDesc,
+        pixels: &[u8],
+    ) -> Result<(), ProcessingSessionError> {
+        if self.pending.len() >= self.capacity {
+            return Err(ProcessingSessionError::QueueFull {
+                capacity: self.capacity,
+            });
+        }
+        let mut buffer = self.acquire_input_buffer(pixels.len());
+        buffer.clear();
+        buffer.extend_from_slice(pixels);
+        self.submit(descriptor, buffer)
     }
 
     /// Submits one packed frame without waiting for GPU completion.
@@ -136,27 +175,37 @@ impl WgpuProcessingSession {
                 actual: pixels.len(),
             });
         }
-        if descriptor.image.dimension != motionforge_core::ResourceDimension::D2 {
+        if descriptor.image.dimension != ResourceDimension::D2 {
             return Err(ProcessingSessionError::UnsupportedDimension);
         }
-        let mut graph = RenderGraph::new();
-        let input = graph.import_texture(descriptor.image)?;
-        graph.add_upload(input, pixels)?;
-        let output = self.effects.build(&mut graph, input)?;
-        let plan = graph.finish()?;
-        let output_desc = plan
-            .textures()
-            .iter()
-            .find(|resource| resource.id == output)
-            .map(|resource| resource.desc)
-            .ok_or(GraphError::UnknownTexture { texture: output })?;
-        let submission = self.executor.execute(&descriptor, &plan)?;
-        let readback = self.executor.backend_mut().begin_readback_for_submission(
-            &submission,
+        let reusable = self.effects.temporal_requirements() == TemporalRequirements::default();
+        let cached_descriptor = self
+            .compiled_plan
+            .as_ref()
+            .and_then(|compiled| compiled.plan.textures().first())
+            .map(|resource| resource.desc);
+        let cached_matches = reusable && cached_descriptor == Some(descriptor.image);
+        let mut compiled = if cached_matches {
+            self.compiled_plan
+                .take()
+                .expect("cached plan exists after cache check")
+        } else {
+            self.build_plan(descriptor.image, expected)?
+        };
+        let previous_pixels = compiled.plan.replace_upload(compiled.input, pixels)?;
+        self.input_pool.push(previous_pixels);
+        let output = compiled.output;
+        let output_desc = compiled.output_desc;
+        let (submission, readback) = self.executor.backend_mut().execute_with_readback(
+            &descriptor,
+            &compiled.plan,
             output,
             output_desc.extent.width,
             output_desc.extent.height,
         )?;
+        if reusable {
+            self.compiled_plan = Some(compiled);
+        }
         self.pending.push_back(PendingFrame {
             descriptor,
             submission,
@@ -165,6 +214,30 @@ impl WgpuProcessingSession {
             submission_ready: false,
         });
         Ok(())
+    }
+
+    fn build_plan(
+        &mut self,
+        descriptor: TextureDesc,
+        expected: usize,
+    ) -> Result<CompiledPlan, ProcessingSessionError> {
+        let mut graph = RenderGraph::new();
+        let input = graph.import_texture(descriptor)?;
+        graph.add_upload(input, vec![0; expected])?;
+        let output = self.effects.build(&mut graph, input)?;
+        let plan = graph.finish()?;
+        let output_desc = plan
+            .textures()
+            .iter()
+            .find(|resource| resource.id == output)
+            .map(|resource| resource.desc)
+            .ok_or(GraphError::UnknownTexture { texture: output })?;
+        Ok(CompiledPlan {
+            plan,
+            input,
+            output,
+            output_desc,
+        })
     }
 
     /// Polls the oldest submission and returns it only after ordered readback completion.

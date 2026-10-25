@@ -28,9 +28,14 @@ Use the focused namespaces below when a pipeline grows beyond a small example:
 - `testing` — deterministic trace backend for graph and effect contract tests.
 - `frame` — media-independent CPU-owned buffers for callers that supply their own pixels.
 
-Use `pipeline::Pipeline` for the convenient path from an owned `ImageBuffer` to a processed
-frame. `Pipeline::wgpu()` constructs the stock `WgpuPipeline`; `WgpuProcessingSession` is the
-mid-level bounded streaming API, and `gpu` remains the low-level graph/executor API.
+Use `pipeline::Pipeline` for the convenient path from owned `ImageBuffer` values to processed
+frames. `Pipeline::process` is the latency-oriented single-frame operation and waits for its
+readback. `Pipeline::process_frames` is the throughput-oriented facade operation: the call still
+blocks until its returned vector is complete, but stateless frames are submitted with bounded
+GPU overlap and returned in order. Temporal chains use ordered processing automatically.
+`Pipeline::wgpu()` constructs the stock `WgpuPipeline`; `WgpuProcessingSession` remains the
+mid-level API when the host needs explicit polling or descriptor ownership, and `gpu` remains the
+low-level graph/executor API.
 
 The old flat `motionforge::{Type, ...}` paths remain available while the project is pre-1.0.
 New code should use the namespaces so future additions do not make wildcard imports ambiguous.

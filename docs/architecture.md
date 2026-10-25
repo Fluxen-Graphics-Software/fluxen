@@ -38,6 +38,10 @@ shape for new examples or applications.
 8. Every GPU algorithm has a small deterministic reference path or fixture for validation.
 9. Temporal state is explicit, bounded, owned by the effect or processing session, and resettable.
 10. 2D video is the first domain, not a special case that constrains the whole resource model.
+11. High-level processors may select and cache an optimized execution plan automatically, but must
+    invalidate it when effect configuration changes and must not reuse stateless plans for temporal
+    chains. Batch APIs may keep stateless submissions in flight while preserving ordered results;
+    synchronous single-frame APIs remain latency-oriented.
 
 ## Target workspace
 
@@ -253,6 +257,13 @@ upload/execute/readback; the bounded `WgpuProcessingSession` remains the streami
 layer is intentionally above the neutral `Backend` trait so custom processors can use different
 transport and synchronization policies without forcing backend-specific methods into core
 contracts.
+
+`WgpuProcessingSession` may cache a validated `RenderPlan` topology when the composed chain
+declares identity `TemporalRequirements` and the input physical descriptor is unchanged. The
+cached plan replaces only its upload payload between submissions, while the backend allocates
+per-submission resources and retains independent readback tickets. Chains with temporal
+requirements are rebuilt for each frame so graph construction remains an explicit extension point
+for stateful scheduling rather than an unsafe global cache.
 
 Portable effect authors normally use the public `EffectNode` and `EffectContext` APIs. The
 context exposes validated unary shader dispatch, typed-bytes parameters, and graph-local output

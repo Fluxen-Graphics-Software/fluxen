@@ -32,8 +32,12 @@ fn color_effects_compose_as_portable_graph_nodes() {
     let plan = graph.finish().unwrap();
 
     assert_ne!(output, input);
-    assert_eq!(plan.passes().len(), 3);
-    assert_eq!(plan.shader_sources().count(), 3);
+    assert_eq!(plan.passes().len(), 1);
+    assert_eq!(plan.shader_sources().count(), 1);
+    assert_eq!(
+        plan.shader_sources().next().unwrap().0.as_str(),
+        "motionforge.color-grade-chain"
+    );
 }
 
 #[test]
@@ -78,8 +82,32 @@ fn professional_color_effects_compose_as_public_nodes() {
 
     chain.build(&mut graph, input).unwrap();
     let plan = graph.finish().unwrap();
-    assert_eq!(plan.passes().len(), 6);
-    assert_eq!(plan.shader_sources().count(), 6);
+    assert_eq!(plan.passes().len(), 1);
+    assert_eq!(plan.shader_sources().count(), 1);
+    assert_eq!(
+        plan.shader_sources().next().unwrap().0.as_str(),
+        "motionforge.color-grade-chain"
+    );
+}
+
+#[test]
+fn non_canonical_color_order_remains_a_semantic_barrier() {
+    let mut graph = RenderGraph::new();
+    let input = graph
+        .import_texture(TextureDesc::rgba8_2d(
+            16,
+            16,
+            TextureUsage::SAMPLED | TextureUsage::COPY_DST,
+        ))
+        .unwrap();
+    let mut chain = EffectChain::new();
+    chain.push(GammaEffect::new(Gamma::new(1.1).unwrap()));
+    chain.push(LevelsEffect::new(Levels::default()));
+
+    chain.build(&mut graph, input).unwrap();
+    let plan = graph.finish().unwrap();
+    assert_eq!(plan.passes().len(), 2);
+    assert_eq!(plan.shader_sources().count(), 2);
 }
 
 #[test]

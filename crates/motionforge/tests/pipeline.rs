@@ -53,3 +53,25 @@ fn high_level_pipeline_accepts_prebuilt_effect_chain() {
     let output = pipeline.process(rgba8_fixture()).unwrap();
     assert_eq!(output, rgba8_fixture());
 }
+
+#[test]
+fn high_level_pipeline_batches_frames_without_changing_order() {
+    let backend = match Pipeline::wgpu() {
+        Ok(pipeline) => pipeline,
+        Err(PipelineError::Backend(_)) => return,
+        Err(error) => panic!("unexpected pipeline construction error: {error}"),
+    };
+    let mut pipeline: WgpuPipeline = backend;
+    pipeline.push(GaussianBlurEffect::new(GaussianBlur::new(1, 1.0).unwrap()));
+
+    let outputs = pipeline
+        .process_frames((0..4).map(|_| rgba8_fixture()))
+        .unwrap();
+
+    assert_eq!(outputs.len(), 4);
+    assert!(
+        outputs
+            .iter()
+            .all(|output| output.width == 2 && output.height == 2)
+    );
+}

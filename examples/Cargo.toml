@@ -83,6 +83,18 @@ name = "runtime"
 path = "runtime/main.rs"
 
 [[bin]]
+name = "video-pipeline"
+path = "video_pipeline/main.rs"
+
+[[bin]]
+name = "low-level-graph"
+path = "low_level_graph/main.rs"
+
+[[bin]]
+name = "custom-processor"
+path = "custom_processor/main.rs"
+
+[[bin]]
 name = "verify-examples"
 path = "verify.rs"
 

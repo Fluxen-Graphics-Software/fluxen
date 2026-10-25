@@ -17,6 +17,10 @@ impl LevelsEffect {
 impl EffectNode for LevelsEffect {
     fn reset(&mut self) {}
 
+    fn color_grade_fragment(&self) -> Option<(u8, ColorGrade)> {
+        Some((0, ColorGrade::builder().levels(self.config).build()))
+    }
+
     fn build(
         &mut self,
         context: &mut EffectContext<'_>,
@@ -95,6 +99,10 @@ impl EffectNode for DeflickerEffect {
 impl EffectNode for ExposureEffect {
     fn reset(&mut self) {}
 
+    fn color_grade_fragment(&self) -> Option<(u8, ColorGrade)> {
+        Some((1, ColorGrade::builder().exposure(self.config).build()))
+    }
+
     fn build(
         &mut self,
         context: &mut EffectContext<'_>,
@@ -128,6 +136,15 @@ impl BrightnessContrastEffect {
 impl EffectNode for BrightnessContrastEffect {
     fn reset(&mut self) {}
 
+    fn color_grade_fragment(&self) -> Option<(u8, ColorGrade)> {
+        Some((
+            2,
+            ColorGrade::builder()
+                .brightness_contrast(self.config)
+                .build(),
+        ))
+    }
+
     fn build(
         &mut self,
         context: &mut EffectContext<'_>,
@@ -145,7 +162,7 @@ impl EffectNode for BrightnessContrastEffect {
 }
 
 macro_rules! typed_color_effect {
-    ($effect:ident, $config:ty, $shader:expr, $label:expr) => {
+    ($effect:ident, $config:ty, $shader:expr, $label:expr, $stage:expr, $fragment:expr) => {
         /// A typed color-correction effect.
         #[derive(Clone, Copy, Debug, PartialEq)]
         pub struct $effect {
@@ -162,6 +179,10 @@ macro_rules! typed_color_effect {
 
         impl EffectNode for $effect {
             fn reset(&mut self) {}
+
+            fn color_grade_fragment(&self) -> Option<(u8, ColorGrade)> {
+                ($fragment)(self.config).map(|grade| ($stage, grade))
+            }
 
             fn build(
                 &mut self,
@@ -181,21 +202,55 @@ macro_rules! typed_color_effect {
     };
 }
 
-typed_color_effect!(GammaEffect, Gamma, GAMMA_WGSL, "motionforge.gamma");
-typed_color_effect!(CurvesEffect, Curves, CURVES_WGSL, "motionforge.curves");
-typed_color_effect!(SharpenEffect, Sharpen, SHARPEN_WGSL, "motionforge.sharpen");
+typed_color_effect!(
+    GammaEffect,
+    Gamma,
+    GAMMA_WGSL,
+    "motionforge.gamma",
+    3,
+    |config: Gamma| Some(ColorGrade::builder().gamma(config).build())
+);
+typed_color_effect!(
+    CurvesEffect,
+    Curves,
+    CURVES_WGSL,
+    "motionforge.curves",
+    255,
+    |_: Curves| None
+);
+typed_color_effect!(
+    SharpenEffect,
+    Sharpen,
+    SHARPEN_WGSL,
+    "motionforge.sharpen",
+    255,
+    |_: Sharpen| None
+);
 /// A fused professional color grade, optionally followed by a 3D LUT lookup.
 #[derive(Clone, Debug, PartialEq)]
 pub struct ColorGradeEffect {
     /// Primary color-grade controls.
     pub config: ColorGrade,
     lut: Option<Lut3d>,
+    quantize_intermediates: bool,
 }
 
 impl ColorGradeEffect {
     /// Creates a color grade without a LUT.
     pub const fn new(config: ColorGrade) -> Self {
-        Self { config, lut: None }
+        Self {
+            config,
+            lut: None,
+            quantize_intermediates: false,
+        }
+    }
+
+    pub(crate) const fn new_quantized(config: ColorGrade) -> Self {
+        Self {
+            config,
+            lut: None,
+            quantize_intermediates: true,
+        }
     }
 
     /// Adds a 3D LUT applied after the primary grade in the same compute pass.
@@ -214,10 +269,19 @@ impl EffectNode for ColorGradeEffect {
         input: TextureId,
     ) -> Result<TextureId, EffectError> {
         let Some(lut) = self.lut.clone() else {
+            let shader = if self.quantize_intermediates {
+                "motionforge.color-grade-chain"
+            } else {
+                "motionforge.color-grade"
+            };
             return context.add_shader(
-                "motionforge.color-grade",
-                "motionforge.color-grade",
-                COLOR_GRADE_WGSL,
+                shader,
+                shader,
+                if self.quantize_intermediates {
+                    COLOR_GRADE_CHAIN_WGSL
+                } else {
+                    COLOR_GRADE_WGSL
+                },
                 input,
                 self.config.parameters(),
                 [16, 16, 1],
@@ -328,29 +392,39 @@ typed_color_effect!(
     WhiteBalanceEffect,
     WhiteBalance,
     WHITE_BALANCE_WGSL,
-    "motionforge.white-balance"
+    "motionforge.white-balance",
+    4,
+    |config: WhiteBalance| Some(ColorGrade::builder().white_balance(config).build())
 );
 typed_color_effect!(
     LiftGammaGainEffect,
     LiftGammaGain,
     LIFT_GAMMA_GAIN_WGSL,
-    "motionforge.lift-gamma-gain"
+    "motionforge.lift-gamma-gain",
+    5,
+    |config: LiftGammaGain| Some(ColorGrade::builder().lift_gamma_gain(config).build())
 );
 typed_color_effect!(
     SaturationEffect,
     Saturation,
     SATURATION_WGSL,
-    "motionforge.saturation"
+    "motionforge.saturation",
+    6,
+    |config: Saturation| Some(ColorGrade::builder().saturation(config).build())
 );
 typed_color_effect!(
     VibranceEffect,
     Vibrance,
     VIBRANCE_WGSL,
-    "motionforge.vibrance"
+    "motionforge.vibrance",
+    7,
+    |config: Vibrance| Some(ColorGrade::builder().vibrance(config).build())
 );
 typed_color_effect!(
     HueRotateEffect,
     HueRotate,
     HUE_ROTATE_WGSL,
-    "motionforge.hue-rotate"
+    "motionforge.hue-rotate",
+    8,
+    |config: HueRotate| Some(ColorGrade::builder().hue_rotate(config).build())
 );

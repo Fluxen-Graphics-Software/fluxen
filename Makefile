@@ -2,7 +2,7 @@ CARGO ?= cargo
 
 .DEFAULT_GOAL := help
 
-.PHONY: help build release run test test-gpu-required examples-quality fmt fmt-check lint doc clean ci
+.PHONY: help build release run test test-gpu-required bench examples-quality fmt fmt-check lint doc clean ci
 
 help: ## Show this help
 	@grep -hE '^[a-z-]+:.*?## ' $(MAKEFILE_LIST) | awk -F':.*?## ' '{printf "  \033[36m%-12s\033[0m %s\n", $$1, $$2}'
@@ -22,8 +22,11 @@ test: ## Run all tests
 test-gpu-required: ## Run wgpu tests with an adapter required
 	MOTIONFORGE_REQUIRE_GPU=1 $(CARGO) test -p motionforge-wgpu --all-targets
 
+bench: ## Run the reproducible wgpu processing benchmark
+	$(CARGO) run -p motionforge-benchmarks --release
+
 examples-quality: ## Run every example and verify effect-specific pixel behavior
-	@set -e; for example in blur sobel color color-management post-correction custom-shader volume lut temporal-blend blend motion warp tiles optical-flare exr temporal-effects descriptors vfr runtime; do \
+	@set -e; for example in blur sobel color color-management post-correction custom-shader volume lut temporal-blend blend motion warp tiles optical-flare exr temporal-effects descriptors vfr runtime video-pipeline low-level-graph custom-processor; do \
 		$(CARGO) run -p motionforge-examples --bin $$example; \
 	done
 	$(CARGO) run -p motionforge-examples --bin verify-examples

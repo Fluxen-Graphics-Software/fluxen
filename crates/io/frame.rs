@@ -30,6 +30,14 @@ impl FramePayload {
         }
     }
 
+    /// Moves the packed image out of this payload without cloning its pixel allocation.
+    pub fn into_packed(self) -> Result<PackedImage> {
+        match self {
+            Self::Packed(image) => Ok(image),
+            Self::Document(_) => Err(Error::PackedFrameRequired),
+        }
+    }
+
     /// Borrows the document payload or reports that this is a packed frame.
     pub fn document(&self) -> Result<&ImageDocument> {
         match self {
@@ -69,6 +77,11 @@ impl FrameEnvelope {
     /// Returns the packed image when this envelope carries the video payload.
     pub fn packed(&self) -> Result<&PackedImage> {
         self.payload.packed()
+    }
+
+    /// Moves the packed image out of this envelope without cloning its pixel allocation.
+    pub fn into_packed(self) -> Result<PackedImage> {
+        self.payload.into_packed()
     }
 
     /// Returns the document when this envelope carries a professional payload.
@@ -163,5 +176,12 @@ mod tests {
             invalid_timestamp,
             Err(Error::InvalidFrameTimestamp)
         ));
+    }
+
+    #[test]
+    fn can_move_packed_pixels_out_of_an_envelope_without_cloning() {
+        let envelope = frame();
+        let packed = envelope.into_packed().unwrap();
+        assert_eq!(packed.pixels, vec![0; 16]);
     }
 }

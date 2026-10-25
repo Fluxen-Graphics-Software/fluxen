@@ -157,8 +157,119 @@ fn main() -> Result<(), String> {
     verify_descriptors(&root)?;
     verify_vfr(&root)?;
     verify_runtime(&root)?;
-    println!("verified {} examples", SEQUENCES.len() + 7);
+    verify_video_pipeline(&root)?;
+    verify_low_level_graph(&root)?;
+    verify_custom_processor(&root)?;
+    println!("verified {} examples", SEQUENCES.len() + 10);
     Ok(())
+}
+
+fn verify_video_pipeline(root: &Path) -> Result<(), String> {
+    let input = decode_video(
+        &root.join("video_pipeline/input/source.nut"),
+        "video_pipeline input",
+    )?;
+    let output = decode_video(
+        &root.join("video_pipeline/output/processed.nut"),
+        "video_pipeline output",
+    )?;
+    if input.len() != 4 || output.len() != input.len() {
+        return Err(format!(
+            "video_pipeline: expected four input/output frames, got {} and {}",
+            input.len(),
+            output.len()
+        ));
+    }
+    if input[0].pixels == output[0].pixels {
+        return Err("video_pipeline: GPU effect did not change the decoded video".into());
+    }
+    println!(
+        "verified video_pipeline ({} decoded and encoded frames)",
+        output.len()
+    );
+    Ok(())
+}
+
+fn verify_low_level_graph(root: &Path) -> Result<(), String> {
+    let output = decode_sequence(
+        &root.join("low_level_graph/output/frame-%03d.png"),
+        "low_level_graph",
+        "output",
+    )?;
+    if output.len() != 1 || output[0].width != 320 || output[0].height != 180 {
+        return Err("low_level_graph: expected one 320x180 output frame".into());
+    }
+    let expected = blur_rgba8(
+        &gradient(320, 180),
+        320,
+        180,
+        GaussianBlur::new(3, 1.2).map_err(|error| error.to_string())?,
+    )
+    .map_err(|error| error.to_string())?;
+    let (max_error, bad_pixels, _) = compare_to_reference(&expected, &output[0].pixels);
+    if max_error > 2 || bad_pixels > 0 {
+        return Err(format!(
+            "low_level_graph: readback differs from CPU reference (max error {max_error}, bad pixels {bad_pixels})"
+        ));
+    }
+    println!("verified low_level_graph graph execution and readback");
+    Ok(())
+}
+
+fn verify_custom_processor(root: &Path) -> Result<(), String> {
+    let output = decode_sequence(
+        &root.join("custom_processor/output/frame-%03d.png"),
+        "custom_processor",
+        "output",
+    )?;
+    let expected = gradient_with_blue(320, 180, 96)
+        .into_iter()
+        .enumerate()
+        .map(|(index, channel)| {
+            if index % 4 == 3 {
+                channel
+            } else {
+                255 - channel
+            }
+        })
+        .collect::<Vec<_>>();
+    if output.len() != 1 || output[0].pixels != expected {
+        return Err("custom_processor: output does not match the user processor contract".into());
+    }
+    println!("verified custom_processor public FrameProcessor extension");
+    Ok(())
+}
+
+fn decode_video(path: &Path, name: &str) -> Result<Vec<PackedImage>, String> {
+    let mut stream = FrameSequence::open_auto(Input::video(path), None)
+        .map_err(|error| format!("{name}: cannot open video: {error}"))?;
+    let mut frames = Vec::new();
+    while let Some(frame) = stream
+        .next_envelope()
+        .map_err(|error| format!("{name}: cannot decode video: {error}"))?
+    {
+        frames.push(frame.packed().map_err(|error| error.to_string())?.clone());
+    }
+    Ok(frames)
+}
+
+fn gradient(width: u32, height: u32) -> Vec<u8> {
+    gradient_with_blue(width, height, 160)
+}
+
+fn gradient_with_blue(width: u32, height: u32, blue: u8) -> Vec<u8> {
+    let mut pixels = Vec::with_capacity((width * height * 4) as usize);
+    for y in 0..height {
+        for x in 0..width {
+            pixels.extend_from_slice(&[
+                (x * 255 / (width - 1)) as u8,
+                (y * 255 / (height - 1)) as u8,
+                blue,
+                255,
+            ]);
+        }
+    }
+    pixels
 }
 
 fn verify_temporal_effects(root: &Path) -> Result<(), String> {

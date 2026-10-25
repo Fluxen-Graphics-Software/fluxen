@@ -1,0 +1,982 @@
+use super::*;
+
+#[test]
+fn production_shader_assets_are_non_empty_and_have_compute_entry_points() {
+    let sources = [
+        TEMPORAL_BLEND_WGSL,
+        BLEND_WGSL,
+        COLOR_CONVERSION_WGSL,
+        LEVELS_WGSL,
+        EXPOSURE_WGSL,
+        BRIGHTNESS_CONTRAST_WGSL,
+        GAMMA_WGSL,
+        WHITE_BALANCE_WGSL,
+        LIFT_GAMMA_GAIN_WGSL,
+        SATURATION_WGSL,
+        VIBRANCE_WGSL,
+        HUE_ROTATE_WGSL,
+        COLOR_GRADE_WGSL,
+        COLOR_GRADE_LUT_WGSL,
+        LUT3D_WGSL,
+        WARP_AFFINE_WGSL,
+        WARP_PROJECTIVE_WGSL,
+        WARP_BILINEAR_TRANSLATION_WGSL,
+        WARP_TRANSLATION_WGSL,
+        SOBEL_WGSL,
+        GAUSSIAN_HORIZONTAL_WGSL,
+        GAUSSIAN_VERTICAL_WGSL,
+        FFT_STAGE_WGSL,
+        FFT_BIT_REVERSE_WGSL,
+        PHASE_CORRELATION_LUMA_WGSL,
+        PHASE_CORRELATION_CROSS_POWER_WGSL,
+        DENSE_OPTICAL_FLOW_WGSL,
+    ];
+    assert!(
+        sources
+            .iter()
+            .all(|source| !source.trim().is_empty() && source.contains("@compute"))
+    );
+}
+
+#[test]
+fn production_shader_assets_parse_and_validate_as_wgsl() {
+    let sources = [
+        ("temporal_blend", TEMPORAL_BLEND_WGSL),
+        ("temporal_denoise", TEMPORAL_DENOISE_WGSL),
+        ("interpolate", INTERPOLATE_WGSL),
+        ("blend", BLEND_WGSL),
+        ("apply_mask", APPLY_MASK_WGSL),
+        ("color_conversion", COLOR_CONVERSION_WGSL),
+        ("levels", LEVELS_WGSL),
+        ("exposure", EXPOSURE_WGSL),
+        ("brightness_contrast", BRIGHTNESS_CONTRAST_WGSL),
+        ("gamma", GAMMA_WGSL),
+        ("white_balance", WHITE_BALANCE_WGSL),
+        ("lift_gamma_gain", LIFT_GAMMA_GAIN_WGSL),
+        ("saturation", SATURATION_WGSL),
+        ("vibrance", VIBRANCE_WGSL),
+        ("hue_rotate", HUE_ROTATE_WGSL),
+        ("color_grade", COLOR_GRADE_WGSL),
+        ("color_grade_lut", COLOR_GRADE_LUT_WGSL),
+        ("lut3d", LUT3D_WGSL),
+        ("warp_affine", WARP_AFFINE_WGSL),
+        ("warp_projective", WARP_PROJECTIVE_WGSL),
+        ("warp_bilinear_translation", WARP_BILINEAR_TRANSLATION_WGSL),
+        ("warp_translation", WARP_TRANSLATION_WGSL),
+        ("rolling_shutter", ROLLING_SHUTTER_WGSL),
+        ("sobel", SOBEL_WGSL),
+        ("gaussian_horizontal", GAUSSIAN_HORIZONTAL_WGSL),
+        ("gaussian_vertical", GAUSSIAN_VERTICAL_WGSL),
+        ("fft_stage", FFT_STAGE_WGSL),
+        ("fft_bit_reverse", FFT_BIT_REVERSE_WGSL),
+        ("phase_correlation_luma", PHASE_CORRELATION_LUMA_WGSL),
+        (
+            "phase_correlation_cross_power",
+            PHASE_CORRELATION_CROSS_POWER_WGSL,
+        ),
+        ("dense_optical_flow", DENSE_OPTICAL_FLOW_WGSL),
+        ("lens_flare", LENS_FLARE_WGSL),
+        ("lens_flare_occluded", LENS_FLARE_OCCLUDED_WGSL),
+        ("lens_flare_multi", LENS_FLARE_MULTI_WGSL),
+        ("lens_flare_multi_occluded", LENS_FLARE_MULTI_OCCLUDED_WGSL),
+        (
+            "lens_flare_multi_confidence",
+            LENS_FLARE_MULTI_CONFIDENCE_WGSL,
+        ),
+        (
+            "luminance_source_reduction",
+            LUMINANCE_SOURCE_REDUCTION_WGSL,
+        ),
+        ("luminance_source", LUMINANCE_SOURCE_WGSL),
+    ];
+
+    for (name, source) in sources {
+        let module = naga::front::wgsl::parse_str(source)
+            .unwrap_or_else(|error| panic!("WGSL parse failed for {name}: {error}"));
+        naga::valid::Validator::new(
+            naga::valid::ValidationFlags::all(),
+            naga::valid::Capabilities::empty(),
+        )
+        .validate(&module)
+        .unwrap_or_else(|error| panic!("WGSL validation failed for {name}: {error}"));
+    }
+}
+
+#[test]
+fn color_conversion_round_trips_srgb_and_alpha_modes() {
+    let input = [128, 64, 32, 128];
+    let to_linear_premultiplied = ColorConversion::new(
+        TransferFunction::Srgb,
+        TransferFunction::Linear,
+        AlphaMode::Straight,
+        AlphaMode::Premultiplied,
+    );
+    let to_srgb_straight = ColorConversion::new(
+        TransferFunction::Linear,
+        TransferFunction::Srgb,
+        AlphaMode::Premultiplied,
+        AlphaMode::Straight,
+    );
+    let intermediate = to_linear_premultiplied.apply_rgba8(&input, 1, 1).unwrap();
+    let output = to_srgb_straight.apply_rgba8(&intermediate, 1, 1).unwrap();
+    assert_eq!(output[3], input[3]);
+    for (actual, expected) in output[..3].iter().zip(input[..3].iter()) {
+        assert!((*actual as i16 - *expected as i16).abs() <= 2);
+    }
+}
+
+#[test]
+fn color_conversion_graph_preserves_image_semantics() {
+    let mut graph = RenderGraph::new();
+    let input = graph
+        .import_image(ImageDesc::rgba8_color(32, 24).unwrap())
+        .unwrap();
+    let output = ColorConversion::new(
+        TransferFunction::Srgb,
+        TransferFunction::Linear,
+        AlphaMode::Straight,
+        AlphaMode::Premultiplied,
+    )
+    .add_to_graph(&mut graph, input)
+    .unwrap();
+    let image = graph.image_desc(output).unwrap();
+    assert_eq!(image.color.color_space, ColorSpace::Linear);
+    assert_eq!(image.color.alpha_mode, AlphaMode::Premultiplied);
+    assert_eq!(graph.finish().unwrap().passes().len(), 1);
+}
+
+#[test]
+fn blur_preserves_constant_image() {
+    let input = vec![128_u8; 4 * 4 * 4];
+    let config = GaussianBlur::new(2, 1.0).unwrap();
+    let output = blur_rgba8(&input, 4, 4, config).unwrap();
+    assert_eq!(output, input);
+}
+
+#[test]
+fn tiled_blur_matches_full_frame_clamp_reference() {
+    let width = 19;
+    let height = 13;
+    let input = (0..width * height * 4)
+        .map(|index| ((index * 17) % 256) as u8)
+        .collect::<Vec<_>>();
+    let config = GaussianBlur::new(2, 1.0).unwrap();
+    let full = blur_rgba8(&input, width, height, config).unwrap();
+    let tiled = blur_rgba8_tiled(
+        &input,
+        width,
+        height,
+        config,
+        TileShape::new(7, 5, 2).unwrap(),
+        BorderPolicy::Clamp,
+    )
+    .unwrap();
+    assert_eq!(tiled, full);
+}
+
+#[test]
+fn tiled_blur_requires_a_kernel_sized_halo() {
+    let config = GaussianBlur::new(2, 1.0).unwrap();
+    let error = blur_rgba8_tiled(
+        &[0; 4 * 4 * 4],
+        4,
+        4,
+        config,
+        TileShape::new(2, 2, 1).unwrap(),
+        BorderPolicy::Clamp,
+    )
+    .unwrap_err();
+    assert_eq!(
+        error,
+        BlurError::InsufficientHalo {
+            required: 2,
+            actual: 1,
+        }
+    );
+}
+
+#[test]
+fn workgroups_cover_partial_tiles() {
+    let config = GaussianBlur::new(1, 1.0).unwrap();
+    assert_eq!(
+        config.workgroups(Extent::new_2d(17, 33), [16, 16]),
+        [2, 3, 1]
+    );
+}
+
+#[test]
+fn cross_correlation_finds_integer_translation() {
+    let width = 8;
+    let height = 6;
+    let mut reference = vec![0_u8; width * height * 4];
+    for y in 0..height {
+        for x in 0..width {
+            let value = ((x * 31 + y * 17) % 251) as u8;
+            reference[(y * width + x) * 4..(y * width + x) * 4 + 4].copy_from_slice(&[
+                value,
+                value / 2,
+                255 - value,
+                255,
+            ]);
+        }
+    }
+    let mut current = vec![0_u8; reference.len()];
+    for y in 0..height {
+        for x in 0..width - 1 {
+            let source = (y * width + x) * 4;
+            let destination = (y * width + x + 1) * 4;
+            current[destination..destination + 4].copy_from_slice(&reference[source..source + 4]);
+        }
+    }
+
+    let estimate =
+        cross_correlate_rgba8(&reference, &current, width as u32, height as u32, 2).unwrap();
+    assert_eq!((estimate.dx, estimate.dy), (1, 0));
+    assert!(estimate.score > 0.99);
+    assert_eq!(estimate.vector(), MotionVector { dx: 1, dy: 0 });
+    assert!(estimate.confidence() > 0.99);
+}
+
+#[test]
+fn phase_correlation_finds_periodic_translation() {
+    let width = 8;
+    let height = 8;
+    let mut reference = vec![0_u8; width * height * 4];
+    for y in 0..height {
+        for x in 0..width {
+            let value = ((x * 31 + y * 17) % 251) as u8;
+            reference[(y * width + x) * 4..(y * width + x) * 4 + 4].copy_from_slice(&[
+                value,
+                value / 2,
+                255 - value,
+                255,
+            ]);
+        }
+    }
+    let mut current = vec![0_u8; reference.len()];
+    for y in 0..height {
+        for x in 0..width {
+            let source_x = (x + width - 1) % width;
+            let source = (y * width + source_x) * 4;
+            let destination = (y * width + x) * 4;
+            current[destination..destination + 4].copy_from_slice(&reference[source..source + 4]);
+        }
+    }
+
+    let estimate =
+        phase_correlate_rgba8(&reference, &current, width as u32, height as u32).unwrap();
+    assert_eq!(estimate.vector(), MotionVector { dx: 1, dy: 0 });
+    assert!(estimate.confidence() > 0.9);
+}
+
+#[test]
+fn correlation_surface_readback_extracts_peak_and_validates_shape() {
+    let width = 8_u32;
+    let height = 8_u32;
+    let mut surface = vec![0_u8; (width * height * 16) as usize];
+    let peak = ((height * 7 + 1) * 16) as usize;
+    surface[peak..peak + 4].copy_from_slice(&0.97_f32.to_ne_bytes());
+    let estimate = translation_from_correlation_surface(&surface, width, height).unwrap();
+
+    assert_eq!(estimate.vector(), MotionVector { dx: 1, dy: -1 });
+    assert!((estimate.confidence() - 0.97).abs() < f32::EPSILON);
+    assert_eq!(
+        translation_from_correlation_surface(&surface[..surface.len() - 1], width, height),
+        Err(MotionError::CorrelationSurfaceLength {
+            expected: surface.len(),
+            actual: surface.len() - 1,
+        })
+    );
+}
+
+#[test]
+fn dense_optical_flow_estimates_a_small_translation() {
+    let width = 32_usize;
+    let height = 24_usize;
+    let mut reference = vec![0_u8; width * height * 4];
+    for y in 0..height {
+        for x in 0..width {
+            let value = ((x * 19 + y * 37 + (x * y) % 29) % 251) as u8;
+            let offset = (y * width + x) * 4;
+            reference[offset..offset + 4].copy_from_slice(&[value, value, value, 255]);
+        }
+    }
+    let mut current = vec![0_u8; reference.len()];
+    for y in 0..height {
+        for x in 0..width {
+            let source_x = (x + width - 1) % width;
+            let source = (y * width + source_x) * 4;
+            let destination = (y * width + x) * 4;
+            current[destination..destination + 4].copy_from_slice(&reference[source..source + 4]);
+        }
+    }
+
+    let field =
+        dense_optical_flow_rgba8(&reference, &current, width as u32, height as u32, 3).unwrap();
+    let center = field.get(16, 12).unwrap();
+    assert_eq!(field.descriptor().extent, Extent::new_2d(32, 24));
+    assert!((center.dx - 1.0).abs() < 0.4, "dx was {}", center.dx);
+    assert!(center.dy.abs() < 0.4, "dy was {}", center.dy);
+    assert!(center.confidence > 0.1);
+    assert_eq!(field.get(width as u32, 0), None);
+}
+
+#[test]
+fn tiled_dense_optical_flow_matches_full_frame_reference() {
+    let width = 37_usize;
+    let height = 29_usize;
+    let mut reference = vec![0_u8; width * height * 4];
+    for y in 0..height {
+        for x in 0..width {
+            let value = ((x * 23 + y * 31 + (x * y) % 41) % 251) as u8;
+            let offset = (y * width + x) * 4;
+            reference[offset..offset + 4].copy_from_slice(&[value, value, value, 255]);
+        }
+    }
+    let mut current = vec![0_u8; reference.len()];
+    for y in 0..height {
+        for x in 0..width {
+            let source_x = (x + width - 1) % width;
+            let source = (y * width + source_x) * 4;
+            let destination = (y * width + x) * 4;
+            current[destination..destination + 4].copy_from_slice(&reference[source..source + 4]);
+        }
+    }
+
+    let full = dense_optical_flow_rgba8(&reference, &current, 37, 29, 3).unwrap();
+    let tiled = dense_optical_flow_rgba8_tiled(
+        &reference,
+        &current,
+        37,
+        29,
+        3,
+        TileShape::new(11, 9, 4).unwrap(),
+        BorderPolicy::Clamp,
+    )
+    .unwrap();
+    assert_eq!(tiled, full);
+}
+
+#[test]
+fn tiled_dense_optical_flow_requires_gradient_halo() {
+    let input = vec![0_u8; 16 * 16 * 4];
+    let error = dense_optical_flow_rgba8_tiled(
+        &input,
+        &input,
+        16,
+        16,
+        3,
+        TileShape::new(8, 8, 3).unwrap(),
+        BorderPolicy::Clamp,
+    )
+    .unwrap_err();
+    assert_eq!(error, MotionError::InvalidFlowWindow);
+}
+
+#[test]
+fn dense_motion_reduces_to_a_confidence_weighted_trajectory() {
+    let make_field = |dx: f32, dy: f32| {
+        DenseMotionField::new(
+            2,
+            1,
+            vec![
+                DenseMotionVector {
+                    dx,
+                    dy,
+                    confidence: 1.0,
+                },
+                DenseMotionVector {
+                    dx: 100.0,
+                    dy: 100.0,
+                    confidence: 0.1,
+                },
+            ],
+        )
+    };
+    let trajectory =
+        trajectory_from_dense_motion(&[make_field(2.0, 0.5), make_field(1.0, -0.5)], 0.5).unwrap();
+    assert_eq!(trajectory.len(), 3);
+    assert_eq!(trajectory[1], TrajectoryPoint { x: 2.0, y: 0.5 });
+    assert_eq!(trajectory[2], TrajectoryPoint { x: 3.0, y: 0.0 });
+}
+
+#[test]
+fn gpu_dense_optical_flow_builds_a_two_input_float_field() {
+    let mut graph = RenderGraph::new();
+    let descriptor = TextureDesc::rgba8_2d(32, 24, TextureUsage::SAMPLED | TextureUsage::COPY_DST);
+    let reference = graph.import_texture(descriptor).unwrap();
+    let current = graph.import_texture(descriptor).unwrap();
+    let output = DenseOpticalFlow::new(32, 24, 3)
+        .unwrap()
+        .add_to_graph(&mut graph, reference, current)
+        .unwrap();
+    let plan = graph.finish().unwrap();
+
+    assert_eq!(plan.passes().len(), 1);
+    assert_eq!(plan.textures().last().unwrap().id, output);
+    assert_eq!(
+        plan.shader_source(&ShaderId::new("motionforge.dense_optical_flow")),
+        Some(DENSE_OPTICAL_FLOW_WGSL)
+    );
+}
+
+#[test]
+fn fft_round_trips_a_two_dimensional_signal() {
+    let input = (0..16)
+        .map(|index| Complex32::new(index as f32 * 0.25, (index % 3) as f32 - 1.0))
+        .collect::<Vec<_>>();
+    let spectrum = fft_2d(&input, 4, 4).unwrap();
+    let output = ifft_2d(&spectrum, 4, 4).unwrap();
+
+    for (actual, expected) in output.iter().zip(input.iter()) {
+        assert!((actual.re - expected.re).abs() < 0.0001);
+        assert!((actual.im - expected.im).abs() < 0.0001);
+    }
+}
+
+#[test]
+fn fft_rejects_invalid_shapes_and_lengths() {
+    assert_eq!(fft_2d(&[], 0, 4), Err(FftError::ZeroExtent));
+    assert_eq!(
+        fft_2d(&[Complex32::default(); 9], 3, 3),
+        Err(FftError::NonPowerOfTwo)
+    );
+    assert_eq!(
+        fft_2d(&[Complex32::default(); 3], 2, 2),
+        Err(FftError::InputLength {
+            expected: 4,
+            actual: 3,
+        })
+    );
+}
+
+#[test]
+fn gpu_fft_builds_separable_radix_two_passes() {
+    let mut graph = RenderGraph::new();
+    let input = graph
+        .import_texture(TextureDesc::rgba32_float_2d(
+            4,
+            4,
+            TextureUsage::SAMPLED | TextureUsage::COPY_DST,
+        ))
+        .unwrap();
+    let output = Fft2d::forward(4, 4)
+        .unwrap()
+        .add_to_graph(&mut graph, input)
+        .unwrap();
+    let plan = graph.finish().unwrap();
+
+    assert_eq!(plan.passes().len(), 6);
+    assert_eq!(
+        plan.shader_source(&ShaderId::new("motionforge.fft.stage")),
+        Some(FFT_STAGE_WGSL)
+    );
+    assert_eq!(plan.textures().last().unwrap().id, output);
+    assert!(plan.passes().iter().all(|pass| {
+        matches!(pass, motionforge_gpu::Pass::Compute(compute) if
+            matches!(compute.parameters.len(), 16 | 32))
+    }));
+}
+
+#[test]
+fn gpu_phase_correlation_builds_the_complete_graph() {
+    let mut graph = RenderGraph::new();
+    let descriptor = TextureDesc::rgba8_2d(4, 4, TextureUsage::SAMPLED | TextureUsage::COPY_DST);
+    let reference = graph.import_texture(descriptor).unwrap();
+    let current = graph.import_texture(descriptor).unwrap();
+    let output = PhaseCorrelation::new(4, 4)
+        .unwrap()
+        .add_to_graph(&mut graph, reference, current)
+        .unwrap();
+    let plan = graph.finish().unwrap();
+
+    assert_eq!(plan.passes().len(), 21);
+    assert_eq!(plan.textures().last().unwrap().id, output);
+    assert!(
+        plan.shader_source(&ShaderId::new("motionforge.phase_correlation.cross_power"))
+            .is_some()
+    );
+}
+
+#[test]
+fn blur_builds_two_pass_graph() {
+    let mut graph = RenderGraph::new();
+    let input = graph
+        .import_texture(motionforge_core::TextureDesc::rgba8_2d(
+            32,
+            24,
+            TextureUsage::SAMPLED | TextureUsage::COPY_DST,
+        ))
+        .unwrap();
+    let output = GaussianBlur::new(2, 1.0)
+        .unwrap()
+        .add_to_graph(&mut graph, input)
+        .unwrap();
+    let plan = graph.finish().unwrap();
+
+    assert_eq!(plan.passes().len(), 2);
+    assert_eq!(plan.textures().last().unwrap().id, output);
+    assert!(matches!(
+        (&plan.passes()[0], &plan.passes()[1]),
+        (
+            motionforge_gpu::Pass::Compute(horizontal),
+            motionforge_gpu::Pass::Compute(vertical),
+        ) if horizontal.label == "gaussian blur horizontal"
+            && horizontal.reads == vec![input]
+            && horizontal.writes == vec![plan.textures()[1].id]
+            && horizontal.shader.as_str() == "motionforge.gaussian.horizontal"
+            && horizontal.workgroups == [2, 2, 1]
+            && vertical.label == "gaussian blur vertical"
+            && vertical.reads == vec![plan.textures()[1].id]
+            && vertical.writes == vec![output]
+            && vertical.shader.as_str() == "motionforge.gaussian.vertical"
+            && vertical.workgroups == [2, 2, 1]
+    ));
+}
+
+#[test]
+fn sobel_detects_a_vertical_edge() {
+    let mut input = vec![0_u8; 5 * 5 * 4];
+    for y in 0..5 {
+        for x in 3..5 {
+            input[(y * 5 + x) * 4..(y * 5 + x) * 4 + 3].fill(255);
+            input[(y * 5 + x) * 4 + 3] = 255;
+        }
+    }
+    let output = sobel_rgba8(&input, 5, 5).unwrap();
+    assert!(output[(2 * 5 + 2) * 4] > 200);
+    assert_eq!(output[(2 * 5 + 2) * 4 + 3], input[(2 * 5 + 2) * 4 + 3]);
+}
+
+#[test]
+fn sobel_builds_one_pass_graph() {
+    let mut graph = RenderGraph::new();
+    let input = graph
+        .import_texture(motionforge_core::TextureDesc::rgba8_2d(
+            32,
+            24,
+            TextureUsage::SAMPLED | TextureUsage::COPY_DST,
+        ))
+        .unwrap();
+    let output = Sobel.add_to_graph(&mut graph, input).unwrap();
+    let plan = graph.finish().unwrap();
+    assert_eq!(plan.passes().len(), 1);
+    let motionforge_gpu::Pass::Compute(pass) = &plan.passes()[0] else {
+        panic!("Sobel must emit a compute pass");
+    };
+    assert_eq!(pass.label, "sobel gradient");
+    assert_eq!(pass.reads, vec![input]);
+    assert_eq!(pass.writes, vec![output]);
+    assert_eq!(pass.shader.as_str(), "motionforge.sobel.gradient");
+    assert_eq!(pass.workgroups, [2, 2, 1]);
+    assert_eq!(pass.parameters, Sobel.parameters(Extent::new_2d(32, 24)));
+}
+
+#[test]
+fn translation_warp_samples_with_transparent_border() {
+    let input = vec![1, 2, 3, 255, 4, 5, 6, 255, 7, 8, 9, 255, 10, 11, 12, 255];
+    let output = warp_rgba8_translation(&input, 2, 2, TranslationWarp::new(1, 0)).unwrap();
+    assert_eq!(
+        output,
+        vec![4, 5, 6, 255, 0, 0, 0, 0, 10, 11, 12, 255, 0, 0, 0, 0,]
+    );
+}
+
+#[test]
+fn translation_warp_builds_one_pass_graph() {
+    let mut graph = RenderGraph::new();
+    let input = graph
+        .import_texture(motionforge_core::TextureDesc::rgba8_2d(
+            17,
+            24,
+            TextureUsage::SAMPLED | TextureUsage::COPY_DST,
+        ))
+        .unwrap();
+    let output = TranslationWarp::new(-2, 3)
+        .add_to_graph(&mut graph, input)
+        .unwrap();
+    let plan = graph.finish().unwrap();
+    assert_eq!(plan.passes().len(), 1);
+    assert!(matches!(
+        &plan.passes()[0],
+        motionforge_gpu::Pass::Compute(pass) if pass.workgroups == [2, 2, 1]
+    ));
+    assert_eq!(plan.textures().last().unwrap().id, output);
+    assert_eq!(
+        plan.shader_source(&ShaderId::new("motionforge.warp.translation")),
+        Some(WARP_TRANSLATION_WGSL)
+    );
+}
+
+#[test]
+fn bilinear_translation_warp_interpolates_and_uses_transparent_border() {
+    let input = vec![0, 0, 0, 255, 100, 100, 100, 255];
+    let output =
+        warp_rgba8_bilinear_translation(&input, 2, 1, BilinearTranslationWarp::new(0.5, 0.0))
+            .unwrap();
+    assert_eq!(output, vec![50, 50, 50, 255, 50, 50, 50, 128]);
+}
+
+#[test]
+fn bilinear_translation_warp_builds_one_pass_graph() {
+    let mut graph = RenderGraph::new();
+    let input = graph
+        .import_texture(motionforge_core::TextureDesc::rgba8_2d(
+            17,
+            24,
+            TextureUsage::SAMPLED | TextureUsage::COPY_DST,
+        ))
+        .unwrap();
+    let output = BilinearTranslationWarp::new(0.25, -1.5)
+        .add_to_graph(&mut graph, input)
+        .unwrap();
+    let plan = graph.finish().unwrap();
+    assert_eq!(plan.passes().len(), 1);
+    assert!(matches!(
+        &plan.passes()[0],
+        motionforge_gpu::Pass::Compute(pass) if pass.workgroups == [2, 2, 1]
+    ));
+    assert_eq!(plan.textures().last().unwrap().id, output);
+    assert_eq!(
+        plan.shader_source(&ShaderId::new("motionforge.warp.bilinear-translation")),
+        Some(WARP_BILINEAR_TRANSLATION_WGSL)
+    );
+}
+
+#[test]
+fn affine_warp_identity_preserves_pixels() {
+    let input = vec![1, 2, 3, 255, 4, 5, 6, 255, 7, 8, 9, 255, 10, 11, 12, 255];
+    assert_eq!(
+        warp_rgba8_affine(&input, 2, 2, AffineWarp::identity()).unwrap(),
+        input
+    );
+}
+
+#[test]
+fn affine_warp_builds_one_pass_graph() {
+    let mut graph = RenderGraph::new();
+    let input = graph
+        .import_texture(motionforge_core::TextureDesc::rgba8_2d(
+            17,
+            24,
+            TextureUsage::SAMPLED | TextureUsage::COPY_DST,
+        ))
+        .unwrap();
+    let output = AffineWarp::new([1.0, 0.0, 0.25], [0.0, 1.0, -1.5])
+        .add_to_graph(&mut graph, input)
+        .unwrap();
+    let plan = graph.finish().unwrap();
+    assert_eq!(plan.passes().len(), 1);
+    assert_eq!(plan.textures().last().unwrap().id, output);
+    assert_eq!(
+        plan.shader_source(&ShaderId::new("motionforge.warp.affine")),
+        Some(WARP_AFFINE_WGSL)
+    );
+}
+
+#[test]
+fn projective_warp_identity_preserves_pixels() {
+    let input = vec![1, 2, 3, 255, 4, 5, 6, 255, 7, 8, 9, 255, 10, 11, 12, 255];
+    assert_eq!(
+        warp_rgba8_projective(&input, 2, 2, ProjectiveWarp::identity()).unwrap(),
+        input
+    );
+    assert!(ProjectiveWarp::new([0.0; 9]).is_err());
+}
+
+#[test]
+fn projective_warp_builds_one_pass_graph() {
+    let mut graph = RenderGraph::new();
+    let input = graph
+        .import_texture(motionforge_core::TextureDesc::rgba8_2d(
+            17,
+            24,
+            TextureUsage::SAMPLED | TextureUsage::COPY_DST,
+        ))
+        .unwrap();
+    let output = ProjectiveWarp::new([1.0, 0.0, 0.25, 0.0, 1.0, -1.5, 0.001, 0.0, 1.0])
+        .unwrap()
+        .add_to_graph(&mut graph, input)
+        .unwrap();
+    let plan = graph.finish().unwrap();
+    assert_eq!(plan.passes().len(), 1);
+    assert_eq!(plan.textures().last().unwrap().id, output);
+    assert_eq!(
+        plan.shader_source(&ShaderId::new("motionforge.warp.projective")),
+        Some(WARP_PROJECTIVE_WGSL)
+    );
+}
+
+#[test]
+fn temporal_blend_validates_weight_and_blends_rgba8_pixels() {
+    assert!(TemporalBlend::new(-0.1).is_err());
+    assert!(TemporalBlend::new(f32::NAN).is_err());
+    let config = TemporalBlend::new(0.25).unwrap();
+    let current = [100, 50, 0, 255];
+    let history = [0, 50, 100, 255];
+
+    assert_eq!(
+        temporal_blend_rgba8(&current, &history, 1, 1, config).unwrap(),
+        vec![75, 50, 25, 255]
+    );
+}
+
+#[test]
+fn temporal_blend_rejects_invalid_input_lengths() {
+    let config = TemporalBlend::new(0.5).unwrap();
+    assert_eq!(
+        temporal_blend_rgba8(&[0; 3], &[0; 4], 1, 1, config),
+        Err(TemporalError::InputLength {
+            expected: 4,
+            actual: 3
+        })
+    );
+    assert_eq!(
+        temporal_blend_rgba8(&[0; 4], &[0; 3], 1, 1, config),
+        Err(TemporalError::InputLength {
+            expected: 4,
+            actual: 3
+        })
+    );
+}
+
+#[test]
+fn temporal_denoise_rejects_outliers_and_interpolates_between_frames() {
+    let denoise = TemporalDenoise::new(0.5, 0.1).unwrap();
+    assert_eq!(
+        temporal_denoise_rgba8(&[100, 100, 100, 255], &[90, 90, 90, 255], 1, 1, denoise).unwrap(),
+        vec![95, 95, 95, 255]
+    );
+    assert_eq!(
+        temporal_denoise_rgba8(&[255, 0, 0, 255], &[0, 255, 0, 255], 1, 1, denoise).unwrap(),
+        vec![255, 0, 0, 255]
+    );
+    let interpolation = FrameInterpolation::new(0.25).unwrap();
+    assert_eq!(
+        interpolate_rgba8(&[0, 20, 40, 255], &[100, 60, 20, 255], 1, 1, interpolation).unwrap(),
+        vec![25, 30, 35, 255]
+    );
+}
+
+#[test]
+fn trajectory_smoothing_is_centered_and_validates_samples() {
+    let samples = [
+        TrajectoryPoint { x: 0.0, y: 0.0 },
+        TrajectoryPoint { x: 3.0, y: 6.0 },
+        TrajectoryPoint { x: 6.0, y: 12.0 },
+    ];
+    assert_eq!(
+        smooth_trajectory(&samples, 1).unwrap(),
+        vec![
+            TrajectoryPoint { x: 1.5, y: 3.0 },
+            TrajectoryPoint { x: 3.0, y: 6.0 },
+            TrajectoryPoint { x: 4.5, y: 9.0 },
+        ]
+    );
+    assert_eq!(
+        smooth_trajectory(&samples, 0),
+        Err(TrajectoryError::ZeroRadius)
+    );
+    assert_eq!(
+        smooth_trajectory(
+            &[TrajectoryPoint {
+                x: f32::INFINITY,
+                y: 0.0,
+            }],
+            1,
+        ),
+        Err(TrajectoryError::NonFiniteSample)
+    );
+}
+
+#[test]
+fn stabilization_corrections_target_the_smoothed_path() {
+    let samples = [
+        TrajectoryPoint { x: 0.0, y: 0.0 },
+        TrajectoryPoint { x: 3.0, y: 6.0 },
+        TrajectoryPoint { x: 6.0, y: 12.0 },
+    ];
+    let config = StabilizationConfig::new(1).unwrap();
+    assert_eq!(
+        stabilization_corrections(&samples, config).unwrap(),
+        vec![
+            TrajectoryPoint { x: 1.5, y: 3.0 },
+            TrajectoryPoint { x: 0.0, y: 0.0 },
+            TrajectoryPoint { x: -1.5, y: -3.0 },
+        ]
+    );
+    assert_eq!(
+        StabilizationConfig::new(0),
+        Err(TrajectoryError::ZeroRadius)
+    );
+}
+
+#[test]
+fn stabilization_transform_encodes_centered_zoom_and_correction() {
+    let transform = StabilizationTransform::new(
+        TrajectoryPoint { x: 2.0, y: -3.0 },
+        StabilizationCrop::Zoom(2.0),
+    )
+    .unwrap();
+    let affine = transform.affine(Extent::new_2d(100, 80));
+    assert_eq!(affine.x, [0.5, 0.0, 23.0]);
+    assert_eq!(affine.y, [0.0, 0.5, 23.0]);
+    assert_eq!(
+        StabilizationTransform::new(TrajectoryPoint::default(), StabilizationCrop::Zoom(0.0)),
+        Err(TrajectoryError::InvalidZoom)
+    );
+}
+
+#[test]
+fn deflicker_exposure_moves_measured_luminance_toward_target() {
+    let config = Deflicker::new(0.5, 1.0).unwrap();
+    let exposure = config.exposure(0.25).unwrap();
+    assert!((exposure.stops - 1.0).abs() < f32::EPSILON);
+    assert_eq!(
+        Deflicker::new(1.1, 1.0),
+        Err(ColorEffectError::InvalidDeflicker)
+    );
+}
+
+#[test]
+fn rolling_shutter_reference_preserves_center_row_and_validates_model() {
+    let config = RollingShutterCorrection::new(2.0, 0.0, 1.0).unwrap();
+    let input = (0..12_u8)
+        .flat_map(|value| [value, value, value, 255])
+        .collect::<Vec<_>>();
+    let output = rolling_shutter_rgba8(&input, 4, 3, config).unwrap();
+    assert_eq!(&output[16..20], &input[16..20]);
+    assert!(RollingShutterCorrection::new(0.0, 0.0, 2.0).is_err());
+}
+
+#[test]
+fn blend_reference_matches_basic_modes_and_alpha_compositing() {
+    let background = [64, 128, 192, 255];
+    let foreground = [128, 64, 32, 255];
+    assert_eq!(
+        blend_rgba8(
+            &background,
+            &foreground,
+            1,
+            1,
+            Blend::new(BlendMode::Multiply, 1.0).unwrap(),
+        )
+        .unwrap(),
+        vec![32, 32, 24, 255]
+    );
+    assert_eq!(
+        blend_rgba8(
+            &background,
+            &foreground,
+            1,
+            1,
+            Blend::new(BlendMode::Screen, 0.0).unwrap(),
+        )
+        .unwrap(),
+        background
+    );
+
+    let translucent = [255, 0, 0, 128];
+    let result = blend_rgba8(
+        &[0, 0, 255, 255],
+        &translucent,
+        1,
+        1,
+        Blend::new(BlendMode::Normal, 1.0).unwrap(),
+    )
+    .unwrap();
+    assert_eq!(result[3], 255);
+    assert!(result[0] > 120 && result[2] > 120);
+}
+
+#[test]
+fn hsl_conversion_round_trips_primary_colors() {
+    assert_eq!(super::blend::hsl_to_rgb((0.0, 1.0, 0.5)), [1.0, 0.0, 0.0]);
+    assert_eq!(
+        super::blend::hsl_to_rgb((1.0 / 3.0, 1.0, 0.5)),
+        [0.0, 1.0, 0.0]
+    );
+    assert_eq!(
+        super::blend::hsl_to_rgb((2.0 / 3.0, 1.0, 0.5)),
+        [0.0, 0.0, 1.0]
+    );
+}
+
+#[test]
+fn dissolve_reference_is_deterministic_and_opacity_sensitive() {
+    let background = (0..16).flat_map(|_| [0, 0, 0, 255]).collect::<Vec<_>>();
+    let foreground = (0..16)
+        .flat_map(|_| [255, 255, 255, 255])
+        .collect::<Vec<_>>();
+    let sparse = blend_rgba8(
+        &background,
+        &foreground,
+        4,
+        4,
+        Blend::new(BlendMode::Dissolve, 0.25).unwrap(),
+    )
+    .unwrap();
+    let dense = blend_rgba8(
+        &background,
+        &foreground,
+        4,
+        4,
+        Blend::new(BlendMode::Dissolve, 0.75).unwrap(),
+    )
+    .unwrap();
+    assert_eq!(
+        sparse,
+        blend_rgba8(
+            &background,
+            &foreground,
+            4,
+            4,
+            Blend::new(BlendMode::Dissolve, 0.25).unwrap(),
+        )
+        .unwrap()
+    );
+    assert!(
+        sparse
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .filter(|pixel| pixel[0] == 255)
+            .count()
+            <= dense
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .filter(|pixel| pixel[0] == 255)
+                .count()
+    );
+}
+
+#[test]
+fn blend_rejects_invalid_opacity_and_builds_one_graph_pass() {
+    assert_eq!(
+        Blend::new(BlendMode::Screen, f32::NAN),
+        Err(BlendError::InvalidOpacity)
+    );
+    let mut graph = RenderGraph::new();
+    let background = graph
+        .import_texture(TextureDesc::rgba8_2d(
+            17,
+            9,
+            TextureUsage::SAMPLED | TextureUsage::COPY_DST,
+        ))
+        .unwrap();
+    let foreground = graph
+        .import_texture(TextureDesc::rgba8_2d(17, 9, TextureUsage::SAMPLED))
+        .unwrap();
+    let output = Blend::new(BlendMode::Overlay, 0.75)
+        .unwrap()
+        .add_to_graph(&mut graph, background, foreground)
+        .unwrap();
+    let plan = graph.finish().unwrap();
+    assert_eq!(plan.passes().len(), 1);
+    assert_eq!(plan.textures().last().unwrap().id, output);
+    assert_eq!(
+        plan.shader_source(&ShaderId::new("motionforge.blend")),
+        Some(BLEND_WGSL)
+    );
+}

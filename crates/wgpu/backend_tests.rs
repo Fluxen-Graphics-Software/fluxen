@@ -1,0 +1,2091 @@
+use super::*;
+use motionforge_algorithms::{
+    AffineWarp, BLEND_WGSL, BRIGHTNESS_CONTRAST_WGSL, BilinearTranslationWarp, Blend, BlendMode,
+    COLOR_GRADE_LUT_WGSL, COLOR_GRADE_WGSL, ColorGrade, Complex32, DenseOpticalFlow, EXPOSURE_WGSL,
+    Fft2d, GAMMA_WGSL, GaussianBlur, HUE_ROTATE_WGSL, LENS_FLARE_MULTI_WGSL, LENS_FLARE_WGSL,
+    LEVELS_WGSL, LIFT_GAMMA_GAIN_WGSL, LUMINANCE_SOURCE_REDUCTION_WGSL, LUMINANCE_SOURCE_WGSL,
+    LUT3D_WGSL, Lut3d, PhaseCorrelation, ProjectiveWarp, SATURATION_WGSL, TranslationWarp,
+    VIBRANCE_WGSL, WHITE_BALANCE_WGSL, blend_rgba8, blur_rgba8, dense_optical_flow_rgba8, fft_2d,
+    translation_from_correlation_surface, warp_rgba8_affine, warp_rgba8_bilinear_translation,
+    warp_rgba8_projective, warp_rgba8_translation,
+};
+use motionforge_core::{
+    AlphaMode, ColorMetadata, ColorSpace, DiscontinuityPolicy, TextureUsage, Timestamp,
+};
+use motionforge_gpu::{ComputePass, Executor, RenderGraph, ShaderId};
+
+#[test]
+fn required_gpu_policy_fails_when_an_adapter_is_unavailable() {
+    if std::env::var_os("MOTIONFORGE_REQUIRE_GPU").is_none() {
+        return;
+    }
+    WgpuBackend::new()
+        .expect("MOTIONFORGE_REQUIRE_GPU is set, but no usable wgpu adapter is available");
+}
+
+#[test]
+fn advertises_the_formats_used_by_the_wgpu_executor() {
+    let backend = match WgpuBackend::new() {
+        Ok(backend) => backend,
+        Err(error) => {
+            eprintln!("skipping wgpu capability validation: {error}");
+            return;
+        }
+    };
+    let capabilities = backend.capabilities();
+    assert!(capabilities.supports_dimension(ResourceDimension::D3));
+    assert!(capabilities.supports_format(PixelFormat::Rgba32Float));
+    assert_eq!(capabilities.max_additional_sampled_resources, 4);
+    assert!(!capabilities.supports_native_shaders);
+}
+
+#[test]
+fn allocates_bounded_persistent_gpu_history_and_resets_generation() {
+    let backend = match WgpuBackend::new() {
+        Ok(backend) => backend,
+        Err(error) => {
+            eprintln!("skipping temporal history GPU validation: {error}");
+            return;
+        }
+    };
+    let descriptor = TextureDesc::rgba8_2d(8, 8, TextureUsage::SAMPLED);
+    assert!(matches!(
+        backend.create_history(descriptor, 0),
+        Err(WgpuBackendError::InvalidHistoryCapacity)
+    ));
+    let mut history = backend.create_history(descriptor, 3).unwrap();
+    assert_eq!(history.capacity(), 3);
+    assert_eq!(history.descriptor(), descriptor);
+    assert_eq!(history.generation(), 0);
+    assert!(!history.is_initialized());
+    history.reset();
+    assert_eq!(history.generation(), 1);
+    assert_eq!(history.latest_slot(), None);
+}
+
+#[test]
+fn temporal_gpu_session_applies_first_frame_and_reset_policy() {
+    let mut backend = match WgpuBackend::new() {
+        Ok(backend) => backend,
+        Err(error) => {
+            eprintln!("skipping temporal session validation: {error}");
+            return;
+        }
+    };
+    let descriptor = TextureDesc::rgba8_2d(8, 8, TextureUsage::SAMPLED);
+    let requirements = TemporalRequirements::new(1, 0, 0, DiscontinuityPolicy::ResetHistory);
+    let mut session =
+        GpuTemporalSession::new(&backend, descriptor, 2, Some(1.0), 0.001, requirements).unwrap();
+    let frame = |index, timestamp| FrameDesc {
+        image: descriptor,
+        color: ColorMetadata {
+            color_space: ColorSpace::Srgb,
+            alpha_mode: AlphaMode::Opaque,
+        },
+        timestamp: Timestamp(timestamp),
+        index,
+    };
+    let mut graph = RenderGraph::new();
+    let history_id = graph.import_history_texture(descriptor).unwrap();
+    assert_eq!(
+        session
+            .prepare(&mut backend, history_id, frame(0, 0.0))
+            .unwrap(),
+        (TemporalFrameAction::Start, false)
+    );
+    assert_eq!(session.generation(), 0);
+    assert_eq!(
+        session
+            .prepare(&mut backend, history_id, frame(2, 2.0))
+            .unwrap(),
+        (TemporalFrameAction::ResetHistory, false)
+    );
+    assert_eq!(session.generation(), 1);
+}
+
+#[test]
+fn copies_active_frame_texture_into_persistent_history() {
+    let mut backend = match WgpuBackend::new() {
+        Ok(backend) => backend,
+        Err(error) => {
+            eprintln!("skipping temporal history copy validation: {error}");
+            return;
+        }
+    };
+    let descriptor = TextureDesc::rgba8_2d(4, 4, TextureUsage::SAMPLED | TextureUsage::COPY_DST);
+    let mut graph = RenderGraph::new();
+    let input = graph.import_texture(descriptor).unwrap();
+    graph.add_upload(input, vec![37; 4 * 4 * 4]).unwrap();
+    let plan = graph.finish().unwrap();
+    let frame = FrameDesc {
+        image: TextureDesc::rgba8_2d(4, 4, TextureUsage::SAMPLED),
+        color: ColorMetadata {
+            color_space: ColorSpace::Srgb,
+            alpha_mode: AlphaMode::Opaque,
+        },
+        timestamp: Timestamp(0.0),
+        index: 0,
+    };
+    let mut encoder = backend.begin_frame(&frame).unwrap();
+    backend.execute_plan(&plan, &mut encoder).unwrap();
+    let mut history = backend.create_history(descriptor, 2).unwrap();
+    assert_eq!(
+        backend
+            .copy_texture_to_history(&mut encoder, input, &mut history)
+            .unwrap(),
+        0
+    );
+    assert_eq!(history.latest_slot(), Some(0));
+    let mut submission = backend.submit(encoder).unwrap();
+    while backend.poll_submission(&mut submission).unwrap() == SubmissionStatus::Pending {
+        std::thread::yield_now();
+    }
+}
+
+#[test]
+fn binds_latest_history_texture_as_a_graph_sampled_input() {
+    let mut backend = match WgpuBackend::new() {
+        Ok(backend) => backend,
+        Err(error) => {
+            eprintln!("skipping temporal history binding validation: {error}");
+            return;
+        }
+    };
+    let width = 8_u32;
+    let height = 8_u32;
+    let descriptor = TextureDesc::rgba8_2d(
+        width,
+        height,
+        TextureUsage::SAMPLED | TextureUsage::COPY_DST,
+    );
+    let input_data = [42_u8, 84, 126, 255].repeat((width * height) as usize);
+    let frame = FrameDesc {
+        image: TextureDesc::rgba8_2d(width, height, TextureUsage::SAMPLED),
+        color: ColorMetadata {
+            color_space: ColorSpace::Srgb,
+            alpha_mode: AlphaMode::Opaque,
+        },
+        timestamp: Timestamp(0.0),
+        index: 0,
+    };
+
+    let mut source_graph = RenderGraph::new();
+    let source = source_graph.import_texture(descriptor).unwrap();
+    source_graph.add_upload(source, input_data.clone()).unwrap();
+    let source_plan = source_graph.finish().unwrap();
+    let mut encoder = backend.begin_frame(&frame).unwrap();
+    backend.execute_plan(&source_plan, &mut encoder).unwrap();
+    let mut history = backend.create_history(descriptor, 2).unwrap();
+    backend
+        .copy_texture_to_history(&mut encoder, source, &mut history)
+        .unwrap();
+    let mut submission = backend.submit(encoder).unwrap();
+    while backend.poll_submission(&mut submission).unwrap() == SubmissionStatus::Pending {
+        std::thread::yield_now();
+    }
+
+    let source = history.descriptor();
+    let mut graph = RenderGraph::new();
+    let history_texture = graph.import_history_texture(source).unwrap();
+    let output = graph
+        .create_texture(TextureDesc::rgba8_2d(
+            width,
+            height,
+            TextureUsage::SAMPLED | TextureUsage::STORAGE,
+        ))
+        .unwrap();
+    let shader = motionforge_gpu::ShaderId::new("motionforge.test.history-copy");
+    graph
+        .register_wgsl(
+            shader.clone(),
+            r#"
+@group(0) @binding(0) var input_texture: texture_2d<f32>;
+@group(0) @binding(1) var output_texture: texture_storage_2d<rgba8unorm, write>;
+@compute @workgroup_size(8, 8, 1)
+fn main(@builtin(global_invocation_id) id: vec3<u32>) {
+textureStore(output_texture, vec2<i32>(id.xy), textureLoad(input_texture, vec2<i32>(id.xy), 0));
+}
+"#,
+        )
+        .unwrap();
+    graph
+        .add_compute_pass(ComputePass {
+            label: "history sampled copy".into(),
+            shader,
+            reads: vec![history_texture],
+            writes: vec![output],
+            workgroups: [1, 1, 1],
+            parameters: vec![],
+        })
+        .unwrap();
+    let plan = graph.finish().unwrap();
+    backend.bind_history(history_texture, &history);
+    let mut executor = Executor::new(backend);
+    let mut submission = executor.execute(&frame, &plan).unwrap();
+    let actual = executor
+        .backend_mut()
+        .readback_rgba8(output, width, height)
+        .unwrap();
+    assert_eq!(actual, input_data);
+    assert_eq!(
+        executor.poll_submission(&mut submission).unwrap(),
+        SubmissionStatus::Ready
+    );
+}
+
+#[test]
+fn executes_a_graph_plan_and_reads_back_the_result() {
+    let backend = match WgpuBackend::new() {
+        Ok(backend) => backend,
+        Err(error) => {
+            eprintln!("skipping graph GPU validation: {error}");
+            return;
+        }
+    };
+    let width = 17;
+    let height = 13;
+    let input_data = (0..width * height * 4)
+        .map(|index| ((index * 37) % 256) as u8)
+        .collect::<Vec<_>>();
+    let config = GaussianBlur::new(2, 1.0).unwrap();
+    let expected = blur_rgba8(&input_data, width, height, config).unwrap();
+
+    let mut graph = RenderGraph::new();
+    let input = graph
+        .import_texture(TextureDesc::rgba8_2d(
+            width,
+            height,
+            TextureUsage::SAMPLED | TextureUsage::COPY_DST,
+        ))
+        .unwrap();
+    graph.add_upload(input, input_data).unwrap();
+    let output = config.add_to_graph(&mut graph, input).unwrap();
+    let plan = graph.finish().unwrap();
+    let frame = FrameDesc {
+        image: TextureDesc::rgba8_2d(width, height, TextureUsage::SAMPLED),
+        color: ColorMetadata {
+            color_space: ColorSpace::Srgb,
+            alpha_mode: AlphaMode::Opaque,
+        },
+        timestamp: Timestamp(0.0),
+        index: 0,
+    };
+
+    let mut executor = Executor::new(backend);
+    let (mut submission, mut readback) = executor
+        .backend_mut()
+        .execute_with_readback(&frame, &plan, output, width, height)
+        .unwrap();
+    let mut actual = Vec::with_capacity((width * height * 4) as usize);
+    let actual = loop {
+        if executor
+            .backend_mut()
+            .poll_readback_into(&mut readback, &mut actual)
+            .unwrap()
+        {
+            break actual;
+        }
+        std::thread::yield_now();
+    };
+    executor.backend_mut().recycle_textures();
+    assert_eq!(
+        executor.poll_submission(&mut submission).unwrap(),
+        motionforge_gpu::SubmissionStatus::Ready
+    );
+    assert_eq!(executor.backend().texture_count(), 0);
+    assert_eq!(executor.backend().pooled_texture_count(), 3);
+
+    for (index, (actual, expected)) in actual.iter().zip(expected.iter()).enumerate() {
+        assert!(
+            (*actual as i16 - *expected as i16).abs() <= 2,
+            "pixel byte {index} differs: GPU={actual}, CPU={expected}"
+        );
+    }
+}
+
+#[test]
+fn keeps_multiple_frame_slots_in_flight() {
+    let backend = match WgpuBackend::new() {
+        Ok(backend) => backend,
+        Err(error) => {
+            eprintln!("skipping frame-slot GPU validation: {error}");
+            return;
+        }
+    };
+    let width = 8_u32;
+    let height = 8_u32;
+    let input_data = [64_u8, 96, 128, 255].repeat((width * height) as usize);
+    let config = GaussianBlur::new(1, 1.0).unwrap();
+    let mut graph = RenderGraph::new();
+    let input = graph
+        .import_texture(TextureDesc::rgba8_2d(
+            width,
+            height,
+            TextureUsage::SAMPLED | TextureUsage::COPY_DST,
+        ))
+        .unwrap();
+    graph.add_upload(input, input_data).unwrap();
+    let output = config.add_to_graph(&mut graph, input).unwrap();
+    let plan = graph.finish().unwrap();
+    let frame = |index| FrameDesc {
+        image: TextureDesc::rgba8_2d(width, height, TextureUsage::SAMPLED),
+        color: ColorMetadata {
+            color_space: ColorSpace::Srgb,
+            alpha_mode: AlphaMode::Opaque,
+        },
+        timestamp: Timestamp(index as f64),
+        index,
+    };
+
+    let mut executor = Executor::new(backend);
+    let mut first = executor.execute(&frame(0), &plan).unwrap();
+    let mut second = executor.execute(&frame(1), &plan).unwrap();
+    assert_eq!(executor.backend().texture_count(), 6);
+    let mut first_readback = executor
+        .backend_mut()
+        .begin_readback_for_submission(&first, output, width, height)
+        .unwrap();
+    assert!(matches!(
+        executor
+            .backend_mut()
+            .begin_readback_for_submission(&first, output, width + 1, height),
+        Err(WgpuBackendError::ReadbackExtent { .. })
+    ));
+    let mut second_readback = executor
+        .backend_mut()
+        .begin_readback_for_submission(&second, output, width, height)
+        .unwrap();
+    let mut first_output = None;
+    let mut second_output = None;
+    while first_output.is_none() || second_output.is_none() {
+        if first_output.is_none() {
+            first_output = executor
+                .backend_mut()
+                .poll_readback(&mut first_readback)
+                .unwrap();
+        }
+        if second_output.is_none() {
+            second_output = executor
+                .backend_mut()
+                .poll_readback(&mut second_readback)
+                .unwrap();
+        }
+        if first_output.is_none() || second_output.is_none() {
+            std::thread::yield_now();
+        }
+    }
+    assert_eq!(first_output, second_output);
+    assert_eq!(
+        executor.poll_submission(&mut first).unwrap(),
+        SubmissionStatus::Ready
+    );
+    assert_eq!(
+        executor.poll_submission(&mut second).unwrap(),
+        SubmissionStatus::Ready
+    );
+    assert_eq!(executor.backend().texture_count(), 0);
+}
+
+#[test]
+fn enforces_the_configured_in_flight_limit() {
+    let backend = match WgpuBackend::new() {
+        Ok(backend) => backend.with_max_in_flight(1).unwrap(),
+        Err(error) => {
+            eprintln!("skipping frame-limit GPU validation: {error}");
+            return;
+        }
+    };
+    let frame = FrameDesc {
+        image: TextureDesc::rgba8_2d(1, 1, TextureUsage::SAMPLED),
+        color: ColorMetadata {
+            color_space: ColorSpace::Srgb,
+            alpha_mode: AlphaMode::Opaque,
+        },
+        timestamp: Timestamp(0.0),
+        index: 0,
+    };
+    let mut executor = Executor::new(backend);
+    let first = executor.backend_mut().begin_frame(&frame).unwrap();
+    assert!(matches!(
+        executor.backend_mut().begin_frame(&frame),
+        Err(WgpuBackendError::TooManyInFlightFrames { limit: 1 })
+    ));
+    executor.backend_mut().abort(first);
+}
+
+#[test]
+fn executes_shader_source_embedded_in_a_graph_plan() {
+    let backend = match WgpuBackend::new() {
+        Ok(backend) => backend,
+        Err(error) => {
+            eprintln!("skipping custom shader GPU validation: {error}");
+            return;
+        }
+    };
+    let width = 8_u32;
+    let height = 8_u32;
+    let input_data = [42_u8, 84, 126, 255].repeat((width * height) as usize);
+    let source = r#"
+@group(0) @binding(0) var input_texture: texture_2d<f32>;
+@group(0) @binding(1) var output_texture: texture_storage_2d<rgba8unorm, write>;
+@group(0) @binding(2) var<uniform> parameters: vec4<u32>;
+
+@compute @workgroup_size(8, 8, 1)
+fn main(@builtin(global_invocation_id) id: vec3<u32>) {
+if (id.x >= 8u || id.y >= 8u) { return; }
+textureStore(output_texture, vec2<i32>(id.xy), textureLoad(input_texture, vec2<i32>(id.xy), 0));
+}
+"#;
+
+    let mut graph = RenderGraph::new();
+    let input = graph
+        .import_texture(TextureDesc::rgba8_2d(
+            width,
+            height,
+            TextureUsage::SAMPLED | TextureUsage::COPY_DST,
+        ))
+        .unwrap();
+    graph.add_upload(input, input_data.clone()).unwrap();
+    let output = graph
+        .create_texture(TextureDesc::rgba8_2d(
+            width,
+            height,
+            TextureUsage::SAMPLED | TextureUsage::STORAGE,
+        ))
+        .unwrap();
+    let shader = motionforge_gpu::ShaderId::new("motionforge.test.copy");
+    graph.register_wgsl(shader.clone(), source).unwrap();
+    graph
+        .add_compute_pass(motionforge_gpu::ComputePass {
+            label: "custom shader copy".into(),
+            shader,
+            reads: vec![input],
+            writes: vec![output],
+            workgroups: [1, 1, 1],
+            parameters: vec![0; 16],
+        })
+        .unwrap();
+    let plan = graph.finish().unwrap();
+    let frame = FrameDesc {
+        image: TextureDesc::rgba8_2d(width, height, TextureUsage::SAMPLED),
+        color: ColorMetadata {
+            color_space: ColorSpace::Srgb,
+            alpha_mode: AlphaMode::Opaque,
+        },
+        timestamp: Timestamp(0.0),
+        index: 0,
+    };
+
+    let mut executor = Executor::new(backend);
+    let mut submission = executor.execute(&frame, &plan).unwrap();
+    let mut readback = executor
+        .backend_mut()
+        .begin_readback_rgba8(output, width, height)
+        .unwrap();
+    let actual = loop {
+        if let Some(output) = executor.backend_mut().poll_readback(&mut readback).unwrap() {
+            break output;
+        }
+        std::thread::yield_now();
+    };
+    assert_eq!(actual, input_data);
+    assert_eq!(
+        executor.poll_submission(&mut submission).unwrap(),
+        motionforge_gpu::SubmissionStatus::Ready
+    );
+}
+
+#[test]
+fn executes_fused_exposure_gamma_and_matches_unfused_plan() {
+    let backend = match WgpuBackend::new() {
+        Ok(backend) => backend,
+        Err(error) => {
+            eprintln!("skipping fused shader GPU validation: {error}");
+            return;
+        }
+    };
+    let width = 8_u32;
+    let height = 8_u32;
+    let input_data = [64_u8, 128, 192, 255].repeat((width * height) as usize);
+    let mut graph = RenderGraph::new();
+    let input = graph
+        .import_texture(TextureDesc::rgba8_2d(
+            width,
+            height,
+            TextureUsage::SAMPLED | TextureUsage::COPY_DST,
+        ))
+        .unwrap();
+    graph.add_upload(input, input_data).unwrap();
+    let middle = graph
+        .create_texture(TextureDesc::rgba8_2d(
+            width,
+            height,
+            TextureUsage::SAMPLED | TextureUsage::STORAGE,
+        ))
+        .unwrap();
+    let output = graph
+        .create_texture(TextureDesc::rgba8_2d(
+            width,
+            height,
+            TextureUsage::SAMPLED | TextureUsage::STORAGE,
+        ))
+        .unwrap();
+    let exposure = ShaderId::new("motionforge.exposure");
+    let gamma = ShaderId::new("motionforge.gamma");
+    graph
+        .register_wgsl(exposure.clone(), EXPOSURE_WGSL)
+        .unwrap();
+    graph.register_wgsl(gamma.clone(), GAMMA_WGSL).unwrap();
+    graph
+        .add_compute_pass(ComputePass {
+            label: "exposure".into(),
+            shader: exposure,
+            reads: vec![input],
+            writes: vec![middle],
+            workgroups: [1, 1, 1],
+            parameters: [1.0_f32, 0.0, 0.0, 0.0]
+                .into_iter()
+                .flat_map(f32::to_ne_bytes)
+                .collect(),
+        })
+        .unwrap();
+    graph
+        .add_compute_pass(ComputePass {
+            label: "gamma".into(),
+            shader: gamma,
+            reads: vec![middle],
+            writes: vec![output],
+            workgroups: [1, 1, 1],
+            parameters: [2.0_f32, 0.0, 0.0, 0.0]
+                .into_iter()
+                .flat_map(f32::to_ne_bytes)
+                .collect(),
+        })
+        .unwrap();
+    let plan = graph.finish().unwrap();
+    let frame = FrameDesc {
+        image: TextureDesc::rgba8_2d(width, height, TextureUsage::SAMPLED),
+        color: ColorMetadata {
+            color_space: ColorSpace::Srgb,
+            alpha_mode: AlphaMode::Opaque,
+        },
+        timestamp: Timestamp(0.0),
+        index: 0,
+    };
+    let mut unfused = Executor::new(backend);
+    let mut first = unfused.execute(&frame, &plan).unwrap();
+    let expected = unfused
+        .backend_mut()
+        .readback_rgba8(output, width, height)
+        .unwrap();
+    let _ = unfused.poll_submission(&mut first);
+    let mut fused = Executor::new(WgpuBackend::new().unwrap());
+    let (mut second, report) = fused.execute_optimized(&frame, &plan).unwrap();
+    let actual = fused
+        .backend_mut()
+        .readback_rgba8(output, width, height)
+        .unwrap();
+    let _ = fused.poll_submission(&mut second);
+    assert_eq!(report.fused_passes, 1);
+    assert_eq!(actual, expected);
+}
+
+#[test]
+fn gpu_fft_matches_the_cpu_reference() {
+    let backend = match WgpuBackend::new() {
+        Ok(backend) => backend,
+        Err(error) => {
+            eprintln!("skipping GPU FFT validation: {error}");
+            return;
+        }
+    };
+    let width = 4_u32;
+    let height = 4_u32;
+    let input = (0..(width * height) as usize)
+        .map(|index| Complex32::new(index as f32 * 0.25, (index % 3) as f32 - 1.0))
+        .collect::<Vec<_>>();
+    let mut input_data = Vec::with_capacity(input.len() * 16);
+    for value in &input {
+        input_data.extend(value.re.to_ne_bytes());
+        input_data.extend(value.im.to_ne_bytes());
+        input_data.extend(0.0_f32.to_ne_bytes());
+        input_data.extend(1.0_f32.to_ne_bytes());
+    }
+    let mut graph = RenderGraph::new();
+    let input_texture = graph
+        .import_texture(TextureDesc::rgba32_float_2d(
+            width,
+            height,
+            TextureUsage::SAMPLED | TextureUsage::COPY_DST,
+        ))
+        .unwrap();
+    graph.add_upload(input_texture, input_data).unwrap();
+    let output = Fft2d::forward(width, height)
+        .unwrap()
+        .add_to_graph(&mut graph, input_texture)
+        .unwrap();
+    let plan = graph.finish().unwrap();
+    let frame = FrameDesc {
+        image: TextureDesc::rgba32_float_2d(width, height, TextureUsage::SAMPLED),
+        color: ColorMetadata {
+            color_space: ColorSpace::Linear,
+            alpha_mode: AlphaMode::Opaque,
+        },
+        timestamp: Timestamp(0.0),
+        index: 0,
+    };
+
+    let expected = fft_2d(&input, width, height).unwrap();
+    let mut executor = Executor::new(backend);
+    let mut submission = executor.execute(&frame, &plan).unwrap();
+    let mut readback = executor
+        .backend_mut()
+        .begin_readback(output, width, height)
+        .unwrap();
+    let actual = loop {
+        if let Some(bytes) = executor.backend_mut().poll_readback(&mut readback).unwrap() {
+            break bytes;
+        }
+        std::thread::yield_now();
+    };
+    for (index, expected_value) in expected.iter().enumerate() {
+        let base = index * 16;
+        let actual_re = f32::from_ne_bytes(actual[base..base + 4].try_into().unwrap());
+        let actual_im = f32::from_ne_bytes(actual[base + 4..base + 8].try_into().unwrap());
+        assert!(
+            (actual_re - expected_value.re).abs() < 0.001,
+            "real at {index}"
+        );
+        assert!(
+            (actual_im - expected_value.im).abs() < 0.001,
+            "imaginary at {index}"
+        );
+    }
+    assert_eq!(
+        executor.poll_submission(&mut submission).unwrap(),
+        motionforge_gpu::SubmissionStatus::Ready
+    );
+}
+
+#[test]
+fn gpu_phase_correlation_finds_translation() {
+    let backend = match WgpuBackend::new() {
+        Ok(backend) => backend,
+        Err(error) => {
+            eprintln!("skipping GPU phase-correlation validation: {error}");
+            return;
+        }
+    };
+    let width = 8_u32;
+    let height = 8_u32;
+    let mut reference = vec![0_u8; (width * height * 4) as usize];
+    for y in 0..height {
+        for x in 0..width {
+            let value = ((x * 31 + y * 17) % 251) as u8;
+            let offset = ((y * width + x) * 4) as usize;
+            reference[offset..offset + 4].copy_from_slice(&[value, value / 2, 255 - value, 255]);
+        }
+    }
+    let mut current = vec![0_u8; reference.len()];
+    for y in 0..height {
+        for x in 0..width {
+            let source_x = (x + width - 1) % width;
+            let source = ((y * width + source_x) * 4) as usize;
+            let destination = ((y * width + x) * 4) as usize;
+            current[destination..destination + 4].copy_from_slice(&reference[source..source + 4]);
+        }
+    }
+    let mut graph = RenderGraph::new();
+    let descriptor = TextureDesc::rgba8_2d(
+        width,
+        height,
+        TextureUsage::SAMPLED | TextureUsage::COPY_DST,
+    );
+    let reference_texture = graph.import_texture(descriptor).unwrap();
+    let current_texture = graph.import_texture(descriptor).unwrap();
+    graph.add_upload(reference_texture, reference).unwrap();
+    graph.add_upload(current_texture, current).unwrap();
+    let output = PhaseCorrelation::new(width, height)
+        .unwrap()
+        .add_to_graph(&mut graph, reference_texture, current_texture)
+        .unwrap();
+    let plan = graph.finish().unwrap();
+    let frame = FrameDesc {
+        image: descriptor,
+        color: ColorMetadata {
+            color_space: ColorSpace::Srgb,
+            alpha_mode: AlphaMode::Opaque,
+        },
+        timestamp: Timestamp(0.0),
+        index: 0,
+    };
+
+    let mut executor = Executor::new(backend);
+    let mut submission = executor.execute(&frame, &plan).unwrap();
+    let mut readback = executor
+        .backend_mut()
+        .begin_readback(output, width, height)
+        .unwrap();
+    let actual = loop {
+        if let Some(bytes) = executor.backend_mut().poll_readback(&mut readback).unwrap() {
+            break bytes;
+        }
+        std::thread::yield_now();
+    };
+    let estimate = translation_from_correlation_surface(&actual, width, height).unwrap();
+    assert_eq!(
+        estimate.vector(),
+        motionforge_algorithms::MotionVector { dx: 1, dy: 0 }
+    );
+    assert!(estimate.confidence() > 0.9);
+    assert_eq!(
+        executor.poll_submission(&mut submission).unwrap(),
+        motionforge_gpu::SubmissionStatus::Ready
+    );
+}
+
+#[test]
+fn gpu_dense_optical_flow_matches_cpu_at_a_representative_pixel() {
+    let backend = match WgpuBackend::new() {
+        Ok(backend) => backend,
+        Err(error) => {
+            eprintln!("skipping GPU dense-flow validation: {error}");
+            return;
+        }
+    };
+    let width = 32_u32;
+    let height = 24_u32;
+    let mut reference = vec![0_u8; (width * height * 4) as usize];
+    for y in 0..height {
+        for x in 0..width {
+            let value = ((x * 19 + y * 37 + (x * y) % 29) % 251) as u8;
+            let offset = ((y * width + x) * 4) as usize;
+            reference[offset..offset + 4].copy_from_slice(&[value, value, value, 255]);
+        }
+    }
+    let mut current = vec![0_u8; reference.len()];
+    for y in 0..height {
+        for x in 0..width {
+            let source_x = (x + width - 1) % width;
+            let source = ((y * width + source_x) * 4) as usize;
+            let destination = ((y * width + x) * 4) as usize;
+            current[destination..destination + 4].copy_from_slice(&reference[source..source + 4]);
+        }
+    }
+    let expected = dense_optical_flow_rgba8(&reference, &current, width, height, 3).unwrap();
+    let mut graph = RenderGraph::new();
+    let descriptor = TextureDesc::rgba8_2d(
+        width,
+        height,
+        TextureUsage::SAMPLED | TextureUsage::COPY_DST,
+    );
+    let reference_texture = graph.import_texture(descriptor).unwrap();
+    let current_texture = graph.import_texture(descriptor).unwrap();
+    graph.add_upload(reference_texture, reference).unwrap();
+    graph.add_upload(current_texture, current).unwrap();
+    let output = DenseOpticalFlow::new(width, height, 3)
+        .unwrap()
+        .add_to_graph(&mut graph, reference_texture, current_texture)
+        .unwrap();
+    let plan = graph.finish().unwrap();
+    let frame = FrameDesc {
+        image: descriptor,
+        color: ColorMetadata {
+            color_space: ColorSpace::Srgb,
+            alpha_mode: AlphaMode::Opaque,
+        },
+        timestamp: Timestamp(0.0),
+        index: 0,
+    };
+    let mut executor = Executor::new(backend);
+    let mut submission = executor.execute(&frame, &plan).unwrap();
+    let mut readback = executor
+        .backend_mut()
+        .begin_readback(output, width, height)
+        .unwrap();
+    let actual = loop {
+        if let Some(bytes) = executor.backend_mut().poll_readback(&mut readback).unwrap() {
+            break bytes;
+        }
+        std::thread::yield_now();
+    };
+    let center = expected.get(16, 12).unwrap();
+    let base = ((12 * width + 16) * 16) as usize;
+    let actual_dx = f32::from_ne_bytes(actual[base..base + 4].try_into().unwrap());
+    let actual_dy = f32::from_ne_bytes(actual[base + 4..base + 8].try_into().unwrap());
+    let actual_confidence = f32::from_ne_bytes(actual[base + 8..base + 12].try_into().unwrap());
+    assert!((actual_dx - center.dx).abs() < 0.001);
+    assert!((actual_dy - center.dy).abs() < 0.001);
+    assert!((actual_confidence - center.confidence).abs() < 0.001);
+    assert_eq!(
+        executor.poll_submission(&mut submission).unwrap(),
+        motionforge_gpu::SubmissionStatus::Ready
+    );
+}
+
+#[test]
+fn executes_all_photoshop_blend_modes_against_cpu_reference() {
+    let backend = match WgpuBackend::new() {
+        Ok(backend) => backend,
+        Err(error) => {
+            eprintln!("skipping blend mode GPU validation: {error}");
+            return;
+        }
+    };
+    let width = 7_u32;
+    let height = 5_u32;
+    let background = (0..width * height * 4)
+        .map(|index| ((index * 31 + 17) % 256) as u8)
+        .collect::<Vec<_>>();
+    let foreground = (0..width * height * 4)
+        .map(|index| ((index * 47 + 53) % 256) as u8)
+        .collect::<Vec<_>>();
+    let modes = [
+        BlendMode::Normal,
+        BlendMode::Dissolve,
+        BlendMode::Behind,
+        BlendMode::Clear,
+        BlendMode::Add,
+        BlendMode::Multiply,
+        BlendMode::Screen,
+        BlendMode::Darken,
+        BlendMode::Lighten,
+        BlendMode::ColorBurn,
+        BlendMode::LinearBurn,
+        BlendMode::DarkerColor,
+        BlendMode::ColorDodge,
+        BlendMode::LinearDodge,
+        BlendMode::LighterColor,
+        BlendMode::Overlay,
+        BlendMode::SoftLight,
+        BlendMode::HardLight,
+        BlendMode::VividLight,
+        BlendMode::LinearLight,
+        BlendMode::PinLight,
+        BlendMode::HardMix,
+        BlendMode::Difference,
+        BlendMode::Exclusion,
+        BlendMode::Subtract,
+        BlendMode::Divide,
+        BlendMode::Hue,
+        BlendMode::Saturation,
+        BlendMode::Color,
+        BlendMode::Luminosity,
+        BlendMode::PassThrough,
+    ];
+    let frame = FrameDesc {
+        image: TextureDesc::rgba8_2d(width, height, TextureUsage::SAMPLED),
+        color: ColorMetadata {
+            color_space: ColorSpace::Srgb,
+            alpha_mode: AlphaMode::Straight,
+        },
+        timestamp: Timestamp(0.0),
+        index: 0,
+    };
+    let mut executor = Executor::new(backend);
+    for (index, mode) in modes.into_iter().enumerate() {
+        let mut graph = RenderGraph::new();
+        let background_id = graph
+            .import_texture(TextureDesc::rgba8_2d(
+                width,
+                height,
+                TextureUsage::SAMPLED | TextureUsage::COPY_DST,
+            ))
+            .unwrap();
+        let foreground_id = graph
+            .import_texture(TextureDesc::rgba8_2d(
+                width,
+                height,
+                TextureUsage::SAMPLED | TextureUsage::COPY_DST,
+            ))
+            .unwrap();
+        graph.add_upload(background_id, background.clone()).unwrap();
+        graph.add_upload(foreground_id, foreground.clone()).unwrap();
+        let config = Blend::new(mode, 0.73).unwrap();
+        let output = config
+            .add_to_graph(&mut graph, background_id, foreground_id)
+            .unwrap();
+        let plan = graph.finish().unwrap();
+        assert_eq!(
+            plan.shader_source(&ShaderId::new("motionforge.blend")),
+            Some(BLEND_WGSL)
+        );
+        let mut submission = executor
+            .execute(
+                &FrameDesc {
+                    index: index as u64,
+                    timestamp: Timestamp(index as f64),
+                    ..frame
+                },
+                &plan,
+            )
+            .unwrap();
+        let actual = executor
+            .backend_mut()
+            .readback_rgba8(output, width, height)
+            .unwrap();
+        let expected = blend_rgba8(&background, &foreground, width, height, config).unwrap();
+        for (byte, (actual, expected)) in actual.iter().zip(expected.iter()).enumerate() {
+            assert!(
+                (i16::from(*actual) - i16::from(*expected)).abs() <= 3,
+                "mode {mode:?} index {index} byte {byte}: GPU={actual} CPU={expected}"
+            );
+        }
+        assert_eq!(
+            executor.poll_submission(&mut submission).unwrap(),
+            SubmissionStatus::Ready
+        );
+    }
+}
+
+#[test]
+fn executes_translation_warp_from_the_algorithm_graph_builder() {
+    let backend = match WgpuBackend::new() {
+        Ok(backend) => backend,
+        Err(error) => {
+            eprintln!("skipping translation warp GPU validation: {error}");
+            return;
+        }
+    };
+    let width = 19_u32;
+    let height = 11_u32;
+    let input_data = (0..width * height * 4)
+        .map(|index| ((index * 29) % 256) as u8)
+        .collect::<Vec<_>>();
+    let warp = TranslationWarp::new(2, -1);
+    let expected = warp_rgba8_translation(&input_data, width, height, warp).unwrap();
+
+    let mut graph = RenderGraph::new();
+    let input = graph
+        .import_texture(TextureDesc::rgba8_2d(
+            width,
+            height,
+            TextureUsage::SAMPLED | TextureUsage::COPY_DST,
+        ))
+        .unwrap();
+    graph.add_upload(input, input_data).unwrap();
+    let output = warp.add_to_graph(&mut graph, input).unwrap();
+    let plan = graph.finish().unwrap();
+    let frame = FrameDesc {
+        image: TextureDesc::rgba8_2d(width, height, TextureUsage::SAMPLED),
+        color: ColorMetadata {
+            color_space: ColorSpace::Srgb,
+            alpha_mode: AlphaMode::Opaque,
+        },
+        timestamp: Timestamp(0.0),
+        index: 0,
+    };
+
+    let mut executor = Executor::new(backend);
+    let mut submission = executor.execute(&frame, &plan).unwrap();
+    let mut readback = executor
+        .backend_mut()
+        .begin_readback_rgba8(output, width, height)
+        .unwrap();
+    let actual = loop {
+        if let Some(output) = executor.backend_mut().poll_readback(&mut readback).unwrap() {
+            break output;
+        }
+        std::thread::yield_now();
+    };
+
+    assert_eq!(actual, expected);
+    assert_eq!(
+        executor.poll_submission(&mut submission).unwrap(),
+        motionforge_gpu::SubmissionStatus::Ready
+    );
+}
+
+#[test]
+fn executes_bilinear_translation_warp_from_the_algorithm_graph_builder() {
+    let backend = match WgpuBackend::new() {
+        Ok(backend) => backend,
+        Err(error) => {
+            eprintln!("skipping bilinear translation warp GPU validation: {error}");
+            return;
+        }
+    };
+    let width = 19_u32;
+    let height = 11_u32;
+    let input_data = (0..width * height * 4)
+        .map(|index| ((index * 29) % 256) as u8)
+        .collect::<Vec<_>>();
+    let warp = BilinearTranslationWarp::new(0.375, -0.625);
+    let expected = warp_rgba8_bilinear_translation(&input_data, width, height, warp).unwrap();
+
+    let mut graph = RenderGraph::new();
+    let input = graph
+        .import_texture(TextureDesc::rgba8_2d(
+            width,
+            height,
+            TextureUsage::SAMPLED | TextureUsage::COPY_DST,
+        ))
+        .unwrap();
+    graph.add_upload(input, input_data).unwrap();
+    let output = warp.add_to_graph(&mut graph, input).unwrap();
+    let plan = graph.finish().unwrap();
+    let frame = FrameDesc {
+        image: TextureDesc::rgba8_2d(width, height, TextureUsage::SAMPLED),
+        color: ColorMetadata {
+            color_space: ColorSpace::Srgb,
+            alpha_mode: AlphaMode::Opaque,
+        },
+        timestamp: Timestamp(0.0),
+        index: 0,
+    };
+
+    let mut executor = Executor::new(backend);
+    let mut submission = executor.execute(&frame, &plan).unwrap();
+    let actual = executor
+        .backend_mut()
+        .readback_rgba8(output, width, height)
+        .unwrap();
+
+    for (actual, expected) in actual.iter().zip(expected.iter()) {
+        assert!((i16::from(*actual) - i16::from(*expected)).abs() <= 1);
+    }
+    assert_eq!(
+        executor.poll_submission(&mut submission).unwrap(),
+        motionforge_gpu::SubmissionStatus::Ready
+    );
+}
+
+#[test]
+fn executes_affine_warp_from_the_algorithm_graph_builder() {
+    let backend = match WgpuBackend::new() {
+        Ok(backend) => backend,
+        Err(error) => {
+            eprintln!("skipping affine warp GPU validation: {error}");
+            return;
+        }
+    };
+    let width = 19_u32;
+    let height = 11_u32;
+    let input_data = (0..width * height * 4)
+        .map(|index| ((index * 29) % 256) as u8)
+        .collect::<Vec<_>>();
+    let warp = AffineWarp::new([1.0, 0.0, 0.375], [0.0, 1.0, -0.625]);
+    let expected = warp_rgba8_affine(&input_data, width, height, warp).unwrap();
+
+    let mut graph = RenderGraph::new();
+    let input = graph
+        .import_texture(TextureDesc::rgba8_2d(
+            width,
+            height,
+            TextureUsage::SAMPLED | TextureUsage::COPY_DST,
+        ))
+        .unwrap();
+    graph.add_upload(input, input_data).unwrap();
+    let output = warp.add_to_graph(&mut graph, input).unwrap();
+    let plan = graph.finish().unwrap();
+    let frame = FrameDesc {
+        image: TextureDesc::rgba8_2d(width, height, TextureUsage::SAMPLED),
+        color: ColorMetadata {
+            color_space: ColorSpace::Srgb,
+            alpha_mode: AlphaMode::Opaque,
+        },
+        timestamp: Timestamp(0.0),
+        index: 0,
+    };
+
+    let mut executor = Executor::new(backend);
+    let mut submission = executor.execute(&frame, &plan).unwrap();
+    let actual = executor
+        .backend_mut()
+        .readback_rgba8(output, width, height)
+        .unwrap();
+
+    for (actual, expected) in actual.iter().zip(expected.iter()) {
+        assert!((i16::from(*actual) - i16::from(*expected)).abs() <= 1);
+    }
+    assert_eq!(
+        executor.poll_submission(&mut submission).unwrap(),
+        motionforge_gpu::SubmissionStatus::Ready
+    );
+}
+
+#[test]
+fn executes_projective_warp_from_the_algorithm_graph_builder() {
+    let backend = match WgpuBackend::new() {
+        Ok(backend) => backend,
+        Err(error) => {
+            eprintln!("skipping projective warp GPU validation: {error}");
+            return;
+        }
+    };
+    let width = 19_u32;
+    let height = 11_u32;
+    let input_data = (0..width * height * 4)
+        .map(|index| ((index * 31) % 256) as u8)
+        .collect::<Vec<_>>();
+    let warp =
+        ProjectiveWarp::new([1.0, 0.0, 0.375, 0.0, 1.0, -0.625, 0.001, 0.0005, 1.0]).unwrap();
+    let expected = warp_rgba8_projective(&input_data, width, height, warp).unwrap();
+
+    let mut graph = RenderGraph::new();
+    let input = graph
+        .import_texture(TextureDesc::rgba8_2d(
+            width,
+            height,
+            TextureUsage::SAMPLED | TextureUsage::COPY_DST,
+        ))
+        .unwrap();
+    graph.add_upload(input, input_data).unwrap();
+    let output = warp.add_to_graph(&mut graph, input).unwrap();
+    let plan = graph.finish().unwrap();
+    let frame = FrameDesc {
+        image: TextureDesc::rgba8_2d(width, height, TextureUsage::SAMPLED),
+        color: ColorMetadata {
+            color_space: ColorSpace::Srgb,
+            alpha_mode: AlphaMode::Opaque,
+        },
+        timestamp: Timestamp(0.0),
+        index: 0,
+    };
+
+    let mut executor = Executor::new(backend);
+    let mut submission = executor.execute(&frame, &plan).unwrap();
+    let actual = executor
+        .backend_mut()
+        .readback_rgba8(output, width, height)
+        .unwrap();
+
+    for (actual, expected) in actual.iter().zip(expected.iter()) {
+        assert!((i16::from(*actual) - i16::from(*expected)).abs() <= 1);
+    }
+    assert_eq!(
+        executor.poll_submission(&mut submission).unwrap(),
+        motionforge_gpu::SubmissionStatus::Ready
+    );
+}
+
+#[test]
+fn executes_float16_and_float32_custom_formats() {
+    let backend = match WgpuBackend::new() {
+        Ok(backend) => backend,
+        Err(error) => {
+            eprintln!("skipping wide-format GPU validation: {error}");
+            return;
+        }
+    };
+    let source = r#"
+@group(0) @binding(0) var input_texture: texture_2d<INPUT>;
+@group(0) @binding(1) var output_texture: texture_storage_2d<FORMAT, write>;
+@group(0) @binding(2) var<uniform> parameters: vec4<u32>;
+
+@compute @workgroup_size(1, 1, 1)
+fn main(@builtin(global_invocation_id) id: vec3<u32>) {
+textureStore(output_texture, vec2<i32>(id.xy), textureLoad(input_texture, vec2<i32>(id.xy), 0));
+}
+"#;
+    let width = 2_u32;
+    let height = 2_u32;
+    let mut executor = Executor::new(backend);
+
+    for (format, storage_format, input_kind, input_data) in [
+        (
+            PixelFormat::Rgba16Float,
+            "rgba16float",
+            "f32",
+            vec![0_u8; 2 * 2 * 8],
+        ),
+        (
+            PixelFormat::Rgba32Float,
+            "rgba32float",
+            "f32",
+            vec![0_u8; 2 * 2 * 16],
+        ),
+        (
+            PixelFormat::Rgba16,
+            "rgba16uint",
+            "u32",
+            vec![0_u8; 2 * 2 * 8],
+        ),
+    ] {
+        let descriptor = TextureDesc {
+            dimension: ResourceDimension::D2,
+            extent: motionforge_core::Extent::new_2d(width, height),
+            format,
+            usage: TextureUsage::SAMPLED | TextureUsage::COPY_DST,
+            mip_levels: 1,
+            array_layers: 1,
+        };
+        let mut graph = RenderGraph::new();
+        let input = graph.import_texture(descriptor).unwrap();
+        graph.add_upload(input, input_data.clone()).unwrap();
+        let output = graph
+            .import_texture(TextureDesc {
+                usage: TextureUsage::SAMPLED | TextureUsage::STORAGE,
+                ..descriptor
+            })
+            .unwrap();
+        let shader = ShaderId::new(format!("wide-format-{storage_format}"));
+        graph
+            .register_wgsl(
+                shader.clone(),
+                source
+                    .replace("FORMAT", storage_format)
+                    .replace("INPUT", input_kind),
+            )
+            .unwrap();
+        graph
+            .add_compute_pass(ComputePass {
+                label: format!("copy {storage_format}"),
+                shader,
+                reads: vec![input],
+                writes: vec![output],
+                workgroups: [width, height, 1],
+                parameters: vec![0; 16],
+            })
+            .unwrap();
+        let plan = graph.finish().unwrap();
+        let frame = FrameDesc {
+            image: descriptor,
+            color: ColorMetadata {
+                color_space: ColorSpace::Linear,
+                alpha_mode: AlphaMode::Straight,
+            },
+            timestamp: Timestamp(0.0),
+            index: 0,
+        };
+        let submission = executor.execute(&frame, &plan).unwrap();
+        let mut ticket = executor
+            .backend_mut()
+            .begin_readback_for_submission(&submission, output, width, height)
+            .unwrap();
+        let actual = loop {
+            if let Some(output) = executor.backend_mut().poll_readback(&mut ticket).unwrap() {
+                break output;
+            }
+            std::thread::yield_now();
+        };
+        assert_eq!(actual.len(), input_data.len());
+    }
+}
+
+#[test]
+fn lens_flare_float_output_preserves_energy_above_one() {
+    let backend = match WgpuBackend::new() {
+        Ok(backend) => backend,
+        Err(error) => {
+            eprintln!("skipping HDR lens-flare validation: {error}");
+            return;
+        }
+    };
+    let mut parameters = Vec::with_capacity(33 * 16);
+    let mut push = |values: [f32; 4]| {
+        parameters.extend(values.into_iter().flat_map(f32::to_ne_bytes));
+    };
+    push([0.5, 0.5, 0.0, 1.0]);
+    push([0.0, 0.0, 0.5, 0.0]);
+    push([0.0, 0.0, 0.0, 4.0]);
+    push([1.0, 1.0, 1.0, 1.0]);
+    push([0.0; 4]);
+    for _ in 1..8 {
+        push([-1.0, 0.0, 0.0, 0.0]);
+        push([0.0; 4]);
+        push([0.0; 4]);
+        push([0.0; 4]);
+    }
+    let mut graph = RenderGraph::new();
+    let input = graph
+        .import_texture(TextureDesc::rgba8_2d(
+            1,
+            1,
+            TextureUsage::SAMPLED | TextureUsage::COPY_DST,
+        ))
+        .unwrap();
+    graph.add_upload(input, vec![0, 0, 0, 255]).unwrap();
+    let output = graph
+        .create_texture(TextureDesc::rgba32_float_2d(
+            1,
+            1,
+            TextureUsage::SAMPLED | TextureUsage::STORAGE,
+        ))
+        .unwrap();
+    let shader = ShaderId::new("motionforge.lens_flare.hdr-test");
+    graph
+        .register_wgsl(shader.clone(), LENS_FLARE_WGSL)
+        .unwrap();
+    graph
+        .add_compute_pass(ComputePass {
+            label: "lens flare HDR test".into(),
+            shader,
+            reads: vec![input],
+            writes: vec![output],
+            workgroups: [1, 1, 1],
+            parameters,
+        })
+        .unwrap();
+    let plan = graph.finish().unwrap();
+    let frame = FrameDesc {
+        image: TextureDesc::rgba8_2d(1, 1, TextureUsage::SAMPLED),
+        color: ColorMetadata {
+            color_space: ColorSpace::Srgb,
+            alpha_mode: AlphaMode::Opaque,
+        },
+        timestamp: Timestamp(0.0),
+        index: 0,
+    };
+    let mut executor = Executor::new(backend);
+    let submission = executor.execute(&frame, &plan).unwrap();
+    let mut ticket = executor
+        .backend_mut()
+        .begin_readback_for_submission(&submission, output, 1, 1)
+        .unwrap();
+    let bytes = loop {
+        if let Some(bytes) = executor.backend_mut().poll_readback(&mut ticket).unwrap() {
+            break bytes;
+        }
+        std::thread::yield_now();
+    };
+    let red = f32::from_ne_bytes(bytes[0..4].try_into().unwrap());
+    assert!(red > 1.0, "HDR flare energy was clamped: {red}");
+}
+
+#[test]
+fn lens_flare_occlusion_reads_an_external_matte() {
+    let backend = match WgpuBackend::new() {
+        Ok(backend) => backend,
+        Err(error) => {
+            eprintln!("skipping lens-flare occlusion validation: {error}");
+            return;
+        }
+    };
+    let mut parameters = Vec::with_capacity(34 * 16);
+    let mut push = |values: [f32; 4]| {
+        parameters.extend(values.into_iter().flat_map(f32::to_ne_bytes));
+    };
+    push([0.5, 0.5, 0.0, 0.0]);
+    push([0.5, 1.0, 0.0, 0.0]);
+    push([0.0, 0.0, 0.5, 0.0]);
+    push([0.0, 0.0, 0.0, 1.0]);
+    push([1.0, 1.0, 1.0, 1.0]);
+    push([0.0; 4]);
+    for _ in 1..8 {
+        push([-1.0, 0.0, 0.0, 0.0]);
+        push([0.0; 4]);
+        push([0.0; 4]);
+        push([0.0; 4]);
+    }
+    let mut graph = RenderGraph::new();
+    let input = graph
+        .import_texture(TextureDesc::rgba8_2d(
+            1,
+            1,
+            TextureUsage::SAMPLED | TextureUsage::COPY_DST,
+        ))
+        .unwrap();
+    let matte = graph
+        .import_texture(TextureDesc::rgba8_2d(
+            1,
+            1,
+            TextureUsage::SAMPLED | TextureUsage::COPY_DST,
+        ))
+        .unwrap();
+    graph.add_upload(input, vec![0, 0, 0, 255]).unwrap();
+    graph.add_upload(matte, vec![255, 255, 255, 255]).unwrap();
+    let output = graph
+        .create_texture(TextureDesc::rgba8_2d(
+            1,
+            1,
+            TextureUsage::SAMPLED | TextureUsage::STORAGE,
+        ))
+        .unwrap();
+    let shader = ShaderId::new("motionforge.lens_flare.occluded");
+    graph
+        .register_wgsl(
+            shader.clone(),
+            motionforge_algorithms::LENS_FLARE_OCCLUDED_WGSL,
+        )
+        .unwrap();
+    graph
+        .add_compute_pass(ComputePass {
+            label: "lens flare occlusion test".into(),
+            shader,
+            reads: vec![input, matte],
+            writes: vec![output],
+            workgroups: [1, 1, 1],
+            parameters,
+        })
+        .unwrap();
+    let plan = graph.finish().unwrap();
+    let frame = FrameDesc {
+        image: TextureDesc::rgba8_2d(1, 1, TextureUsage::SAMPLED),
+        color: ColorMetadata {
+            color_space: ColorSpace::Srgb,
+            alpha_mode: AlphaMode::Opaque,
+        },
+        timestamp: Timestamp(0.0),
+        index: 0,
+    };
+    let mut executor = Executor::new(backend);
+    let mut submission = executor.execute(&frame, &plan).unwrap();
+    let output_pixels = executor.backend_mut().readback_rgba8(output, 1, 1).unwrap();
+    assert_eq!(output_pixels, vec![0, 0, 0, 255]);
+    assert_eq!(
+        executor.poll_submission(&mut submission).unwrap(),
+        motionforge_gpu::SubmissionStatus::Ready
+    );
+}
+
+#[test]
+fn gpu_luminance_source_extraction_matches_the_threshold_contract() {
+    let backend = match WgpuBackend::new() {
+        Ok(backend) => backend,
+        Err(error) => {
+            eprintln!("skipping luminance source extraction validation: {error}");
+            return;
+        }
+    };
+    let mut graph = RenderGraph::new();
+    let input = graph
+        .import_texture(TextureDesc::rgba8_2d(
+            1,
+            1,
+            TextureUsage::SAMPLED | TextureUsage::COPY_DST,
+        ))
+        .unwrap();
+    graph.add_upload(input, vec![255, 255, 255, 255]).unwrap();
+    let output = graph
+        .create_texture(TextureDesc::rgba32_float_2d(
+            1,
+            1,
+            TextureUsage::SAMPLED | TextureUsage::STORAGE,
+        ))
+        .unwrap();
+    let shader = ShaderId::new("motionforge.lens_flare.source_extraction");
+    graph
+        .register_wgsl(shader.clone(), LUMINANCE_SOURCE_WGSL)
+        .unwrap();
+    graph
+        .add_compute_pass(ComputePass {
+            label: "luminance source extraction test".into(),
+            shader,
+            reads: vec![input],
+            writes: vec![output],
+            workgroups: [1, 1, 1],
+            parameters: [0.5_f32, 0.1, 0.0, 0.0]
+                .into_iter()
+                .flat_map(f32::to_ne_bytes)
+                .collect(),
+        })
+        .unwrap();
+    let plan = graph.finish().unwrap();
+    let frame = FrameDesc {
+        image: TextureDesc::rgba8_2d(1, 1, TextureUsage::SAMPLED),
+        color: ColorMetadata {
+            color_space: ColorSpace::Srgb,
+            alpha_mode: AlphaMode::Opaque,
+        },
+        timestamp: Timestamp(0.0),
+        index: 0,
+    };
+    let mut executor = Executor::new(backend);
+    let submission = executor.execute(&frame, &plan).unwrap();
+    let mut ticket = executor
+        .backend_mut()
+        .begin_readback_for_submission(&submission, output, 1, 1)
+        .unwrap();
+    let bytes = loop {
+        if let Some(bytes) = executor.backend_mut().poll_readback(&mut ticket).unwrap() {
+            break bytes;
+        }
+        std::thread::yield_now();
+    };
+    let confidence = f32::from_ne_bytes(bytes[0..4].try_into().unwrap());
+    let luminance = f32::from_ne_bytes(bytes[4..8].try_into().unwrap());
+    assert!((confidence - 1.0).abs() < 0.001);
+    assert!((luminance - 1.0).abs() < 0.001);
+}
+
+#[test]
+fn gpu_multi_source_flare_renders_in_one_dispatch() {
+    let backend = match WgpuBackend::new() {
+        Ok(backend) => backend,
+        Err(error) => {
+            eprintln!("skipping multi-source flare validation: {error}");
+            return;
+        }
+    };
+    let mut parameters = Vec::with_capacity(41 * 16);
+    let mut push = |values: [f32; 4]| {
+        parameters.extend(values.into_iter().flat_map(f32::to_ne_bytes));
+    };
+    push([2.0, 0.0, 0.0, 0.0]);
+    push([0.5, 0.5, 0.0, 0.0]);
+    push([0.5, 0.5, 0.0, 0.0]);
+    for _ in 2..8 {
+        push([0.0; 4]);
+    }
+    push([0.0, 0.0, 0.5, 0.0]);
+    push([0.0, 0.0, 0.0, 1.0]);
+    push([1.0, 1.0, 1.0, 1.0]);
+    push([0.0; 4]);
+    for _ in 1..8 {
+        push([-1.0, 0.0, 0.0, 0.0]);
+        push([0.0; 4]);
+        push([0.0; 4]);
+        push([0.0; 4]);
+    }
+    let mut graph = RenderGraph::new();
+    let input = graph
+        .import_texture(TextureDesc::rgba8_2d(
+            1,
+            1,
+            TextureUsage::SAMPLED | TextureUsage::COPY_DST,
+        ))
+        .unwrap();
+    graph.add_upload(input, vec![0, 0, 0, 255]).unwrap();
+    let output = graph
+        .create_texture(TextureDesc::rgba8_2d(
+            1,
+            1,
+            TextureUsage::SAMPLED | TextureUsage::STORAGE,
+        ))
+        .unwrap();
+    let shader = ShaderId::new("motionforge.lens_flare.multi");
+    graph
+        .register_wgsl(shader.clone(), LENS_FLARE_MULTI_WGSL)
+        .unwrap();
+    graph
+        .add_compute_pass(ComputePass {
+            label: "multi-source flare test".into(),
+            shader,
+            reads: vec![input],
+            writes: vec![output],
+            workgroups: [1, 1, 1],
+            parameters,
+        })
+        .unwrap();
+    let plan = graph.finish().unwrap();
+    let frame = FrameDesc {
+        image: TextureDesc::rgba8_2d(1, 1, TextureUsage::SAMPLED),
+        color: ColorMetadata {
+            color_space: ColorSpace::Srgb,
+            alpha_mode: AlphaMode::Opaque,
+        },
+        timestamp: Timestamp(0.0),
+        index: 0,
+    };
+    let mut executor = Executor::new(backend);
+    let mut submission = executor.execute(&frame, &plan).unwrap();
+    let output_pixels = executor.backend_mut().readback_rgba8(output, 1, 1).unwrap();
+    assert!(output_pixels[0] > 0);
+    assert_eq!(
+        executor.poll_submission(&mut submission).unwrap(),
+        motionforge_gpu::SubmissionStatus::Ready
+    );
+}
+
+#[test]
+fn gpu_source_confidence_reduction_reads_one_visibility_value_per_source() {
+    let backend = match WgpuBackend::new() {
+        Ok(backend) => backend,
+        Err(error) => {
+            eprintln!("skipping source confidence reduction validation: {error}");
+            return;
+        }
+    };
+    let mut confidence_data = Vec::new();
+    for confidence in [1.0_f32, 0.0] {
+        confidence_data.extend([confidence, confidence, 0.0, 1.0]);
+    }
+    let mut parameters = Vec::with_capacity(9 * 16);
+    let mut push = |values: [f32; 4]| {
+        parameters.extend(values.into_iter().flat_map(f32::to_ne_bytes));
+    };
+    push([2.0, 0.5, 0.75, 0.0]);
+    push([0.25, 0.5, 0.0, 0.0]);
+    push([0.75, 0.5, 0.0, 0.0]);
+    for _ in 2..8 {
+        push([0.0; 4]);
+    }
+
+    let mut graph = RenderGraph::new();
+    let confidence = graph
+        .import_texture(TextureDesc::rgba32_float_2d(
+            2,
+            1,
+            TextureUsage::SAMPLED | TextureUsage::COPY_DST,
+        ))
+        .unwrap();
+    graph
+        .add_upload(
+            confidence,
+            confidence_data
+                .into_iter()
+                .flat_map(f32::to_ne_bytes)
+                .collect(),
+        )
+        .unwrap();
+    let output = graph
+        .create_texture(TextureDesc::rgba8_2d(
+            8,
+            1,
+            TextureUsage::SAMPLED | TextureUsage::STORAGE,
+        ))
+        .unwrap();
+    let shader = ShaderId::new("motionforge.lens_flare.source_confidence_reduction");
+    graph
+        .register_wgsl(shader.clone(), LUMINANCE_SOURCE_REDUCTION_WGSL)
+        .unwrap();
+    graph
+        .add_compute_pass(ComputePass {
+            label: "source confidence reduction test".into(),
+            shader,
+            reads: vec![confidence],
+            writes: vec![output],
+            workgroups: [1, 1, 1],
+            parameters,
+        })
+        .unwrap();
+    let plan = graph.finish().unwrap();
+    let frame = FrameDesc {
+        image: TextureDesc::rgba8_2d(2, 1, TextureUsage::SAMPLED),
+        color: ColorMetadata {
+            color_space: ColorSpace::Srgb,
+            alpha_mode: AlphaMode::Opaque,
+        },
+        timestamp: Timestamp(0.0),
+        index: 0,
+    };
+    let mut executor = Executor::new(backend);
+    let _submission = executor.execute(&frame, &plan).unwrap();
+    let output_pixels = executor.backend_mut().readback_rgba8(output, 8, 1).unwrap();
+    assert!(output_pixels[0] > 250);
+    assert!(output_pixels[4] < 5);
+}
+
+#[test]
+fn gpu_multi_source_flare_consumes_reduced_visibility_texture() {
+    let backend = match WgpuBackend::new() {
+        Ok(backend) => backend,
+        Err(error) => {
+            eprintln!("skipping multi-source confidence flare validation: {error}");
+            return;
+        }
+    };
+    let mut visibility_data = vec![0_u8; 8 * 4];
+    visibility_data[0] = 255;
+    visibility_data[3] = 255;
+    let mut parameters = Vec::with_capacity(41 * 16);
+    let mut push = |values: [f32; 4]| {
+        parameters.extend(values.into_iter().flat_map(f32::to_ne_bytes));
+    };
+    push([1.0, 0.0, 0.0, 0.0]);
+    push([0.5, 0.5, 0.0, 0.0]);
+    for _ in 1..8 {
+        push([0.0; 4]);
+    }
+    push([0.0, 0.0, 0.5, 0.0]);
+    push([0.0, 0.0, 0.0, 1.0]);
+    push([1.0, 1.0, 1.0, 1.0]);
+    push([0.0; 4]);
+    for _ in 1..8 {
+        push([-1.0, 0.0, 0.0, 0.0]);
+        push([0.0; 4]);
+        push([0.0; 4]);
+        push([0.0; 4]);
+    }
+    let mut graph = RenderGraph::new();
+    let input = graph
+        .import_texture(TextureDesc::rgba8_2d(
+            1,
+            1,
+            TextureUsage::SAMPLED | TextureUsage::COPY_DST,
+        ))
+        .unwrap();
+    let visibility = graph
+        .import_texture(TextureDesc::rgba8_2d(
+            8,
+            1,
+            TextureUsage::SAMPLED | TextureUsage::COPY_DST,
+        ))
+        .unwrap();
+    graph.add_upload(input, vec![0, 0, 0, 255]).unwrap();
+    graph.add_upload(visibility, visibility_data).unwrap();
+    let output = graph
+        .create_texture(TextureDesc::rgba8_2d(
+            1,
+            1,
+            TextureUsage::SAMPLED | TextureUsage::STORAGE,
+        ))
+        .unwrap();
+    let shader = ShaderId::new("motionforge.lens_flare.multi.confidence");
+    graph
+        .register_wgsl(
+            shader.clone(),
+            motionforge_algorithms::LENS_FLARE_MULTI_CONFIDENCE_WGSL,
+        )
+        .unwrap();
+    graph
+        .add_compute_pass(ComputePass {
+            label: "multi-source confidence flare test".into(),
+            shader,
+            reads: vec![input, visibility],
+            writes: vec![output],
+            workgroups: [1, 1, 1],
+            parameters,
+        })
+        .unwrap();
+    let plan = graph.finish().unwrap();
+    let frame = FrameDesc {
+        image: TextureDesc::rgba8_2d(1, 1, TextureUsage::SAMPLED),
+        color: ColorMetadata {
+            color_space: ColorSpace::Srgb,
+            alpha_mode: AlphaMode::Opaque,
+        },
+        timestamp: Timestamp(0.0),
+        index: 0,
+    };
+    let mut executor = Executor::new(backend);
+    let mut submission = executor.execute(&frame, &plan).unwrap();
+    let output_pixels = executor.backend_mut().readback_rgba8(output, 1, 1).unwrap();
+    assert!(output_pixels[0] > 0);
+    assert_eq!(
+        executor.poll_submission(&mut submission).unwrap(),
+        motionforge_gpu::SubmissionStatus::Ready
+    );
+}
+
+#[test]
+fn color_effect_shaders_compile_and_execute_on_gpu() {
+    let shaders = [
+        ("motionforge.levels", LEVELS_WGSL, vec![0; 32]),
+        ("motionforge.exposure", EXPOSURE_WGSL, vec![0; 16]),
+        (
+            "motionforge.brightness-contrast",
+            BRIGHTNESS_CONTRAST_WGSL,
+            vec![0; 16],
+        ),
+        ("motionforge.gamma", GAMMA_WGSL, vec![0; 16]),
+        ("motionforge.white-balance", WHITE_BALANCE_WGSL, vec![0; 16]),
+        (
+            "motionforge.lift-gamma-gain",
+            LIFT_GAMMA_GAIN_WGSL,
+            vec![0; 48],
+        ),
+        ("motionforge.saturation", SATURATION_WGSL, vec![0; 16]),
+        ("motionforge.vibrance", VIBRANCE_WGSL, vec![0; 16]),
+        ("motionforge.hue-rotate", HUE_ROTATE_WGSL, vec![0; 16]),
+        ("motionforge.color-grade", COLOR_GRADE_WGSL, vec![0; 128]),
+    ];
+    for (shader_name, source, parameters) in shaders {
+        let backend = match WgpuBackend::new() {
+            Ok(backend) => backend,
+            Err(error) => {
+                eprintln!("skipping color shader GPU validation: {error}");
+                return;
+            }
+        };
+        let width = 4;
+        let height = 4;
+        let input_data = [64_u8, 128, 192, 255].repeat(width * height);
+        let mut graph = RenderGraph::new();
+        let input = graph
+            .import_texture(TextureDesc::rgba8_2d(
+                width as u32,
+                height as u32,
+                TextureUsage::SAMPLED | TextureUsage::COPY_DST,
+            ))
+            .unwrap();
+        graph.add_upload(input, input_data).unwrap();
+        let output = graph
+            .create_texture(TextureDesc::rgba8_2d(
+                width as u32,
+                height as u32,
+                TextureUsage::SAMPLED | TextureUsage::STORAGE,
+            ))
+            .unwrap();
+        let shader = ShaderId::new(shader_name);
+        graph.register_wgsl(shader.clone(), source).unwrap();
+        graph
+            .add_compute_pass(ComputePass {
+                label: shader_name.into(),
+                shader,
+                reads: vec![input],
+                writes: vec![output],
+                workgroups: [1, 1, 1],
+                parameters,
+            })
+            .unwrap();
+        let plan = graph.finish().unwrap();
+        let frame = FrameDesc {
+            image: TextureDesc::rgba8_2d(width as u32, height as u32, TextureUsage::SAMPLED),
+            color: ColorMetadata {
+                color_space: ColorSpace::Srgb,
+                alpha_mode: AlphaMode::Opaque,
+            },
+            timestamp: Timestamp(0.0),
+            index: 0,
+        };
+        let mut executor = Executor::new(backend);
+        let mut submission = executor.execute(&frame, &plan).unwrap();
+        let mut readback = executor
+            .backend_mut()
+            .begin_readback_rgba8(output, width as u32, height as u32)
+            .unwrap();
+        let actual = loop {
+            if let Some(output) = executor.backend_mut().poll_readback(&mut readback).unwrap() {
+                break output;
+            }
+            std::thread::yield_now();
+        };
+        assert_eq!(actual.len(), width * height * 4);
+        assert_eq!(
+            executor.poll_submission(&mut submission).unwrap(),
+            motionforge_gpu::SubmissionStatus::Ready
+        );
+    }
+}
+
+#[test]
+fn executes_identity_3d_lut_on_a_2d_image() {
+    let backend = match WgpuBackend::new() {
+        Ok(backend) => backend,
+        Err(error) => {
+            eprintln!("skipping 3D LUT GPU validation: {error}");
+            return;
+        }
+    };
+    let width = 4_u32;
+    let height = 2_u32;
+    let input_data = [32_u8, 96, 224, 255, 220, 128, 40, 17].repeat(4);
+    let lut = Lut3d::identity(2).unwrap();
+    let mut graph = RenderGraph::new();
+    let input = graph
+        .import_texture(TextureDesc::rgba8_2d(
+            width,
+            height,
+            TextureUsage::SAMPLED | TextureUsage::COPY_DST,
+        ))
+        .unwrap();
+    graph.add_upload(input, input_data.clone()).unwrap();
+    let lut_texture = graph
+        .import_texture(TextureDesc::rgba8_3d(
+            2,
+            2,
+            2,
+            TextureUsage::SAMPLED | TextureUsage::COPY_DST,
+        ))
+        .unwrap();
+    graph
+        .add_upload(lut_texture, lut.rgba8_data().to_vec())
+        .unwrap();
+    let output = graph
+        .create_texture(TextureDesc::rgba8_2d(
+            width,
+            height,
+            TextureUsage::SAMPLED | TextureUsage::STORAGE,
+        ))
+        .unwrap();
+    let shader = ShaderId::new("test.lut3d");
+    graph.register_wgsl(shader.clone(), LUT3D_WGSL).unwrap();
+    graph
+        .add_compute_pass(ComputePass {
+            label: "identity 3D LUT".into(),
+            shader,
+            reads: vec![input, lut_texture],
+            writes: vec![output],
+            workgroups: [1, 1, 1],
+            parameters: lut.parameters(),
+        })
+        .unwrap();
+    let plan = graph.finish().unwrap();
+    let frame = FrameDesc {
+        image: TextureDesc::rgba8_2d(width, height, TextureUsage::SAMPLED),
+        color: ColorMetadata {
+            color_space: ColorSpace::Srgb,
+            alpha_mode: AlphaMode::Opaque,
+        },
+        timestamp: Timestamp(0.0),
+        index: 0,
+    };
+    let mut executor = Executor::new(backend);
+    let mut submission = executor.execute(&frame, &plan).unwrap();
+    let actual = executor
+        .backend_mut()
+        .readback_rgba8(output, width, height)
+        .unwrap();
+    assert_eq!(actual, input_data);
+    assert_eq!(
+        executor.poll_submission(&mut submission).unwrap(),
+        motionforge_gpu::SubmissionStatus::Ready
+    );
+}
+
+#[test]
+fn executes_fused_color_grade_with_identity_lut_on_gpu() {
+    let backend = match WgpuBackend::new() {
+        Ok(backend) => backend,
+        Err(error) => {
+            eprintln!("skipping fused color grade LUT validation: {error}");
+            return;
+        }
+    };
+    let width = 2_u32;
+    let height = 1_u32;
+    let input_data = vec![20_u8, 80, 160, 17, 200, 100, 40, 231];
+    let lut = Lut3d::identity(2).unwrap();
+    let mut graph = RenderGraph::new();
+    let input = graph
+        .import_texture(TextureDesc::rgba8_2d(
+            width,
+            height,
+            TextureUsage::SAMPLED | TextureUsage::COPY_DST,
+        ))
+        .unwrap();
+    graph.add_upload(input, input_data.clone()).unwrap();
+    let lut_texture = graph
+        .import_texture(TextureDesc::rgba8_3d(
+            2,
+            2,
+            2,
+            TextureUsage::SAMPLED | TextureUsage::COPY_DST,
+        ))
+        .unwrap();
+    graph
+        .add_upload(lut_texture, lut.rgba8_data().to_vec())
+        .unwrap();
+    let output = graph
+        .create_texture(TextureDesc::rgba8_2d(
+            width,
+            height,
+            TextureUsage::SAMPLED | TextureUsage::STORAGE,
+        ))
+        .unwrap();
+    let shader = ShaderId::new("test.color-grade-lut");
+    graph
+        .register_wgsl(shader.clone(), COLOR_GRADE_LUT_WGSL)
+        .unwrap();
+    let mut parameters = ColorGrade::default().parameters();
+    parameters[124..128].copy_from_slice(&2.0_f32.to_ne_bytes());
+    parameters.extend(
+        [0.0_f32, 0.0, 0.0, 0.0, 1.0, 1.0, 1.0, 0.0]
+            .into_iter()
+            .flat_map(f32::to_ne_bytes),
+    );
+    graph
+        .add_compute_pass(ComputePass {
+            label: "identity color grade LUT".into(),
+            shader,
+            reads: vec![input, lut_texture],
+            writes: vec![output],
+            workgroups: [1, 1, 1],
+            parameters,
+        })
+        .unwrap();
+    let plan = graph.finish().unwrap();
+    let frame = FrameDesc {
+        image: TextureDesc::rgba8_2d(width, height, TextureUsage::SAMPLED),
+        color: ColorMetadata {
+            color_space: ColorSpace::Srgb,
+            alpha_mode: AlphaMode::Opaque,
+        },
+        timestamp: Timestamp(0.0),
+        index: 0,
+    };
+    let mut executor = Executor::new(backend);
+    let mut submission = executor.execute(&frame, &plan).unwrap();
+    let actual = executor
+        .backend_mut()
+        .readback_rgba8(output, width, height)
+        .unwrap();
+    assert_eq!(actual, input_data);
+    assert_eq!(
+        executor.poll_submission(&mut submission).unwrap(),
+        motionforge_gpu::SubmissionStatus::Ready
+    );
+}
+
+#[test]
+fn executes_and_reads_back_a_3d_texture() {
+    let backend = match WgpuBackend::new() {
+        Ok(backend) => backend,
+        Err(error) => {
+            eprintln!("skipping 3D texture GPU validation: {error}");
+            return;
+        }
+    };
+    let width = 4_u32;
+    let height = 3_u32;
+    let depth = 2_u32;
+    let input_data = (0..width * height * depth)
+        .flat_map(|value| [value as u8, 64, 128, 255])
+        .collect::<Vec<_>>();
+    let shader_source = r#"
+@group(0) @binding(0) var input_texture: texture_3d<f32>;
+@group(0) @binding(1) var output_texture: texture_storage_3d<rgba8unorm, write>;
+@group(0) @binding(2) var<uniform> params: vec4<u32>;
+@compute @workgroup_size(2, 2, 1)
+fn main(@builtin(global_invocation_id) id: vec3<u32>) {
+let size = textureDimensions(input_texture);
+if (any(id >= size)) { return; }
+let pixel = textureLoad(input_texture, vec3<i32>(id), 0);
+textureStore(output_texture, vec3<i32>(id), vec4<f32>(1.0 - pixel.rgb, pixel.a));
+}
+"#;
+    let mut graph = RenderGraph::new();
+    let input = graph
+        .import_texture(TextureDesc::rgba8_3d(
+            width,
+            height,
+            depth,
+            TextureUsage::SAMPLED | TextureUsage::COPY_DST,
+        ))
+        .unwrap();
+    graph.add_upload(input, input_data.clone()).unwrap();
+    let output = graph
+        .create_texture(TextureDesc::rgba8_3d(
+            width,
+            height,
+            depth,
+            TextureUsage::SAMPLED | TextureUsage::STORAGE,
+        ))
+        .unwrap();
+    let shader = ShaderId::new("test.volume.invert");
+    graph.register_wgsl(shader.clone(), shader_source).unwrap();
+    graph
+        .add_compute_pass(ComputePass {
+            label: "3D invert".into(),
+            shader,
+            reads: vec![input],
+            writes: vec![output],
+            workgroups: [2, 2, 2],
+            parameters: vec![0; 16],
+        })
+        .unwrap();
+    let plan = graph.finish().unwrap();
+    let frame = FrameDesc {
+        image: TextureDesc::rgba8_2d(1, 1, TextureUsage::SAMPLED),
+        color: ColorMetadata {
+            color_space: ColorSpace::Srgb,
+            alpha_mode: AlphaMode::Opaque,
+        },
+        timestamp: Timestamp(0.0),
+        index: 0,
+    };
+    let mut executor = Executor::new(backend);
+    let mut submission = executor.execute(&frame, &plan).unwrap();
+    let mut readback = executor
+        .backend_mut()
+        .begin_readback_rgba8_3d(output, width, height, depth)
+        .unwrap();
+    let actual = loop {
+        if let Some(output) = executor.backend_mut().poll_readback(&mut readback).unwrap() {
+            break output;
+        }
+        std::thread::yield_now();
+    };
+    assert_eq!(actual.len(), input_data.len());
+    assert_eq!(actual[0..4], [255, 191, 127, 255]);
+    assert_eq!(
+        actual[(width * height * 4) as usize..][0..4],
+        [243, 191, 127, 255]
+    );
+    assert_eq!(
+        executor.poll_submission(&mut submission).unwrap(),
+        motionforge_gpu::SubmissionStatus::Ready
+    );
+}

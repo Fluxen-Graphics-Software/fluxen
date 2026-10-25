@@ -1,11 +1,13 @@
 //! GPU execution backend for MotionForge using wgpu.
 
 mod backend;
+mod error;
 
 pub use backend::{
-    GpuHistory, GpuTemporalSession, ReadbackTicket, TemporalSessionError, WgpuBackend,
-    WgpuBackendError, WgpuEncoder, WgpuSubmission,
+    GpuHistory, GpuTemporalSession, ReadbackTicket, TemporalSessionError, WgpuBackend, WgpuEncoder,
+    WgpuSubmission,
 };
+pub use error::WgpuBackendError;
 
 use std::{error::Error, fmt};
 

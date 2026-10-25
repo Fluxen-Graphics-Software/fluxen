@@ -3,7 +3,8 @@
 This directory contains source-only examples for the public `motionforge` crate. Each example
 owns its source code and its input/output directories:
 
-- `blur/main.rs` — decode frames, build a GPU blur graph, read back, and encode PNG frames;
+- `blur/main.rs` — decode frames, process a bounded stream through `WgpuProcessingSession`,
+  and encode PNG frames while the engine reuses the compiled graph automatically;
 - `sobel/main.rs` — decode frames, build a GPU Sobel graph, read back, and encode PNG frames;
 - `color/main.rs` — build one fused professional color grade from Levels, Exposure,
   BrightnessContrast, Gamma, WhiteBalance, LiftGammaGain, Saturation, Vibrance, and HueRotate;
@@ -22,6 +23,12 @@ owns its source code and its input/output directories:
 - `vfr/main.rs` — write exact irregular packet timestamps through the public VFR writer;
 - `runtime/main.rs` — open an image sequence with `FrameRateSpec::Auto`, report progress, and
   stop cooperatively through `CancellationToken`;
+- `video_pipeline/main.rs` — decode a real video file, process its frames on wgpu, and encode a
+  new video file through the public media API;
+- `low_level_graph/main.rs` — explicitly build upload, effect, execution, and readback stages
+  through the public low-level graph facade;
+- `custom_processor/main.rs` — implement the public `FrameProcessor` extension point with a
+  user-owned processor and pipeline;
 - `blur/input/` and `sobel/input/` — tracked 640x360 example input frames;
 - `color/input/` and `custom_shader/input/` — tracked 640x360 example input frames;
 - `color_management/input/` — tracked HDR/profile conversion fixture;
@@ -51,6 +58,8 @@ replace a GPU implementation. The VFR example is checked at packet level by the 
 than by image hashes.
 The optical_flare example is a real GPU sequence example: it builds a typed procedural
 `LensFlare` with the current procedural element family and writes processed PNG frames.
+The three boundary examples cover the complete application-facing execution levels: media
+pipeline, explicit low-level graph, and custom high-level processor.
 
 Run `make examples-quality` to execute every example and verify decoded pixel behavior. The gate
 checks semantic properties such as Sobel grayscale output, custom shader inversion, temporal

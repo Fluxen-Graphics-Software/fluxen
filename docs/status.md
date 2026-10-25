@@ -1,5 +1,41 @@
 # MotionForge Status
 
+## 2026-10-26 execution-path performance slice
+
+The benchmark harness now reports separate CPU graph-build, GPU execution without readback, and
+bounded-session-with-readback measurements for the same FHD nine-effect workload. The benchmark
+README documents the dimensions, iteration controls, and interpretation limits. The wgpu session
+now appends the texture-to-buffer copy to the processing command encoder, avoiding a second GPU
+submission per frame. Per-frame texture views are created once per frame resource instead of once
+per pass, shader source materialization is deferred until a pipeline cache miss, and plan texture
+metadata uses O(1) graph-local ID lookup. Readback exposes `poll_readback_into` for callers that
+can reuse host output storage, and the mapped staging buffer is copied directly into the packed
+destination without an intermediate mapped-range allocation. Frame resource containers are also
+reused after completion, preserving their capacity instead of reallocating per submission. The
+FHD benchmark improved the session readback path from roughly 303 FPS to roughly 347 FPS on the
+recorded machine; values are
+regression evidence rather than portable hardware claims. CLI orchestration remains unchanged by
+design in this slice. The post-change visual review inspected `examples/blur/{input,output}/frame-001.png`,
+`examples/color/{input,output}/frame-001.png`, `examples/warp/{input,output}/frame-001.png`, and
+`examples/optical_flare/{input,output}/frame-001.png`; intended blur, color change, preserved warp
+detail, and configured flare sources were visible without grayscale collapse or new global blur.
+
+The high-level `Pipeline::wgpu()` path now transfers the owned `ImageBuffer` payload into the
+graph without cloning it and uses the combined execution/readback submission. Stateless effect
+chains also cache their validated compiled graph automatically and apply the existing executable
+typed pointwise fusion before caching; changing the chain or resetting the pipeline invalidates
+that cache, while temporal chains stay on the safe rebuild path. Its
+benchmark case reports the convenience-path cost separately from the reusable streaming session;
+the synchronous single-frame result is approximately 157–190 FPS, while the new facade-only
+batched path reaches approximately 285–309 FPS versus approximately 299–347 FPS for the reusable
+streaming session. The
+existing facade pipeline tests cover ordered batching, compiled-plan fusion, and cache
+invalidation.
+
+Packed `FrameEnvelope` values now also expose consuming `into_packed` accessors. Streaming hosts
+can move decoder-owned pixel allocations directly into an owned session submission instead of
+borrowing and copying them first; the existing borrowed accessors remain available for inspection.
+
 ## 2026-10-25 neutral CPU buffer slice
 
 `motionforge::frame::ImageBuffer` is now a backend- and media-independent validated CPU buffer.
@@ -99,6 +135,13 @@ bounded ordered `WgpuProcessingSession`, and a release benchmark harness under `
 The detailed handoff is in `docs/audits/2026-10-25-roadmap-1-6/`.
 
 ## Current state
+
+`WgpuProcessingSession` automatically caches the validated render-plan topology for chains whose
+`TemporalRequirements` are identity and whose input `TextureDesc` remains unchanged. Each frame
+replaces only the upload payload and reuses its allocation; backend frame slots, readback tickets,
+and temporal chains retain their existing ownership and synchronization behavior. A non-stateless
+chain intentionally follows the rebuild path so temporal effects cannot observe a stale compiled
+graph.
 
 The high-level facade now exposes `motionforge::pipeline::Pipeline<P>` and the public
 `FrameProcessor` extension boundary. `Pipeline::wgpu()` constructs a `WgpuPipeline` that composes

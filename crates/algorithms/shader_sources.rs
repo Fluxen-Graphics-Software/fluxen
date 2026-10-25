@@ -54,6 +54,9 @@ pub const HUE_ROTATE_WGSL: &str = include_str!("shaders/hue_rotate_wgsl.wgsl");
 /// WGSL source for a single-pass professional color grade.
 pub const COLOR_GRADE_WGSL: &str = include_str!("shaders/color_grade_wgsl.wgsl");
 
+/// WGSL source for an automatically fused color chain that preserves RGBA8 stage quantization.
+pub const COLOR_GRADE_CHAIN_WGSL: &str = include_str!("shaders/color_grade_chain_wgsl.wgsl");
+
 /// WGSL source for a fused color grade followed by a sampled 3D LUT.
 pub const COLOR_GRADE_LUT_WGSL: &str = include_str!("shaders/color_grade_lut_wgsl.wgsl");
 

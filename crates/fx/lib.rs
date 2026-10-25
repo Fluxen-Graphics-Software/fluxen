@@ -4,16 +4,17 @@
 
 use motionforge_algorithms::{
     AffineWarp, BLEND_WGSL, BRIGHTNESS_CONTRAST_WGSL, BilinearTranslationWarp, Blend,
-    BrightnessContrast, COLOR_GRADE_LUT_WGSL, COLOR_GRADE_WGSL, CURVES_WGSL, ColorGrade, Curves,
-    Deflicker, EXPOSURE_WGSL, Exposure, FlareAnimation, FlareElement, FlareFrame, FlareOcclusion,
-    FlareOcclusionChannel, FlareOutput, FrameInterpolation, GAMMA_WGSL, Gamma, GaussianBlur,
-    HUE_ROTATE_WGSL, HueRotate, INTERPOLATE_WGSL, LENS_FLARE_MULTI_CONFIDENCE_WGSL,
-    LENS_FLARE_MULTI_OCCLUDED_WGSL, LENS_FLARE_MULTI_WGSL, LENS_FLARE_WGSL, LEVELS_WGSL,
-    LIFT_GAMMA_GAIN_WGSL, LUT3D_WGSL, LensFlare, Levels, LiftGammaGain, Lut3d, ProjectiveWarp,
-    ROLLING_SHUTTER_WGSL, RollingShutterCorrection, SATURATION_WGSL, SHARPEN_WGSL, Saturation,
-    Sharpen, Sobel, SourceConfidenceReduction, StabilizationTransform, TEMPORAL_BLEND_WGSL,
-    TEMPORAL_DENOISE_WGSL, TemporalBlend, TemporalDenoise, TransferFunction, TranslationWarp,
-    VIBRANCE_WGSL, Vibrance, WHITE_BALANCE_WGSL, WhiteBalance,
+    BrightnessContrast, COLOR_GRADE_CHAIN_WGSL, COLOR_GRADE_LUT_WGSL, COLOR_GRADE_WGSL,
+    CURVES_WGSL, ColorGrade, Curves, Deflicker, EXPOSURE_WGSL, Exposure, FlareAnimation,
+    FlareElement, FlareFrame, FlareOcclusion, FlareOcclusionChannel, FlareOutput,
+    FrameInterpolation, GAMMA_WGSL, Gamma, GaussianBlur, HUE_ROTATE_WGSL, HueRotate,
+    INTERPOLATE_WGSL, LENS_FLARE_MULTI_CONFIDENCE_WGSL, LENS_FLARE_MULTI_OCCLUDED_WGSL,
+    LENS_FLARE_MULTI_WGSL, LENS_FLARE_WGSL, LEVELS_WGSL, LIFT_GAMMA_GAIN_WGSL, LUT3D_WGSL,
+    LensFlare, Levels, LiftGammaGain, Lut3d, ProjectiveWarp, ROLLING_SHUTTER_WGSL,
+    RollingShutterCorrection, SATURATION_WGSL, SHARPEN_WGSL, Saturation, Sharpen, Sobel,
+    SourceConfidenceReduction, StabilizationTransform, TEMPORAL_BLEND_WGSL, TEMPORAL_DENOISE_WGSL,
+    TemporalBlend, TemporalDenoise, TransferFunction, TranslationWarp, VIBRANCE_WGSL, Vibrance,
+    WHITE_BALANCE_WGSL, WhiteBalance,
 };
 use motionforge_core::{
     DiscontinuityPolicy, PixelFormat, ResourceDimension, TemporalRequirements, TextureDesc,
@@ -702,6 +703,16 @@ pub trait EffectNode {
         TemporalRequirements::default()
     }
 
+    /// Returns a built-in color-grade fragment that may be fused with adjacent color effects.
+    ///
+    /// Implementations must return `None` unless the fragment is semantically equivalent to
+    /// applying this effect in the canonical color-grade order. The method is intentionally an
+    /// optimization hint; callers should continue to use [`EffectChain::push`] normally.
+    #[doc(hidden)]
+    fn color_grade_fragment(&self) -> Option<(u8, ColorGrade)> {
+        None
+    }
+
     /// Adds this effect's operations to a graph.
     fn build(
         &mut self,
@@ -784,11 +795,68 @@ impl EffectChain {
         let mut context = EffectContext::new(graph);
         context.history = history;
         let mut current = input;
+        let mut fused_grade: Option<(u8, ColorGrade)> = None;
         for effect in &mut self.effects {
+            let can_fuse_color = context
+                .graph
+                .texture_desc(current)
+                .is_some_and(|descriptor| descriptor.format == PixelFormat::Rgba8);
+            if can_fuse_color
+                && let Some((stage, fragment)) = effect.color_grade_fragment()
+                && fused_grade
+                    .as_ref()
+                    .is_none_or(|(previous_stage, _)| stage > *previous_stage)
+            {
+                let grade = fused_grade
+                    .take()
+                    .map(|(_, grade)| merge_color_grade(grade, fragment))
+                    .unwrap_or(fragment);
+                fused_grade = Some((stage, grade));
+                continue;
+            }
+            if let Some((_, grade)) = fused_grade.take() {
+                current = ColorGradeEffect::new_quantized(grade).build(&mut context, current)?;
+            }
             current = effect.build(&mut context, current)?;
+        }
+        if let Some((_, grade)) = fused_grade {
+            current = ColorGradeEffect::new_quantized(grade).build(&mut context, current)?;
         }
         Ok(current)
     }
+}
+
+fn merge_color_grade(mut base: ColorGrade, fragment: ColorGrade) -> ColorGrade {
+    if fragment.levels != Levels::default() {
+        base.levels = fragment.levels;
+    }
+    if fragment.exposure != Exposure::new(0.0).expect("identity exposure is valid") {
+        base.exposure = fragment.exposure;
+    }
+    if fragment.brightness_contrast
+        != BrightnessContrast::new(0.0, 1.0).expect("identity brightness and contrast are valid")
+    {
+        base.brightness_contrast = fragment.brightness_contrast;
+    }
+    if fragment.gamma != Gamma::default() {
+        base.gamma = fragment.gamma;
+    }
+    if fragment.white_balance != WhiteBalance::default() {
+        base.white_balance = fragment.white_balance;
+    }
+    if fragment.lift_gamma_gain != LiftGammaGain::default() {
+        base.lift_gamma_gain = fragment.lift_gamma_gain;
+    }
+    if fragment.saturation != Saturation::default() {
+        base.saturation = fragment.saturation;
+    }
+    if fragment.vibrance != Vibrance::default() {
+        base.vibrance = fragment.vibrance;
+    }
+    if fragment.hue_rotate != HueRotate::default() {
+        base.hue_rotate = fragment.hue_rotate;
+    }
+    base
 }
 
 /// A Gaussian blur effect backed by the reusable algorithm implementation.
@@ -1008,601 +1076,5 @@ impl EffectNode for ShaderEffect {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-    use motionforge_algorithms::{BlendMode, FlareOutput};
-    use motionforge_core::{DiscontinuityPolicy, TextureDesc, TextureUsage};
-
-    struct TemporalTestEffect(TemporalRequirements);
-
-    impl EffectNode for TemporalTestEffect {
-        fn reset(&mut self) {}
-
-        fn temporal_requirements(&self) -> TemporalRequirements {
-            self.0
-        }
-
-        fn build(
-            &mut self,
-            _context: &mut EffectContext<'_>,
-            input: TextureId,
-        ) -> Result<TextureId, EffectError> {
-            Ok(input)
-        }
-    }
-
-    #[test]
-    fn chain_builds_heterogeneous_effect_storage() {
-        let mut chain = EffectChain::new();
-        chain.push(GaussianBlurEffect::new(GaussianBlur::new(1, 1.0).unwrap()));
-        chain.push(SobelEffect);
-        assert_eq!(chain.len(), 2);
-
-        let mut graph = RenderGraph::new();
-        let input = graph
-            .import_texture(TextureDesc::rgba8_2d(
-                16,
-                16,
-                TextureUsage::SAMPLED | TextureUsage::COPY_DST,
-            ))
-            .unwrap();
-        let output = chain.build(&mut graph, input).unwrap();
-        let plan = graph.finish().unwrap();
-
-        assert_eq!(plan.passes().len(), 3);
-        assert_eq!(plan.textures().last().unwrap().id, output);
-    }
-
-    #[test]
-    fn chain_exposes_combined_temporal_requirements() {
-        let mut chain = EffectChain::new();
-        chain.push(TemporalTestEffect(TemporalRequirements::new(
-            2,
-            0,
-            1,
-            DiscontinuityPolicy::HoldLast,
-        )));
-        chain.push(TemporalTestEffect(TemporalRequirements::new(
-            4,
-            3,
-            2,
-            DiscontinuityPolicy::Reject,
-        )));
-        assert_eq!(
-            chain.temporal_requirements(),
-            TemporalRequirements::new(4, 3, 3, DiscontinuityPolicy::Reject)
-        );
-    }
-
-    #[test]
-    fn translation_warp_effect_builds_a_graph_pass() {
-        let mut graph = RenderGraph::new();
-        let input = graph
-            .import_texture(TextureDesc::rgba8_2d(
-                16,
-                16,
-                TextureUsage::SAMPLED | TextureUsage::COPY_DST,
-            ))
-            .unwrap();
-        let mut effect = TranslationWarpEffect::new(TranslationWarp::new(1, -1));
-        let output = effect
-            .build(&mut EffectContext::new(&mut graph), input)
-            .unwrap();
-        let plan = graph.finish().unwrap();
-
-        assert_eq!(plan.passes().len(), 1);
-        assert_eq!(plan.textures().last().unwrap().id, output);
-    }
-
-    #[test]
-    fn bilinear_translation_warp_effect_builds_a_graph_pass() {
-        let mut graph = RenderGraph::new();
-        let input = graph
-            .import_texture(TextureDesc::rgba8_2d(
-                16,
-                16,
-                TextureUsage::SAMPLED | TextureUsage::COPY_DST,
-            ))
-            .unwrap();
-        let mut effect =
-            BilinearTranslationWarpEffect::new(BilinearTranslationWarp::new(0.5, -0.25));
-        let output = effect
-            .build(&mut EffectContext::new(&mut graph), input)
-            .unwrap();
-        let plan = graph.finish().unwrap();
-
-        assert_eq!(plan.passes().len(), 1);
-        assert_eq!(plan.textures().last().unwrap().id, output);
-    }
-
-    #[test]
-    fn affine_warp_effect_builds_a_graph_pass() {
-        let mut graph = RenderGraph::new();
-        let input = graph
-            .import_texture(TextureDesc::rgba8_2d(
-                16,
-                16,
-                TextureUsage::SAMPLED | TextureUsage::COPY_DST,
-            ))
-            .unwrap();
-        let mut effect = AffineWarpEffect::new(AffineWarp::identity());
-        let output = effect
-            .build(&mut EffectContext::new(&mut graph), input)
-            .unwrap();
-        let plan = graph.finish().unwrap();
-
-        assert_eq!(plan.passes().len(), 1);
-        assert_eq!(plan.textures().last().unwrap().id, output);
-    }
-
-    #[test]
-    fn lens_flare_effect_declares_a_portable_shader_pass() {
-        let flare = LensFlare::new(
-            motionforge_algorithms::FlareSource::new(0.65, 0.35).unwrap(),
-            vec![
-                FlareElement::Glow {
-                    radius: 0.15,
-                    intensity: 0.8,
-                    color: motionforge_algorithms::FlareColor::WARM_WHITE,
-                },
-                FlareElement::Halo {
-                    inner_radius: 0.18,
-                    outer_radius: 0.24,
-                    intensity: 0.3,
-                    color: motionforge_algorithms::FlareColor::WARM_WHITE,
-                },
-            ],
-        )
-        .unwrap();
-        let mut graph = RenderGraph::new();
-        let input = graph
-            .import_texture(TextureDesc::rgba8_2d(
-                17,
-                9,
-                TextureUsage::SAMPLED | TextureUsage::COPY_DST,
-            ))
-            .unwrap();
-        let mut effect = LensFlareEffect::new(flare);
-        let output = effect
-            .build(&mut EffectContext::new(&mut graph), input)
-            .unwrap();
-        let plan = graph.finish().unwrap();
-
-        assert_eq!(plan.passes().len(), 1);
-        assert_eq!(
-            plan.shader_source(&ShaderId::new("motionforge.lens_flare")),
-            Some(LENS_FLARE_WGSL)
-        );
-        assert!(matches!(
-            &plan.passes()[0],
-            motionforge_gpu::Pass::Compute(ComputePass { reads, writes, parameters, .. })
-                if reads == &vec![input] && writes == &vec![output] && parameters.len() == 528
-        ));
-    }
-
-    #[test]
-    fn lens_flare_batches_multiple_sources_in_one_graph_pass() {
-        let flare = LensFlare::new(
-            motionforge_algorithms::FlareSource::new(0.5, 0.5).unwrap(),
-            vec![FlareElement::Glow {
-                radius: 0.2,
-                intensity: 0.5,
-                color: motionforge_algorithms::FlareColor::WARM_WHITE,
-            }],
-        )
-        .unwrap()
-        .with_sources(
-            motionforge_algorithms::FlareSourceSet::new(vec![
-                motionforge_algorithms::FlareSource::new(0.25, 0.25).unwrap(),
-                motionforge_algorithms::FlareSource::new(0.75, 0.75).unwrap(),
-            ])
-            .unwrap(),
-        );
-        let mut graph = RenderGraph::new();
-        let input = graph
-            .import_texture(TextureDesc::rgba8_2d(
-                17,
-                9,
-                TextureUsage::SAMPLED | TextureUsage::COPY_DST,
-            ))
-            .unwrap();
-        let mut effect = LensFlareEffect::new(flare);
-        let output = effect
-            .build(&mut EffectContext::new(&mut graph), input)
-            .unwrap();
-        let plan = graph.finish().unwrap();
-
-        assert_eq!(plan.passes().len(), 1);
-        assert_eq!(
-            plan.shader_source(&ShaderId::new("motionforge.lens_flare.multi")),
-            Some(LENS_FLARE_MULTI_WGSL)
-        );
-        assert!(matches!(
-            &plan.passes()[0],
-            motionforge_gpu::Pass::Compute(ComputePass { reads, writes, parameters, .. })
-                if reads == &vec![input]
-                    && writes == &vec![output]
-                    && parameters.len() == 656
-        ));
-    }
-
-    #[test]
-    fn lens_flare_composes_multi_source_occlusion_in_one_render_pass() {
-        let flare = LensFlare::new(
-            motionforge_algorithms::FlareSource::new(0.5, 0.5).unwrap(),
-            vec![FlareElement::Glow {
-                radius: 0.2,
-                intensity: 0.5,
-                color: motionforge_algorithms::FlareColor::WARM_WHITE,
-            }],
-        )
-        .unwrap()
-        .with_sources(
-            motionforge_algorithms::FlareSourceSet::new(vec![
-                motionforge_algorithms::FlareSource::new(0.25, 0.25).unwrap(),
-                motionforge_algorithms::FlareSource::new(0.75, 0.75).unwrap(),
-            ])
-            .unwrap(),
-        );
-        let policy = FlareOcclusion::new(0.5, 0.25, FlareOcclusionChannel::Luminance).unwrap();
-        let mut graph = RenderGraph::new();
-        let input = graph
-            .import_texture(TextureDesc::rgba8_2d(
-                17,
-                9,
-                TextureUsage::SAMPLED | TextureUsage::COPY_DST,
-            ))
-            .unwrap();
-        let matte = graph
-            .import_texture(TextureDesc::rgba8_2d(
-                17,
-                9,
-                TextureUsage::SAMPLED | TextureUsage::COPY_DST,
-            ))
-            .unwrap();
-        let mut effect = LensFlareEffect::new(flare).with_occlusion_texture(matte, policy);
-        let output = effect
-            .build(&mut EffectContext::new(&mut graph), input)
-            .unwrap();
-        let plan = graph.finish().unwrap();
-
-        assert_eq!(plan.passes().len(), 1);
-        assert_eq!(
-            plan.shader_source(&ShaderId::new("motionforge.lens_flare.multi.occluded")),
-            Some(LENS_FLARE_MULTI_OCCLUDED_WGSL)
-        );
-        assert!(matches!(
-            &plan.passes()[0],
-            motionforge_gpu::Pass::Compute(ComputePass { reads, writes, parameters, .. })
-                if reads == &vec![input, matte]
-                    && writes == &vec![output]
-                    && parameters.len() == 656
-        ));
-    }
-
-    #[test]
-    fn lens_flare_reduces_source_confidence_before_multi_source_rendering() {
-        let flare = LensFlare::new(
-            motionforge_algorithms::FlareSource::new(0.5, 0.5).unwrap(),
-            vec![FlareElement::Glow {
-                radius: 0.2,
-                intensity: 0.5,
-                color: motionforge_algorithms::FlareColor::WARM_WHITE,
-            }],
-        )
-        .unwrap()
-        .with_sources(
-            motionforge_algorithms::FlareSourceSet::new(vec![
-                motionforge_algorithms::FlareSource::new(0.25, 0.25).unwrap(),
-                motionforge_algorithms::FlareSource::new(0.75, 0.75).unwrap(),
-            ])
-            .unwrap(),
-        );
-        let reduction = SourceConfidenceReduction::new(0.5, 0.25).unwrap();
-        let mut graph = RenderGraph::new();
-        let input = graph
-            .import_texture(TextureDesc::rgba8_2d(
-                17,
-                9,
-                TextureUsage::SAMPLED | TextureUsage::COPY_DST,
-            ))
-            .unwrap();
-        let confidence = graph
-            .import_texture(TextureDesc::rgba32_float_2d(17, 9, TextureUsage::SAMPLED))
-            .unwrap();
-        let mut effect =
-            LensFlareEffect::new(flare).with_source_confidence_texture(confidence, reduction);
-        let output = effect
-            .build(&mut EffectContext::new(&mut graph), input)
-            .unwrap();
-        let plan = graph.finish().unwrap();
-
-        assert_eq!(plan.passes().len(), 2);
-        assert!(matches!(
-            &plan.passes()[0],
-            motionforge_gpu::Pass::Compute(ComputePass { reads, parameters, .. })
-                if reads == &vec![confidence] && parameters.len() == 9 * 16
-        ));
-        assert!(matches!(
-            &plan.passes()[1],
-            motionforge_gpu::Pass::Compute(ComputePass { reads, writes, parameters, .. })
-                if reads.len() == 2
-                    && reads[0] == input
-                    && writes == &vec![output]
-                    && parameters.len() == 656
-        ));
-    }
-
-    #[test]
-    fn lens_flare_can_request_float_output_precision() {
-        let flare = LensFlare::new(
-            motionforge_algorithms::FlareSource::new(0.5, 0.5).unwrap(),
-            vec![FlareElement::Glow {
-                radius: 0.2,
-                intensity: 2.0,
-                color: motionforge_algorithms::FlareColor::WARM_WHITE,
-            }],
-        )
-        .unwrap()
-        .with_output(FlareOutput::Rgba32Float);
-        let mut graph = RenderGraph::new();
-        let input = graph
-            .import_texture(TextureDesc::rgba8_2d(
-                8,
-                8,
-                TextureUsage::SAMPLED | TextureUsage::COPY_DST,
-            ))
-            .unwrap();
-        let mut effect = LensFlareEffect::new(flare);
-        let output = effect
-            .build(&mut EffectContext::new(&mut graph), input)
-            .unwrap();
-        assert_eq!(
-            graph.texture_desc(output).unwrap().format,
-            PixelFormat::Rgba32Float
-        );
-    }
-
-    #[test]
-    fn lens_flare_animation_changes_only_the_declared_frame_payload() {
-        let flare = LensFlare::new(
-            motionforge_algorithms::FlareSource::new(0.5, 0.5).unwrap(),
-            vec![FlareElement::Glow {
-                radius: 0.2,
-                intensity: 1.0,
-                color: motionforge_algorithms::FlareColor::WARM_WHITE,
-            }],
-        )
-        .unwrap();
-        let animation = FlareAnimation::new(7).with_shimmer(0.4, 1.0).unwrap();
-
-        let mut first_graph = RenderGraph::new();
-        let first_input = first_graph
-            .import_texture(TextureDesc::rgba8_2d(
-                8,
-                8,
-                TextureUsage::SAMPLED | TextureUsage::COPY_DST,
-            ))
-            .unwrap();
-        let mut first_effect = LensFlareEffect::new(flare.clone())
-            .with_animation(animation)
-            .at_frame(FlareFrame::new(0, 0.0).unwrap());
-        first_effect
-            .build(&mut EffectContext::new(&mut first_graph), first_input)
-            .unwrap();
-        let first_plan = first_graph.finish().unwrap();
-
-        let mut second_graph = RenderGraph::new();
-        let second_input = second_graph
-            .import_texture(TextureDesc::rgba8_2d(
-                8,
-                8,
-                TextureUsage::SAMPLED | TextureUsage::COPY_DST,
-            ))
-            .unwrap();
-        let mut second_effect = LensFlareEffect::new(flare)
-            .with_animation(animation)
-            .at_frame(FlareFrame::new(0, 0.25).unwrap());
-        second_effect
-            .build(&mut EffectContext::new(&mut second_graph), second_input)
-            .unwrap();
-        let second_plan = second_graph.finish().unwrap();
-
-        let parameters = |plan: &motionforge_gpu::RenderPlan| match &plan.passes()[0] {
-            motionforge_gpu::Pass::Compute(pass) => pass.parameters.clone(),
-            _ => panic!("lens flare animation must emit a compute pass"),
-        };
-        assert_ne!(parameters(&first_plan), parameters(&second_plan));
-    }
-
-    #[test]
-    fn lens_flare_can_read_a_graph_local_occlusion_matte() {
-        let flare = LensFlare::new(
-            motionforge_algorithms::FlareSource::new(0.5, 0.5).unwrap(),
-            vec![FlareElement::Glow {
-                radius: 0.2,
-                intensity: 1.0,
-                color: motionforge_algorithms::FlareColor::WARM_WHITE,
-            }],
-        )
-        .unwrap();
-        let policy = FlareOcclusion::new(0.5, 0.25, FlareOcclusionChannel::Luminance).unwrap();
-        let mut graph = RenderGraph::new();
-        let input = graph
-            .import_texture(TextureDesc::rgba8_2d(
-                8,
-                8,
-                TextureUsage::SAMPLED | TextureUsage::COPY_DST,
-            ))
-            .unwrap();
-        let matte = graph
-            .import_texture(TextureDesc::rgba8_2d(
-                8,
-                8,
-                TextureUsage::SAMPLED | TextureUsage::COPY_DST,
-            ))
-            .unwrap();
-        let mut effect = LensFlareEffect::new(flare).with_occlusion_texture(matte, policy);
-        let output = effect
-            .build(&mut EffectContext::new(&mut graph), input)
-            .unwrap();
-        let plan = graph.finish().unwrap();
-
-        assert_eq!(
-            plan.shader_source(&ShaderId::new("motionforge.lens_flare.occluded")),
-            Some(motionforge_algorithms::LENS_FLARE_OCCLUDED_WGSL)
-        );
-        assert!(matches!(
-            &plan.passes()[0],
-            motionforge_gpu::Pass::Compute(ComputePass { reads, writes, parameters, .. })
-                if reads == &vec![input, matte]
-                    && writes == &vec![output]
-                    && parameters.len() == 544
-        ));
-    }
-
-    #[test]
-    fn projective_warp_effect_builds_a_graph_pass() {
-        let mut graph = RenderGraph::new();
-        let input = graph
-            .import_texture(TextureDesc::rgba8_2d(
-                16,
-                16,
-                TextureUsage::SAMPLED | TextureUsage::COPY_DST,
-            ))
-            .unwrap();
-        let mut effect = ProjectiveWarpEffect::new(ProjectiveWarp::identity());
-        let output = effect
-            .build(&mut EffectContext::new(&mut graph), input)
-            .unwrap();
-        let plan = graph.finish().unwrap();
-
-        assert_eq!(plan.passes().len(), 1);
-        assert_eq!(plan.textures().last().unwrap().id, output);
-    }
-
-    #[test]
-    fn portable_shader_effect_preserves_semantic_image_metadata() {
-        let mut graph = RenderGraph::new();
-        let input = graph
-            .import_image(motionforge_core::ImageDesc::rgba8_color(16, 16).unwrap())
-            .unwrap();
-        let mut effect = ShaderEffect::new(
-            "metadata-preserving-test",
-            "@compute @workgroup_size(1) fn main() {}",
-        )
-        .with_parameters(vec![1])
-        .with_workgroup_size([1, 1, 1]);
-        let output = effect
-            .build(&mut EffectContext::new(&mut graph), input)
-            .unwrap();
-        let input_image = graph.image_desc(input).unwrap();
-        let output_image = graph.image_desc(output).unwrap();
-        assert_eq!(output_image.kind, input_image.kind);
-        assert_eq!(output_image.color, input_image.color);
-        assert_eq!(output_image.channels, input_image.channels);
-        assert_eq!(output_image.texture.extent, input_image.texture.extent);
-    }
-
-    #[test]
-    fn temporal_blend_requires_history_and_declares_one_frame_of_state() {
-        let effect = TemporalBlendEffect::new(TemporalBlend::new(0.5).unwrap());
-        assert_eq!(
-            effect.temporal_requirements(),
-            TemporalRequirements::new(1, 0, 0, DiscontinuityPolicy::ResetHistory)
-        );
-
-        let mut graph = RenderGraph::new();
-        let input = graph
-            .import_texture(TextureDesc::rgba8_2d(
-                16,
-                16,
-                TextureUsage::SAMPLED | TextureUsage::COPY_DST,
-            ))
-            .unwrap();
-        let error = TemporalBlendEffect::new(TemporalBlend::new(0.5).unwrap())
-            .build(&mut EffectContext::new(&mut graph), input)
-            .unwrap_err();
-        assert_eq!(error, EffectError::MissingHistory);
-    }
-
-    #[test]
-    fn temporal_blend_builds_a_pass_with_history_input() {
-        let mut graph = RenderGraph::new();
-        let input = graph
-            .import_texture(TextureDesc::rgba8_2d(
-                16,
-                16,
-                TextureUsage::SAMPLED | TextureUsage::COPY_DST,
-            ))
-            .unwrap();
-        let history = graph
-            .import_history_texture(TextureDesc::rgba8_2d(16, 16, TextureUsage::SAMPLED))
-            .unwrap();
-        let mut chain = EffectChain::new();
-        chain.push(TemporalBlendEffect::new(TemporalBlend::new(0.5).unwrap()));
-
-        let output = chain
-            .build_with_history(&mut graph, input, history)
-            .unwrap();
-        let plan = graph.finish().unwrap();
-
-        assert_eq!(plan.history_textures(), &[history]);
-        assert_eq!(plan.passes().len(), 1);
-        assert!(matches!(
-            &plan.passes()[0],
-            motionforge_gpu::Pass::Compute(pass)
-                if pass.reads == vec![input, history] && pass.writes == vec![output]
-        ));
-    }
-
-    #[test]
-    fn temporal_blend_rejects_mismatched_history_during_graph_build() {
-        let mut graph = RenderGraph::new();
-        let input = graph
-            .import_texture(TextureDesc::rgba8_2d(
-                16,
-                16,
-                TextureUsage::SAMPLED | TextureUsage::COPY_DST,
-            ))
-            .unwrap();
-        let history = graph
-            .import_history_texture(TextureDesc::rgba8_2d(8, 8, TextureUsage::SAMPLED))
-            .unwrap();
-        let mut effect = TemporalBlendEffect::new(TemporalBlend::new(0.5).unwrap());
-        let error = effect
-            .build(
-                &mut EffectContext::new(&mut graph).with_history_texture(history),
-                input,
-            )
-            .unwrap_err();
-        assert!(matches!(error, EffectError::HistoryMismatch { .. }));
-    }
-
-    #[test]
-    fn blend_effect_composes_two_layer_inputs_without_backend_types() {
-        let mut graph = RenderGraph::new();
-        let background = graph
-            .import_texture(TextureDesc::rgba8_2d(
-                16,
-                16,
-                TextureUsage::SAMPLED | TextureUsage::COPY_DST,
-            ))
-            .unwrap();
-        let foreground = graph
-            .import_texture(TextureDesc::rgba8_2d(16, 16, TextureUsage::SAMPLED))
-            .unwrap();
-        let mut effect = BlendEffect::new(Blend::new(BlendMode::Screen, 0.75).unwrap());
-        let output = effect
-            .build_layers(&mut EffectContext::new(&mut graph), background, foreground)
-            .unwrap();
-        let plan = graph.finish().unwrap();
-
-        assert_eq!(plan.passes().len(), 1);
-        assert!(matches!(
-            &plan.passes()[0],
-            motionforge_gpu::Pass::Compute(pass)
-                if pass.reads == vec![background, foreground] && pass.writes == vec![output]
-        ));
-    }
-}
+#[path = "fx_tests.rs"]
+mod tests;
