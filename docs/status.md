@@ -1,5 +1,51 @@
 # MotionForge Status
 
+## 2026-10-26 GPU storage, reduction, and async execution slice
+
+The neutral graph now supports validated byte-addressable storage resources, uploads, storage
+bindings, dependency ordering, cache keys, and trace execution. The wgpu backend allocates and
+recycles storage buffers, caches standalone WGSL storage pipelines/layouts, batches dispatches in
+one command submission, and exposes typed asynchronous `u32`/`f32` readback tickets. A bounded
+iteration API repeats a storage dispatch without host synchronization, which is the primitive for
+future wavefront effects. The `gpu-storage` example verifies 37 non-aligned elements, two bounded
+iterations, and real GPU readback through the public facade.
+
+GPU statistics now have an executable RGBA8 mixed graph: texture upload, atomic partial histogram,
+reduction, equalization LUT construction, and texture output are encoded in one backend submission.
+`MixedComputePass` is the neutral texture/storage ABI; the wgpu backend caches its layouts and
+pipelines by binding/access state. `GpuStatisticsPlan::into_equalization_graph` exposes the
+complete path and `classic_processing` writes a real `gpu-equalize` artifact. Auto-levels still
+uses the existing percentile plan until its uniform-bearing storage stages receive the same
+graph treatment. The wgpu backend also exposes a real storage-only `histogram_rgba8` path with
+GPU atomic accumulation and typed async readback; it is covered by the `gpu-storage` example.
+A bounded GPU watershed wavefront shader now has explicit lowest/highest-marker tie policies and
+`execute_watershed_with_report` returns labels, budget, unlabeled count, and a stability report
+from one additional bounded probe round. The 32x20 example verifies `converged=true`. Metal
+rejects storage-buffer and mixed graph passes explicitly rather than silently falling back.
+Evidence is in
+`docs/audits/2026-10-26/gpu-storage-statistics/implementation.md`.
+
+## 2026-10-26 classic image-processing slice
+
+The public facade now exposes a deterministic classic-processing reference layer for the first
+four phases of the ImageJ-style feature expansion. Gray transformations include grayscale,
+negative, fixed and adaptive thresholding, Laplacian edges, and named pseudocolor palettes.
+Geometry includes crop, nearest/bilinear resize, exact flips, and quarter-turn rotation with
+explicit output extents. Morphology includes binary and grayscale dilation/erosion, opening,
+closing, gradient, top-hat, and black-hat operations with explicit channel, alpha, and border
+policies. Statistics include encoded/linear-light brightness and RGB histograms, equalization,
+percentile auto-levels/contrast, brightness alignment, and HDR-safe float alignment.
+
+Marker-based binary watershed is available as a bounded deterministic CPU reference with explicit
+labels, boundaries, connectivity, convergence, and typed validation errors. These reductions and
+iterative label propagation deliberately remain host-side until the neutral storage-buffer,
+reduction, and iterative-dispatch contracts are finalized; no silent GPU fallback is advertised.
+The `classic-processing` example produces one PNG per operation plus histogram/watershed metrics,
+and `verify-examples` compares representative outputs against the same public reference APIs,
+checks dimensions and sample conservation, and rejects missing convergence evidence. The new
+integration test imports only `motionforge`. GPU pointwise shader variants for the classic
+operations remain a follow-up slice rather than pretending these CPU references are GPU paths.
+
 ## 2026-10-26 execution-path performance slice
 
 The benchmark harness now reports separate CPU graph-build, GPU execution without readback, and

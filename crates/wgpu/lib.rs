@@ -2,12 +2,17 @@
 
 mod backend;
 mod error;
+mod storage;
 
 pub use backend::{
     GpuHistory, GpuTemporalSession, ReadbackTicket, TemporalSessionError, WgpuBackend, WgpuEncoder,
     WgpuSubmission,
 };
 pub use error::WgpuBackendError;
+pub use storage::{
+    BufferReadback, BufferReadbackTicket, StorageBuffer, StorageBufferAccess, StorageBufferBinding,
+    StorageBufferDescriptor, StorageBufferUsage, StorageComputePass, WgpuStorageCapabilities,
+};
 
 use std::{error::Error, fmt};
 

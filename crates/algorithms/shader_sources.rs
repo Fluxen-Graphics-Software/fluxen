@@ -128,3 +128,7 @@ pub const LUMINANCE_SOURCE_WGSL: &str = include_str!("shaders/luminance_source_w
 /// WGSL reduction from a confidence map to one visibility value per flare source.
 pub const LUMINANCE_SOURCE_REDUCTION_WGSL: &str =
     include_str!("shaders/luminance_source_reduction_wgsl.wgsl");
+
+/// WGSL source for a storage-only RGBA8 brightness histogram.
+pub const GPU_RGBA8_HISTOGRAM_STORAGE_WGSL: &str =
+    include_str!("shaders/gpu_rgba8_histogram_storage.wgsl");

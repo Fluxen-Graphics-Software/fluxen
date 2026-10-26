@@ -5,6 +5,7 @@
 
 use std::{
     collections::VecDeque,
+    num::NonZeroU32,
     ops::{BitOr, BitOrAssign},
     sync::{
         Arc,
@@ -126,6 +127,173 @@ pub mod frame {
 }
 
 pub use frame::{BufferError, ImageBuffer};
+
+/// Usage flags for a backend-neutral byte-addressable buffer resource.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub struct BufferUsage(u32);
+
+impl BufferUsage {
+    /// The buffer can be bound as a read/write storage resource.
+    pub const STORAGE: Self = Self(1 << 0);
+    /// The buffer can be copied from by the backend.
+    pub const COPY_SRC: Self = Self(1 << 1);
+    /// The buffer can receive host or device copy operations.
+    pub const COPY_DST: Self = Self(1 << 2);
+    /// The buffer can be mapped for host reads after a completed submission.
+    pub const MAP_READ: Self = Self(1 << 3);
+    /// The buffer can be bound as uniform data.
+    pub const UNIFORM: Self = Self(1 << 4);
+
+    /// Returns whether this set contains every flag in `required`.
+    pub const fn contains(self, required: Self) -> bool {
+        self.0 & required.0 == required.0
+    }
+}
+
+impl BitOr for BufferUsage {
+    type Output = Self;
+
+    fn bitor(self, rhs: Self) -> Self::Output {
+        Self(self.0 | rhs.0)
+    }
+}
+
+impl BitOrAssign for BufferUsage {
+    fn bitor_assign(&mut self, rhs: Self) {
+        self.0 |= rhs.0;
+    }
+}
+
+/// A validated logical byte-addressable buffer declaration.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct BufferDesc {
+    /// Allocation size in bytes.
+    pub size: u64,
+    /// Backend usages required by graph operations.
+    pub usage: BufferUsage,
+    /// Optional element stride for structured storage buffers.
+    pub stride: Option<NonZeroU32>,
+}
+
+impl BufferDesc {
+    /// Creates an unstrided buffer declaration.
+    pub const fn new(size: u64, usage: BufferUsage) -> Self {
+        Self {
+            size,
+            usage,
+            stride: None,
+        }
+    }
+
+    /// Creates an unstrided storage buffer declaration.
+    pub const fn storage(size: u64) -> Self {
+        Self::new(size, BufferUsage::STORAGE)
+    }
+
+    /// Adds a structured element stride and validates the resulting declaration.
+    pub fn with_stride(mut self, stride: u32) -> Result<Self, DescriptorError> {
+        let stride = NonZeroU32::new(stride).ok_or(DescriptorError::ZeroBufferStride)?;
+        self.stride = Some(stride);
+        self.validate()?;
+        Ok(self)
+    }
+
+    /// Validates the allocation size and optional structured stride.
+    pub fn validate(self) -> Result<(), DescriptorError> {
+        if self.size == 0 {
+            return Err(DescriptorError::ZeroBufferSize);
+        }
+        if let Some(stride) = self.stride
+            && u64::from(stride.get()) > self.size
+        {
+            return Err(DescriptorError::BufferStrideTooLarge {
+                stride: stride.get(),
+                size: self.size,
+            });
+        }
+        Ok(())
+    }
+}
+
+/// A byte range within a logical buffer.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct BufferRange {
+    /// Byte offset from the beginning of the buffer.
+    pub offset: u64,
+    /// Number of bytes covered by the range.
+    pub size: u64,
+}
+
+impl BufferRange {
+    /// Creates a byte range without accessing the backing resource.
+    pub const fn new(offset: u64, size: u64) -> Self {
+        Self { offset, size }
+    }
+
+    /// Returns whether this range is fully contained in `buffer`.
+    pub fn validate(self, buffer: BufferDesc) -> Result<(), BufferRangeError> {
+        buffer
+            .validate()
+            .map_err(BufferRangeError::InvalidBufferDescriptor)?;
+        let end = self
+            .offset
+            .checked_add(self.size)
+            .ok_or(BufferRangeError::Overflow {
+                offset: self.offset,
+                size: self.size,
+            })?;
+        if end > buffer.size {
+            return Err(BufferRangeError::OutOfBounds {
+                offset: self.offset,
+                size: self.size,
+                buffer_size: buffer.size,
+            });
+        }
+        Ok(())
+    }
+}
+
+/// Errors returned when validating a buffer range.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum BufferRangeError {
+    /// The range end overflowed the integer representation.
+    Overflow { offset: u64, size: u64 },
+    /// The range extends beyond the declared buffer.
+    OutOfBounds {
+        /// Range offset.
+        offset: u64,
+        /// Range size.
+        size: u64,
+        /// Declared buffer size.
+        buffer_size: u64,
+    },
+    /// The associated buffer descriptor is invalid.
+    InvalidBufferDescriptor(DescriptorError),
+}
+
+impl std::fmt::Display for BufferRangeError {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Overflow { offset, size } => {
+                write!(formatter, "buffer range {offset}+{size} overflows")
+            }
+            Self::OutOfBounds {
+                offset,
+                size,
+                buffer_size,
+            } => write!(
+                formatter,
+                "buffer range {offset}..{} exceeds buffer size {buffer_size}",
+                offset.saturating_add(*size)
+            ),
+            Self::InvalidBufferDescriptor(error) => {
+                write!(formatter, "invalid buffer descriptor: {error}")
+            }
+        }
+    }
+}
+
+impl std::error::Error for BufferRangeError {}
 
 /// Errors returned when constructing temporal history storage.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -1513,6 +1681,12 @@ pub enum DescriptorError {
     SizeOverflow,
     /// The descriptor exceeds the caller-provided memory budget.
     Budget(AllocationError),
+    /// A byte buffer requested no storage.
+    ZeroBufferSize,
+    /// A structured buffer requested a zero element stride.
+    ZeroBufferStride,
+    /// A structured stride cannot fit inside the declared buffer.
+    BufferStrideTooLarge { stride: u32, size: u64 },
 }
 
 impl std::fmt::Display for DescriptorError {
@@ -1538,6 +1712,12 @@ impl std::fmt::Display for DescriptorError {
             }
             Self::SizeOverflow => formatter.write_str("resource byte size overflows host limits"),
             Self::Budget(error) => write!(formatter, "resource allocation rejected: {error}"),
+            Self::ZeroBufferSize => formatter.write_str("buffer size must be non-zero"),
+            Self::ZeroBufferStride => formatter.write_str("buffer stride must be non-zero"),
+            Self::BufferStrideTooLarge { stride, size } => write!(
+                formatter,
+                "buffer stride {stride} exceeds buffer size {size}"
+            ),
         }
     }
 }

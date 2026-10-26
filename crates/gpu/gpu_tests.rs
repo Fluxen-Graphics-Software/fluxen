@@ -27,6 +27,159 @@ fn freezes_a_valid_compute_plan() {
 }
 
 #[test]
+fn storage_buffer_plan_preserves_descriptor_and_binding_metadata() {
+    let mut graph = RenderGraph::new();
+    let input = graph.import_buffer(BufferDesc::storage(256)).unwrap();
+    let output = graph.create_buffer(BufferDesc::storage(256)).unwrap();
+
+    graph
+        .add_buffer_compute_pass(BufferComputePass {
+            label: "buffer transform".into(),
+            shader: ShaderId::new("test.buffer_transform"),
+            reads: vec![input],
+            writes: vec![output],
+            bindings: vec![
+                BufferBinding::storage(0, input, Access::Read),
+                BufferBinding::storage(1, output, Access::Write),
+            ],
+            workgroups: [3, 1, 1],
+            parameters: vec![7, 9],
+        })
+        .unwrap();
+
+    let plan = graph.finish().unwrap();
+    assert_eq!(plan.buffers().len(), 2);
+    assert_eq!(plan.buffers()[0].desc.size, 256);
+    assert_eq!(plan.buffer_passes().len(), 1);
+    assert_eq!(plan.buffer_passes()[0].bindings[1].slot, 1);
+    assert_eq!(plan.buffer_passes()[0].parameters, vec![7, 9]);
+}
+
+#[test]
+fn plan_cache_key_includes_buffer_descriptors_and_binding_shape() {
+    let mut first = RenderGraph::new();
+    let input = first.import_buffer(BufferDesc::storage(64)).unwrap();
+    let output = first.create_buffer(BufferDesc::storage(64)).unwrap();
+    first
+        .add_buffer_compute_pass(BufferComputePass {
+            label: "buffer".into(),
+            shader: ShaderId::new("test.buffer"),
+            reads: vec![input],
+            writes: vec![output],
+            bindings: vec![
+                BufferBinding::storage(0, input, Access::Read),
+                BufferBinding::storage(1, output, Access::Write),
+            ],
+            workgroups: [1, 1, 1],
+            parameters: Vec::new(),
+        })
+        .unwrap();
+    let first = first.finish().unwrap();
+
+    let mut second = RenderGraph::new();
+    let input = second.import_buffer(BufferDesc::storage(128)).unwrap();
+    let output = second.create_buffer(BufferDesc::storage(64)).unwrap();
+    second
+        .add_buffer_compute_pass(BufferComputePass {
+            label: "buffer".into(),
+            shader: ShaderId::new("test.buffer"),
+            reads: vec![input],
+            writes: vec![output],
+            bindings: vec![
+                BufferBinding::storage(0, input, Access::Read),
+                BufferBinding::storage(1, output, Access::Write),
+            ],
+            workgroups: [1, 1, 1],
+            parameters: Vec::new(),
+        })
+        .unwrap();
+    let second = second.finish().unwrap();
+
+    let capabilities = TraceBackend::new().capabilities();
+    assert_ne!(
+        first.cache_key(capabilities),
+        second.cache_key(capabilities)
+    );
+}
+
+#[test]
+fn storage_buffer_pass_rejects_missing_usage_and_duplicate_slots() {
+    let mut graph = RenderGraph::new();
+    let buffer = graph
+        .create_buffer(BufferDesc::new(64, BufferUsage::COPY_SRC))
+        .unwrap();
+    let result = graph.add_buffer_compute_pass(BufferComputePass {
+        label: "invalid usage".into(),
+        shader: ShaderId::new("test.invalid"),
+        reads: vec![buffer],
+        writes: vec![],
+        bindings: vec![BufferBinding::storage(0, buffer, Access::Read)],
+        workgroups: [1, 1, 1],
+        parameters: Vec::new(),
+    });
+    assert_eq!(
+        result,
+        Err(GraphError::MissingBufferUsage {
+            buffer,
+            required: BufferUsage::STORAGE,
+        })
+    );
+
+    let mut graph = RenderGraph::new();
+    let first = graph.create_buffer(BufferDesc::storage(64)).unwrap();
+    let second = graph.create_buffer(BufferDesc::storage(64)).unwrap();
+    assert_eq!(
+        graph.add_buffer_compute_pass(BufferComputePass {
+            label: "duplicate slot".into(),
+            shader: ShaderId::new("test.duplicate"),
+            reads: vec![first, second],
+            writes: vec![],
+            bindings: vec![
+                BufferBinding::storage(0, first, Access::Read),
+                BufferBinding::storage(0, second, Access::Read),
+            ],
+            workgroups: [1, 1, 1],
+            parameters: Vec::new(),
+        }),
+        Err(GraphError::DuplicateBindingSlot {
+            label: "duplicate slot".into(),
+            slot: 0,
+        })
+    );
+}
+
+#[test]
+fn buffer_upload_and_compute_dependencies_are_validated() {
+    let mut graph = RenderGraph::new();
+    let input = graph
+        .import_buffer(BufferDesc::new(
+            16,
+            BufferUsage::STORAGE | BufferUsage::COPY_DST,
+        ))
+        .unwrap();
+    let output = graph.create_buffer(BufferDesc::storage(16)).unwrap();
+    graph.add_buffer_upload(input, vec![1; 16]).unwrap();
+    graph
+        .add_buffer_compute_pass(BufferComputePass {
+            label: "copy".into(),
+            shader: ShaderId::new("test.copy"),
+            reads: vec![input],
+            writes: vec![output],
+            bindings: vec![
+                BufferBinding::storage(0, input, Access::Read),
+                BufferBinding::storage(1, output, Access::Write),
+            ],
+            workgroups: [1, 1, 1],
+            parameters: Vec::new(),
+        })
+        .unwrap();
+
+    let plan = graph.finish().unwrap();
+    assert!(matches!(plan.passes()[0], Pass::BufferUpload { .. }));
+    assert!(matches!(plan.passes()[1], Pass::BufferCompute(_)));
+}
+
+#[test]
 fn optimizer_removes_passes_unrelated_to_selected_output() {
     let mut graph = RenderGraph::new();
     let input = graph
@@ -84,11 +237,21 @@ fn optimizer_removes_passes_unrelated_to_selected_output() {
     assert_eq!(optimized.passes().len(), 2);
     match &optimized.passes()[0] {
         Pass::Compute(pass) => assert_eq!(pass.label, "first"),
-        Pass::Upload { .. } => panic!("expected compute pass"),
+        Pass::Upload { .. }
+        | Pass::BufferUpload { .. }
+        | Pass::MixedCompute(_)
+        | Pass::BufferCompute(_) => {
+            panic!("expected compute pass")
+        }
     }
     match &optimized.passes()[1] {
         Pass::Compute(pass) => assert_eq!(pass.label, "second"),
-        Pass::Upload { .. } => panic!("expected compute pass"),
+        Pass::Upload { .. }
+        | Pass::BufferUpload { .. }
+        | Pass::MixedCompute(_)
+        | Pass::BufferCompute(_) => {
+            panic!("expected compute pass")
+        }
     }
 }
 
@@ -399,7 +562,9 @@ fn schedules_a_reader_after_a_writer_added_later() {
         .iter()
         .map(|pass| match pass {
             Pass::Compute(compute) => compute.label.as_str(),
-            Pass::Upload { .. } => "upload",
+            Pass::Upload { .. } | Pass::BufferUpload { .. } => "upload",
+            Pass::BufferCompute(compute) => compute.label.as_str(),
+            Pass::MixedCompute(compute) => compute.label.as_str(),
         })
         .collect::<Vec<_>>();
     assert_eq!(labels, ["writer declared second", "reader declared first"]);

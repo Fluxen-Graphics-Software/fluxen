@@ -223,7 +223,10 @@ fn facade_exposes_stabilization_as_a_graph_effect() {
             assert_eq!(pass.shader.as_str(), "motionforge.warp.affine");
             assert_eq!(pass.workgroups, [2, 1, 1]);
         }
-        motionforge::Pass::Upload { .. } => panic!("stabilization must emit a compute pass"),
+        motionforge::Pass::Upload { .. }
+        | motionforge::Pass::BufferUpload { .. }
+        | motionforge::Pass::BufferCompute(_)
+        | motionforge::Pass::MixedCompute(_) => panic!("stabilization must emit a compute pass"),
     }
 }
 

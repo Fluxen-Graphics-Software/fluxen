@@ -1,3 +1,5 @@
+use std::num::NonZeroU32;
+
 use super::*;
 
 #[test]
@@ -13,6 +15,31 @@ fn validates_2d_frame_descriptor() {
     };
 
     assert_eq!(descriptor.validate(), Ok(()));
+}
+
+#[test]
+fn buffer_descriptor_preserves_storage_usage_and_stride() {
+    let descriptor = BufferDesc::storage(256);
+    assert_eq!(descriptor.size, 256);
+    assert!(descriptor.usage.contains(BufferUsage::STORAGE));
+    assert_eq!(descriptor.stride, None);
+
+    let strided = BufferDesc::storage(256).with_stride(16).unwrap();
+    assert_eq!(strided.stride.map(NonZeroU32::get), Some(16));
+}
+
+#[test]
+fn buffer_range_validates_against_descriptor_size() {
+    let descriptor = BufferDesc::storage(256);
+    assert_eq!(BufferRange::new(32, 64).validate(descriptor), Ok(()));
+    assert_eq!(
+        BufferRange::new(240, 32).validate(descriptor),
+        Err(BufferRangeError::OutOfBounds {
+            offset: 240,
+            size: 32,
+            buffer_size: 256,
+        })
+    );
 }
 
 #[test]

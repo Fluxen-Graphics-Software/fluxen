@@ -105,7 +105,12 @@ impl Backend for TraceBackend {
         for pass in plan.passes() {
             let (kind, label) = match pass {
                 Pass::Upload { texture, .. } => ("upload", format!("texture-{}", texture.index())),
+                Pass::BufferUpload { buffer, .. } => {
+                    ("buffer-upload", format!("buffer-{}", buffer.index()))
+                }
                 Pass::Compute(compute) => ("compute", compute.label.clone()),
+                Pass::MixedCompute(compute) => ("mixed-compute", compute.label.clone()),
+                Pass::BufferCompute(compute) => ("buffer-compute", compute.label.clone()),
             };
             self.events.push(TraceEvent::EncodePass { kind, label });
         }

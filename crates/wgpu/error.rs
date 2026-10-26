@@ -1,5 +1,5 @@
 use motionforge_core::{Extent, PixelFormat, ResourceDimension, TextureDesc};
-use motionforge_gpu::TextureId;
+use motionforge_gpu::{BufferId, TextureId};
 use std::{error::Error, fmt};
 
 /// Errors returned by the plan-driven wgpu backend.
@@ -13,8 +13,12 @@ pub enum WgpuBackendError {
     InvalidHistoryDescriptor(motionforge_core::DescriptorError),
     /// A persistent history ring must contain at least one slot.
     InvalidHistoryCapacity,
+    /// A graph buffer descriptor is invalid.
+    InvalidBufferDescriptor(motionforge_core::DescriptorError),
     /// A graph resource is not available to the backend.
     UnknownTexture { texture: TextureId },
+    /// A graph buffer is not available to the backend.
+    UnknownBuffer { buffer: BufferId },
     /// A readback request does not match the declared texture extent.
     ReadbackExtent {
         /// Texture being copied.
@@ -60,6 +64,27 @@ pub enum WgpuBackendError {
         /// Descriptor found on the frame resource.
         actual: TextureDesc,
     },
+    /// A storage-buffer allocation requested zero bytes.
+    InvalidStorageBufferSize,
+    /// A storage-buffer allocation exceeds the adapter limit.
+    StorageBufferTooLarge { size: u64, maximum: u64 },
+    /// A required storage-buffer usage flag was not declared.
+    StorageBufferUsage { required: &'static str },
+    /// A storage-buffer range is outside the allocation.
+    StorageBufferRange,
+    /// A buffer copy range is not aligned to the wgpu copy requirement.
+    StorageBufferCopyAlignment,
+    /// A storage dispatch has no bindings.
+    EmptyStorageBindings,
+    /// A storage dispatch has a zero workgroup dimension.
+    InvalidStorageWorkgroups,
+    /// An iterative storage dispatch requested no iterations.
+    InvalidStorageIterations,
+    /// A completed buffer cannot be decoded as the requested typed value.
+    ReadbackType {
+        type_name: &'static str,
+        byte_length: usize,
+    },
 }
 
 impl fmt::Display for WgpuBackendError {
@@ -73,7 +98,9 @@ impl fmt::Display for WgpuBackendError {
             Self::InvalidHistoryCapacity => {
                 formatter.write_str("temporal history capacity must be positive")
             }
+            Self::InvalidBufferDescriptor(error) => write!(formatter, "invalid buffer: {error}"),
             Self::UnknownTexture { texture } => write!(formatter, "unknown texture {texture:?}"),
+            Self::UnknownBuffer { buffer } => write!(formatter, "unknown buffer {buffer:?}"),
             Self::ReadbackExtent {
                 texture,
                 expected,
@@ -110,6 +137,39 @@ impl fmt::Display for WgpuBackendError {
             Self::HistoryDescriptorMismatch { expected, actual } => write!(
                 formatter,
                 "temporal history descriptor {expected:?} does not match frame descriptor {actual:?}"
+            ),
+            Self::InvalidStorageBufferSize => {
+                formatter.write_str("storage-buffer size must be greater than zero")
+            }
+            Self::StorageBufferTooLarge { size, maximum } => write!(
+                formatter,
+                "storage-buffer size {size} exceeds adapter maximum {maximum}"
+            ),
+            Self::StorageBufferUsage { required } => {
+                write!(
+                    formatter,
+                    "storage buffer is missing required usage {required}"
+                )
+            }
+            Self::StorageBufferRange => {
+                formatter.write_str("storage-buffer range is out of bounds")
+            }
+            Self::StorageBufferCopyAlignment => {
+                formatter.write_str("storage-buffer copy range must be 4-byte aligned")
+            }
+            Self::EmptyStorageBindings => formatter.write_str("storage dispatch has no bindings"),
+            Self::InvalidStorageWorkgroups => {
+                formatter.write_str("storage dispatch workgroup dimensions must be non-zero")
+            }
+            Self::InvalidStorageIterations => {
+                formatter.write_str("storage dispatch iteration count must be positive")
+            }
+            Self::ReadbackType {
+                type_name,
+                byte_length,
+            } => write!(
+                formatter,
+                "cannot decode {byte_length} readback bytes as {type_name} values"
             ),
         }
     }

@@ -8,10 +8,13 @@ use std::{
 
 use motionforge::{
     BorderPolicy, FrameInterpolation, FrameRate, FrameSequence, FrameStream, GaussianBlur,
-    ImageDocument, ImagePart, Input, MultipartImageDocument, PackedImage, RollingShutterCorrection,
-    TemporalBlend, TemporalDenoise, TileShape, TranslationWarp, blur_rgba8, blur_rgba8_tiled,
-    interpolate_rgba8, rolling_shutter_rgba8, sobel_rgba8, temporal_blend_rgba8,
-    temporal_denoise_rgba8, warp_rgba8_translation,
+    GrayscaleMorphologyConfig, HistogramAlphaPolicy, HistogramConfig, HistogramDomain,
+    HistogramRange, ImageDocument, ImagePart, Input, MorphologyConfig, MorphologyRadius,
+    MultipartImageDocument, PackedImage, RollingShutterCorrection, TemporalBlend, TemporalDenoise,
+    TileShape, TranslationWarp, blur_rgba8, blur_rgba8_tiled, brightness_histogram_rgba8,
+    crop_rgba8, grayscale_rgba8, interpolate_rgba8, morphological_gradient_rgba8, negative_rgba8,
+    rolling_shutter_rgba8, sobel_rgba8, temporal_blend_rgba8, temporal_denoise_rgba8,
+    warp_rgba8_translation,
 };
 
 #[derive(Clone, Copy)]
@@ -160,7 +163,145 @@ fn main() -> Result<(), String> {
     verify_video_pipeline(&root)?;
     verify_low_level_graph(&root)?;
     verify_custom_processor(&root)?;
-    println!("verified {} examples", SEQUENCES.len() + 10);
+    verify_classic_processing(&root)?;
+    verify_gpu_storage(&root)?;
+    verify_gpu_watershed(&root)?;
+    println!("verified all registered examples");
+    Ok(())
+}
+
+fn verify_gpu_storage(root: &Path) -> Result<(), String> {
+    let metrics = fs::read_to_string(root.join("gpu_storage/output/metrics.txt"))
+        .map_err(|error| format!("gpu_storage: missing metrics: {error}"))?;
+    if !metrics.contains("elements=37")
+        || !metrics.contains("last=109")
+        || !metrics.contains("histogram_samples=4")
+    {
+        return Err("gpu_storage: typed readback contract failed".into());
+    }
+    println!("verified gpu_storage bounded dispatch and typed readback");
+    Ok(())
+}
+
+fn verify_gpu_watershed(root: &Path) -> Result<(), String> {
+    let metrics = fs::read_to_string(root.join("gpu_watershed/output/metrics.txt"))
+        .map_err(|error| format!("gpu_watershed: missing metrics: {error}"))?;
+    if !metrics.contains("pixels=640")
+        || !metrics.contains("unlabeled=0")
+        || !metrics.contains("converged=true")
+        || !metrics.contains("tie_policy=LowestMarker")
+    {
+        return Err("gpu_watershed: foreground propagation failed".into());
+    }
+    println!("verified gpu_watershed bounded wavefront propagation");
+    Ok(())
+}
+
+fn verify_classic_processing(root: &Path) -> Result<(), String> {
+    let input = decode_sequence(
+        &root.join("classic_processing/output/input-%03d.png"),
+        "classic_processing",
+        "input",
+    )?
+    .into_iter()
+    .next()
+    .ok_or_else(|| "classic_processing: missing generated input".to_string())?;
+    let expected = grayscale_rgba8(&input.pixels, input.width, input.height)
+        .map_err(|error| error.to_string())?;
+    let grayscale = decode_one(root, "classic_processing/output/grayscale-%03d.png")?;
+    assert_reference(&expected, &grayscale.pixels, "classic_processing grayscale")?;
+
+    let expected = negative_rgba8(&input.pixels, input.width, input.height)
+        .map_err(|error| error.to_string())?;
+    let negative = decode_one(root, "classic_processing/output/negative-%03d.png")?;
+    assert_reference(&expected, &negative.pixels, "classic_processing negative")?;
+
+    let crop = decode_one(root, "classic_processing/output/crop-%03d.png")?;
+    if crop.width != 240 || crop.height != 130 {
+        return Err(format!(
+            "classic_processing: crop has unexpected extent {}x{}",
+            crop.width, crop.height
+        ));
+    }
+    let expected = crop_rgba8(
+        &input.pixels,
+        input.width,
+        input.height,
+        motionforge::CropRect::new(40, 25, 240, 130),
+    )
+    .map_err(|error| error.to_string())?;
+    assert_reference(&expected.pixels, &crop.pixels, "classic_processing crop")?;
+
+    let morphology = MorphologyConfig::from(GrayscaleMorphologyConfig::new(
+        MorphologyRadius::square(2).map_err(|error| error.to_string())?,
+    ));
+    let expected =
+        morphological_gradient_rgba8(&input.pixels, input.width, input.height, morphology)
+            .map_err(|error| error.to_string())?;
+    let gradient = decode_one(root, "classic_processing/output/gradient-%03d.png")?;
+    assert_reference(&expected, &gradient.pixels, "classic_processing morphology")?;
+
+    let histogram = fs::read_to_string(root.join("classic_processing/output/histogram.txt"))
+        .map_err(|error| error.to_string())?;
+    if !histogram.contains("bins=256") || !histogram.contains("observed=57600") {
+        return Err("classic_processing: histogram metrics are incomplete".into());
+    }
+    let gpu_statistics = fs::read_to_string(
+        root.join("classic_processing/output/gpu-statistics.txt"),
+    )
+    .map_err(|error| format!("classic_processing: missing GPU statistics metrics: {error}"))?;
+    if !gpu_statistics.contains("stages=5") || !gpu_statistics.contains("Rgba8") {
+        return Err("classic_processing: GPU statistics plan is incomplete".into());
+    }
+    let gpu_equalized = decode_one(root, "classic_processing/output/gpu-equalize-%03d.png")?;
+    if gpu_equalized.width != input.width || gpu_equalized.height != input.height {
+        return Err("classic_processing: GPU equalization changed image dimensions".into());
+    }
+    if gpu_equalized
+        .pixels
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .any(|pixel| pixel[3] != 255)
+    {
+        return Err("classic_processing: GPU equalization changed alpha".into());
+    }
+    let watershed = fs::read_to_string(root.join("classic_processing/output/watershed.txt"))
+        .map_err(|error| error.to_string())?;
+    if !watershed.contains("converged=true") {
+        return Err("classic_processing: watershed did not converge".into());
+    }
+    let histogram_config = HistogramConfig::new(
+        256,
+        HistogramDomain::Encoded,
+        HistogramRange::normalized(),
+        HistogramAlphaPolicy::IncludeAll,
+    )
+    .map_err(|error| error.to_string())?;
+    let measured =
+        brightness_histogram_rgba8(&input.pixels, input.width, input.height, histogram_config)
+            .map_err(|error| error.to_string())?;
+    if measured.observed_samples() != 57_600 {
+        return Err("classic_processing: histogram sample conservation failed".into());
+    }
+    println!("verified classic_processing gray, geometry, morphology, statistics, and watershed");
+    Ok(())
+}
+
+fn decode_one(root: &Path, pattern: &str) -> Result<PackedImage, String> {
+    decode_sequence(&root.join(pattern), "classic_processing", pattern)?
+        .into_iter()
+        .next()
+        .ok_or_else(|| format!("classic_processing: missing {pattern}"))
+}
+
+fn assert_reference(expected: &[u8], actual: &[u8], name: &str) -> Result<(), String> {
+    let (max_error, bad_pixels, total_error) = compare_to_reference(expected, actual);
+    if max_error != 0 || bad_pixels != 0 {
+        return Err(format!(
+            "{name}: reference mismatch, max error {max_error}, bad pixels {bad_pixels}, total error {total_error}"
+        ));
+    }
     Ok(())
 }
 

@@ -12,20 +12,29 @@ use motionforge_gpu::{ComputePass, GraphError, RenderGraph, ShaderId, TextureId}
 
 mod blend;
 mod blur;
+mod classic;
 mod color;
 mod color_management;
 mod flare;
 mod flare_tracking;
+mod gpu_statistics;
+mod gpu_watershed;
+mod morphology;
+mod statistics;
 
 pub use blend::*;
 pub use blur::*;
+pub use classic::*;
 pub use color::*;
 pub use color_management::*;
 pub use flare::*;
 pub use flare_tracking::*;
+pub use gpu_statistics::*;
+pub use gpu_watershed::*;
+pub use morphology::*;
+pub use statistics::*;
 
 mod shader_sources;
-
 pub use shader_sources::*;
 
 /// A two-dimensional motion vector in pixel coordinates.

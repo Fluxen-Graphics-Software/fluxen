@@ -26,7 +26,7 @@ bench: ## Run the reproducible wgpu processing benchmark
 	$(CARGO) run -p motionforge-benchmarks --release
 
 examples-quality: ## Run every example and verify effect-specific pixel behavior
-	@set -e; for example in blur sobel color color-management post-correction custom-shader volume lut temporal-blend blend motion warp tiles optical-flare exr temporal-effects descriptors vfr runtime video-pipeline low-level-graph custom-processor; do \
+	@set -e; for example in blur sobel color color-management post-correction custom-shader volume lut temporal-blend blend motion warp tiles optical-flare exr temporal-effects descriptors vfr runtime video-pipeline low-level-graph custom-processor classic-processing gpu-storage gpu-watershed; do \
 		$(CARGO) run -p motionforge-examples --bin $$example; \
 	done
 	$(CARGO) run -p motionforge-examples --bin verify-examples

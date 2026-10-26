@@ -1,18 +1,249 @@
 use super::*;
+use crate::{
+    BufferReadback, StorageBufferBinding, StorageBufferDescriptor, StorageBufferUsage,
+    StorageComputePass,
+};
 use motionforge_algorithms::{
     AffineWarp, BLEND_WGSL, BRIGHTNESS_CONTRAST_WGSL, BilinearTranslationWarp, Blend, BlendMode,
     COLOR_GRADE_LUT_WGSL, COLOR_GRADE_WGSL, ColorGrade, Complex32, DenseOpticalFlow, EXPOSURE_WGSL,
-    Fft2d, GAMMA_WGSL, GaussianBlur, HUE_ROTATE_WGSL, LENS_FLARE_MULTI_WGSL, LENS_FLARE_WGSL,
-    LEVELS_WGSL, LIFT_GAMMA_GAIN_WGSL, LUMINANCE_SOURCE_REDUCTION_WGSL, LUMINANCE_SOURCE_WGSL,
-    LUT3D_WGSL, Lut3d, PhaseCorrelation, ProjectiveWarp, SATURATION_WGSL, TranslationWarp,
-    VIBRANCE_WGSL, WHITE_BALANCE_WGSL, blend_rgba8, blur_rgba8, dense_optical_flow_rgba8, fft_2d,
+    EqualizationConfig, Fft2d, GAMMA_WGSL, GaussianBlur, GpuStatisticsGraphBuilder,
+    HUE_ROTATE_WGSL, LENS_FLARE_MULTI_WGSL, LENS_FLARE_WGSL, LEVELS_WGSL, LIFT_GAMMA_GAIN_WGSL,
+    LUMINANCE_SOURCE_REDUCTION_WGSL, LUMINANCE_SOURCE_WGSL, LUT3D_WGSL, Lut3d, PhaseCorrelation,
+    ProjectiveWarp, SATURATION_WGSL, TranslationWarp, VIBRANCE_WGSL, WHITE_BALANCE_WGSL,
+    blend_rgba8, blur_rgba8, dense_optical_flow_rgba8, equalize_rgb_rgba8, fft_2d,
     translation_from_correlation_surface, warp_rgba8_affine, warp_rgba8_bilinear_translation,
     warp_rgba8_projective, warp_rgba8_translation,
 };
 use motionforge_core::{
-    AlphaMode, ColorMetadata, ColorSpace, DiscontinuityPolicy, TextureUsage, Timestamp,
+    AlphaMode, ColorMetadata, ColorSpace, DiscontinuityPolicy, FrameDesc, TextureDesc,
+    TextureUsage, Timestamp,
 };
-use motionforge_gpu::{ComputePass, Executor, RenderGraph, ShaderId};
+use motionforge_gpu::{
+    Access, BufferBinding, BufferComputePass, BufferDesc, BufferUsage, ComputePass, Executor,
+    RenderGraph, ShaderId,
+};
+
+#[test]
+fn executes_graph_storage_buffer_pass_and_reads_back_in_one_submission() {
+    let mut backend = match WgpuBackend::new() {
+        Ok(backend) => backend,
+        Err(error) => {
+            eprintln!("skipping graph storage execution validation: {error}");
+            return;
+        }
+    };
+    let input = (0_u32..37).collect::<Vec<_>>();
+    let mut graph = RenderGraph::new();
+    let input_buffer = graph
+        .create_buffer(BufferDesc::new(
+            37 * 4,
+            BufferUsage::STORAGE | BufferUsage::COPY_DST,
+        ))
+        .unwrap();
+    let output_buffer = graph
+        .create_buffer(BufferDesc::new(
+            37 * 4,
+            BufferUsage::STORAGE | BufferUsage::COPY_SRC,
+        ))
+        .unwrap();
+    graph
+        .add_buffer_upload(input_buffer, as_bytes(&input))
+        .unwrap();
+    let shader = ShaderId::new("motionforge.test.graph-buffer-double");
+    graph
+        .register_wgsl(
+            shader.clone(),
+            r#"
+@group(0) @binding(0) var<storage, read> input_values: array<u32>;
+@group(0) @binding(1) var<storage, read_write> output_values: array<u32>;
+@compute @workgroup_size(16)
+fn main(@builtin(global_invocation_id) id: vec3<u32>) {
+    if (id.x < 37u) {
+        output_values[id.x] = input_values[id.x] * 2u;
+    }
+}
+"#,
+        )
+        .unwrap();
+    graph
+        .add_buffer_compute_pass(BufferComputePass {
+            label: "graph buffer double".into(),
+            shader,
+            reads: vec![input_buffer],
+            writes: vec![output_buffer],
+            bindings: vec![
+                BufferBinding::storage(0, input_buffer, Access::Read),
+                BufferBinding::storage(1, output_buffer, Access::Write),
+            ],
+            workgroups: [3, 1, 1],
+            parameters: Vec::new(),
+        })
+        .unwrap();
+    let plan = graph.finish().unwrap();
+    let frame = FrameDesc {
+        image: TextureDesc::rgba8_2d(1, 1, TextureUsage::SAMPLED),
+        color: ColorMetadata {
+            color_space: ColorSpace::Srgb,
+            alpha_mode: AlphaMode::Opaque,
+        },
+        timestamp: Timestamp(0.0),
+        index: 0,
+    };
+    let (mut submission, mut ticket) = backend
+        .execute_with_buffer_readback(&frame, &plan, output_buffer, 0..(37 * 4))
+        .unwrap();
+    let values = loop {
+        if let Some(readback) = backend.poll_buffer_readback(&mut ticket).unwrap() {
+            break readback.into_u32s().unwrap();
+        }
+        std::thread::yield_now();
+    };
+    assert_eq!(
+        values,
+        input.iter().map(|value| value * 2).collect::<Vec<_>>()
+    );
+    assert_eq!(
+        backend.poll_submission(&mut submission).unwrap(),
+        SubmissionStatus::Ready
+    );
+}
+
+#[test]
+fn storage_buffer_descriptor_and_capabilities_are_explicit() {
+    let descriptor = StorageBufferDescriptor::storage(148);
+    assert_eq!(descriptor.size, 148);
+    assert!(descriptor.usage.contains(StorageBufferUsage::STORAGE));
+
+    let backend = match WgpuBackend::new() {
+        Ok(backend) => backend,
+        Err(error) => {
+            eprintln!("skipping storage capability validation: {error}");
+            return;
+        }
+    };
+    let capabilities = backend.storage_capabilities();
+    assert!(capabilities.supports_storage_buffers);
+    assert!(capabilities.max_storage_buffer_size >= 148);
+}
+
+#[test]
+fn storage_rgba8_histogram_matches_the_cpu_reference() {
+    let mut backend = match WgpuBackend::new() {
+        Ok(backend) => backend,
+        Err(error) => {
+            eprintln!("skipping storage histogram validation: {error}");
+            return;
+        }
+    };
+    let pixels = [
+        0_u8, 0, 0, 255, 255, 255, 255, 255, 255, 0, 0, 255, 0, 255, 0, 255,
+    ];
+    let histogram = backend.histogram_rgba8(&pixels).unwrap();
+    assert_eq!(histogram.iter().sum::<u32>(), 4);
+    assert_eq!(histogram[0], 1);
+    assert_eq!(histogram[76], 1);
+    assert_eq!(histogram[149], 1);
+    assert_eq!(histogram[255], 1);
+}
+
+#[test]
+fn storage_buffer_pool_reuses_matching_allocations() {
+    let mut backend = match WgpuBackend::new() {
+        Ok(backend) => backend,
+        Err(error) => {
+            eprintln!("skipping storage pool validation: {error}");
+            return;
+        }
+    };
+    let descriptor = StorageBufferDescriptor::storage(256);
+    let buffer = backend.create_storage_buffer(descriptor).unwrap();
+    backend.recycle_storage_buffer(buffer).unwrap();
+    assert_eq!(backend.pooled_storage_buffer_count(), 1);
+
+    let reused = backend.create_storage_buffer(descriptor).unwrap();
+    assert_eq!(backend.pooled_storage_buffer_count(), 0);
+    backend.recycle_storage_buffer(reused).unwrap();
+}
+
+#[test]
+fn storage_compute_and_typed_async_readback_handle_partial_workgroups() {
+    let mut backend = match WgpuBackend::new() {
+        Ok(backend) => backend,
+        Err(error) => {
+            eprintln!("skipping storage execution validation: {error}");
+            return;
+        }
+    };
+    let input = (0_u32..37).collect::<Vec<_>>();
+    let input_buffer = backend
+        .create_storage_buffer(StorageBufferDescriptor::storage_with_copy_dst(
+            (input.len() * 4) as u64,
+        ))
+        .unwrap();
+    let output_buffer = backend
+        .create_storage_buffer(StorageBufferDescriptor::storage_with_copy_src(
+            (input.len() * 4) as u64,
+        ))
+        .unwrap();
+    let input_bytes = as_bytes(&input);
+    backend
+        .write_storage_buffer(&input_buffer, &input_bytes)
+        .unwrap();
+
+    let pass = StorageComputePass::new(
+        "double",
+        r#"
+@group(0) @binding(0) var<storage, read> input_values: array<u32>;
+@group(0) @binding(1) var<storage, read_write> output_values: array<u32>;
+@compute @workgroup_size(16)
+fn main(@builtin(global_invocation_id) id: vec3<u32>) {
+    if (id.x < 37u) {
+        output_values[id.x] = input_values[id.x] * 2u;
+    }
+}
+"#,
+        [
+            StorageBufferBinding::read_only(&input_buffer),
+            StorageBufferBinding::read_write(&output_buffer),
+        ],
+        [3, 1, 1],
+    )
+    .unwrap();
+    let (mut submission, mut ticket) = backend
+        .execute_storage_compute_with_readback(&pass, &output_buffer, 0..(37 * 4))
+        .unwrap();
+
+    let values = loop {
+        if let Some(readback) = backend.poll_buffer_readback(&mut ticket).unwrap() {
+            break readback.into_u32s().unwrap();
+        }
+        std::thread::yield_now();
+    };
+    assert_eq!(
+        values,
+        input.iter().map(|value| value * 2).collect::<Vec<_>>()
+    );
+    assert_eq!(
+        backend.poll_submission(&mut submission).unwrap(),
+        SubmissionStatus::Ready
+    );
+}
+
+#[test]
+fn typed_buffer_readback_rejects_misaligned_values() {
+    let readback = BufferReadback::new(vec![0_u8; 6], 0);
+    assert!(matches!(
+        readback.into_u32s(),
+        Err(WgpuBackendError::ReadbackType { .. })
+    ));
+}
+
+fn as_bytes(values: &[u32]) -> Vec<u8> {
+    values
+        .iter()
+        .flat_map(|value| value.to_ne_bytes())
+        .collect()
+}
 
 #[test]
 fn required_gpu_policy_fails_when_an_adapter_is_unavailable() {
@@ -301,6 +532,76 @@ fn executes_a_graph_plan_and_reads_back_the_result() {
             "pixel byte {index} differs: GPU={actual}, CPU={expected}"
         );
     }
+}
+
+#[test]
+fn executes_gpu_equalization_with_texture_and_storage_stages() {
+    let backend = match WgpuBackend::new() {
+        Ok(backend) => backend,
+        Err(error) => {
+            eprintln!("skipping mixed statistics GPU validation: {error}");
+            return;
+        }
+    };
+    let width = 17;
+    let height = 13;
+    let input = (0..width * height)
+        .flat_map(|index| {
+            let value = ((index * 13) % 256) as u8;
+            [value, value, value, 255]
+        })
+        .collect::<Vec<_>>();
+    let expected = equalize_rgb_rgba8(
+        &input,
+        width,
+        height,
+        motionforge_algorithms::HistogramAlphaPolicy::IncludeAll,
+    )
+    .unwrap();
+    let (plan, output) = GpuStatisticsGraphBuilder::new(
+        motionforge_core::Extent::new_2d(width, height),
+        motionforge_core::PixelFormat::Rgba8,
+    )
+    .build_equalization(EqualizationConfig)
+    .unwrap()
+    .into_equalization_graph(input)
+    .unwrap();
+    let frame = FrameDesc {
+        image: TextureDesc::rgba8_2d(width, height, TextureUsage::SAMPLED),
+        color: ColorMetadata {
+            color_space: ColorSpace::Srgb,
+            alpha_mode: AlphaMode::Opaque,
+        },
+        timestamp: Timestamp(0.0),
+        index: 0,
+    };
+    let mut executor = Executor::new(backend);
+    let (mut submission, mut readback) = executor
+        .backend_mut()
+        .execute_with_readback(&frame, &plan, output, width, height)
+        .unwrap();
+    let mut actual = Vec::new();
+    while !executor
+        .backend_mut()
+        .poll_readback_into(&mut readback, &mut actual)
+        .unwrap()
+    {
+        std::thread::yield_now();
+    }
+    for (index, (actual, expected)) in actual.iter().zip(expected.iter()).enumerate() {
+        if index % 4 == 3 {
+            assert_eq!(*actual, *expected, "alpha changed at byte {index}");
+        } else {
+            assert!(
+                (*actual as i16 - *expected as i16).abs() <= 2,
+                "equalization mismatch at byte {index}: actual={actual} expected={expected}"
+            );
+        }
+    }
+    assert_eq!(
+        executor.poll_submission(&mut submission).unwrap(),
+        SubmissionStatus::Ready
+    );
 }
 
 #[test]

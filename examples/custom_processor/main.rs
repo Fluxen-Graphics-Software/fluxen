@@ -16,7 +16,7 @@ impl FrameProcessor for InvertProcessor {
         mut input: ImageBuffer,
         _effects: &mut EffectChain,
     ) -> std::result::Result<ImageBuffer, Self::Error> {
-        for pixel in input.pixels.chunks_exact_mut(4) {
+        for pixel in input.pixels.as_chunks_mut::<4>().0 {
             pixel[0] = 255 - pixel[0];
             pixel[1] = 255 - pixel[1];
             pixel[2] = 255 - pixel[2];

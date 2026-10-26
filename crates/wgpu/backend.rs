@@ -1,12 +1,14 @@
 use crate::GraphicsContext;
 use crate::WgpuBackendError;
+use crate::storage::StorageRuntime;
 use motionforge_algorithms::{GAUSSIAN_HORIZONTAL_WGSL, GAUSSIAN_VERTICAL_WGSL, SOBEL_WGSL};
 use motionforge_core::{
     FrameDesc, PixelFormat, ResourceDimension, TemporalFrameAction, TemporalRequirements,
     TemporalScheduleError, TemporalScheduler, TextureDesc, TimelineError,
 };
 use motionforge_gpu::{
-    Backend, Pass, RenderPlan, ShaderId, SubmissionStatus, TextureId, TextureResource,
+    Access, Backend, BufferId, MixedComputePass, Pass, RenderPlan, ShaderId, SubmissionStatus,
+    TextureId, TextureResource,
 };
 use std::{
     collections::HashMap,
@@ -51,6 +53,18 @@ struct ComputePipelineCacheKey {
     source_hash: u64,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+struct MixedPipelineCacheKey {
+    shader: ShaderId,
+    input_format: Option<PixelFormat>,
+    output_format: Option<PixelFormat>,
+    buffer_access: Vec<Access>,
+    has_parameters: bool,
+    source_hash: u64,
+}
+
+type MixedLayoutCacheKey = (Option<PixelFormat>, Option<PixelFormat>, Vec<Access>, bool);
+
 fn wgpu_texture_format(format: PixelFormat) -> wgpu::TextureFormat {
     match format {
         PixelFormat::Rgba8 => wgpu::TextureFormat::Rgba8Unorm,
@@ -71,14 +85,14 @@ fn wgpu_sample_type(format: PixelFormat) -> wgpu::TextureSampleType {
 
 /// Completion token for a submitted wgpu command buffer.
 pub struct WgpuSubmission {
-    receiver: std::sync::mpsc::Receiver<()>,
-    slot_id: u64,
+    pub(crate) receiver: std::sync::mpsc::Receiver<()>,
+    pub(crate) slot_id: u64,
 }
 
 /// Commands recorded for one in-flight frame.
 pub struct WgpuEncoder {
-    slot_id: u64,
-    command: Option<wgpu::CommandEncoder>,
+    pub(crate) slot_id: u64,
+    pub(crate) command: Option<wgpu::CommandEncoder>,
 }
 
 /// A persistent GPU-resident ring of temporal textures.
@@ -241,8 +255,11 @@ impl fmt::Display for TemporalSessionError {
 
 impl Error for TemporalSessionError {}
 
-struct FrameResources {
+#[derive(Clone)]
+pub(crate) struct FrameResources {
     textures: HashMap<TextureId, wgpu::Texture>,
+    pub(crate) buffers: HashMap<BufferId, wgpu::Buffer>,
+    buffer_descs: HashMap<BufferId, motionforge_core::BufferDesc>,
     views: HashMap<TextureId, wgpu::TextureView>,
     texture_descs: HashMap<TextureId, TextureDesc>,
     persistent_textures: std::collections::HashSet<TextureId>,
@@ -276,11 +293,13 @@ impl Drop for ReadbackTicket {
 
 /// The concrete backend that executes MotionForge render plans on wgpu.
 pub struct WgpuBackend {
-    context: GraphicsContext,
+    pub(crate) context: GraphicsContext,
     bind_group_layouts: HashMap<BindGroupLayoutKey, wgpu::BindGroupLayout>,
     pipelines: HashMap<ComputePipelineCacheKey, wgpu::ComputePipeline>,
+    mixed_layouts: HashMap<MixedLayoutCacheKey, wgpu::BindGroupLayout>,
+    mixed_pipelines: HashMap<MixedPipelineCacheKey, wgpu::ComputePipeline>,
     shader_sources: HashMap<String, String>,
-    frames: HashMap<u64, FrameResources>,
+    pub(crate) frames: HashMap<u64, FrameResources>,
     free_frames: Vec<FrameResources>,
     next_slot_id: u64,
     active_slot_id: Option<u64>,
@@ -289,6 +308,7 @@ pub struct WgpuBackend {
     parameter_pool: HashMap<usize, Vec<wgpu::Buffer>>,
     readback_pool: HashMap<u64, Vec<wgpu::Buffer>>,
     history_bindings: HashMap<TextureId, GpuHistory>,
+    pub(crate) storage_runtime: StorageRuntime,
 }
 
 impl WgpuBackend {
@@ -433,6 +453,8 @@ impl WgpuBackend {
             context,
             bind_group_layouts,
             pipelines: HashMap::new(),
+            mixed_layouts: HashMap::new(),
+            mixed_pipelines: HashMap::new(),
             shader_sources: HashMap::new(),
             frames: HashMap::new(),
             free_frames: Vec::new(),
@@ -443,6 +465,7 @@ impl WgpuBackend {
             parameter_pool: HashMap::new(),
             readback_pool: HashMap::new(),
             history_bindings: HashMap::new(),
+            storage_runtime: StorageRuntime::new(),
         })
     }
 
@@ -1263,11 +1286,17 @@ impl WgpuBackend {
                 self.texture_pool.entry(*desc).or_default().push(texture);
             }
         }
+        for (id, buffer) in resources.buffers.drain() {
+            if let Some(desc) = resources.buffer_descs.get(&id) {
+                self.recycle_graph_buffer(*desc, buffer);
+            }
+        }
         for (size, buffer) in resources.parameter_buffers.drain(..) {
             self.parameter_pool.entry(size).or_default().push(buffer);
         }
         resources.views.clear();
         resources.texture_descs.clear();
+        resources.buffer_descs.clear();
         resources.persistent_textures.clear();
         resources.completed = false;
         self.free_frames.push(resources);
@@ -1324,6 +1353,8 @@ impl Backend for WgpuBackend {
         self.next_slot_id = self.next_slot_id.wrapping_add(1);
         let resources = self.free_frames.pop().unwrap_or_else(|| FrameResources {
             textures: HashMap::new(),
+            buffers: HashMap::new(),
+            buffer_descs: HashMap::new(),
             views: HashMap::new(),
             texture_descs: HashMap::new(),
             persistent_textures: std::collections::HashSet::new(),
@@ -1386,6 +1417,16 @@ impl Backend for WgpuBackend {
             if persistent {
                 resources.persistent_textures.insert(resource.id);
             }
+        }
+
+        for resource in plan.buffers() {
+            let buffer = self.create_graph_buffer(resource.desc)?;
+            let resources = self
+                .frames
+                .get_mut(&slot_id)
+                .expect("frame slot validated before buffer allocation");
+            resources.buffers.insert(resource.id, buffer);
+            resources.buffer_descs.insert(resource.id, resource.desc);
         }
 
         for pass in plan.passes() {
@@ -1602,6 +1643,51 @@ impl Backend for WgpuBackend {
                         compute.workgroups[2],
                     );
                 }
+                Pass::MixedCompute(compute) => {
+                    let source = plan
+                        .shader_source(&compute.shader)
+                        .map(str::to_owned)
+                        .or_else(|| self.shader_sources.get(compute.shader.as_str()).cloned())
+                        .ok_or_else(|| {
+                            WgpuBackendError::UnknownShader(compute.shader.as_str().to_owned())
+                        })?;
+                    let resources = self
+                        .frames
+                        .get(&slot_id)
+                        .ok_or(WgpuBackendError::NoActiveFrame)?
+                        .clone();
+                    self.encode_graph_mixed_compute(encoder, compute, &source, &resources)?;
+                }
+                Pass::BufferUpload { .. } => {
+                    let (buffer, data) = match pass {
+                        Pass::BufferUpload { buffer, data } => (*buffer, data),
+                        _ => unreachable!(),
+                    };
+                    let target = self
+                        .frames
+                        .get(&slot_id)
+                        .and_then(|resources| resources.buffers.get(&buffer))
+                        .ok_or(WgpuBackendError::UnknownBuffer { buffer })?;
+                    self.context.queue().write_buffer(target, 0, data);
+                }
+                Pass::BufferCompute(compute) => {
+                    let buffers = self
+                        .frames
+                        .get(&slot_id)
+                        .ok_or(WgpuBackendError::NoActiveFrame)?
+                        .buffers
+                        .clone();
+                    let source = plan
+                        .shader_source(&compute.shader)
+                        .map(str::to_owned)
+                        .or_else(|| self.shader_sources.get(compute.shader.as_str()).cloned());
+                    self.encode_graph_buffer_compute(
+                        encoder,
+                        compute,
+                        source.as_deref(),
+                        &buffers,
+                    )?;
+                }
             }
         }
         Ok(())
@@ -1646,6 +1732,245 @@ impl Backend for WgpuBackend {
             resources.completed = true;
         }
         self.recycle_slot(encoder.slot_id);
+    }
+}
+
+trait MixedComputeSupport {
+    fn encode_graph_mixed_compute(
+        &mut self,
+        encoder: &mut WgpuEncoder,
+        pass: &MixedComputePass,
+        source: &str,
+        resources: &FrameResources,
+    ) -> Result<(), WgpuBackendError>;
+}
+
+impl MixedComputeSupport for WgpuBackend {
+    fn encode_graph_mixed_compute(
+        &mut self,
+        encoder: &mut WgpuEncoder,
+        pass: &MixedComputePass,
+        source: &str,
+        resources: &FrameResources,
+    ) -> Result<(), WgpuBackendError> {
+        let input_format = pass
+            .reads
+            .first()
+            .and_then(|texture| resources.texture_descs.get(texture))
+            .map(|desc| desc.format);
+        let output_format = pass
+            .writes
+            .first()
+            .and_then(|texture| resources.texture_descs.get(texture))
+            .map(|desc| desc.format);
+        let access = pass
+            .buffer_bindings
+            .iter()
+            .map(|binding| binding.access)
+            .collect::<Vec<_>>();
+        let mut hasher = std::collections::hash_map::DefaultHasher::new();
+        source.hash(&mut hasher);
+        let key = MixedPipelineCacheKey {
+            shader: pass.shader.clone(),
+            input_format,
+            output_format,
+            buffer_access: access.clone(),
+            has_parameters: !pass.parameters.is_empty(),
+            source_hash: hasher.finish(),
+        };
+        let layout_key = (
+            input_format,
+            output_format,
+            access.clone(),
+            !pass.parameters.is_empty(),
+        );
+        if !self.mixed_layouts.contains_key(&layout_key) {
+            let mut entries = Vec::new();
+            if let Some(format) = input_format {
+                entries.push(wgpu::BindGroupLayoutEntry {
+                    binding: 0,
+                    visibility: wgpu::ShaderStages::COMPUTE,
+                    ty: wgpu::BindingType::Texture {
+                        sample_type: wgpu_sample_type(format),
+                        view_dimension: wgpu::TextureViewDimension::D2,
+                        multisampled: false,
+                    },
+                    count: None,
+                });
+            }
+            if let Some(format) = output_format {
+                entries.push(wgpu::BindGroupLayoutEntry {
+                    binding: pass.reads.len() as u32,
+                    visibility: wgpu::ShaderStages::COMPUTE,
+                    ty: wgpu::BindingType::StorageTexture {
+                        access: wgpu::StorageTextureAccess::WriteOnly,
+                        format: wgpu_texture_format(format),
+                        view_dimension: wgpu::TextureViewDimension::D2,
+                    },
+                    count: None,
+                });
+            }
+            let buffer_start = (pass.reads.len() + pass.writes.len()) as u32;
+            for (index, binding) in access.iter().enumerate() {
+                entries.push(wgpu::BindGroupLayoutEntry {
+                    binding: buffer_start + index as u32,
+                    visibility: wgpu::ShaderStages::COMPUTE,
+                    ty: wgpu::BindingType::Buffer {
+                        ty: wgpu::BufferBindingType::Storage {
+                            read_only: matches!(binding, Access::Read),
+                        },
+                        has_dynamic_offset: false,
+                        min_binding_size: None,
+                    },
+                    count: None,
+                });
+            }
+            if !pass.parameters.is_empty() {
+                entries.push(wgpu::BindGroupLayoutEntry {
+                    binding: buffer_start + access.len() as u32,
+                    visibility: wgpu::ShaderStages::COMPUTE,
+                    ty: wgpu::BindingType::Buffer {
+                        ty: wgpu::BufferBindingType::Uniform,
+                        has_dynamic_offset: false,
+                        min_binding_size: None,
+                    },
+                    count: None,
+                });
+            }
+            let layout =
+                self.context
+                    .device()
+                    .create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+                        label: Some("motionforge.mixed.bindings"),
+                        entries: &entries,
+                    });
+            self.mixed_layouts.insert(layout_key.clone(), layout);
+        }
+        if !self.mixed_pipelines.contains_key(&key) {
+            let module = self
+                .context
+                .device()
+                .create_shader_module(wgpu::ShaderModuleDescriptor {
+                    label: Some(&pass.label),
+                    source: wgpu::ShaderSource::Wgsl(source.into()),
+                });
+            let layout = self
+                .mixed_layouts
+                .get(&layout_key)
+                .expect("mixed layout inserted before pipeline creation");
+            let pipeline_layout =
+                self.context
+                    .device()
+                    .create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+                        label: Some("motionforge.mixed.pipeline-layout"),
+                        bind_group_layouts: &[Some(layout)],
+                        immediate_size: 0,
+                    });
+            let pipeline =
+                self.context
+                    .device()
+                    .create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+                        label: Some(&pass.label),
+                        layout: Some(&pipeline_layout),
+                        module: &module,
+                        entry_point: Some("main"),
+                        compilation_options: Default::default(),
+                        cache: None,
+                    });
+            self.mixed_pipelines.insert(key.clone(), pipeline);
+        }
+        let parameter = if pass.parameters.is_empty() {
+            None
+        } else {
+            let size = aligned_uniform_size(pass.parameters.len());
+            let buffer = self
+                .parameter_pool
+                .get_mut(&size)
+                .and_then(Vec::pop)
+                .unwrap_or_else(|| {
+                    self.context
+                        .device()
+                        .create_buffer(&wgpu::BufferDescriptor {
+                            label: Some("motionforge.mixed.parameters"),
+                            size: size as u64,
+                            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+                            mapped_at_creation: false,
+                        })
+                });
+            self.context
+                .queue()
+                .write_buffer(&buffer, 0, &pass.parameters);
+            Some(buffer)
+        };
+        let mut entries = Vec::new();
+        if let Some(texture) = pass.reads.first() {
+            let view = resources
+                .views
+                .get(texture)
+                .ok_or(WgpuBackendError::UnknownTexture { texture: *texture })?;
+            entries.push(wgpu::BindGroupEntry {
+                binding: 0,
+                resource: wgpu::BindingResource::TextureView(view),
+            });
+        }
+        if let Some(texture) = pass.writes.first() {
+            let view = resources
+                .views
+                .get(texture)
+                .ok_or(WgpuBackendError::UnknownTexture { texture: *texture })?;
+            entries.push(wgpu::BindGroupEntry {
+                binding: pass.reads.len() as u32,
+                resource: wgpu::BindingResource::TextureView(view),
+            });
+        }
+        let buffer_start = (pass.reads.len() + pass.writes.len()) as u32;
+        for (index, binding) in pass.buffer_bindings.iter().enumerate() {
+            let buffer =
+                resources
+                    .buffers
+                    .get(&binding.buffer)
+                    .ok_or(WgpuBackendError::UnknownBuffer {
+                        buffer: binding.buffer,
+                    })?;
+            entries.push(wgpu::BindGroupEntry {
+                binding: buffer_start + index as u32,
+                resource: buffer.as_entire_binding(),
+            });
+        }
+        if let Some(parameter) = parameter.as_ref() {
+            entries.push(wgpu::BindGroupEntry {
+                binding: buffer_start + pass.buffer_bindings.len() as u32,
+                resource: parameter.as_entire_binding(),
+            });
+        }
+        let layout = self
+            .mixed_layouts
+            .get(&layout_key)
+            .expect("mixed layout inserted before bind group creation");
+        let bind_group = self
+            .context
+            .device()
+            .create_bind_group(&wgpu::BindGroupDescriptor {
+                label: Some(&pass.label),
+                layout,
+                entries: &entries,
+            });
+        let pipeline = self
+            .mixed_pipelines
+            .get(&key)
+            .expect("mixed pipeline inserted before dispatch");
+        let command = encoder
+            .command
+            .as_mut()
+            .ok_or(WgpuBackendError::NoActiveFrame)?;
+        let mut compute = command.begin_compute_pass(&wgpu::ComputePassDescriptor {
+            label: Some(&pass.label),
+            timestamp_writes: None,
+        });
+        compute.set_pipeline(pipeline);
+        compute.set_bind_group(0, &bind_group, &[]);
+        compute.dispatch_workgroups(pass.workgroups[0], pass.workgroups[1], pass.workgroups[2]);
+        Ok(())
     }
 }
 

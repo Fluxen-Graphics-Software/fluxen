@@ -15,9 +15,9 @@ pub mod trace;
 pub use trace::{TraceBackend, TraceEncoder, TraceError, TraceEvent, TraceSubmission};
 
 pub use motionforge_core::{
-    AlphaMode, ColorMetadata, ColorSpace, DescriptorError, Extent, FrameDesc, ImageDesc,
-    PixelFormat, ResourceDimension, Roi, TextureDesc, TextureUsage, TileGrid, TileGridError,
-    TileWindow, Timestamp,
+    AlphaMode, BufferDesc, BufferRange, BufferRangeError, BufferUsage, ColorMetadata, ColorSpace,
+    DescriptorError, Extent, FrameDesc, ImageDesc, PixelFormat, ResourceDimension, Roi,
+    TextureDesc, TextureUsage, TileGrid, TileGridError, TileWindow, Timestamp,
 };
 
 /// Static capabilities advertised by a concrete execution backend.
@@ -50,6 +50,17 @@ impl BackendCapabilities {
 pub struct TextureId(u32);
 
 impl TextureId {
+    /// Returns the stable numeric value of this graph-local identifier.
+    pub const fn index(self) -> u32 {
+        self.0
+    }
+}
+
+/// A graph-local identifier for a logical byte-addressable buffer.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct BufferId(u32);
+
+impl BufferId {
     /// Returns the stable numeric value of this graph-local identifier.
     pub const fn index(self) -> u32 {
         self.0
@@ -111,6 +122,84 @@ pub struct ComputePass {
     pub parameters: Vec<u8>,
 }
 
+/// A compute pass that combines sampled/storage textures with storage buffers.
+///
+/// Bindings use a stable ABI: input texture at slot 0, output texture at slot 1, storage
+/// buffers starting at slot 2, and the optional uniform payload after the buffers. This keeps
+/// mixed texture/statistics pipelines backend-neutral while allowing backends to specialize the
+/// physical bind-group layout.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct MixedComputePass {
+    /// Human-readable label for diagnostics.
+    pub label: String,
+    /// Shader entry identity.
+    pub shader: ShaderId,
+    /// Textures read by the pass; the first is binding 0.
+    pub reads: Vec<TextureId>,
+    /// Textures written by the pass; the first is binding 1.
+    pub writes: Vec<TextureId>,
+    /// Storage-buffer bindings after the texture bindings.
+    pub buffer_bindings: Vec<BufferBinding>,
+    /// Buffers read by the pass.
+    pub buffer_reads: Vec<BufferId>,
+    /// Buffers written by the pass.
+    pub buffer_writes: Vec<BufferId>,
+    /// Number of workgroups to dispatch.
+    pub workgroups: [u32; 3],
+    /// Backend-neutral uniform payload after texture and storage bindings.
+    pub parameters: Vec<u8>,
+}
+
+/// A storage-buffer binding declared by a buffer compute pass.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct BufferBinding {
+    /// Shader binding slot.
+    pub slot: u32,
+    /// Logical buffer resource bound at the slot.
+    pub buffer: BufferId,
+    /// Access mode required by the shader.
+    pub access: Access,
+    /// Optional subrange bound to the shader.
+    pub range: Option<BufferRange>,
+}
+
+impl BufferBinding {
+    /// Creates a storage-buffer binding with an optional whole-buffer range.
+    pub const fn storage(slot: u32, buffer: BufferId, access: Access) -> Self {
+        Self {
+            slot,
+            buffer,
+            access,
+            range: None,
+        }
+    }
+
+    /// Restricts this binding to a validated byte range at graph construction time.
+    pub const fn with_range(mut self, range: BufferRange) -> Self {
+        self.range = Some(range);
+        self
+    }
+}
+
+/// A compute pass whose resources are logical storage buffers.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct BufferComputePass {
+    /// Human-readable label for diagnostics.
+    pub label: String,
+    /// Shader entry identity.
+    pub shader: ShaderId,
+    /// Buffers read by the pass.
+    pub reads: Vec<BufferId>,
+    /// Buffers written by the pass.
+    pub writes: Vec<BufferId>,
+    /// Storage-buffer binding ABI used by the shader.
+    pub bindings: Vec<BufferBinding>,
+    /// Number of workgroups to dispatch.
+    pub workgroups: [u32; 3],
+    /// Backend-neutral uniform or push-constant payload for the pass.
+    pub parameters: Vec<u8>,
+}
+
 /// A neutral operation in a render plan.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Pass {
@@ -121,8 +210,19 @@ pub enum Pass {
         /// Packed source bytes.
         data: Vec<u8>,
     },
+    /// Uploads tightly packed bytes into a logical buffer.
+    BufferUpload {
+        /// Destination buffer.
+        buffer: BufferId,
+        /// Source bytes.
+        data: Vec<u8>,
+    },
     /// A compute dispatch.
     Compute(ComputePass),
+    /// A compute dispatch combining textures, storage buffers, and uniform parameters.
+    MixedCompute(MixedComputePass),
+    /// A storage-buffer compute dispatch.
+    BufferCompute(BufferComputePass),
 }
 
 /// A graph-local logical texture declaration.
@@ -138,10 +238,22 @@ pub struct TextureResource {
     pub image: Option<ImageDesc>,
 }
 
+/// A graph-local logical buffer declaration.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct BufferResource {
+    /// Graph-local resource identifier.
+    pub id: BufferId,
+    /// Resource descriptor requested by the graph.
+    pub desc: BufferDesc,
+    /// Whether the resource is supplied by the caller rather than allocated by the graph.
+    pub external: bool,
+}
+
 /// An immutable validated execution plan.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct RenderPlan {
     textures: Vec<TextureResource>,
+    buffers: Vec<BufferResource>,
     passes: Vec<Pass>,
     shader_sources: Vec<(ShaderId, String)>,
     history_textures: Vec<TextureId>,
@@ -153,9 +265,26 @@ impl RenderPlan {
         &self.textures
     }
 
+    /// Returns all logical buffers in declaration order.
+    pub fn buffers(&self) -> &[BufferResource] {
+        &self.buffers
+    }
+
     /// Returns all passes in execution order.
     pub fn passes(&self) -> &[Pass] {
         &self.passes
+    }
+
+    /// Returns storage-buffer compute passes in plan order.
+    pub fn buffer_passes(&self) -> Vec<&BufferComputePass> {
+        self.passes
+            .iter()
+            .filter_map(|pass| match pass {
+                Pass::BufferCompute(pass) => Some(pass),
+                Pass::Upload { .. } | Pass::BufferUpload { .. } | Pass::Compute(_) => None,
+                Pass::MixedCompute(_) => None,
+            })
+            .collect()
     }
 
     /// Returns the WGSL source registered for a logical shader, if present.
@@ -187,8 +316,10 @@ impl RenderPlan {
             .iter_mut()
             .filter_map(|pass| match pass {
                 Pass::Upload { data, .. } if !data.is_empty() => Some(std::mem::take(data)),
-                Pass::Compute(_) => None,
+                Pass::BufferUpload { data, .. } if !data.is_empty() => Some(std::mem::take(data)),
+                Pass::Compute(_) | Pass::MixedCompute(_) | Pass::BufferCompute(_) => None,
                 Pass::Upload { .. } => None,
+                Pass::BufferUpload { .. } => None,
             })
             .collect()
     }
@@ -372,6 +503,7 @@ impl RenderPlan {
             && !self.passes.iter().any(|pass| match pass {
                 Pass::Upload { texture, .. } => *texture == output,
                 Pass::Compute(compute) => compute.writes.contains(&output),
+                Pass::BufferUpload { .. } | Pass::MixedCompute(_) | Pass::BufferCompute(_) => false,
             })
         {
             return Err(GraphError::OutputNotProduced { texture: output });
@@ -395,6 +527,7 @@ impl RenderPlan {
                         live.extend(compute.reads.iter().copied());
                     }
                 }
+                Pass::BufferUpload { .. } | Pass::MixedCompute(_) | Pass::BufferCompute(_) => {}
             }
         }
 
@@ -435,6 +568,11 @@ impl RenderPlan {
             resource.external.hash(&mut hasher);
             hash_image(resource.image.as_ref(), &mut hasher);
         }
+        for resource in &self.buffers {
+            resource.id.hash(&mut hasher);
+            resource.desc.hash(&mut hasher);
+            resource.external.hash(&mut hasher);
+        }
         for pass in &self.passes {
             match pass {
                 Pass::Upload { texture, data } => {
@@ -448,6 +586,33 @@ impl RenderPlan {
                     compute.shader.hash(&mut hasher);
                     compute.reads.hash(&mut hasher);
                     compute.writes.hash(&mut hasher);
+                    compute.workgroups.hash(&mut hasher);
+                    compute.parameters.hash(&mut hasher);
+                }
+                Pass::MixedCompute(compute) => {
+                    4_u8.hash(&mut hasher);
+                    compute.label.hash(&mut hasher);
+                    compute.shader.hash(&mut hasher);
+                    compute.reads.hash(&mut hasher);
+                    compute.writes.hash(&mut hasher);
+                    compute.buffer_bindings.hash(&mut hasher);
+                    compute.buffer_reads.hash(&mut hasher);
+                    compute.buffer_writes.hash(&mut hasher);
+                    compute.workgroups.hash(&mut hasher);
+                    compute.parameters.hash(&mut hasher);
+                }
+                Pass::BufferUpload { buffer, data } => {
+                    2_u8.hash(&mut hasher);
+                    buffer.hash(&mut hasher);
+                    data.len().hash(&mut hasher);
+                }
+                Pass::BufferCompute(compute) => {
+                    3_u8.hash(&mut hasher);
+                    compute.label.hash(&mut hasher);
+                    compute.shader.hash(&mut hasher);
+                    compute.reads.hash(&mut hasher);
+                    compute.writes.hash(&mut hasher);
+                    compute.bindings.hash(&mut hasher);
                     compute.workgroups.hash(&mut hasher);
                     compute.parameters.hash(&mut hasher);
                 }
@@ -593,6 +758,7 @@ fn hash_image<H: Hasher>(image: Option<&ImageDesc>, hasher: &mut H) {
 #[derive(Default)]
 pub struct RenderGraph {
     textures: Vec<TextureResource>,
+    buffers: Vec<BufferResource>,
     passes: Vec<Pass>,
     shader_sources: Vec<(ShaderId, String)>,
     history_textures: Vec<TextureId>,
@@ -603,6 +769,7 @@ impl RenderGraph {
     pub const fn new() -> Self {
         Self {
             textures: Vec::new(),
+            buffers: Vec::new(),
             passes: Vec::new(),
             shader_sources: Vec::new(),
             history_textures: Vec::new(),
@@ -681,6 +848,38 @@ impl RenderGraph {
         Ok(id)
     }
 
+    /// Declares a transient logical buffer.
+    pub fn create_buffer(&mut self, desc: BufferDesc) -> Result<BufferId, GraphError> {
+        desc.validate().map_err(GraphError::InvalidDescriptor)?;
+        let id = BufferId(self.buffers.len() as u32);
+        self.buffers.push(BufferResource {
+            id,
+            desc,
+            external: false,
+        });
+        Ok(id)
+    }
+
+    /// Imports a caller-owned logical buffer into the graph.
+    pub fn import_buffer(&mut self, desc: BufferDesc) -> Result<BufferId, GraphError> {
+        desc.validate().map_err(GraphError::InvalidDescriptor)?;
+        let id = BufferId(self.buffers.len() as u32);
+        self.buffers.push(BufferResource {
+            id,
+            desc,
+            external: true,
+        });
+        Ok(id)
+    }
+
+    /// Returns the descriptor of a declared logical buffer.
+    pub fn buffer_desc(&self, buffer: BufferId) -> Option<BufferDesc> {
+        self.buffers
+            .get(buffer.0 as usize)
+            .filter(|resource| resource.id == buffer)
+            .map(|resource| resource.desc)
+    }
+
     /// Returns the descriptor of a declared logical texture.
     pub fn texture_desc(&self, texture: TextureId) -> Option<TextureDesc> {
         self.textures
@@ -745,6 +944,170 @@ impl RenderGraph {
         Ok(id)
     }
 
+    /// Adds a storage-buffer compute pass after validating resources and binding metadata.
+    pub fn add_buffer_compute_pass(
+        &mut self,
+        pass: BufferComputePass,
+    ) -> Result<PassId, GraphError> {
+        if pass.workgroups.contains(&0) {
+            return Err(GraphError::ZeroDispatch { label: pass.label });
+        }
+
+        for buffer in pass.reads.iter().chain(pass.writes.iter()) {
+            if !self.has_buffer(*buffer) {
+                return Err(GraphError::UnknownBuffer { buffer: *buffer });
+            }
+        }
+        if pass.writes.iter().any(|buffer| pass.reads.contains(buffer)) {
+            return Err(GraphError::ReadWriteBufferAlias { label: pass.label });
+        }
+
+        let mut slots = HashSet::new();
+        for binding in &pass.bindings {
+            if !slots.insert(binding.slot) {
+                return Err(GraphError::DuplicateBindingSlot {
+                    label: pass.label,
+                    slot: binding.slot,
+                });
+            }
+            if !self.has_buffer(binding.buffer) {
+                return Err(GraphError::UnknownBuffer {
+                    buffer: binding.buffer,
+                });
+            }
+            let resource = self
+                .buffer_resource(binding.buffer)
+                .expect("validated buffer");
+            if !resource.desc.usage.contains(BufferUsage::STORAGE) {
+                return Err(GraphError::MissingBufferUsage {
+                    buffer: binding.buffer,
+                    required: BufferUsage::STORAGE,
+                });
+            }
+            if let Some(range) = binding.range {
+                range
+                    .validate(resource.desc)
+                    .map_err(GraphError::InvalidBufferRange)?;
+            }
+            let declared = match binding.access {
+                Access::Read => pass.reads.contains(&binding.buffer),
+                Access::Write => pass.writes.contains(&binding.buffer),
+                Access::ReadWrite => {
+                    pass.reads.contains(&binding.buffer) && pass.writes.contains(&binding.buffer)
+                }
+            };
+            if !declared {
+                return Err(GraphError::BindingAccessMismatch {
+                    label: pass.label,
+                    buffer: binding.buffer,
+                    access: binding.access,
+                });
+            }
+        }
+
+        let id = PassId(self.passes.len() as u32);
+        self.passes.push(Pass::BufferCompute(pass));
+        Ok(id)
+    }
+
+    /// Adds a mixed texture/storage-buffer compute pass after validating every binding.
+    pub fn add_mixed_compute_pass(&mut self, pass: MixedComputePass) -> Result<PassId, GraphError> {
+        if pass.workgroups.contains(&0) {
+            return Err(GraphError::ZeroDispatch { label: pass.label });
+        }
+        if pass.reads.len() > 1 || pass.writes.len() > 1 {
+            return Err(GraphError::MixedTextureArity { label: pass.label });
+        }
+        for texture in pass.reads.iter().chain(pass.writes.iter()) {
+            if !self.has_texture(*texture) {
+                return Err(GraphError::UnknownTexture { texture: *texture });
+            }
+        }
+        for texture in &pass.reads {
+            let resource = self.texture_resource(*texture).expect("validated texture");
+            if !resource.desc.usage.contains(TextureUsage::SAMPLED) {
+                return Err(GraphError::MissingTextureUsage {
+                    texture: *texture,
+                    required: TextureUsage::SAMPLED,
+                });
+            }
+        }
+        for texture in &pass.writes {
+            if self.history_textures.contains(texture) {
+                return Err(GraphError::HistoryWrite { texture: *texture });
+            }
+            let resource = self.texture_resource(*texture).expect("validated texture");
+            if !resource.desc.usage.contains(TextureUsage::STORAGE) {
+                return Err(GraphError::MissingTextureUsage {
+                    texture: *texture,
+                    required: TextureUsage::STORAGE,
+                });
+            }
+        }
+        if pass
+            .reads
+            .iter()
+            .any(|texture| pass.writes.contains(texture))
+        {
+            return Err(GraphError::ReadWriteAlias { label: pass.label });
+        }
+        let mut slots = HashSet::new();
+        for binding in &pass.buffer_bindings {
+            if !slots.insert(binding.slot) {
+                return Err(GraphError::DuplicateBindingSlot {
+                    label: pass.label,
+                    slot: binding.slot,
+                });
+            }
+            if !self.has_buffer(binding.buffer) {
+                return Err(GraphError::UnknownBuffer {
+                    buffer: binding.buffer,
+                });
+            }
+            let resource = self
+                .buffer_resource(binding.buffer)
+                .expect("validated buffer");
+            if !resource.desc.usage.contains(BufferUsage::STORAGE) {
+                return Err(GraphError::MissingBufferUsage {
+                    buffer: binding.buffer,
+                    required: BufferUsage::STORAGE,
+                });
+            }
+            if let Some(range) = binding.range {
+                range
+                    .validate(resource.desc)
+                    .map_err(GraphError::InvalidBufferRange)?;
+            }
+            let declared = match binding.access {
+                Access::Read => pass.buffer_reads.contains(&binding.buffer),
+                Access::Write => pass.buffer_writes.contains(&binding.buffer),
+                Access::ReadWrite => {
+                    pass.buffer_reads.contains(&binding.buffer)
+                        && pass.buffer_writes.contains(&binding.buffer)
+                }
+            };
+            if !declared {
+                return Err(GraphError::BindingAccessMismatch {
+                    label: pass.label,
+                    buffer: binding.buffer,
+                    access: binding.access,
+                });
+            }
+        }
+        let expected_slot = (pass.reads.len() + pass.writes.len()) as u32;
+        if pass
+            .buffer_bindings
+            .iter()
+            .enumerate()
+            .any(|(index, binding)| binding.slot != expected_slot + index as u32)
+        {
+            return Err(GraphError::NonSequentialBindingSlot { label: pass.label });
+        }
+        let id = PassId(self.passes.len() as u32);
+        self.passes.push(Pass::MixedCompute(pass));
+        Ok(id)
+    }
+
     /// Registers portable WGSL for a logical shader used by a compute pass.
     pub fn register_wgsl(
         &mut self,
@@ -794,20 +1157,68 @@ impl RenderGraph {
         Ok(id)
     }
 
+    /// Adds a tightly packed upload operation for a logical buffer.
+    pub fn add_buffer_upload(
+        &mut self,
+        buffer: BufferId,
+        data: Vec<u8>,
+    ) -> Result<PassId, GraphError> {
+        let resource = self
+            .buffers
+            .get(buffer.0 as usize)
+            .filter(|resource| resource.id == buffer)
+            .ok_or(GraphError::UnknownBuffer { buffer })?;
+        if !resource.desc.usage.contains(BufferUsage::COPY_DST) {
+            return Err(GraphError::MissingBufferUsage {
+                buffer,
+                required: BufferUsage::COPY_DST,
+            });
+        }
+        let expected = usize::try_from(resource.desc.size)
+            .map_err(|_| GraphError::BufferUploadTooLarge { buffer })?;
+        if data.len() != expected {
+            return Err(GraphError::BufferUploadLength {
+                buffer,
+                expected,
+                actual: data.len(),
+            });
+        }
+        let id = PassId(self.passes.len() as u32);
+        self.passes.push(Pass::BufferUpload { buffer, data });
+        Ok(id)
+    }
+
     /// Validates and freezes the graph into an immutable render plan.
     pub fn finish(self) -> Result<RenderPlan, GraphError> {
         let mut writers = HashMap::<TextureId, Vec<usize>>::new();
+        let mut buffer_writers = HashMap::<BufferId, Vec<usize>>::new();
         for (index, pass) in self.passes.iter().enumerate() {
-            let texture = match pass {
-                Pass::Upload { texture, .. } => *texture,
+            match pass {
+                Pass::Upload { texture, .. } => {
+                    writers.entry(*texture).or_default().push(index);
+                }
+                Pass::BufferUpload { buffer, .. } => {
+                    buffer_writers.entry(*buffer).or_default().push(index);
+                }
                 Pass::Compute(compute) => {
                     for texture in &compute.writes {
                         writers.entry(*texture).or_default().push(index);
                     }
-                    continue;
                 }
-            };
-            writers.entry(texture).or_default().push(index);
+                Pass::MixedCompute(compute) => {
+                    for texture in &compute.writes {
+                        writers.entry(*texture).or_default().push(index);
+                    }
+                    for buffer in &compute.buffer_writes {
+                        buffer_writers.entry(*buffer).or_default().push(index);
+                    }
+                }
+                Pass::BufferCompute(compute) => {
+                    for buffer in &compute.writes {
+                        buffer_writers.entry(*buffer).or_default().push(index);
+                    }
+                }
+            }
         }
 
         let mut edges = vec![HashSet::<usize>::new(); self.passes.len()];
@@ -841,17 +1252,76 @@ impl RenderGraph {
                 }
             }
         }
+        for (buffer, resource_writers) in &buffer_writers {
+            for pair in resource_writers.windows(2) {
+                add_edge(pair[0], pair[1]);
+            }
+            for (index, pass) in self.passes.iter().enumerate() {
+                if !pass_reads_buffer(pass, *buffer) {
+                    continue;
+                }
+                let writer = resource_writers
+                    .iter()
+                    .rev()
+                    .find(|writer| **writer < index)
+                    .or_else(|| resource_writers.first())
+                    .copied();
+                if let Some(writer) = writer {
+                    add_edge(writer, index);
+                } else if !self
+                    .buffers
+                    .get(buffer.0 as usize)
+                    .is_some_and(|resource| resource.external)
+                {
+                    return Err(GraphError::ReadBeforeWriteBuffer { buffer: *buffer });
+                }
+            }
+        }
         for pass in &self.passes {
-            if let Pass::Compute(compute) = pass {
-                for texture in &compute.reads {
-                    let imported = self
-                        .textures
-                        .get(texture.0 as usize)
-                        .is_some_and(|resource| resource.external);
-                    if !imported && !writers.contains_key(texture) {
-                        return Err(GraphError::ReadBeforeWrite { texture: *texture });
+            match pass {
+                Pass::Compute(compute) => {
+                    for texture in &compute.reads {
+                        let imported = self
+                            .textures
+                            .get(texture.0 as usize)
+                            .is_some_and(|resource| resource.external);
+                        if !imported && !writers.contains_key(texture) {
+                            return Err(GraphError::ReadBeforeWrite { texture: *texture });
+                        }
                     }
                 }
+                Pass::MixedCompute(compute) => {
+                    for texture in &compute.reads {
+                        let imported = self
+                            .textures
+                            .get(texture.0 as usize)
+                            .is_some_and(|resource| resource.external);
+                        if !imported && !writers.contains_key(texture) {
+                            return Err(GraphError::ReadBeforeWrite { texture: *texture });
+                        }
+                    }
+                    for buffer in &compute.buffer_reads {
+                        let imported = self
+                            .buffers
+                            .get(buffer.0 as usize)
+                            .is_some_and(|resource| resource.external);
+                        if !imported && !buffer_writers.contains_key(buffer) {
+                            return Err(GraphError::ReadBeforeWriteBuffer { buffer: *buffer });
+                        }
+                    }
+                }
+                Pass::BufferCompute(compute) => {
+                    for buffer in &compute.reads {
+                        let imported = self
+                            .buffers
+                            .get(buffer.0 as usize)
+                            .is_some_and(|resource| resource.external);
+                        if !imported && !buffer_writers.contains_key(buffer) {
+                            return Err(GraphError::ReadBeforeWriteBuffer { buffer: *buffer });
+                        }
+                    }
+                }
+                Pass::Upload { .. } | Pass::BufferUpload { .. } => {}
             }
         }
 
@@ -884,6 +1354,7 @@ impl RenderGraph {
 
         Ok(RenderPlan {
             textures: self.textures,
+            buffers: self.buffers,
             passes,
             shader_sources: self.shader_sources,
             history_textures: self.history_textures,
@@ -896,8 +1367,20 @@ impl RenderGraph {
             .is_some_and(|resource| resource.id == id)
     }
 
+    fn has_buffer(&self, id: BufferId) -> bool {
+        self.buffers
+            .get(id.0 as usize)
+            .is_some_and(|resource| resource.id == id)
+    }
+
     fn texture_resource(&self, id: TextureId) -> Option<&TextureResource> {
         self.textures
+            .get(id.0 as usize)
+            .filter(|resource| resource.id == id)
+    }
+
+    fn buffer_resource(&self, id: BufferId) -> Option<&BufferResource> {
+        self.buffers
             .get(id.0 as usize)
             .filter(|resource| resource.id == id)
     }
@@ -905,8 +1388,17 @@ impl RenderGraph {
 
 fn pass_reads(pass: &Pass, texture: TextureId) -> bool {
     match pass {
-        Pass::Upload { .. } => false,
+        Pass::Upload { .. } | Pass::BufferUpload { .. } | Pass::BufferCompute(_) => false,
         Pass::Compute(compute) => compute.reads.contains(&texture),
+        Pass::MixedCompute(compute) => compute.reads.contains(&texture),
+    }
+}
+
+fn pass_reads_buffer(pass: &Pass, buffer: BufferId) -> bool {
+    match pass {
+        Pass::BufferCompute(compute) => compute.reads.contains(&buffer),
+        Pass::MixedCompute(compute) => compute.buffer_reads.contains(&buffer),
+        Pass::Upload { .. } | Pass::BufferUpload { .. } | Pass::Compute(_) => false,
     }
 }
 
@@ -917,12 +1409,45 @@ pub enum GraphError {
     InvalidDescriptor(DescriptorError),
     /// A pass references a resource that is not declared in this graph.
     UnknownTexture { texture: TextureId },
+    /// A pass references a buffer that is not declared in this graph.
+    UnknownBuffer { buffer: BufferId },
     /// A compute pass has a zero workgroup dimension.
     ZeroDispatch { label: String },
+    /// A mixed pass supports at most one input and one output texture.
+    MixedTextureArity { label: String },
+    /// Mixed storage bindings must start at slot 2 and remain contiguous.
+    NonSequentialBindingSlot { label: String },
     /// A pass declares a resource as both read and write.
     ReadWriteAlias { label: String },
     /// A pass reads a resource before any pass writes it.
     ReadBeforeWrite { texture: TextureId },
+    /// A pass reads a buffer before any pass writes it.
+    ReadBeforeWriteBuffer { buffer: BufferId },
+    /// A buffer pass declares the same buffer as read and write.
+    ReadWriteBufferAlias { label: String },
+    /// A storage buffer does not declare the required usage.
+    MissingBufferUsage {
+        buffer: BufferId,
+        required: BufferUsage,
+    },
+    /// A buffer binding range is outside its declaration.
+    InvalidBufferRange(BufferRangeError),
+    /// Two buffer bindings use the same shader slot.
+    DuplicateBindingSlot { label: String, slot: u32 },
+    /// A binding access mode is not represented in the pass read/write sets.
+    BindingAccessMismatch {
+        label: String,
+        buffer: BufferId,
+        access: Access,
+    },
+    /// A buffer upload exceeds the host address space.
+    BufferUploadTooLarge { buffer: BufferId },
+    /// A buffer upload has a different length than its declaration.
+    BufferUploadLength {
+        buffer: BufferId,
+        expected: usize,
+        actual: usize,
+    },
     /// A persistent history resource is read-only inside a graph.
     HistoryWrite { texture: TextureId },
     /// A graph operation requires a texture format that the resource does not provide.
@@ -962,16 +1487,63 @@ impl fmt::Display for GraphError {
                 write!(formatter, "invalid graph descriptor: {error}")
             }
             Self::UnknownTexture { texture } => write!(formatter, "unknown texture {texture:?}"),
+            Self::UnknownBuffer { buffer } => write!(formatter, "unknown buffer {buffer:?}"),
             Self::ZeroDispatch { label } => {
                 write!(formatter, "pass {label:?} has a zero dispatch dimension")
             }
+            Self::MixedTextureArity { label } => write!(
+                formatter,
+                "mixed pass {label:?} must have at most one input and one output texture"
+            ),
+            Self::NonSequentialBindingSlot { label } => write!(
+                formatter,
+                "mixed pass {label:?} storage bindings must be contiguous after texture bindings"
+            ),
             Self::ReadWriteAlias { label } => write!(
                 formatter,
                 "pass {label:?} reads and writes the same texture"
             ),
+            Self::ReadWriteBufferAlias { label } => write!(
+                formatter,
+                "buffer pass {label:?} reads and writes the same buffer"
+            ),
             Self::ReadBeforeWrite { texture } => write!(
                 formatter,
                 "texture {texture:?} is read before it is written"
+            ),
+            Self::ReadBeforeWriteBuffer { buffer } => {
+                write!(formatter, "buffer {buffer:?} is read before it is written")
+            }
+            Self::DuplicateBindingSlot { label, slot } => write!(
+                formatter,
+                "buffer pass {label:?} declares binding slot {slot} more than once"
+            ),
+            Self::BindingAccessMismatch {
+                label,
+                buffer,
+                access,
+            } => write!(
+                formatter,
+                "buffer pass {label:?} declares {access:?} access for {buffer:?} inconsistently"
+            ),
+            Self::MissingBufferUsage { buffer, required } => write!(
+                formatter,
+                "buffer {buffer:?} does not declare required usage {required:?}"
+            ),
+            Self::InvalidBufferRange(error) => write!(formatter, "invalid buffer range: {error}"),
+            Self::BufferUploadTooLarge { buffer } => {
+                write!(
+                    formatter,
+                    "upload for buffer {buffer:?} exceeds host limits"
+                )
+            }
+            Self::BufferUploadLength {
+                buffer,
+                expected,
+                actual,
+            } => write!(
+                formatter,
+                "upload for buffer {buffer:?} has {actual} bytes, expected {expected}"
             ),
             Self::HistoryWrite { texture } => {
                 write!(

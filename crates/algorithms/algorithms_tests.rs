@@ -39,6 +39,163 @@ fn production_shader_assets_are_non_empty_and_have_compute_entry_points() {
 }
 
 #[test]
+fn gpu_statistics_equalization_plan_declares_complete_rgba8_pipeline() {
+    let plan = GpuStatisticsGraphBuilder::new(Extent::new_2d(17, 13), PixelFormat::Rgba8)
+        .build_equalization(EqualizationConfig)
+        .expect("RGBA8 equalization must be supported");
+
+    assert_eq!(plan.extent(), Extent::new_2d(17, 13));
+    assert_eq!(plan.format(), PixelFormat::Rgba8);
+    assert_eq!(
+        plan.stages().as_slice(),
+        &[
+            StatisticsStage::ClearHistogram,
+            StatisticsStage::BuildHistogram,
+            StatisticsStage::ReduceHistogram,
+            StatisticsStage::BuildLut,
+            StatisticsStage::ApplyLut,
+        ]
+    );
+    assert_eq!(plan.dispatches()[1].workgroups(), [2, 1, 1]);
+    assert_eq!(plan.dispatches()[2].workgroups(), [1, 1, 1]);
+    assert!(
+        plan.shader_source(StatisticsStage::BuildHistogram)
+            .contains("atomicAdd")
+    );
+    assert!(
+        plan.shader_source(StatisticsStage::ApplyLut)
+            .contains("textureStore")
+    );
+}
+
+#[test]
+fn gpu_statistics_auto_levels_plan_contains_percentile_parameters() {
+    let config = AutoLevelsGpuConfig::new(0.01, 0.99).expect("valid percentiles");
+    let plan = GpuStatisticsGraphBuilder::new(Extent::new_2d(17, 13), PixelFormat::Rgba8)
+        .build_auto_levels(config)
+        .expect("RGBA8 auto-levels must be supported");
+
+    assert_eq!(
+        plan.stages().as_slice(),
+        &[
+            StatisticsStage::ClearHistogram,
+            StatisticsStage::BuildHistogram,
+            StatisticsStage::ReduceHistogram,
+            StatisticsStage::BuildLut,
+            StatisticsStage::ApplyLut,
+        ]
+    );
+    assert_eq!(plan.parameters().low_percentile, 0.01);
+    assert_eq!(plan.parameters().high_percentile, 0.99);
+    assert_eq!(plan.parameters().bins, 256);
+}
+
+#[test]
+fn gpu_statistics_rejects_non_rgba8_formats_without_fallback() {
+    for format in [
+        PixelFormat::Rgba16,
+        PixelFormat::Rgba16Float,
+        PixelFormat::Rgba32Float,
+    ] {
+        let error = GpuStatisticsGraphBuilder::new(Extent::new_2d(1, 1), format)
+            .build_equalization(EqualizationConfig)
+            .expect_err("unsupported formats must not silently use a CPU fallback");
+
+        assert_eq!(error, StatisticsGpuError::UnsupportedFormat { format });
+    }
+}
+
+#[test]
+fn gpu_statistics_wgsl_assets_parse_and_validate() {
+    for stage in StatisticsStage::ALL {
+        let source = stage.shader_source();
+        let module = naga::front::wgsl::parse_str(source)
+            .unwrap_or_else(|error| panic!("WGSL parse failed for {stage:?}: {error}"));
+        naga::valid::Validator::new(
+            naga::valid::ValidationFlags::all(),
+            naga::valid::Capabilities::empty(),
+        )
+        .validate(&module)
+        .unwrap_or_else(|error| panic!("WGSL validation failed for {stage:?}: {error}"));
+    }
+}
+
+#[test]
+fn gpu_watershed_contract_is_bounded_and_shader_validates() {
+    let config = GpuWatershedConfig::new(37, 20, 64).expect("valid watershed config");
+    assert_eq!(config.workgroups(), [3, 2, 1]);
+    let module = naga::front::wgsl::parse_str(config.shader_source())
+        .expect("GPU watershed WGSL must parse");
+    naga::valid::Validator::new(
+        naga::valid::ValidationFlags::all(),
+        naga::valid::Capabilities::empty(),
+    )
+    .validate(&module)
+    .expect("GPU watershed WGSL must validate");
+    assert!(GpuWatershedConfig::new(1, 1, 0).is_err());
+    assert_eq!(config.tie_policy_word(), 0);
+    assert_eq!(
+        config
+            .with_tie_policy(GpuWatershedTiePolicy::HighestMarker)
+            .tie_policy_word(),
+        1
+    );
+}
+
+#[test]
+fn gpu_statistics_histogram_and_lut_plans_keep_storage_resources_explicit() {
+    let histogram = GpuStatisticsGraphBuilder::new(Extent::new_2d(1, 1), PixelFormat::Rgba8)
+        .build_histogram()
+        .expect("RGBA8 histogram must be supported");
+    assert_eq!(histogram.stages().len(), 3);
+    assert_eq!(
+        histogram.dispatches()[0].resources(),
+        &[StatisticsResource::Histogram, StatisticsResource::Partials]
+    );
+
+    let lut = GpuStatisticsGraphBuilder::new(Extent::new_2d(1, 1), PixelFormat::Rgba8)
+        .build_lut()
+        .expect("RGBA8 LUT must be supported");
+    assert_eq!(lut.stages().len(), 4);
+    assert_eq!(lut.dispatches()[3].stage(), StatisticsStage::BuildLut);
+}
+
+#[test]
+fn gpu_equalization_builds_a_mixed_texture_storage_graph() {
+    let plan = GpuStatisticsGraphBuilder::new(Extent::new_2d(17, 13), PixelFormat::Rgba8)
+        .build_equalization(EqualizationConfig)
+        .unwrap();
+    let pixels = vec![128_u8; 17 * 13 * 4];
+    let (graph, output) = plan
+        .into_equalization_graph(pixels)
+        .expect("equalization graph must be executable");
+    assert_eq!(graph.textures().len(), 2);
+    assert_eq!(graph.buffers().len(), 3);
+    assert_eq!(graph.passes().len(), 6);
+    let motionforge_gpu::Pass::MixedCompute(last) = graph.passes().last().unwrap() else {
+        panic!("equalization output must be a mixed pass");
+    };
+    assert_eq!(last.writes, vec![output]);
+    assert!(
+        graph
+            .passes()
+            .iter()
+            .any(|pass| matches!(pass, motionforge_gpu::Pass::MixedCompute(_)))
+    );
+}
+
+#[test]
+fn gpu_statistics_rejects_invalid_extents_and_percentiles() {
+    let error = GpuStatisticsGraphBuilder::new(Extent::new_2d(0, 1), PixelFormat::Rgba8)
+        .build_histogram()
+        .expect_err("zero-sized images cannot produce dispatches");
+    assert_eq!(error, StatisticsGpuError::InvalidExtent);
+
+    assert!(AutoLevelsGpuConfig::new(0.5, 0.5).is_err());
+    assert!(AutoLevelsGpuConfig::new(-0.1, 0.9).is_err());
+}
+
+#[test]
 fn production_shader_assets_parse_and_validate_as_wgsl() {
     let sources = [
         ("temporal_blend", TEMPORAL_BLEND_WGSL),

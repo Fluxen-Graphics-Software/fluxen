@@ -5,38 +5,51 @@
 //! import path.
 
 pub use motionforge_algorithms::{
-    AffineWarp, BilinearTranslationWarp, Blend, BlendError, BlendMode, BlurError,
-    BrightnessContrast, ColorConversion, ColorEffectError, ColorGrade, ColorGradeBuilder,
-    ColorPrimaries, ColorProfile, ColorRange, ColorTransform, Complex32, Curves, Deflicker,
-    DenseMotionField, DenseMotionVector, DenseOpticalFlow, Exposure, Fft2d, FlareAnimation,
-    FlareColor, FlareElement, FlareElementId, FlareElementSpec, FlareError, FlareFlickerMode,
-    FlareFrame, FlareOcclusion, FlareOcclusionChannel, FlareOutput, FlareSource, FlareSourceSet,
-    FrameInterpolation, Gamma, GaussianBlur, HueRotate, LensFlare, Levels, LiftGammaGain,
-    LuminanceSourceExtraction, LuminanceTracker, LuminanceTracking, Lut3d, MotionError,
-    MotionSequenceError, MotionVector, PhaseCorrelation, ProjectiveWarp, RollingShutterCorrection,
-    Saturation, Sharpen, Sobel, SobelError, SourceConfidenceReduction, StabilizationConfig,
-    StabilizationCrop, StabilizationTransform, TemporalBlend, TemporalDenoise, TemporalError,
-    TrackedFlareSource, TrackingError, TrajectoryError, TrajectoryPoint, TransferFunction,
-    TranslationEstimate, TranslationWarp, Vibrance, WhiteBalance, blur_rgba8, blur_rgba8_tiled,
-    brightness_contrast_rgba8, color_grade_rgba8, color_grade_with_lut_rgba8,
-    cross_correlate_rgba8, dense_optical_flow_rgba8, dense_optical_flow_rgba8_tiled,
-    detect_luminance_sources_rgba8, exposure_rgba8, fft_2d, gamma_rgba8, hue_rotate_rgba8, ifft_2d,
-    interpolate_rgba8, lens_flare_animated_rgba8, lens_flare_rgba8, levels_rgba8,
-    lift_gamma_gain_rgba8, phase_correlate_rgba8, rolling_shutter_rgba8, saturation_rgba8,
-    smooth_trajectory, sobel_rgba8, stabilization_corrections, temporal_blend_rgba8,
-    temporal_denoise_rgba8, trajectory_from_dense_motion, translation_from_correlation_surface,
+    AdaptiveThreshold, AffineWarp, AutoLevelsConfig, BilinearTranslationWarp,
+    BinaryMorphologyConfig, BinaryWatershedLabel, BinaryWatershedOptions, BinaryWatershedResult,
+    Blend, BlendError, BlendMode, BlurError, BrightnessContrast, ClassicError, ColorConversion,
+    ColorEffectError, ColorGrade, ColorGradeBuilder, ColorPrimaries, ColorProfile, ColorRange,
+    ColorTransform, Complex32, CropRect, Curves, Deflicker, DenseMotionField, DenseMotionVector,
+    DenseOpticalFlow, Exposure, Fft2d, FlareAnimation, FlareColor, FlareElement, FlareElementId,
+    FlareElementSpec, FlareError, FlareFlickerMode, FlareFrame, FlareOcclusion,
+    FlareOcclusionChannel, FlareOutput, FlareSource, FlareSourceSet, FlipAxis, FrameInterpolation,
+    Gamma, GaussianBlur, GpuStatisticsGraphBuilder, GpuStatisticsPlan, GpuWatershedConfig,
+    GpuWatershedError, GpuWatershedReport, GpuWatershedTiePolicy, GrayscaleMorphologyConfig,
+    Histogram, HistogramAlphaPolicy, HistogramConfig, HistogramDomain, HistogramRange, HueRotate,
+    LensFlare, Levels, LiftGammaGain, LuminanceSourceExtraction, LuminanceTracker,
+    LuminanceTracking, Lut3d, MorphologyAlphaPolicy, MorphologyChannelPolicy, MorphologyConfig,
+    MorphologyError, MorphologyRadius, MotionError, MotionSequenceError, MotionVector,
+    OutOfRangePolicy, PercentileRange, PhaseCorrelation, ProjectiveWarp, PseudocolorPalette,
+    QuarterTurn, ResizeFilter, RollingShutterCorrection, Saturation, Sharpen, Sobel, SobelError,
+    SourceConfidenceReduction, StabilizationConfig, StabilizationCrop, StabilizationTransform,
+    StatisticsError, TemporalBlend, TemporalDenoise, TemporalError, TrackedFlareSource,
+    TrackingError, TrajectoryError, TrajectoryPoint, TransferFunction, TranslationEstimate,
+    TranslationWarp, Vibrance, WatershedConnectivity, WhiteBalance, adaptive_threshold_rgba8,
+    align_brightness_rgba8, align_brightness_rgba32f, auto_contrast_rgba8, auto_levels_rgba8,
+    binary_watershed, black_hat_rgba8, blur_rgba8, blur_rgba8_tiled, brightness_contrast_rgba8,
+    brightness_histogram_rgba8, brightness_histogram_rgba32f, closing_rgba8, color_grade_rgba8,
+    color_grade_with_lut_rgba8, crop_rgba8, cross_correlate_rgba8, dense_optical_flow_rgba8,
+    dense_optical_flow_rgba8_tiled, detect_luminance_sources_rgba8, dilate_rgba8,
+    equalize_brightness_rgba8, equalize_rgb_rgba8, erode_rgba8, exposure_rgba8, fft_2d, flip_rgba8,
+    gamma_rgba8, grayscale_rgba8, hue_rotate_rgba8, ifft_2d, interpolate_rgba8, laplacian_rgba8,
+    lens_flare_animated_rgba8, lens_flare_rgba8, levels_rgba8, lift_gamma_gain_rgba8,
+    morphological_gradient_rgba8, negative_rgba8, opening_rgba8, phase_correlate_rgba8,
+    pseudocolor_rgba8, resize_rgba8, rgb_histograms_rgba8, rolling_shutter_rgba8,
+    rotate_quarter_rgba8, saturation_rgba8, smooth_trajectory, sobel_rgba8,
+    stabilization_corrections, temporal_blend_rgba8, temporal_denoise_rgba8, threshold_rgba8,
+    top_hat_rgba8, trajectory_from_dense_motion, translation_from_correlation_surface,
     vibrance_rgba8, warp_rgba8_affine, warp_rgba8_bilinear_translation, warp_rgba8_projective,
     warp_rgba8_translation, white_balance_rgba8,
 };
 pub use motionforge_core::{
-    AllocationError, AlphaMode, BorderPolicy, BufferError, CancellationToken, ChannelRole,
-    ColorMetadata, ColorSpace, ConfidenceFieldDesc, DescriptorError, DiscontinuityPolicy, Extent,
-    FrameContinuity, FrameDesc, FrameHistory, FrameTimeline, HistoryError, ImageBuffer, ImageDesc,
-    ImageKind, MemoryBudget, MotionFieldDesc, MotionVectorConvention, MotionVectorUnits,
-    PixelFormat, Progress, ProgressReporter, ResourceDimension, Roi, RoiError, TemporalFrameAction,
-    TemporalRequirements, TemporalScheduleError, TemporalScheduler, TextureDesc, TextureUsage,
-    TileCoord, TileError, TileGrid, TileGridError, TileIter, TileShape, TileWindow, TimelineError,
-    Timestamp,
+    AllocationError, AlphaMode, BorderPolicy, BufferDesc, BufferError, BufferRange,
+    BufferRangeError, BufferUsage, CancellationToken, ChannelRole, ColorMetadata, ColorSpace,
+    ConfidenceFieldDesc, DescriptorError, DiscontinuityPolicy, Extent, FrameContinuity, FrameDesc,
+    FrameHistory, FrameTimeline, HistoryError, ImageBuffer, ImageDesc, ImageKind, MemoryBudget,
+    MotionFieldDesc, MotionVectorConvention, MotionVectorUnits, PixelFormat, Progress,
+    ProgressReporter, ResourceDimension, Roi, RoiError, TemporalFrameAction, TemporalRequirements,
+    TemporalScheduleError, TemporalScheduler, TextureDesc, TextureUsage, TileCoord, TileError,
+    TileGrid, TileGridError, TileIter, TileShape, TileWindow, TimelineError, Timestamp,
 };
 pub use motionforge_fx::{
     AffineWarpEffect, BilinearTranslationWarpEffect, BlendEffect, BrightnessContrastEffect,
@@ -48,8 +61,9 @@ pub use motionforge_fx::{
     TemporalBlendEffect, TemporalDenoiseEffect, TranslationWarpEffect, VibranceEffect,
 };
 pub use motionforge_gpu::{
-    Access, Backend, BackendCapabilities, ComputePass, Executor, FusionCandidate, FusionReport,
-    GraphError, OptimizationReport, Pass, PassId, RenderGraph, RenderPlan, ShaderId,
+    Access, Backend, BackendCapabilities, BufferBinding, BufferComputePass, BufferId,
+    BufferResource, ComputePass, Executor, FusionCandidate, FusionReport, GraphError,
+    MixedComputePass, OptimizationReport, Pass, PassId, RenderGraph, RenderPlan, ShaderId,
     SubmissionStatus, TextureId, TextureResource, TileExecutionPlan, TileLoweringError,
 };
 #[cfg(feature = "ffmpeg")]
@@ -69,8 +83,10 @@ pub use motionforge_io::{
 pub use motionforge_metal::{MetalBackend, MetalEncoder, MetalError, MetalSubmission};
 #[cfg(feature = "wgpu")]
 pub use motionforge_wgpu::{
-    GpuHistory, GpuTemporalSession, ReadbackTicket, TemporalSessionError, WgpuBackend,
-    WgpuBackendError, WgpuEncoder, WgpuSubmission,
+    BufferReadback, BufferReadbackTicket, GpuHistory, GpuTemporalSession, ReadbackTicket,
+    StorageBuffer, StorageBufferAccess, StorageBufferBinding, StorageBufferDescriptor,
+    StorageBufferUsage, StorageComputePass, TemporalSessionError, WgpuBackend, WgpuBackendError,
+    WgpuEncoder, WgpuStorageCapabilities, WgpuSubmission,
 };
 
 #[cfg(feature = "wgpu")]
@@ -83,11 +99,11 @@ pub use pipeline::{FrameProcessor, Pipeline, PipelineError, WgpuPipeline, WgpuPr
 /// every wildcard prelude import.
 pub mod prelude {
     pub use crate::{
-        Access, AlphaMode, Backend, ColorMetadata, ColorSpace, EffectChain, EffectContext,
-        EffectError, EffectNode, Executor, Extent, FrameDesc, GraphError, ImageBuffer, ImageDesc,
-        ImageKind, Pass, PixelFormat, RenderGraph, RenderPlan, ResourceDimension, ShaderEffect,
-        ShaderId, SubmissionStatus, TextureDesc, TextureId, TextureResource, TextureUsage,
-        Timestamp,
+        Access, AlphaMode, Backend, BufferDesc, BufferRange, BufferUsage, ColorMetadata,
+        ColorSpace, EffectChain, EffectContext, EffectError, EffectNode, Executor, Extent,
+        FrameDesc, GraphError, ImageBuffer, ImageDesc, ImageKind, Pass, PixelFormat, RenderGraph,
+        RenderPlan, ResourceDimension, ShaderEffect, ShaderId, SubmissionStatus, TextureDesc,
+        TextureId, TextureResource, TextureUsage, Timestamp,
     };
 
     #[cfg(feature = "wgpu")]
@@ -119,7 +135,11 @@ pub mod algorithms {
             APPLY_MASK_WGSL, BLEND_WGSL, BRIGHTNESS_CONTRAST_WGSL, COLOR_CONVERSION_WGSL,
             COLOR_GRADE_LUT_WGSL, COLOR_GRADE_WGSL, CURVES_WGSL, DENSE_OPTICAL_FLOW_WGSL,
             EXPOSURE_WGSL, FFT_BIT_REVERSE_WGSL, FFT_STAGE_WGSL, GAMMA_WGSL,
-            GAUSSIAN_HORIZONTAL_WGSL, GAUSSIAN_VERTICAL_WGSL, HUE_ROTATE_WGSL, INTERPOLATE_WGSL,
+            GAUSSIAN_HORIZONTAL_WGSL, GAUSSIAN_VERTICAL_WGSL, GPU_RGBA8_HISTOGRAM_STORAGE_WGSL,
+            GPU_STATISTICS_APPLY_LUT_WGSL, GPU_STATISTICS_BUILD_EQUALIZATION_LUT_WGSL,
+            GPU_STATISTICS_BUILD_HISTOGRAM_WGSL, GPU_STATISTICS_BUILD_LUT_WGSL,
+            GPU_STATISTICS_CLEAR_HISTOGRAM_WGSL, GPU_STATISTICS_REDUCE_HISTOGRAM_WGSL,
+            GPU_WATERSHED_WGSL, HUE_ROTATE_WGSL, INTERPOLATE_WGSL,
             LENS_FLARE_MULTI_CONFIDENCE_WGSL, LENS_FLARE_MULTI_OCCLUDED_WGSL,
             LENS_FLARE_MULTI_WGSL, LENS_FLARE_OCCLUDED_WGSL, LENS_FLARE_WGSL, LEVELS_WGSL,
             LIFT_GAMMA_GAIN_WGSL, LUMINANCE_SOURCE_REDUCTION_WGSL, LUMINANCE_SOURCE_WGSL,
@@ -184,8 +204,9 @@ pub use session::{ProcessedFrame, ProcessingSessionError, WgpuProcessingSession}
 /// Advanced graph types that remain available without exposing implementation crate names.
 pub mod graph {
     pub use motionforge_gpu::{
-        Access, Backend, ComputePass, Executor, GraphError, OptimizationReport, Pass, PassId,
-        RenderGraph, RenderPlan, ShaderId, SubmissionStatus, TextureId, TextureResource,
+        Access, Backend, ComputePass, Executor, GraphError, MixedComputePass, OptimizationReport,
+        Pass, PassId, RenderGraph, RenderPlan, ShaderId, SubmissionStatus, TextureId,
+        TextureResource,
     };
 }
 

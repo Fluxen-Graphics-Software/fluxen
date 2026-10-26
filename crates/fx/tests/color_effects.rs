@@ -209,7 +209,10 @@ fn shader_effect_builds_a_3d_dispatch_through_the_public_effect_contract() {
     assert_eq!(plan.passes().len(), 1);
     let workgroups = match &plan.passes()[0] {
         motionforge_gpu::Pass::Compute(pass) => pass.workgroups,
-        motionforge_gpu::Pass::Upload { .. } => panic!("expected a compute pass"),
+        motionforge_gpu::Pass::Upload { .. }
+        | motionforge_gpu::Pass::BufferUpload { .. }
+        | motionforge_gpu::Pass::BufferCompute(_)
+        | motionforge_gpu::Pass::MixedCompute(_) => panic!("expected a compute pass"),
     };
     assert_eq!(workgroups, [3, 3, 3]);
 }
