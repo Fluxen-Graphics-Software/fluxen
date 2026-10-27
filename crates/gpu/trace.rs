@@ -1,10 +1,11 @@
 use std::{error::Error, fmt};
 
-use motionforge_core::{PixelFormat, ResourceDimension};
+use motionforge_core::{BorderPolicy, PixelFormat, ResourceDimension, TileWindow};
 
 use crate::{
     Backend, BackendCapabilities, ExternalInferencePass, ExternalPassExecutor,
-    ExternalResourceLease, FrameDesc, Pass, RenderPlan, SubmissionStatus,
+    ExternalResourceLease, FrameDesc, Pass, PlanStep, PointwiseOperation, RenderPlan,
+    SubmissionStatus, TensorConversionExecution, TileExecutionPlan, TilePassCompatibility,
 };
 
 const TRACE_DIMENSIONS: &[ResourceDimension] = &[
@@ -20,12 +21,49 @@ const TRACE_FORMATS: &[PixelFormat] = &[
 ];
 
 /// A backend event emitted by [`TraceBackend`].
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq)]
 pub enum TraceEvent {
     /// A frame encoder was created.
     BeginFrame { index: u64 },
     /// A plan pass was encoded.
     EncodePass { kind: &'static str, label: String },
+    /// A generated semantic pointwise shader replaced multiple ordinary passes.
+    EncodeFusedPointwise {
+        /// Index of the fused pass in the optimized plan.
+        pass_index: usize,
+        /// Generated shader identity.
+        shader: crate::ShaderId,
+        /// Semantic operations represented by the generated shader.
+        operations: Vec<PointwiseOperation>,
+    },
+    /// A validated image/tensor conversion was encoded.
+    EncodeTensorConversion {
+        /// Conversion direction.
+        kind: crate::TensorConversionKind,
+        /// Conversion label.
+        label: String,
+        /// Logical image resource.
+        texture: crate::TextureId,
+        /// Logical tensor resource.
+        tensor: crate::TensorId,
+    },
+    /// An explicit tile window was encoded by the trace backend.
+    EncodeTileDispatch {
+        /// Zero-based pass index in the render plan.
+        pass_index: usize,
+        /// Row-major tile index within the selected windows.
+        tile_index: usize,
+        /// Shader identity attached to the tile pass.
+        shader: crate::ShaderId,
+        /// Explicit source/core/halo window.
+        window: TileWindow,
+        /// Border sampling policy carried by the tile ABI.
+        border_policy: BorderPolicy,
+        /// Validated tile compatibility class.
+        compatibility: TilePassCompatibility,
+        /// Workgroups derived from the tile core.
+        workgroups: [u32; 3],
+    },
     /// A frame encoder was submitted.
     Submit { index: u64 },
 }
@@ -145,20 +183,105 @@ impl Backend for TraceBackend {
         plan: &RenderPlan,
         _encoder: &mut Self::Encoder,
     ) -> Result<(), Self::Error> {
-        for pass in plan.passes() {
-            let (kind, label) = match pass {
-                Pass::Upload { texture, .. } => ("upload", format!("texture-{}", texture.index())),
+        let mut pass_index = 0;
+        for step in plan.steps() {
+            match step {
+                PlanStep::Pass { pass_id, pass, .. } => {
+                    if let Some(operations) = plan.fused_operations(pass_id)
+                        && let Pass::Compute(compute) = pass
+                    {
+                        self.events.push(TraceEvent::EncodeFusedPointwise {
+                            pass_index,
+                            shader: compute.shader.clone(),
+                            operations: operations.to_vec(),
+                        });
+                        pass_index += 1;
+                        continue;
+                    }
+                    let (kind, label) = match pass {
+                        Pass::Upload { texture, .. } => {
+                            ("upload", format!("texture-{}", texture.index()))
+                        }
+                        Pass::BufferUpload { buffer, .. } => {
+                            ("buffer-upload", format!("buffer-{}", buffer.index()))
+                        }
+                        Pass::Compute(compute) => ("compute", compute.label.clone()),
+                        Pass::MixedCompute(compute) => ("mixed-compute", compute.label.clone()),
+                        Pass::BufferCompute(compute) => ("buffer-compute", compute.label.clone()),
+                        Pass::ExternalInference(inference) => {
+                            ("external-inference", inference.label.clone())
+                        }
+                    };
+                    self.events.push(TraceEvent::EncodePass { kind, label });
+                    pass_index += 1;
+                }
+                PlanStep::TensorConversion { conversion, .. } => {
+                    let operation = plan
+                        .tensor_conversion_execution(conversion)
+                        .map_err(|_| TraceError)?;
+                    self.execute_tensor_conversion(&operation, _encoder)?;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn execute_tensor_conversion(
+        &mut self,
+        conversion: &TensorConversionExecution,
+        _encoder: &mut Self::Encoder,
+    ) -> Result<(), Self::Error> {
+        self.events.push(TraceEvent::EncodeTensorConversion {
+            kind: conversion.kind,
+            label: conversion.label.clone(),
+            texture: conversion.texture,
+            tensor: conversion.tensor,
+        });
+        Ok(())
+    }
+
+    fn execute_tile_plan(
+        &mut self,
+        plan: &RenderPlan,
+        tile_plan: &TileExecutionPlan,
+        _encoder: &mut Self::Encoder,
+    ) -> Result<(), Self::Error> {
+        tile_plan.validate(plan).map_err(|_| TraceError)?;
+        for (pass_index, pass) in plan.passes().iter().enumerate() {
+            match pass {
+                Pass::Upload { texture, .. } => {
+                    self.events.push(TraceEvent::EncodePass {
+                        kind: "upload",
+                        label: format!("texture-{}", texture.index()),
+                    });
+                }
                 Pass::BufferUpload { buffer, .. } => {
-                    ("buffer-upload", format!("buffer-{}", buffer.index()))
+                    self.events.push(TraceEvent::EncodePass {
+                        kind: "buffer-upload",
+                        label: format!("buffer-{}", buffer.index()),
+                    });
                 }
-                Pass::Compute(compute) => ("compute", compute.label.clone()),
-                Pass::MixedCompute(compute) => ("mixed-compute", compute.label.clone()),
-                Pass::BufferCompute(compute) => ("buffer-compute", compute.label.clone()),
-                Pass::ExternalInference(inference) => {
-                    ("external-inference", inference.label.clone())
+                Pass::Compute(compute) => {
+                    for dispatch in tile_plan
+                        .dispatches()
+                        .iter()
+                        .filter(|dispatch| dispatch.pass_index() == pass_index)
+                    {
+                        self.events.push(TraceEvent::EncodeTileDispatch {
+                            pass_index,
+                            tile_index: dispatch.tile_index(),
+                            shader: compute.shader.clone(),
+                            window: dispatch.window(),
+                            border_policy: dispatch.border_policy(),
+                            compatibility: dispatch.compatibility(),
+                            workgroups: dispatch.workgroups(),
+                        });
+                    }
                 }
-            };
-            self.events.push(TraceEvent::EncodePass { kind, label });
+                Pass::MixedCompute(_) | Pass::BufferCompute(_) | Pass::ExternalInference(_) => {
+                    return Err(TraceError);
+                }
+            }
         }
         Ok(())
     }

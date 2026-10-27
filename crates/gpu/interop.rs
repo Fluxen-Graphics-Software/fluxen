@@ -18,6 +18,7 @@ pub enum BackendApi {
     Wgpu,
     DawnWebGpu,
     Metal,
+    Cuda,
     Cpu,
 }
 
@@ -38,6 +39,7 @@ pub enum ExternalMemoryKind {
     WgpuBuffer,
     DawnBuffer,
     MetalBuffer,
+    CudaBuffer,
 }
 
 /// Cross-component completion primitive.
@@ -46,6 +48,7 @@ pub enum SyncMechanism {
     HostWait,
     Timeline,
     SharedEvent,
+    CudaEvent,
     ProviderManaged,
 }
 
@@ -87,6 +90,13 @@ pub enum ZeroCopyStrictness {
 /// Typed failures for interop negotiation and lifetime validation.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum ZeroCopyError {
+    EmptyBindings,
+    MissingAllocationIdentity {
+        name: String,
+    },
+    MissingLease {
+        name: String,
+    },
     DeviceMismatch {
         requested: Box<DeviceIdentity>,
         available: Box<DeviceIdentity>,
@@ -105,6 +115,9 @@ pub enum ZeroCopyError {
     CompletionPending {
         allocation: ExternalAllocationId,
     },
+    ProviderCompletionMissing {
+        allocation: ExternalAllocationId,
+    },
     InvalidLifetime {
         reason: String,
     },
@@ -120,6 +133,15 @@ pub enum ZeroCopyError {
 impl fmt::Display for ZeroCopyError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
+            Self::EmptyBindings => f.write_str(
+                "device interop requires at least one input binding and one output binding",
+            ),
+            Self::MissingAllocationIdentity { name } => {
+                write!(f, "binding {name:?} has no allocation identity")
+            }
+            Self::MissingLease { name } => {
+                write!(f, "binding {name:?} has no live external memory lease")
+            }
             Self::DeviceMismatch { .. } => f.write_str("interop device identity does not match"),
             Self::CapabilityMissing { provider, reason } => write!(
                 f,
@@ -133,6 +155,12 @@ impl fmt::Display for ZeroCopyError {
             }
             Self::CompletionPending { allocation } => {
                 write!(f, "allocation {allocation:?} is still in use")
+            }
+            Self::ProviderCompletionMissing { allocation } => {
+                write!(
+                    f,
+                    "provider completion is missing for allocation {allocation:?}"
+                )
             }
             Self::InvalidLifetime { reason } => {
                 write!(f, "invalid external allocation lifetime: {reason}")
@@ -216,6 +244,22 @@ impl ZeroCopyRequest {
                 capabilities,
                 "memory, binding, synchronization, or tensor capability is missing",
             );
+        }
+        if self.input_bindings.is_empty() || self.output_bindings.is_empty() {
+            return Err(ZeroCopyError::EmptyBindings);
+        }
+        if let Err(error) = self
+            .input_bindings
+            .iter()
+            .chain(&self.output_bindings)
+            .try_for_each(|binding| binding.validate_interop_evidence(self.device, capabilities))
+        {
+            if self.strictness == ZeroCopyStrictness::Preferred
+                && matches!(&error, ZeroCopyError::MissingLease { .. })
+            {
+                return self.reject_or_fallback(capabilities, "binding lease is missing");
+            }
+            return Err(error);
         }
         Ok(ZeroCopyPlan {
             actual: InferencePlacement::DeviceInterop,
@@ -309,6 +353,12 @@ fn requested_sync(policy: &ProviderPolicy) -> Option<SyncMechanism> {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct ExternalAllocationId(pub u64);
 
+impl ExternalAllocationId {
+    const fn is_valid(self) -> bool {
+        self.0 != 0
+    }
+}
+
 /// Component responsible for releasing an external allocation.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum MemoryOwner {
@@ -377,6 +427,7 @@ pub struct IoBindingPlan {
     descriptor: TensorDescriptor,
     allocation: ExternalAllocationId,
     access: MemoryAccess,
+    lease: Option<ExternalMemoryLease>,
 }
 
 impl IoBindingPlan {
@@ -394,6 +445,9 @@ impl IoBindingPlan {
                 reason: "model port must not be empty".into(),
             });
         }
+        if !allocation.is_valid() {
+            return Err(ZeroCopyError::MissingAllocationIdentity { name });
+        }
         validate_interop_descriptor(&name, &descriptor)?;
         Ok(Self {
             model_port: name,
@@ -401,16 +455,36 @@ impl IoBindingPlan {
             descriptor,
             allocation,
             access,
+            lease: None,
         })
     }
+
+    /// Attaches the live allocation lease required for device interop.
+    pub fn with_lease(mut self, lease: ExternalMemoryLease) -> Result<Self, ZeroCopyError> {
+        if lease.allocation != self.allocation {
+            return Err(ZeroCopyError::AllocationMismatch {
+                expected: self.allocation,
+                actual: lease.allocation,
+            });
+        }
+        if !lease.live {
+            return Err(ZeroCopyError::InvalidLifetime {
+                reason: "binding lease is already retired".into(),
+            });
+        }
+        self.lease = Some(lease);
+        Ok(self)
+    }
     pub fn output(&self, name: impl Into<String>) -> Result<Self, ZeroCopyError> {
-        Self::new(
+        let mut output = Self::new(
             name,
             self.tensor,
             self.descriptor.clone(),
             self.allocation,
             MemoryAccess::Write,
-        )
+        )?;
+        output.lease = self.lease.clone();
+        Ok(output)
     }
     pub fn bind_after(self, token: SynchronizationToken) -> Result<Self, ZeroCopyError> {
         if token.producer != SyncProducer::Provider {
@@ -434,6 +508,61 @@ impl IoBindingPlan {
     }
     pub fn access(&self) -> MemoryAccess {
         self.access
+    }
+
+    /// Returns the lifetime evidence attached to this binding, if any.
+    pub fn lease(&self) -> Option<&ExternalMemoryLease> {
+        self.lease.as_ref()
+    }
+
+    fn validate_interop_evidence(
+        &self,
+        device: DeviceIdentity,
+        capabilities: &ExternalProviderCapabilities,
+    ) -> Result<(), ZeroCopyError> {
+        let lease = self
+            .lease
+            .as_ref()
+            .ok_or_else(|| ZeroCopyError::MissingLease {
+                name: self.model_port.clone(),
+            })?;
+        if !self.allocation.is_valid() {
+            return Err(ZeroCopyError::MissingAllocationIdentity {
+                name: self.model_port.clone(),
+            });
+        }
+        if lease.allocation != self.allocation {
+            return Err(ZeroCopyError::AllocationMismatch {
+                expected: self.allocation,
+                actual: lease.allocation,
+            });
+        }
+        if !lease.live {
+            return Err(ZeroCopyError::InvalidLifetime {
+                reason: "binding lease is already retired".into(),
+            });
+        }
+        if lease.device != device || lease.ready.device != device {
+            return Err(ZeroCopyError::DeviceMismatch {
+                requested: Box::new(device),
+                available: Box::new(lease.device),
+            });
+        }
+        if lease.ready.producer != SyncProducer::Backend {
+            return Err(ZeroCopyError::SynchronizationPending {
+                generation: lease.ready.generation,
+            });
+        }
+        if !capabilities
+            .synchronization
+            .contains(&lease.ready.mechanism)
+        {
+            return Err(ZeroCopyError::CapabilityMissing {
+                provider: capabilities.provider,
+                reason: "provider/backend synchronization is not supported".into(),
+            });
+        }
+        Ok(())
     }
     fn compatible_with(
         &self,
@@ -503,7 +632,7 @@ fn validate_interop_descriptor(
 }
 
 /// A provider-visible allocation retained until completion.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub struct ExternalMemoryLease {
     allocation: ExternalAllocationId,
     owner: MemoryOwner,
@@ -522,6 +651,11 @@ impl ExternalMemoryLease {
         access: MemoryAccess,
         ready: SynchronizationToken,
     ) -> Result<Self, ZeroCopyError> {
+        if !allocation.is_valid() {
+            return Err(ZeroCopyError::MissingAllocationIdentity {
+                name: "external allocation".into(),
+            });
+        }
         if ready.device != device || ready.producer != SyncProducer::Backend {
             return Err(ZeroCopyError::InvalidLifetime {
                 reason: "lease must begin after a backend token on the same device".into(),
@@ -576,6 +710,12 @@ impl ExternalMemoryLease {
     pub const fn ready(&self) -> SynchronizationToken {
         self.ready
     }
+    pub const fn device(&self) -> DeviceIdentity {
+        self.device
+    }
+    pub const fn completion(&self) -> Option<SynchronizationToken> {
+        self.completed
+    }
 }
 
 /// A resolved binding retains its allocation identity for execution reporting.
@@ -597,6 +737,41 @@ impl ZeroCopyExecutionReport {
         placement: InferencePlacement,
         bindings: Vec<ResolvedIoBinding>,
     ) -> Result<Self, ZeroCopyError> {
+        if placement == InferencePlacement::DeviceInterop {
+            if bindings.is_empty() {
+                return Err(ZeroCopyError::EmptyBindings);
+            }
+            bindings.iter().try_for_each(|binding| {
+                if !binding.allocation.is_valid() {
+                    return Err(ZeroCopyError::MissingAllocationIdentity {
+                        name: binding.model_port.clone(),
+                    });
+                }
+                let lease = binding
+                    .lease
+                    .as_ref()
+                    .ok_or_else(|| ZeroCopyError::MissingLease {
+                        name: binding.model_port.clone(),
+                    })?;
+                if !lease.live {
+                    return Err(ZeroCopyError::InvalidLifetime {
+                        reason: "binding lease is already retired".into(),
+                    });
+                }
+                if lease.allocation != binding.allocation {
+                    return Err(ZeroCopyError::AllocationMismatch {
+                        expected: binding.allocation,
+                        actual: lease.allocation,
+                    });
+                }
+                if lease.ready.producer != SyncProducer::Backend {
+                    return Err(ZeroCopyError::SynchronizationPending {
+                        generation: lease.ready.generation,
+                    });
+                }
+                Ok(())
+            })?;
+        }
         let input_copies = usize::from(placement == InferencePlacement::HostStaging)
             * bindings
                 .iter()
@@ -633,6 +808,9 @@ impl ZeroCopyExecutionReport {
     }
     pub const fn output_copies(&self) -> usize {
         self.output_copies
+    }
+    pub const fn host_copy_count(&self) -> usize {
+        self.input_copies + self.output_copies
     }
     pub fn bindings(&self) -> &[ResolvedIoBinding] {
         &self.bindings

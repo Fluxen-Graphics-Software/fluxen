@@ -1,27 +1,45 @@
 use std::path::PathBuf;
 
+use motionforge::effects::{EffectError, ShaderEffect};
+use motionforge::graph::{GraphNode, RenderGraph, ShaderNode};
+use motionforge::io::{
+    Error, FrameEnvelope, FramePayload, FrameRate, FrameSink, FrameWriter, Output, Result,
+    SequenceFormat,
+};
 use motionforge::{
-    AlphaMode, ColorMetadata, ColorSpace, EffectChain, FrameEnvelope, FramePayload, FrameProcessor,
-    FrameRate, FrameSink, FrameWriter, ImageBuffer, Output, Pipeline, Result, SequenceFormat,
+    AlphaMode, ColorMetadata, ColorSpace, Frame, GraphSession, ImageBuffer, TextureId, Timestamp,
 };
 
-#[derive(Default)]
-struct InvertProcessor;
+const INVERT_WGSL: &str = r#"
+@group(0) @binding(0) var input_texture: texture_2d<f32>;
+@group(0) @binding(1) var output_texture: texture_storage_2d<rgba8unorm, write>;
+@group(0) @binding(2) var<uniform> parameters: vec4<u32>;
 
-impl FrameProcessor for InvertProcessor {
-    type Error = std::convert::Infallible;
+@compute @workgroup_size(16, 16, 1)
+fn main(@builtin(global_invocation_id) id: vec3<u32>) {
+    let size = textureDimensions(input_texture);
+    if (id.x >= size.x || id.y >= size.y) { return; }
+    let pixel = textureLoad(input_texture, vec2<i32>(id.xy), 0);
+    textureStore(output_texture, vec2<i32>(id.xy), vec4<f32>(1.0 - pixel.rgb, pixel.a));
+}
+"#;
 
-    fn process(
-        &mut self,
-        mut input: ImageBuffer,
-        _effects: &mut EffectChain,
-    ) -> std::result::Result<ImageBuffer, Self::Error> {
-        for pixel in input.pixels.as_chunks_mut::<4>().0 {
-            pixel[0] = 255 - pixel[0];
-            pixel[1] = 255 - pixel[1];
-            pixel[2] = 255 - pixel[2];
-        }
-        Ok(input)
+struct InvertNode {
+    input: TextureId,
+}
+
+impl GraphNode for InvertNode {
+    type Output = TextureId;
+    type Error = EffectError;
+
+    fn attach(self, graph: &mut RenderGraph) -> std::result::Result<Self::Output, Self::Error> {
+        ShaderNode::new(
+            self.input,
+            ShaderEffect::new("examples.custom_processor.invert", INVERT_WGSL)
+                .with_parameters(vec![0; 16])
+                .with_workgroup_size([16, 16, 1]),
+        )
+        .attach(graph)
     }
 }
 
@@ -29,23 +47,39 @@ fn main() -> Result<()> {
     let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
     let width = 320;
     let height = 180;
-    let input = ImageBuffer::rgba8(width, height, gradient(width, height), color())?;
-    let mut pipeline = Pipeline::new(InvertProcessor);
-    let output = match pipeline.process(input) {
-        Ok(output) => output,
-        Err(error) => match error {},
-    };
-
-    let frame = FrameEnvelope::new(0, 0.0, FramePayload::Packed(output))?;
+    let image = ImageBuffer::rgba8(width, height, gradient(width, height), color())?;
+    let descriptor = image.as_frame_desc();
+    let mut graph = RenderGraph::new();
+    let input = graph
+        .import_texture(descriptor.image)
+        .map_err(|error| Error::InvalidArgument(error.to_string()))?;
+    graph
+        .add_upload(input, image.pixels.clone())
+        .map_err(|error| Error::InvalidArgument(error.to_string()))?;
+    let output = graph
+        .attach(InvertNode { input })
+        .map_err(|error| Error::InvalidArgument(error.to_string()))?;
+    let mut session = GraphSession::new(graph, input, output, 1)
+        .map_err(|error| Error::InvalidArgument(error.to_string()))?;
+    let frame = Frame::new(image, 0, Timestamp(0.0))
+        .map_err(|error| Error::InvalidArgument(error.to_string()))?;
+    let processed = session
+        .process_frame(frame)
+        .map_err(|error| Error::InvalidArgument(error.to_string()))?;
+    let envelope = FrameEnvelope::new(
+        processed.index,
+        processed.timestamp.0,
+        FramePayload::Packed(processed.image),
+    )?;
     let mut writer = FrameWriter::open(Output::Sequence {
         pattern: root.join("custom_processor/output/frame-%03d.png"),
         format: SequenceFormat::Png,
         frame_rate: FrameRate::new(1, 1)?,
         start_number: 1,
     })?;
-    writer.write_envelope(&frame)?;
+    writer.write_envelope(&envelope)?;
     writer.finish()?;
-    println!("processed one frame through a user-defined FrameProcessor");
+    println!("processed one frame through a user-defined GraphNode");
     Ok(())
 }
 

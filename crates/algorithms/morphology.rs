@@ -1,9 +1,47 @@
 //! Deterministic backend-neutral morphology references for packed RGBA8 images.
 
-use motionforge_core::BorderPolicy;
+use motionforge_core::{BorderPolicy, PixelFormat, ResourceDimension, TextureDesc, TextureUsage};
+use motionforge_gpu::{ComputePass, GraphError, RenderGraph, ShaderId, TextureId};
+
+use crate::{MORPHOLOGY_ARITHMETIC_WGSL, MORPHOLOGY_WGSL};
 
 /// Largest supported horizontal or vertical morphology radius.
 pub const MAX_MORPHOLOGY_RADIUS: u32 = 255;
+
+/// Selects the grayscale neighborhood reduction performed by the GPU morphology pass.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum MorphologyOperation {
+    /// Writes the maximum sample in the structuring element.
+    Dilate,
+    /// Writes the minimum sample in the structuring element.
+    Erode,
+}
+
+impl MorphologyOperation {
+    const fn code(self) -> u32 {
+        match self {
+            Self::Dilate => 0,
+            Self::Erode => 1,
+        }
+    }
+}
+
+/// Selects a primitive or composite morphology transform for graph lowering.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum MorphologyTransform {
+    /// Apply one neighborhood maximum or minimum operation.
+    Primitive(MorphologyOperation),
+    /// Erode followed by dilate.
+    Opening,
+    /// Dilate followed by erode.
+    Closing,
+    /// Subtract erosion from dilation.
+    Gradient,
+    /// Subtract opening from the projected input.
+    TopHat,
+    /// Subtract the projected input from closing.
+    BlackHat,
+}
 
 /// Horizontal and vertical radius of a rectangular structuring element.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -69,6 +107,16 @@ pub struct BinaryMorphologyConfig {
 }
 
 impl BinaryMorphologyConfig {
+    /// Lowers a binary primitive or composite transform through the shared morphology config.
+    pub fn add_transform_to_graph(
+        self,
+        graph: &mut RenderGraph,
+        input: TextureId,
+        transform: MorphologyTransform,
+    ) -> Result<TextureId, MorphologyGraphError> {
+        MorphologyConfig::Binary(self).add_transform_to_graph(graph, input, transform)
+    }
+
     /// Creates binary morphology with luminance RGB, preserved alpha, and clamped borders.
     pub const fn new(threshold: u8, radius: MorphologyRadius) -> Self {
         Self {
@@ -115,6 +163,43 @@ pub enum MorphologyConfig {
     Grayscale(GrayscaleMorphologyConfig),
 }
 
+/// Errors returned while lowering morphology into a neutral render graph.
+#[derive(Debug, PartialEq, Eq)]
+pub enum MorphologyGraphError {
+    /// The graph rejected a resource or pass declaration.
+    Graph(GraphError),
+    /// The current GPU lowering only accepts packed normalized RGBA8 textures.
+    UnsupportedFormat { format: PixelFormat },
+    /// The current GPU lowering only accepts two-dimensional textures.
+    UnsupportedDimension { dimension: ResourceDimension },
+}
+
+impl std::fmt::Display for MorphologyGraphError {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Graph(error) => write!(formatter, "morphology graph error: {error}"),
+            Self::UnsupportedFormat { format } => {
+                write!(
+                    formatter,
+                    "GPU morphology requires RGBA8, received {format:?}"
+                )
+            }
+            Self::UnsupportedDimension { dimension } => write!(
+                formatter,
+                "GPU morphology requires a 2D texture, received {dimension:?}"
+            ),
+        }
+    }
+}
+
+impl std::error::Error for MorphologyGraphError {}
+
+impl From<GraphError> for MorphologyGraphError {
+    fn from(error: GraphError) -> Self {
+        Self::Graph(error)
+    }
+}
+
 impl From<BinaryMorphologyConfig> for MorphologyConfig {
     fn from(config: BinaryMorphologyConfig) -> Self {
         Self::Binary(config)
@@ -125,6 +210,314 @@ impl From<GrayscaleMorphologyConfig> for MorphologyConfig {
     fn from(config: GrayscaleMorphologyConfig) -> Self {
         Self::Grayscale(config)
     }
+}
+
+impl MorphologyConfig {
+    /// Lowers a primitive morphology operation into one backend-neutral RGBA8 compute pass.
+    pub fn add_to_graph(
+        self,
+        graph: &mut RenderGraph,
+        input: TextureId,
+        operation: MorphologyOperation,
+    ) -> Result<TextureId, MorphologyGraphError> {
+        self.add_transform_to_graph(graph, input, MorphologyTransform::Primitive(operation))
+    }
+
+    /// Lowers a primitive or composite morphology transform into graph compute passes.
+    pub fn add_transform_to_graph(
+        self,
+        graph: &mut RenderGraph,
+        input: TextureId,
+        transform: MorphologyTransform,
+    ) -> Result<TextureId, MorphologyGraphError> {
+        match transform {
+            MorphologyTransform::Primitive(operation) => {
+                self.add_primitive_to_graph(graph, input, operation)
+            }
+            MorphologyTransform::Opening => {
+                let eroded =
+                    self.add_primitive_to_graph(graph, input, MorphologyOperation::Erode)?;
+                self.add_primitive_to_graph(graph, eroded, MorphologyOperation::Dilate)
+            }
+            MorphologyTransform::Closing => {
+                let dilated =
+                    self.add_primitive_to_graph(graph, input, MorphologyOperation::Dilate)?;
+                self.add_primitive_to_graph(graph, dilated, MorphologyOperation::Erode)
+            }
+            MorphologyTransform::Gradient => {
+                let dilated =
+                    self.add_primitive_to_graph(graph, input, MorphologyOperation::Dilate)?;
+                let eroded =
+                    self.add_primitive_to_graph(graph, input, MorphologyOperation::Erode)?;
+                self.add_arithmetic_to_graph(graph, [dilated, eroded], input, 0)
+            }
+            MorphologyTransform::TopHat => {
+                let opened =
+                    self.add_transform_to_graph(graph, input, MorphologyTransform::Opening)?;
+                self.add_arithmetic_to_graph(graph, [input, opened], input, 1)
+            }
+            MorphologyTransform::BlackHat => {
+                let closed =
+                    self.add_transform_to_graph(graph, input, MorphologyTransform::Closing)?;
+                self.add_arithmetic_to_graph(graph, [closed, input], input, 2)
+            }
+        }
+    }
+
+    fn add_primitive_to_graph(
+        self,
+        graph: &mut RenderGraph,
+        input: TextureId,
+        operation: MorphologyOperation,
+    ) -> Result<TextureId, MorphologyGraphError> {
+        match self {
+            Self::Binary(config) => config.add_to_graph(graph, input, operation),
+            Self::Grayscale(config) => config.add_to_graph(graph, input, operation),
+        }
+    }
+
+    fn add_arithmetic_to_graph(
+        self,
+        graph: &mut RenderGraph,
+        reads: [TextureId; 2],
+        source: TextureId,
+        mode: u32,
+    ) -> Result<TextureId, MorphologyGraphError> {
+        let input_desc = graph
+            .texture_desc(source)
+            .ok_or(GraphError::UnknownTexture { texture: source })?;
+        validate_texture(input_desc)?;
+        let output = graph.create_texture(TextureDesc {
+            format: PixelFormat::Rgba8,
+            usage: TextureUsage::SAMPLED | TextureUsage::STORAGE,
+            ..input_desc
+        })?;
+        let shader = ShaderId::new("motionforge.morphology.arithmetic");
+        graph.register_wgsl(shader.clone(), MORPHOLOGY_ARITHMETIC_WGSL)?;
+        graph.add_compute_pass(ComputePass {
+            label: format!("morphology arithmetic {mode}"),
+            shader,
+            reads: reads.to_vec(),
+            writes: vec![output],
+            workgroups: [
+                input_desc.extent.width.div_ceil(16),
+                input_desc.extent.height.div_ceil(16),
+                1,
+            ],
+            parameters: self.arithmetic_parameters(
+                mode,
+                input_desc.extent.width,
+                input_desc.extent.height,
+            ),
+        })?;
+        Ok(output)
+    }
+
+    fn arithmetic_parameters(self, mode: u32, width: u32, height: u32) -> Vec<u8> {
+        let mut bytes = vec![0_u8; 64];
+        write_u32(&mut bytes, 0, width);
+        write_u32(&mut bytes, 4, height);
+        write_u32(&mut bytes, 16, mode);
+        write_u32(&mut bytes, 20, self.channels_code());
+        write_u32(&mut bytes, 24, self.alpha_code());
+        write_u32(&mut bytes, 32, self.binary_flag());
+        write_u32(&mut bytes, 36, self.threshold());
+        bytes
+    }
+
+    fn channels_code(self) -> u32 {
+        match self.channels() {
+            MorphologyChannelPolicy::Luminance => 0,
+            MorphologyChannelPolicy::PerChannel => 1,
+        }
+    }
+
+    fn alpha_code(self) -> u32 {
+        match self.alpha() {
+            MorphologyAlphaPolicy::Preserve => 0,
+            MorphologyAlphaPolicy::Opaque => 1,
+            MorphologyAlphaPolicy::Process => 2,
+        }
+    }
+
+    fn binary_flag(self) -> u32 {
+        matches!(self, Self::Binary(_)) as u32
+    }
+
+    fn threshold(self) -> u32 {
+        match self {
+            Self::Binary(config) => u32::from(config.threshold),
+            Self::Grayscale(_) => 0,
+        }
+    }
+}
+
+impl GrayscaleMorphologyConfig {
+    /// Lowers grayscale RGBA8 morphology into one backend-neutral compute pass.
+    pub fn add_to_graph(
+        self,
+        graph: &mut RenderGraph,
+        input: TextureId,
+        operation: MorphologyOperation,
+    ) -> Result<TextureId, MorphologyGraphError> {
+        let input_desc = graph
+            .texture_desc(input)
+            .ok_or(GraphError::UnknownTexture { texture: input })?;
+        validate_texture(input_desc)?;
+
+        let output = graph.create_texture(TextureDesc {
+            format: PixelFormat::Rgba8,
+            usage: TextureUsage::SAMPLED | TextureUsage::STORAGE,
+            ..input_desc
+        })?;
+        let shader = ShaderId::new("motionforge.morphology");
+        graph.register_wgsl(shader.clone(), MORPHOLOGY_WGSL)?;
+        graph.add_compute_pass(ComputePass {
+            label: format!("grayscale morphology {operation:?}"),
+            shader,
+            reads: vec![input],
+            writes: vec![output],
+            workgroups: [
+                input_desc.extent.width.div_ceil(16),
+                input_desc.extent.height.div_ceil(16),
+                1,
+            ],
+            parameters: self.parameters(
+                operation,
+                input_desc.extent.width,
+                input_desc.extent.height,
+            ),
+        })?;
+        Ok(output)
+    }
+
+    /// Serializes the stable uniform payload consumed by the morphology WGSL shader.
+    pub fn parameters(self, operation: MorphologyOperation, width: u32, height: u32) -> Vec<u8> {
+        let mut bytes = vec![0_u8; 64];
+        write_u32(&mut bytes, 0, width);
+        write_u32(&mut bytes, 4, height);
+        write_u32(&mut bytes, 8, self.radius.x);
+        write_u32(&mut bytes, 12, self.radius.y);
+        write_u32(&mut bytes, 16, operation.code());
+        write_u32(
+            &mut bytes,
+            20,
+            match self.channels {
+                MorphologyChannelPolicy::Luminance => 0,
+                MorphologyChannelPolicy::PerChannel => 1,
+            },
+        );
+        write_u32(
+            &mut bytes,
+            24,
+            match self.alpha {
+                MorphologyAlphaPolicy::Preserve => 0,
+                MorphologyAlphaPolicy::Opaque => 1,
+                MorphologyAlphaPolicy::Process => 2,
+            },
+        );
+        let (border, value) = match self.border {
+            BorderPolicy::Clamp => (0, [0.0; 4]),
+            BorderPolicy::Mirror => (1, [0.0; 4]),
+            BorderPolicy::Wrap => (2, [0.0; 4]),
+            BorderPolicy::Constant(value) => (3, value),
+            BorderPolicy::Transparent => (4, [0.0; 4]),
+        };
+        write_u32(&mut bytes, 28, border);
+        write_u32(&mut bytes, 32, 0);
+        write_u32(&mut bytes, 36, 0);
+        for (index, component) in value.into_iter().enumerate() {
+            write_f32(&mut bytes, 48 + index * 4, component.clamp(0.0, 1.0));
+        }
+        bytes
+    }
+}
+
+impl BinaryMorphologyConfig {
+    /// Lowers binary RGBA8 morphology with threshold-before-reduction semantics.
+    pub fn add_to_graph(
+        self,
+        graph: &mut RenderGraph,
+        input: TextureId,
+        operation: MorphologyOperation,
+    ) -> Result<TextureId, MorphologyGraphError> {
+        let input_desc = graph
+            .texture_desc(input)
+            .ok_or(GraphError::UnknownTexture { texture: input })?;
+        validate_texture(input_desc)?;
+        let output = graph.create_texture(TextureDesc {
+            format: PixelFormat::Rgba8,
+            usage: TextureUsage::SAMPLED | TextureUsage::STORAGE,
+            ..input_desc
+        })?;
+        let shader = ShaderId::new("motionforge.morphology");
+        graph.register_wgsl(shader.clone(), MORPHOLOGY_WGSL)?;
+        graph.add_compute_pass(ComputePass {
+            label: format!("binary morphology {operation:?}"),
+            shader,
+            reads: vec![input],
+            writes: vec![output],
+            workgroups: [
+                input_desc.extent.width.div_ceil(16),
+                input_desc.extent.height.div_ceil(16),
+                1,
+            ],
+            parameters: self.parameters(
+                operation,
+                input_desc.extent.width,
+                input_desc.extent.height,
+            ),
+        })?;
+        Ok(output)
+    }
+
+    /// Serializes the binary morphology uniform payload.
+    pub fn parameters(self, operation: MorphologyOperation, width: u32, height: u32) -> Vec<u8> {
+        let mut bytes = vec![0_u8; 64];
+        write_u32(&mut bytes, 0, width);
+        write_u32(&mut bytes, 4, height);
+        write_u32(&mut bytes, 8, self.radius.x);
+        write_u32(&mut bytes, 12, self.radius.y);
+        write_u32(&mut bytes, 16, operation.code());
+        write_u32(&mut bytes, 20, self.channels as u32);
+        write_u32(&mut bytes, 24, self.alpha as u32);
+        let (border, value) = match self.border {
+            BorderPolicy::Clamp => (0, [0.0; 4]),
+            BorderPolicy::Mirror => (1, [0.0; 4]),
+            BorderPolicy::Wrap => (2, [0.0; 4]),
+            BorderPolicy::Constant(value) => (3, value),
+            BorderPolicy::Transparent => (4, [0.0; 4]),
+        };
+        write_u32(&mut bytes, 28, border);
+        write_u32(&mut bytes, 32, 1);
+        write_u32(&mut bytes, 36, u32::from(self.threshold));
+        for (index, component) in value.into_iter().enumerate() {
+            write_f32(&mut bytes, 48 + index * 4, component.clamp(0.0, 1.0));
+        }
+        bytes
+    }
+}
+
+fn validate_texture(input_desc: TextureDesc) -> Result<(), MorphologyGraphError> {
+    if input_desc.dimension != ResourceDimension::D2 {
+        return Err(MorphologyGraphError::UnsupportedDimension {
+            dimension: input_desc.dimension,
+        });
+    }
+    if input_desc.format != PixelFormat::Rgba8 {
+        return Err(MorphologyGraphError::UnsupportedFormat {
+            format: input_desc.format,
+        });
+    }
+    Ok(())
+}
+
+fn write_u32(bytes: &mut [u8], offset: usize, value: u32) {
+    bytes[offset..offset + 4].copy_from_slice(&value.to_ne_bytes());
+}
+
+fn write_f32(bytes: &mut [u8], offset: usize, value: f32) {
+    bytes[offset..offset + 4].copy_from_slice(&value.to_ne_bytes());
 }
 
 /// Errors returned by RGBA8 morphology references.

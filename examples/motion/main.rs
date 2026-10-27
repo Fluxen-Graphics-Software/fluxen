@@ -3,17 +3,17 @@
 #[path = "../support.rs"]
 mod support;
 
+use motionforge::graph::{FftNode, StabilizationNode};
 use motionforge::{
-    Fft2d, Pipeline, RenderGraph, Result, StabilizationConfig, StabilizationCrop,
-    StabilizationEffect, StabilizationTransform, TextureDesc, TextureUsage, cross_correlate_rgba8,
-    dense_optical_flow_rgba8, stabilization_corrections, trajectory_from_dense_motion,
+    RenderGraph, Result, StabilizationConfig, StabilizationCrop, StabilizationTransform,
+    TextureDesc, TextureUsage, cross_correlate_rgba8, dense_optical_flow_rgba8,
+    stabilization_corrections, trajectory_from_dense_motion,
 };
 
 fn main() -> Result<()> {
     let (width, height) = (32, 32);
     let reference = test_frame(width, height, 0);
     let current = test_frame(width, height, 1);
-
     let translation =
         cross_correlate_rgba8(&reference, &current, width, height, 4).expect("valid frames");
     println!(
@@ -22,7 +22,6 @@ fn main() -> Result<()> {
         translation.dy,
         translation.confidence()
     );
-
     let field =
         dense_optical_flow_rgba8(&reference, &current, width, height, 2).expect("valid flow");
     let sample_count = field.values().len();
@@ -33,7 +32,6 @@ fn main() -> Result<()> {
         StabilizationConfig::new(1).expect("positive smoothing radius"),
     )
     .expect("valid trajectory");
-
     println!("dense samples: {sample_count}");
     println!("trajectory samples: {}", trajectory.len());
     println!("first correction: {:?}", corrections[0]);
@@ -46,11 +44,10 @@ fn main() -> Result<()> {
             TextureUsage::SAMPLED | TextureUsage::COPY_DST,
         ))
         .expect("valid FFT input");
-    let fft_output = Fft2d::forward(4, 4)
-        .expect("power-of-two FFT extent")
-        .add_to_graph(&mut graph, fft_input)
+    let fft_output = graph
+        .attach(FftNode::forward(fft_input, 4, 4).expect("power-of-two FFT extent"))
         .expect("FFT graph");
-    let fft_plan = graph.finish().expect("valid FFT render plan");
+    let fft_plan = graph.finish().expect("graph must be valid");
     println!(
         "FFT graph output {fft_output:?}, passes {}",
         fft_plan.passes().len()
@@ -59,11 +56,9 @@ fn main() -> Result<()> {
     let correction = corrections[0];
     let transform = StabilizationTransform::new(correction, StabilizationCrop::Zoom(1.04))
         .expect("valid stabilization transform");
-    let mut pipeline =
-        Pipeline::wgpu().map_err(|error| motionforge::Error::InvalidArgument(error.to_string()))?;
-    pipeline.push(StabilizationEffect::new(transform));
-    support::run_sequence("motion", pipeline)?;
-    Ok(())
+    support::run_sequence("motion", move |graph, input| {
+        support::attach(graph, StabilizationNode::new(input, transform))
+    })
 }
 
 fn test_frame(width: u32, height: u32, offset: u32) -> Vec<u8> {

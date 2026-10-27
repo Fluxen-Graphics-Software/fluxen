@@ -1,4 +1,5 @@
 use super::*;
+use motionforge_gpu::Pass;
 
 #[test]
 fn production_shader_assets_are_non_empty_and_have_compute_entry_points() {
@@ -30,11 +31,146 @@ fn production_shader_assets_are_non_empty_and_have_compute_entry_points() {
         PHASE_CORRELATION_LUMA_WGSL,
         PHASE_CORRELATION_CROSS_POWER_WGSL,
         DENSE_OPTICAL_FLOW_WGSL,
+        MORPHOLOGY_WGSL,
+        MORPHOLOGY_ARITHMETIC_WGSL,
     ];
     assert!(
         sources
             .iter()
             .all(|source| !source.trim().is_empty() && source.contains("@compute"))
+    );
+}
+
+#[test]
+fn morphology_gpu_graph_declares_typed_grayscale_operations() {
+    let mut graph = RenderGraph::new();
+    let input = graph
+        .import_texture(TextureDesc::rgba8_2d(
+            17,
+            9,
+            TextureUsage::SAMPLED | TextureUsage::COPY_DST,
+        ))
+        .unwrap();
+    let config = GrayscaleMorphologyConfig::new(MorphologyRadius::square(1).unwrap());
+
+    let output = MorphologyConfig::from(config)
+        .add_to_graph(&mut graph, input, MorphologyOperation::Dilate)
+        .unwrap();
+    let plan = graph.finish().unwrap();
+
+    assert_ne!(output, input);
+    assert_eq!(plan.passes().len(), 1);
+    let Pass::Compute(pass) = &plan.passes()[0] else {
+        panic!("morphology must lower to a texture compute pass");
+    };
+    assert_eq!(pass.shader, ShaderId::new("motionforge.morphology"));
+    assert_eq!(pass.workgroups, [2, 1, 1]);
+    assert_eq!(pass.parameters.len(), 64);
+    assert_eq!(
+        plan.shader_source(&ShaderId::new("motionforge.morphology")),
+        Some(MORPHOLOGY_WGSL)
+    );
+}
+
+#[test]
+fn morphology_gpu_graph_declares_binary_parameters_and_composite_topology() {
+    let mut graph = RenderGraph::new();
+    let input = graph
+        .import_texture(TextureDesc::rgba8_2d(
+            1,
+            1,
+            TextureUsage::SAMPLED | TextureUsage::COPY_DST,
+        ))
+        .unwrap();
+    let config = BinaryMorphologyConfig::new(128, MorphologyRadius::square(1).unwrap());
+
+    let output = MorphologyConfig::from(config)
+        .add_transform_to_graph(&mut graph, input, MorphologyTransform::Opening)
+        .unwrap();
+    let plan = graph.finish().unwrap();
+
+    assert_ne!(output, input);
+    assert_eq!(plan.passes().len(), 2);
+    let Pass::Compute(first) = &plan.passes()[0] else {
+        panic!("opening must begin with erosion");
+    };
+    let Pass::Compute(second) = &plan.passes()[1] else {
+        panic!("opening must end with dilation");
+    };
+    assert_eq!(first.shader, ShaderId::new("motionforge.morphology"));
+    assert_eq!(second.shader, ShaderId::new("motionforge.morphology"));
+    assert_eq!(first.parameters.len(), 64);
+    assert_eq!(
+        u32::from_ne_bytes(first.parameters[36..40].try_into().unwrap()),
+        128
+    );
+    assert_eq!(
+        u32::from_ne_bytes(first.parameters[32..36].try_into().unwrap()),
+        1
+    );
+    assert_eq!(first.writes.len(), 1);
+    assert_eq!(second.reads, first.writes);
+}
+
+#[test]
+fn morphology_gpu_graph_declares_arithmetic_composites_and_supports_binary_primitives() {
+    let mut graph = RenderGraph::new();
+    let input = graph
+        .import_texture(TextureDesc::rgba8_2d(
+            7,
+            5,
+            TextureUsage::SAMPLED | TextureUsage::COPY_DST,
+        ))
+        .unwrap();
+    let config = BinaryMorphologyConfig::new(128, MorphologyRadius::square(1).unwrap());
+
+    let primitive = MorphologyConfig::from(config)
+        .add_to_graph(&mut graph, input, MorphologyOperation::Dilate)
+        .unwrap();
+    let composite = MorphologyConfig::from(config)
+        .add_transform_to_graph(&mut graph, input, MorphologyTransform::Gradient)
+        .unwrap();
+    let plan = graph.finish().unwrap();
+
+    assert_ne!(primitive, input);
+    assert_ne!(composite, input);
+    assert_eq!(plan.passes().len(), 4);
+    let Pass::Compute(binary) = &plan.passes()[0] else {
+        panic!("binary primitive must be a compute pass");
+    };
+    assert_eq!(binary.parameters.len(), 64);
+    assert_eq!(
+        u32::from_ne_bytes(binary.parameters[32..36].try_into().unwrap()),
+        1
+    );
+    let Pass::Compute(arithmetic) = &plan.passes()[3] else {
+        panic!("gradient must end with arithmetic pass");
+    };
+    assert_eq!(
+        arithmetic.shader,
+        ShaderId::new("motionforge.morphology.arithmetic")
+    );
+    assert_eq!(arithmetic.reads.len(), 2);
+    assert_eq!(arithmetic.writes, vec![composite]);
+}
+
+#[test]
+fn morphology_binary_parameter_abi_carries_threshold_and_alpha_policy() {
+    let mut config = BinaryMorphologyConfig::new(96, MorphologyRadius::square(1).unwrap());
+    config.alpha = MorphologyAlphaPolicy::Process;
+    let parameters = config.parameters(MorphologyOperation::Erode, 1, 1);
+    assert_eq!(parameters.len(), 64);
+    assert_eq!(
+        u32::from_ne_bytes(parameters[32..36].try_into().unwrap()),
+        1
+    );
+    assert_eq!(
+        u32::from_ne_bytes(parameters[36..40].try_into().unwrap()),
+        96
+    );
+    assert_eq!(
+        u32::from_ne_bytes(parameters[24..28].try_into().unwrap()),
+        2
     );
 }
 
@@ -224,6 +360,7 @@ fn production_shader_assets_parse_and_validate_as_wgsl() {
         ("sobel", SOBEL_WGSL),
         ("gaussian_horizontal", GAUSSIAN_HORIZONTAL_WGSL),
         ("gaussian_vertical", GAUSSIAN_VERTICAL_WGSL),
+        ("morphology", MORPHOLOGY_WGSL),
         ("fft_stage", FFT_STAGE_WGSL),
         ("fft_bit_reverse", FFT_BIT_REVERSE_WGSL),
         ("phase_correlation_luma", PHASE_CORRELATION_LUMA_WGSL),

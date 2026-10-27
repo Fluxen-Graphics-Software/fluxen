@@ -17,16 +17,17 @@ use motionforge::frame::{Frame, ImageBuffer};
 Use the focused namespaces below when a pipeline grows beyond a small example:
 
 - `prelude` — common graph, semantic descriptor, executor, and optional stream types;
-- `pipeline` — the canonical high-level effect composition and frame-processing API;
 - `algorithms` — reusable algorithm contracts, reference implementations, and graph builders;
 - `algorithms::shaders` — checked-in WGSL sources for custom or backend-specific effects;
-- `effects` — typed unary effect nodes and `ShaderEffect` used by `Pipeline`;
-- `graph` — the canonical neutral graph, plan, executor, IDs, capabilities, optimization contracts, and typed
+- `effects` — typed unary effect nodes and `ShaderEffect` used by graph nodes;
+- `graph` — the canonical neutral graph, plan, executor, IDs, capabilities, optimization/lifetime contracts, allocation
+  planning types, and typed
   external-inference declarations. `TensorDescriptor`, `HostTensorPayload`,
   `ExternalInferencePass`, segmented host-staged execution, provider policy, and the G0 interop
   contract are neutral graph vocabulary. The interop contract exposes opaque device/allocation
-  identities, synchronization, leases, binding plans, and copy-count reports; it does not expose
-  provider handles or claim physical zero-copy. `TraceExternalExecutor` is a deterministic
+  identities, synchronization, leases, binding plans, lifetime inspection, and copy-count reports;
+  it does not expose
+  provider handles or claim physical zero-copy. `TraceBackend` and `TraceExternalExecutor` are deterministic
   testing adapter; the optional ONNX CPU adapter is exposed separately through `inference` and
   keeps `ort` private;
 - `color` — profiles, transfer functions, professional color controls, and color effects;
@@ -36,21 +37,162 @@ Use the focused namespaces below when a pipeline grows beyond a small example:
 - `testing` — deterministic trace backend for graph and effect contract tests.
 - `frame` — media-independent CPU-owned buffers for callers that supply their own pixels.
 
-Use `pipeline::Pipeline` for the convenient path from owned image or temporal frame values to
-processed frames. `Pipeline::process` is the latency-oriented image operation and waits for its
-readback. `Pipeline::process_frame` preserves `Frame` index and timestamp metadata. For bounded
-batch throughput, the stock wgpu processor's `Pipeline::process_frames` submits stateless images
-with GPU overlap and returns them in order; custom processors may override the same method with
-their own scheduling policy, while the backend-neutral default is sequential. `Pipeline::process_stream`
-forwards completed temporal frames to a caller-owned sink, so video applications do not need to
-accumulate an entire result vector. Temporal chains use ordered processing automatically.
-`Pipeline::wgpu()` constructs the stock `WgpuPipeline`. `RenderGraph` is the only other normal
-entry point and is used for multi-input, multi-output, external, and custom graph operations.
-`WgpuProcessingSession`, `EffectChain`, and `FrameProcessor` remain available under
-`motionforge::advanced` for backend and decoder integrations.
+The neutral allocation planner is available from both `motionforge::graph` and the facade root.
+`RenderPlan::allocation_plan()` returns typed `AllocationResource`, `ResourceAllocation`, and
+`AllocationSlot` records grouped by `AllocationClass`, with deterministic `AllocationSlotId`
+values and `ResourceLifetime` intervals. The result is a backend-neutral scheduling contract: it
+identifies compatible non-overlapping transient resources, but does not claim physical GPU memory
+aliasing. Backends remain responsible for usage compatibility, synchronization, and ownership.
 
-Unary effects, including `ColorGradeEffect`, belong in `Pipeline`. Layer compositing is a graph
-operation because it consumes independent resources:
+Allocation evidence has three distinct levels and must not be collapsed into one reuse counter:
+
+- `AllocationReuseLevel::LogicalSlot` means that the neutral planner assigned compatible,
+  non-overlapping resources to one logical transient slot.
+- `AllocationReuseLevel::ResourceHandle` means that a concrete backend reused its own completed
+  resource handle, such as a pooled `wgpu::Texture` or storage buffer.
+- `AllocationReuseLevel::PhysicalMemory` means that the backend proved driver-managed memory
+  aliasing. This is a stronger claim than handle reuse and requires backend-specific allocation,
+  synchronization, and lifetime evidence.
+
+`Executor::allocation_capabilities()` reports which backend capabilities are proven, and
+`Executor::allocation_report()` returns the observed counts. `ReportValue::Unavailable` is used
+when a metric is not supported or has not been observed, so an unavailable value is never
+mistaken for an observed zero. For the current `WgpuBackend`:
+
+- logical slot reuse is reported from the compiled neutral allocation plan;
+- resource-handle reuse is available and comes from completed transient texture and storage-buffer
+  pool reuse across executions;
+- physical-memory aliasing is explicitly unavailable with
+  `AllocationCapabilityUnavailable::Unsupported`, so physical-memory reuse is not reported.
+
+The wgpu backend therefore supports safe pooled handle reuse, not native driver-memory aliasing.
+This API does not claim native heap/suballocation control or cross-API allocation import.
+
+### Executable tile ABI
+
+`RenderPlan::lower_tiles_with_border` is the graph-first tile lowering API. It returns a validated
+`TileExecutionPlan` with deterministic pass-major/row-major `TileDispatch` records. A dispatch
+contains the logical pass index, tile index, core ROI, source ROI and halo, image extent, border
+policy, compatibility class, and workgroup dimensions. `TileExecutionPlan::validate` checks these
+fields against the immutable render plan before execution.
+
+`Executor::execute_tiles` is the advanced backend escape hatch for this ABI. It validates the
+schedule, gives the backend the explicit tile dispatches, and submits only if the backend accepts
+the tile-coordinate contract. `TraceBackend` records one `EncodeTileDispatch` event per dispatch
+and is useful for deterministic graph tests. The neutral ABI has two compatibility classes:
+`Pointwise` and `HaloAware { halo }`. Shader identifiers use
+`motionforge.tileable.halo<N>.<name>` for a declared neighborhood radius; the tile grid must
+provide at least that halo.
+
+The wgpu backend executes the current ABI for D2 `Rgba8` texture passes with one matching input
+and output, `Clamp` borders, and one submission for the complete schedule. A registered pointwise
+WGSL source receives the tile block at group 0 binding 2. The 48-byte block contains core and
+source ROI origins/extents, image extent, and border policy. Built-in Gaussian horizontal and
+vertical tile shaders use a 304-byte block that additionally carries the radius and packed blur
+weights. The wgpu implementation covers the partial-tile pointwise path and the two-pass Gaussian
+halo path; both have adapter-gated differential tests against independent CPU references.
+
+Native Metal implements the same neutral ABI for registered MSL tile shaders through
+`MetalBackend::register_tile_msl`. Metal binds ordinary pass parameters at buffer index 2 and a
+stable 96-byte tile parameter block at buffer index 3. That block carries core/source ROIs, edge
+padding, image extent, encoded border policy, required halo, and constant-border color. Metal
+dispatches the declared core with the ABI workgroup size and keeps all tile dispatches in one
+command buffer. The ABI encodes Clamp, Mirror, Wrap, Constant, and Transparent border policies;
+the checked-in native tests currently validate Clamp pointwise and halo behavior.
+
+Both backends require a dedicated tile-coordinate shader contract and never replay the ordinary
+full-frame shader. Missing or incompatible sources, non-supported formats, unsupported pass
+shapes, and unsupported border/feature combinations return typed errors. wgpu reports
+`WgpuBackendError::UnsupportedTileExecution` with the rejected pass index and label; Metal
+reports `MetalError::MissingTileShader` for an unregistered dedicated source and typed
+`UnsupportedTileExecution` for an incompatible pass. The current native wgpu limits are D2/Rgba8,
+Clamp borders, texture-only passes, no history or tensor-conversion steps, and no arbitrary
+multi-input tile ABI.
+
+### Semantic pointwise fusion
+
+Pointwise shader fusion is an opt-in semantic optimization of the immutable render plan. The
+neutral graph implementation associates a WGSL module with a typed `PointwiseSemantics` contract:
+
+```rust
+graph.register_pointwise_wgsl(
+    ShaderId::new("studio.exposure"),
+    exposure_wgsl,
+    PointwiseSemantics::for_operation(PointwiseOperation::Exposure),
+)?;
+```
+
+This registration example describes the neutral graph contract and is not currently a facade
+snippet: `PointwiseOperation` and `PointwiseSemantics` are not yet re-exported from
+`motionforge::graph`. Through the public facade, built-in MotionForge pointwise shader identities
+can use their conservative default semantics and the compiled `RenderPlan` can be optimized. A
+public custom-semantic registration surface requires a separate facade/API slice and is not
+claimed here.
+
+The contract describes the operation, channel masks, alpha behavior, numeric domain, precision,
+parameter-block size, auxiliary resources, side effects, and explicit barrier status. The source
+is retained for normal execution; fusion does not inspect or concatenate arbitrary WGSL. The
+supported semantic operation vocabulary is `Exposure`, `Gamma`, `Levels`, `ColorMatrix`, `Clamp`,
+and `TransferFunction`. Built-in MotionForge pointwise shader identities have conservative
+default semantics; custom shader identities need explicit registration.
+
+`RenderPlan::validate_pointwise_fusion` is the rejection boundary. Two passes must be adjacent,
+single-input/single-output compute passes connected by one intermediate texture, with matching
+formats and workgroups, compatible channel flow, alpha behavior, numeric domain, precision, and
+parameter sizes. Auxiliary resources, side effects, explicit barriers, uploads, buffer or mixed
+passes, external inference, temporal/reduction operations, unknown semantics, and incompatible
+resource metadata remain barriers. This conservative contract prevents an optimizer from
+silently changing sampling, ordering, alpha, or color-domain behavior.
+
+`RenderPlan::fuse_pointwise` generates a supported semantic WGSL module, preserves the operation
+order and parameter blocks, replaces the compatible pass group with one compute pass, and records
+a `FusionReport`. `TraceBackend` exposes the executable neutral proof as
+`TraceEvent::EncodeFusedPointwise`, including generated shader identity and operation order.
+
+The current wgpu evidence is intentionally narrower than the neutral API: real adapter tests
+compare fused and unfused results for exposure-plus-gamma and execute the identity-LUT color-grade
+case. This does not claim universal fusion for every semantic operation, format, precision,
+custom WGSL module, or GPU adapter. Provider zero-copy, tile-coordinate execution, and unrelated
+global/reduction operations are separate runtime concerns and are not implied by this API.
+
+Use `RenderGraph` as the composition API for every pipeline shape. `RenderGraph::attach` accepts
+any `GraphNode`, while `EffectChainNode` represents a reusable linear segment of unary effects:
+
+```rust
+let mut graph = RenderGraph::new();
+let preprocessed = graph.attach(
+    EffectChainNode::new(input)
+        .with_effect(blur)
+        .with_effect(color_grade),
+)?;
+let composited = graph.attach(BlendNode::new(preprocessed, overlay, blend))?;
+let output = graph.attach(EffectChainNode::new(composited).with_effect(sharpen))?;
+```
+
+Graph construction records neutral resources and passes. `RenderPlan` is the immutable compiled
+graph. `GraphSession` owns the wgpu runtime concerns for a graph: upload replacement, bounded
+in-flight submissions, ordered asynchronous readback, and synchronous `process` convenience.
+The texture session accepts packed 2D RGBA8, RGBA16Float, and RGBA32Float resources, so HDR
+processing does not require a separate execution API.
+`RenderGraph` is the sole composition API. `GraphSession` is the high-level wgpu execution
+surface for uploads, bounded submissions, ordered readback, streaming, and temporal state.
+`EffectChain` remains available under `motionforge::advanced` only as a reusable unary-effect
+adapter; it is not a second composition or execution model.
+
+The canonical plan inspection surface is `RenderPlan::steps()`. It preserves ordinary passes and
+image/tensor conversions in one deterministic order through typed `PlanStep` and `StepId` values.
+`passes()` remains a compatibility projection containing ordinary passes, while `segments()` and
+`gpu_subplan()` preserve conversion steps for ordered executors. `Backend::execute_tensor_conversion`
+receives the validated `TensorConversionExecution` ABI; `TraceBackend` records it as an executable
+ordered event. The wgpu host-staged adapter now owns the concrete RGBA32Float readback and upload
+boundary for `SegmentedExecutor`; unsupported formats and layouts return typed errors. No
+conversion is silently skipped or reported as zero-copy.
+Named `GraphInputs` and `GraphOutputs` store typed bindings in insertion order and reject empty or
+duplicate names without relying on map iteration order. `ExecutionReport` uses `ReportValue` so
+an unavailable measurement is distinct from an observed zero. The neutral graph does not
+manufacture runtime metrics before an executor has actually run.
+
+Layer compositing is a graph operation because it consumes independent resources:
 
 ```rust
 use motionforge::algorithms::{Blend, BlendMode};
@@ -66,7 +208,8 @@ ONNX follows the same graph rule: it is a multi-input/multi-output graph node, n
 `EffectNode` or an `InferenceEffect`.
 
 Standard unary effects can also be attached directly to a graph when a host is already building
-other graph operations:
+other graph operations. `UnaryNode` remains a migration adapter; direct built-in nodes are the
+preferred surface:
 
 ```rust
 use motionforge::algorithms::GaussianBlur;
@@ -78,12 +221,135 @@ let output = UnaryNode::new(input, GaussianBlurEffect::new(GaussianBlur::new(3, 
     .attach(&mut graph)?;
 ```
 
-This adapter is the graph-level equivalent of `Pipeline::push`; it avoids exposing
-`EffectChain::build` as the required composition mechanism.
+Grayscale RGBA8 morphology uses a direct graph node with an explicit typed operation. Binary
+morphology remains a reference-only operation until its threshold semantics have a dedicated GPU
+lowering; attempting to attach it returns a typed error instead of silently changing the result.
+
+```rust
+use motionforge::algorithms::{GrayscaleMorphologyConfig, MorphologyConfig, MorphologyOperation,
+    MorphologyRadius};
+use motionforge::graph::{GraphNode, MorphologyNode};
+
+let config = MorphologyConfig::from(GrayscaleMorphologyConfig::new(MorphologyRadius::square(1)?));
+let dilated = MorphologyNode::new(input, config, MorphologyOperation::Dilate)
+    .attach(&mut graph)?;
+```
+
+Algorithm-backed motion, transform, temporal, and flare-tracking operations use named facade
+nodes when their neutral implementation already exposes an attachable graph builder:
+
+```rust
+use motionforge::graph::{
+    DenseOpticalFlowNode, FftNode, PhaseCorrelationNode, RenderGraph, RollingShutterNode,
+    StabilizationNode, TemporalDenoiseNode,
+};
+
+let flow = graph.attach(DenseOpticalFlowNode::new(reference, current, 1920, 1080, 2)?)?;
+let shift_surface = graph.attach(PhaseCorrelationNode::new(reference, current, 1024, 1024)?)?;
+let spectrum = graph.attach(FftNode::forward(float_image, 1024, 1024)?)?;
+let corrected = graph.attach(RollingShutterNode::new(input, rolling_model))?;
+let stabilized = graph.attach(StabilizationNode::new(corrected, stabilization))?;
+let denoised = graph.attach(
+    TemporalDenoiseNode::new(stabilized, denoise_config).with_history(history),
+)?;
+```
+
+These nodes are facade adapters only: they delegate once to the existing algorithm/effect
+builder, preserve its shader identity, resource formats, parameters, and workgroups, and never
+submit GPU work while the graph is being assembled. `UnaryAlgorithmNode<O>` is available for a
+custom unary operation that implements `UnaryGraphOperation`; multi-input and auxiliary-resource
+operations keep named types so their resource topology remains visible.
+
+`FlareSourceExtractionNode` and `FlareVisibilityNode` expose the confidence-map and source-set
+stages used by lens-flare tracking. GPU statistics and bounded watershed also have direct graph
+nodes, but their buffer-shaped contracts remain explicit:
+
+```rust
+use motionforge::graph::{AutoLevelsNode, EqualizationNode, HistogramNode, WatershedNode};
+use motionforge::{AutoLevelsGpuConfig, EqualizationConfig, GpuWatershedConfig};
+
+let equalized = graph.attach(EqualizationNode::new(
+    input,
+    motionforge::Extent::new_2d(1920, 1080),
+    motionforge::PixelFormat::Rgba8,
+    EqualizationConfig,
+)?)?;
+let auto_levels = graph.attach(AutoLevelsNode::new(
+    input,
+    motionforge::Extent::new_2d(1920, 1080),
+    motionforge::PixelFormat::Rgba8,
+    AutoLevelsGpuConfig::new(0.05, 0.95)?,
+)?)?;
+let histogram = graph.attach(HistogramNode::new(
+    input,
+    motionforge::Extent::new_2d(1920, 1080),
+    motionforge::PixelFormat::Rgba8,
+)?)?;
+let labels = graph.attach(WatershedNode::new(
+    markers,
+    foreground,
+    GpuWatershedConfig::new(1920, 1080, 64)?,
+))?;
+```
+
+`EqualizationNode` returns the output image plus its histogram, partial-histogram, and LUT
+buffers. `AutoLevelsNode` uses the same typed multi-stage graph contract, but builds a percentile
+stretch LUT from the GPU brightness histogram; its percentile range is validated before graph
+mutation and its output is an RGBA8 texture. `HistogramNode` returns its two storage buffers
+rather than hiding them behind a texture ID. `WatershedNode` reuses the caller-owned marker buffer in place and returns its bounded budget
+and tie policy with the label buffer. It does not expose a convergence report: the checked-in
+wavefront shader has no convergence reduction stage, so callers must not interpret the iteration
+budget as convergence. These nodes declare and validate neutral GPU work; execution still depends
+on an executor that supports the corresponding storage/mixed passes. CPU statistics and scientific
+analysis remain separate reference contracts, not disguised GPU nodes.
+
+`EffectChainNode` is the graph-level equivalent of a linear effect chain; it avoids exposing
+`EffectChain::build` as the required application composition mechanism.
+
+For a graph that should be executed repeatedly, include an upload pass and use `GraphSession`:
+
+```rust,no_run
+let mut session = motionforge::GraphSession::new(graph, input, output, 3)?;
+session.submit_borrowed(frame_descriptor, &pixels)?;
+let processed = session.finish()?.remove(0);
+# Ok::<(), motionforge::ProcessingSessionError>(())
+```
+
+The session compiles and applies safe plan optimization automatically. It does not imply that
+external-provider passes are silently staged; provider segments require their explicit segmented
+execution contract and report placement/copy decisions. `process_frames` keeps bounded overlap and
+ordered results, while `process_stream` forwards completed frames incrementally to the sink.
+
+Temporal graphs use the bounded session constructor. The first runtime slice intentionally allows
+one in-flight frame and one history frame so GPU history publication cannot race a later frame:
+
+```rust,ignore
+let mut session = motionforge::GraphSession::new_temporal(
+    graph,
+    input,
+    output,
+    1,
+    Some(1.0 / 30.0),
+    0.0001,
+    motionforge::TemporalRequirements::new(
+        1,
+        0,
+        0,
+        motionforge::DiscontinuityPolicy::ResetHistory,
+    ),
+)?;
+let result = session.process(frame_descriptor, pixels)?;
+assert!(result.temporal.is_some());
+```
+
+The first or reset frame uses a GPU `SeedFromInput` copy. The output-to-history copy is submitted
+with the frame, but its slot is not published until submission completion. Lookahead, latency,
+multi-frame history, and tensor/ONNX execution are not part of this constructor yet.
 
 The old flat `motionforge::{Type, ...}` paths remain available while the project is pre-1.0.
-New code should use `pipeline`, `effects`, and `graph`; `gpu` is a transitional alias for older
-advanced integrations.
+New code should use `graph`, `effects`, and `prelude`; `gpu` is a transitional alias for older
+advanced integrations. `RenderGraph` is the sole composition API and `GraphSession` is the
+high-level execution/session API.
 
 The optional `onnx` feature exposes model-bound inference through `motionforge::inference`.
 The normal graph path starts from the loaded model and returns named graph tensors:
@@ -119,6 +385,32 @@ let plan = graph.finish()?;
 multi-input/multi-output models stay graph operations. Runtime sessions, plan caches, ABI labels,
 staging payloads, and concrete executors are implementation details and are not part of the
 normal facade API.
+
+The executable CPU provider path is feature-gated and host-staged: a backend-aware segmented
+executor submits the GPU prefix, reads a validated RGBA32Float/NHWC/F32 tensor, invokes ONNX
+Runtime's CPU session, uploads the returned payload, and submits the GPU suffix. The adapter
+reports provider selection, fallback, inference timing, and input/output transfer bytes through
+its typed inference report; the segmented executor reports submissions, provider invocations, and
+host copy bytes. This path requires an externally supplied ONNX Runtime dynamic library through
+`MOTIONFORGE_ONNX_RUNTIME` or runtime discovery. The repository Nix development shell provides
+`pkgs.onnxruntime` and exports a discovered `libonnxruntime*` shared library through that variable
+without hardcoding a platform-specific filename. Tests skip with an explicit reason when the
+runtime or GPU is unavailable, unless `MOTIONFORGE_REQUIRE_ONNX=1` or
+`MOTIONFORGE_REQUIRE_GPU=1` makes that prerequisite mandatory.
+
+The optional CUDA zero-copy proof boundary is exposed as
+`motionforge::inference::{CudaZeroCopyRuntime, CudaZeroCopyCertificate, CudaZeroCopyError}` and
+is also available through `motionforge::graph` for graph/runtime integrations. Runtime discovery
+is provider-specific and does not manufacture a CUDA device, load a missing provider, or import
+wgpu allocations. Normal discovery returns an explicit unavailable result when the CUDA provider
+runtime is absent; `MOTIONFORGE_REQUIRE_ZERO_COPY=1` turns that result into a typed failure.
+`CudaZeroCopyCertificate` can be issued only after an adapter supplies matching CUDA device and
+allocation identities, provider I/O-binding capabilities, shared leases, backend/provider CUDA
+event completion, and a zero-host-copy report. The certificate is not evidence that the current
+wgpu host-staged path is zero-copy: that path deliberately reports its readback/upload copies.
+The checked-in CUDA contract test uses synthetic capability values to validate rejection and error
+propagation; real CUDA provider/device execution is an environmental prerequisite and is not
+claimed by the default build.
 
 ### ONNX migration before 0.1
 

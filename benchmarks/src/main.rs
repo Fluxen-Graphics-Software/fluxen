@@ -2,11 +2,11 @@ use std::{collections::VecDeque, time::Instant};
 
 use motionforge::{
     AlphaMode, BrightnessContrast, BrightnessContrastEffect, ColorMetadata, ColorSpace,
-    EffectChain, Executor, Exposure, ExposureEffect, FrameDesc, Gamma, GammaEffect, GaussianBlur,
-    GaussianBlurEffect, ImageBuffer, Levels, LevelsEffect, LiftGammaGain, LiftGammaGainEffect,
-    Pipeline, RenderGraph, Saturation, SaturationEffect, Sharpen, SharpenEffect, SubmissionStatus,
-    TextureDesc, TextureId, TextureUsage, Timestamp, Vibrance, VibranceEffect, WgpuBackend,
-    WgpuProcessingSession, WgpuSubmission,
+    EffectChain, Executor, Exposure, ExposureEffect, Frame, FrameDesc, Gamma, GammaEffect,
+    GaussianBlur, GaussianBlurEffect, GraphSession, ImageBuffer, Levels, LevelsEffect,
+    LiftGammaGain, LiftGammaGainEffect, ProcessingSessionError, RenderGraph, Saturation,
+    SaturationEffect, Sharpen, SharpenEffect, SubmissionStatus, TextureDesc, TextureId,
+    TextureUsage, Timestamp, Vibrance, VibranceEffect, WgpuBackend, WgpuSubmission,
 };
 
 const WIDTH: u32 = 1920;
@@ -183,7 +183,7 @@ fn drain_submission(
 }
 
 fn benchmark_session(iterations: usize, frame: FrameDesc, pixels: &[u8]) {
-    let mut session = match WgpuProcessingSession::new(effects(), CAPACITY) {
+    let mut session = match build_session(effects(), frame, pixels.len(), CAPACITY) {
         Ok(session) => session,
         Err(error) => {
             eprintln!("benchmark skipped: {error}");
@@ -194,7 +194,7 @@ fn benchmark_session(iterations: usize, frame: FrameDesc, pixels: &[u8]) {
         let mut descriptor = frame;
         descriptor.index = index;
         session
-            .submit_borrowed(descriptor, pixels)
+            .submit(descriptor, pixels.to_vec())
             .expect("warmup submit");
         if session.pending_len() == session.capacity() {
             session.finish().expect("warmup drain");
@@ -209,7 +209,7 @@ fn benchmark_session(iterations: usize, frame: FrameDesc, pixels: &[u8]) {
         descriptor.index = index;
         descriptor.timestamp = Timestamp(index as f64 / 24.0);
         session
-            .submit_borrowed(descriptor, pixels)
+            .submit(descriptor, pixels.to_vec())
             .expect("benchmark submit");
         if session.pending_len() == session.capacity() {
             for output in session.finish().expect("benchmark drain") {
@@ -230,22 +230,21 @@ fn benchmark_session(iterations: usize, frame: FrameDesc, pixels: &[u8]) {
 }
 
 fn benchmark_high_level_sync(iterations: usize, frame: FrameDesc, pixels: &[u8]) {
-    let mut pipeline = match Pipeline::wgpu() {
-        Ok(pipeline) => pipeline.with_effects(effects()),
+    let mut session = match build_session(effects(), frame, pixels.len(), 1) {
+        Ok(session) => session,
         Err(error) => {
             eprintln!("benchmark skipped: {error}");
             return;
         }
     };
-    pipeline
-        .process(make_image(frame, pixels))
+    session
+        .process(frame, pixels.to_vec())
         .expect("high-level warmup processing");
     let start = Instant::now();
     let mut checksum = 0_u64;
     for _ in 0..iterations {
-        let input = make_image(frame, pixels);
-        let output = pipeline
-            .process(input)
+        let output = session
+            .process(frame, pixels.to_vec())
             .expect("benchmark high-level processing");
         checksum = checksum.wrapping_add(u64::from(output.pixels[0]));
     }
@@ -259,23 +258,25 @@ fn benchmark_high_level_sync(iterations: usize, frame: FrameDesc, pixels: &[u8])
 }
 
 fn benchmark_high_level(iterations: usize, frame: FrameDesc, pixels: &[u8]) {
-    let mut pipeline = match Pipeline::wgpu() {
-        Ok(pipeline) => pipeline.with_effects(effects()),
+    let mut session = match build_session(effects(), frame, pixels.len(), CAPACITY) {
+        Ok(session) => session,
         Err(error) => {
             eprintln!("benchmark skipped: {error}");
             return;
         }
     };
-    pipeline
-        .process_frames((0..8).map(|_| make_image(frame, pixels)))
+    session
+        .process_frames((0..8).map(|index| make_frame(frame, pixels, index)))
         .expect("high-level batch warmup processing");
-    let inputs: Vec<_> = (0..iterations).map(|_| make_image(frame, pixels)).collect();
+    let inputs: Vec<_> = (0..iterations)
+        .map(|index| make_frame(frame, pixels, index as u64))
+        .collect();
     let start = Instant::now();
-    let outputs = pipeline
+    let outputs = session
         .process_frames(inputs)
         .expect("benchmark high-level batch processing");
     let checksum = outputs.iter().fold(0_u64, |checksum, output| {
-        checksum.wrapping_add(u64::from(output.pixels[0]))
+        checksum.wrapping_add(u64::from(output.image.pixels[0]))
     });
     report(
         "high_level",
@@ -286,6 +287,19 @@ fn benchmark_high_level(iterations: usize, frame: FrameDesc, pixels: &[u8]) {
     );
 }
 
+fn build_session(
+    mut effects: EffectChain,
+    frame: FrameDesc,
+    input_size: usize,
+    capacity: usize,
+) -> Result<GraphSession, ProcessingSessionError> {
+    let mut graph = RenderGraph::new();
+    let input = graph.import_texture(frame.image)?;
+    graph.add_upload(input, vec![0; input_size])?;
+    let output = effects.build(&mut graph, input)?;
+    GraphSession::new(graph, input, output, capacity)
+}
+
 fn make_image(frame: FrameDesc, pixels: &[u8]) -> ImageBuffer {
     ImageBuffer::rgba8(
         frame.image.extent.width,
@@ -294,6 +308,15 @@ fn make_image(frame: FrameDesc, pixels: &[u8]) -> ImageBuffer {
         frame.color,
     )
     .expect("benchmark image is valid")
+}
+
+fn make_frame(frame: FrameDesc, pixels: &[u8], index: u64) -> Frame {
+    Frame::new(
+        make_image(frame, pixels),
+        index,
+        Timestamp(index as f64 / 24.0),
+    )
+    .expect("benchmark frame is valid")
 }
 
 fn report(

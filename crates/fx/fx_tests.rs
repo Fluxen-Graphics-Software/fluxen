@@ -1,5 +1,8 @@
 use super::*;
-use motionforge_algorithms::{BlendMode, FlareOutput};
+use motionforge_algorithms::{
+    BlendMode, FlareOutput, GrayscaleMorphologyConfig, MorphologyConfig, MorphologyOperation,
+    MorphologyRadius,
+};
 use motionforge_core::{DiscontinuityPolicy, TextureDesc, TextureUsage};
 
 struct TemporalTestEffect(TemporalRequirements);
@@ -40,6 +43,58 @@ fn chain_builds_heterogeneous_effect_storage() {
 
     assert_eq!(plan.passes().len(), 3);
     assert_eq!(plan.textures().last().unwrap().id, output);
+}
+
+#[test]
+fn morphology_effect_builds_a_typed_grayscale_graph_pass() {
+    let mut graph = RenderGraph::new();
+    let input = graph
+        .import_texture(TextureDesc::rgba8_2d(
+            5,
+            3,
+            TextureUsage::SAMPLED | TextureUsage::COPY_DST,
+        ))
+        .unwrap();
+    let mut effect = MorphologyEffect::new(
+        MorphologyConfig::from(GrayscaleMorphologyConfig::new(
+            MorphologyRadius::square(1).unwrap(),
+        )),
+        MorphologyOperation::Erode,
+    );
+
+    let output = effect
+        .build(&mut EffectContext::new(&mut graph), input)
+        .unwrap();
+    let plan = graph.finish().unwrap();
+
+    assert_ne!(output, input);
+    assert_eq!(plan.passes().len(), 1);
+}
+
+#[test]
+fn morphology_effect_builds_binary_configuration_without_grayscale_fallback() {
+    let mut graph = RenderGraph::new();
+    let input = graph
+        .import_texture(TextureDesc::rgba8_2d(
+            1,
+            1,
+            TextureUsage::SAMPLED | TextureUsage::COPY_DST,
+        ))
+        .unwrap();
+    let mut effect = MorphologyEffect::new(
+        MorphologyConfig::from(motionforge_algorithms::BinaryMorphologyConfig::new(
+            128,
+            MorphologyRadius::square(1).unwrap(),
+        )),
+        MorphologyOperation::Dilate,
+    );
+
+    let output = effect
+        .build(&mut EffectContext::new(&mut graph), input)
+        .unwrap();
+
+    assert_ne!(output, input);
+    assert_eq!(graph.finish().unwrap().passes().len(), 1);
 }
 
 #[test]

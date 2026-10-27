@@ -23,8 +23,12 @@ fn main() {
     for (var index: u32 = 0u; index < 256u; index = index + 1u) {
         total = total + atomicLoad(&histogram.bins[index]);
     }
-    let low_target = u32(f32(total) * parameters.low_percentile);
-    let high_target = u32(f32(total) * parameters.high_percentile);
+    var last_rank = 0u;
+    if (total > 0u) {
+        last_rank = total - 1u;
+    }
+    let low_target = u32(f32(last_rank) * parameters.low_percentile);
+    let high_target = u32(f32(last_rank) * parameters.high_percentile);
     var low_bin = 0u;
     var high_bin = 255u;
     var found_low = false;
@@ -43,6 +47,7 @@ fn main() {
     }
     let span = max(high_bin - low_bin, 1u);
     for (var index: u32 = 0u; index < 256u; index = index + 1u) {
-        lut.values[index] = clamp((max(index, low_bin) - low_bin) * 255u / span, 0u, 255u);
+        let numerator = (max(index, low_bin) - low_bin) * 255u;
+        lut.values[index] = clamp((numerator + span / 2u) / span, 0u, 255u);
     }
 }

@@ -72,7 +72,60 @@ and feature-gated `io`/`wgpu`/`metal` for transport and concrete backends. The h
 re-exports are a pre-1.0 compatibility layer. Examples and CLI code must depend only on the
 `motionforge` facade and should use these namespaces in new code.
 
+## Canonical API contract for agents
+
+All new public API work must preserve the graph-first application model:
+
+1. `motionforge::graph::RenderGraph` is the single composition API for sequential, branching,
+   multi-input, multi-output, external, compositing, tensor, temporal, and custom operations.
+   Graph nodes declare work; they never submit it themselves.
+2. `RenderPlan` is the immutable compiled representation. `GraphSession` is the high-level
+   execution/session facade for owned frames, streaming, batching, readback, and temporal state.
+   Backend-specific `Executor` APIs remain advanced escape hatches.
+
+The following routing is mandatory:
+
+- A unary `EffectNode` is attached to a graph through the graph's unary adapter/helper. A linear
+  chain is a graph segment, not a separate public execution model. Do not add another composition
+  API alongside `RenderGraph`.
+- Blending and layer compositing use `motionforge::graph::BlendNode` because they consume
+  independent resources. Do not introduce one effect type per blend mode or hide a second input
+  inside a unary effect.
+- ONNX is a graph operation. Use the optional `motionforge::inference::OnnxModel` builder and
+  attach named tensor inputs/outputs to `RenderGraph`. Do not add `InferenceEffect`, expose
+  `ort` types, or make ONNX a special case in `EffectChain`.
+- A custom portable effect implements the public `motionforge::effects::EffectNode` contract or
+  uses `ShaderEffect` with declared shader resources. A custom execution/runtime integration uses
+  a graph `Executor` only when it actually owns a different scheduling/backend boundary.
+- `motionforge::advanced` is for backend, decoder, transport, and custom-runtime integrations;
+  it is not a normal application entry point. `motionforge::gpu` is a transitional compatibility
+  namespace; new examples and documentation use `motionforge::graph`.
+
+API design rules:
+
+- Every application-facing type, trait bound, error, and example import must be reachable from
+  `motionforge`; implementation crate paths may be re-exported by the facade but must not leak
+  into consumer manifests or public signatures.
+- Add new names under the narrowest semantic namespace (`graph`, `effects`,
+  `algorithms`, `color`, `io`, `inference`, or `scientific`). Do not add new root-level flat
+  re-exports except when preserving an existing pre-1.0 path is explicitly useful.
+- Prefer typed descriptors, typed errors, and explicit ownership/format/metadata contracts over
+  `Box<dyn Error>`, opaque string errors, backend enums, or unvalidated byte slices.
+- Keep `Frame` as the temporal envelope and keep payload-specific models behind explicit types
+  such as `ImageBuffer`, `FramePayload`, `ImageDocument`, tensors, or volumes. Do not add
+  media-format-specific optional fields to `Frame` merely to avoid designing a payload boundary.
+- Neutral graph and algorithm APIs must not depend on wgpu, Metal, FFmpeg, ONNX Runtime, or
+  platform handles. Backend/provider interop belongs behind feature-gated adapters and must state
+  copy, synchronization, lifetime, and fallback behavior explicitly.
+- Before adding an API, search for an existing graph node, resource, or session operation. If the
+  operation does not fit the graph model, write an architecture decision explaining why it is a
+  new resource, node, executor, or host integration rather than adding a second composition API.
+- Public API changes require a facade integration test, updated `docs/public-api.md`, and an
+  example when the behavior is visual, media-related, or user-facing. Breaking pre-1.0 cleanup
+  is allowed only with a migration note and audit evidence.
+
 All repository content is English-only. Chat communication may use the user's language.
+
 ## Example behavior quality gate
 
 Every visual effect exposed by the public facade must have a runnable example with effect-specific

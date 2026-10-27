@@ -30,9 +30,9 @@ camera timeline, not a game-engine G-buffer, and temporal behavior is a first-cl
 
 The library combines:
 
-- a convenient high-level effect pipeline for application code;
-- a pipelined batch API that automatically overlaps several GPU frames;
-- a bounded streaming session for hosts that need explicit scheduling;
+- a graph-first API for application code;
+- a bounded `GraphSession` that automatically overlaps several GPU frames;
+- explicit graph and executor contracts for hosts that need custom scheduling;
 - a backend-neutral render graph for custom effects and runtimes;
 - wgpu and native Metal execution paths;
 - professional color, compositing, EXR, VFR and temporal-processing primitives.
@@ -69,47 +69,53 @@ nix develop
 All examples and application code depend only on the `motionforge` facade. Internal workspace
 crates are implementation details.
 
-### High-level: convenient composition
+### High-level: graph plus session
 
-Use `Pipeline` when the application owns `ImageBuffer` values and wants the shortest path to a GPU
-effect chain.
-
-```rust,no_run
-use motionforge::{GaussianBlur, GaussianBlurEffect, ImageBuffer, Pipeline};
-
-let mut pipeline = Pipeline::wgpu()?;
-pipeline.push(GaussianBlurEffect::new(
-    GaussianBlur::new(3, 1.2).expect("literal blur configuration is valid"),
-));
-
-// One frame: latency-oriented and immediately blocking.
-let output: ImageBuffer = pipeline.process(input_frame)?;
-# Ok::<(), motionforge::PipelineError>(())
-```
-
-For a sequence, use `process_frames`:
+Build a `RenderGraph`, attach the effects and compositing nodes you need, then execute the compiled
+graph through `GraphSession`. The graph is the only composition model; the session owns uploads,
+bounded in-flight work, asynchronous readback and frame metadata.
 
 ```rust,no_run
-let outputs = pipeline.process_frames(input_frames)?;
-# Ok::<(), motionforge::PipelineError>(())
+use motionforge::algorithms::GaussianBlur;
+use motionforge::graph::{BlurNode, RenderGraph};
+use motionforge::GraphSession;
+
+let mut graph = RenderGraph::new();
+let input = graph.import_texture(frame.descriptor().image)?;
+graph.add_upload(input, frame.image.pixels.clone())?;
+let output = graph.attach(BlurNode::new(
+    input,
+    GaussianBlur::new(3, 1.2)?,
+))?;
+let mut session = GraphSession::new(graph, input, output, 3)?;
+
+let output = session.process_frame(frame)?;
+# Ok::<(), motionforge::GraphError>(())
 ```
 
-`process_frames` is blocking from the caller's perspective, but stateless frames are submitted
-with bounded GPU overlap and returned in input order. Temporal chains automatically use ordered
-processing. `process` is the right choice for still images, previews and interactive controls;
-`process_frames` is the right choice for video throughput.
+For a sequence, reuse the same session and call `process_frames`:
+
+```rust,no_run
+let outputs = session.process_frames(input_frames)?;
+# Ok::<(), motionforge::ProcessingSessionError>(())
+```
+
+`process_frame` is the latency-oriented convenience operation. `process_frames` and
+`process_stream` retain input order while using bounded GPU overlap. Temporal graphs use the same
+session and keep history state at the session boundary.
 
 The high-level engine automatically caches compiled graph plans, selects executable pointwise
 fusion where it is safe, reuses backend allocations, and invalidates cached state when the effect
 chain changes. Applications do not need to choose these optimizations manually.
 
-### Advanced: RenderGraph and backend contracts
+### Mid-level and low-level: graph and backend contracts
 
 Use `motionforge::graph` when implementing custom multi-pass effects, importing external resources,
 inspecting plans, controlling optimization, or integrating an application-owned backend.
 
 ```rust,no_run
-use motionforge::{graph::RenderGraph, Executor, WgpuBackend};
+use motionforge::graph::RenderGraph;
+use motionforge::{Executor, WgpuBackend};
 let mut graph = RenderGraph::new();
 let input = graph
     .import_texture(frame_descriptor.image)
@@ -124,10 +130,10 @@ executor.execute(&frame_descriptor, &plan)?;
 # Ok::<(), motionforge::WgpuBackendError>(())
 ```
 
-The two levels are additive: high-level code can move down to the graph API for a specialized
-pass. `WgpuProcessingSession`, `EffectChain`, and `FrameProcessor` remain available under
-`motionforge::advanced` for backend and decoder integrations, but are not required for normal
-application code.
+The session and graph APIs are additive: high-level applications use `GraphSession`, while
+backend integrations can execute the immutable `RenderPlan` directly through `Executor<B>`.
+`EffectChain` remains available only as an advanced unary-effect adapter; it is not a composition
+or execution API.
 
 ## Built-in capabilities
 
@@ -145,16 +151,21 @@ application code.
 Custom effects can be declared through the public `ShaderEffect` API:
 
 ```rust,no_run
-use motionforge::{ImageBuffer, Pipeline, ShaderEffect};
+use motionforge::effects::ShaderEffect;
+use motionforge::graph::{GraphNode, RenderGraph, ShaderNode};
 
-let mut pipeline = Pipeline::wgpu()?;
-pipeline.push(
+let mut graph = RenderGraph::new();
+let input_texture = graph.import_texture(frame.descriptor().image)?;
+graph.add_upload(input_texture, frame.image.pixels.clone())?;
+let output = graph.attach(ShaderNode::new(
+    input_texture,
     ShaderEffect::new("my.invert", MY_WGSL)
         .with_parameters(vec![0; 16])
         .with_workgroup_size([16, 16, 1]),
-);
-let output: ImageBuffer = pipeline.process(input)?;
-# Ok::<(), motionforge::PipelineError>(())
+))?;
+let mut session = motionforge::GraphSession::new(graph, input_texture, output, 2)?;
+let output_frame = session.process_frame(frame)?;
+# Ok::<(), motionforge::GraphError>(())
 ```
 
 Custom nodes may also implement the public `EffectNode` trait when they need more control over
@@ -216,7 +227,7 @@ application / CLI
         │
         ▼
 motionforge facade
-  ├── high-level Pipeline / process_frames
+  ├── GraphSession / process_frames
   ├── effects and algorithms
   ├── neutral RenderGraph / RenderPlan
   └── IO and format models

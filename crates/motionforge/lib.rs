@@ -5,24 +5,26 @@
 //! import path.
 
 pub use motionforge_algorithms::{
-    AdaptiveThreshold, AffineWarp, AutoLevelsConfig, BilinearTranslationWarp,
+    AdaptiveThreshold, AffineWarp, AutoLevelsConfig, AutoLevelsGpuConfig, BilinearTranslationWarp,
     BinaryMorphologyConfig, BinaryWatershedLabel, BinaryWatershedOptions, BinaryWatershedResult,
     Blend, BlendError, BlendMode, BlurError, BrightnessContrast, ClassicError, ColorConversion,
     ColorEffectError, ColorGrade, ColorGradeBuilder, ColorPrimaries, ColorProfile, ColorRange,
     ColorTransform, Complex32, CropRect, Curves, Deflicker, DenseMotionField, DenseMotionVector,
-    DenseOpticalFlow, Exposure, Fft2d, FlareAnimation, FlareColor, FlareElement, FlareElementId,
-    FlareElementSpec, FlareError, FlareFlickerMode, FlareFrame, FlareOcclusion,
-    FlareOcclusionChannel, FlareOutput, FlareSource, FlareSourceSet, FlipAxis, FrameInterpolation,
-    Gamma, GaussianBlur, GpuStatisticsGraphBuilder, GpuStatisticsPlan, GpuWatershedConfig,
-    GpuWatershedError, GpuWatershedReport, GpuWatershedTiePolicy, GrayscaleMorphologyConfig,
-    Histogram, HistogramAlphaPolicy, HistogramConfig, HistogramDomain, HistogramRange, HueRotate,
-    LensFlare, Levels, LiftGammaGain, LuminanceSourceExtraction, LuminanceTracker,
-    LuminanceTracking, Lut3d, MorphologyAlphaPolicy, MorphologyChannelPolicy, MorphologyConfig,
-    MorphologyError, MorphologyRadius, MotionError, MotionSequenceError, MotionVector,
-    OutOfRangePolicy, PercentileRange, PhaseCorrelation, ProjectiveWarp, PseudocolorPalette,
-    QuarterTurn, ResizeFilter, RollingShutterCorrection, Saturation, Sharpen, Sobel, SobelError,
-    SourceConfidenceReduction, StabilizationConfig, StabilizationCrop, StabilizationTransform,
-    StatisticsError, TemporalBlend, TemporalDenoise, TemporalError, TrackedFlareSource,
+    DenseOpticalFlow, EqualizationConfig, Exposure, Fft2d, FftError, FlareAnimation, FlareColor,
+    FlareElement, FlareElementId, FlareElementSpec, FlareError, FlareFlickerMode, FlareFrame,
+    FlareOcclusion, FlareOcclusionChannel, FlareOutput, FlareSource, FlareSourceSet, FlipAxis,
+    FrameInterpolation, Gamma, GaussianBlur, GpuEqualizationGraphOutput, GpuHistogramGraphOutput,
+    GpuStatisticsGraphBuilder, GpuStatisticsPlan, GpuWatershedConfig, GpuWatershedError,
+    GpuWatershedReport, GpuWatershedTiePolicy, GrayscaleMorphologyConfig, Histogram,
+    HistogramAlphaPolicy, HistogramConfig, HistogramDomain, HistogramRange, HueRotate, LensFlare,
+    Levels, LiftGammaGain, LuminanceSourceExtraction, LuminanceTracker, LuminanceTracking, Lut3d,
+    MorphologyAlphaPolicy, MorphologyChannelPolicy, MorphologyConfig, MorphologyError,
+    MorphologyGraphError, MorphologyOperation, MorphologyRadius, MorphologyTransform, MotionError,
+    MotionSequenceError, MotionVector, OutOfRangePolicy, PercentileRange, PhaseCorrelation,
+    ProjectiveWarp, PseudocolorPalette, QuarterTurn, ResizeFilter, RollingShutterCorrection,
+    Saturation, Sharpen, Sobel, SobelError, SourceConfidenceReduction, StabilizationConfig,
+    StabilizationCrop, StabilizationTransform, StatisticsError, StatisticsGpuError,
+    StatisticsGraphError, TemporalBlend, TemporalDenoise, TemporalError, TrackedFlareSource,
     TrackingError, TrajectoryError, TrajectoryPoint, TransferFunction, TranslationEstimate,
     TranslationWarp, Vibrance, WatershedConnectivity, WhiteBalance, adaptive_threshold_rgba8,
     align_brightness_rgba8, align_brightness_rgba32f, auto_contrast_rgba8, auto_levels_rgba8,
@@ -61,24 +63,33 @@ pub use motionforge_fx::{
     ColorGradeEffect, CurvesEffect, DeflickerEffect, DispatchShape, EffectChain, EffectContext,
     EffectError, EffectNode, ExposureEffect, FlareOcclusionBinding, FlareSourceConfidenceBinding,
     FrameInterpolationEffect, GammaEffect, GaussianBlurEffect, HueRotateEffect, LensFlareEffect,
-    LevelsEffect, LiftGammaGainEffect, Lut3dEffect, ProjectiveWarpEffect, RollingShutterEffect,
-    SaturationEffect, ShaderEffect, ShaderPass, SharpenEffect, SobelEffect, StabilizationEffect,
-    TemporalBlendEffect, TemporalDenoiseEffect, TranslationWarpEffect, VibranceEffect,
+    LevelsEffect, LiftGammaGainEffect, Lut3dEffect, MorphologyEffect, ProjectiveWarpEffect,
+    RollingShutterEffect, SaturationEffect, ShaderEffect, ShaderPass, SharpenEffect, SobelEffect,
+    StabilizationEffect, TemporalBlendEffect, TemporalDenoiseEffect, TranslationWarpEffect,
+    VibranceEffect,
 };
 pub use motionforge_gpu::{
-    Access, Backend, BackendApi, BackendCapabilities, BufferBinding, BufferComputePass, BufferId,
-    BufferResource, ComputePass, DeviceIdentity, ExecutionSegment, Executor, ExternalAllocationId,
-    ExternalExecutionState, ExternalInferencePass, ExternalMemoryKind, ExternalOperationIdentity,
-    ExternalPassExecutor, ExternalProviderCapabilities, ExternalResourceLease,
-    ExternalTensorBinding, FusionCandidate, FusionReport, GraphError, InferencePlacement,
-    IoBindingCapabilities, IoBindingPlan, MemoryAccess, MemoryOwner, MixedComputePass,
-    OptimizationReport, Pass, PassId, ProviderKind, ProviderPolicy, RenderGraph, RenderPlan,
-    ResolvedIoBinding, SegmentedEvent, SegmentedExecution, SegmentedExecutionError,
-    SegmentedExecutionReport, SegmentedExecutor, ShaderId, SubmissionStatus, SyncMechanism,
-    SyncProducer, SynchronizationToken, TensorDescriptor, TensorDimension, TensorId,
-    TensorInteropCapabilities, TensorMemory, TensorResource, TensorShape, TextureId,
-    TextureResource, TileExecutionPlan, TileLoweringError, ZeroCopyError, ZeroCopyExecutionReport,
-    ZeroCopyPlan, ZeroCopyRequest, ZeroCopyStrictness,
+    Access, AllocationClass, AllocationInspection, AllocationPlan, AllocationReport,
+    AllocationResource, AllocationSlot, AllocationSlotId, Backend, BackendApi, BackendCapabilities,
+    BufferBinding, BufferComputePass, BufferId, BufferResource, ComputePass, DeviceIdentity,
+    ExecutionReport, ExecutionSegment, Executor, ExternalAllocationId, ExternalExecutionState,
+    ExternalInferencePass, ExternalMemoryKind, ExternalOperationIdentity, ExternalPassExecutor,
+    ExternalProviderCapabilities, ExternalResourceLease, ExternalTensorBinding, FusionCandidate,
+    FusionExecutionReport, FusionReport, GraphBindingError, GraphError, GraphInputs, GraphOutputs,
+    InferencePlacement, InputBinding, InputResource, IoBindingCapabilities, IoBindingPlan,
+    MemoryAccess, MemoryOwner, MixedComputePass, OptimizationReport, OutputBinding,
+    OutputBindingError, OutputResource, Pass, PassId, PlanStep, ProviderExecutionReport,
+    ProviderKind, ProviderPolicy, RenderGraph, RenderPlan, ReportUnavailable, ReportValue,
+    ResolvedIoBinding, ResourceAllocation, ResourceLifetime, SegmentedEvent, SegmentedExecution,
+    SegmentedExecutionError, SegmentedExecutionReport, SegmentedExecutor, ShaderId, StepId,
+    SubmissionStatus, SyncMechanism, SyncProducer, SynchronizationToken, TensorConversionExecution,
+    TensorConversionExecutionError, TensorConversionKind, TensorConversionPass,
+    TensorConversionPlacement, TensorDescriptor, TensorDescriptorError, TensorDimension, TensorId,
+    TensorInteropCapabilities, TensorMemory, TensorResource, TensorShape,
+    TextureAllocationInspection, TextureId, TextureLifetime, TextureResource, TileExecutionError,
+    TileExecutionPlan, TileExecutionReport, TileLoweringError, TilePassCompatibility,
+    TilePassRejection, TilePlanError, ZeroCopyError, ZeroCopyExecutionReport, ZeroCopyPlan,
+    ZeroCopyRequest, ZeroCopyStrictness,
 };
 #[cfg(feature = "ffmpeg")]
 pub use motionforge_io::{
@@ -103,9 +114,9 @@ pub use motionforge_io::{read_ome_zarr, write_ome_zarr};
 pub use motionforge_metal::{MetalBackend, MetalEncoder, MetalError, MetalSubmission};
 #[cfg(feature = "onnx")]
 pub use motionforge_onnx::{
-    InferenceBuildError, InferenceError, InferenceOpBuilder, InferenceOutputs, InferenceReport,
-    OnnxModel, OutputLookupError, ProviderCapabilities, RuntimeConfig, Tensor, TensorError,
-    TransferMetrics,
+    CudaZeroCopyCertificate, CudaZeroCopyError, CudaZeroCopyRuntime, InferenceBuildError,
+    InferenceError, InferenceOpBuilder, InferenceOutputs, InferenceReport, OnnxModel,
+    OutputLookupError, ProviderCapabilities, RuntimeConfig, Tensor, TensorError, TransferMetrics,
 };
 #[cfg(feature = "scientific")]
 pub use motionforge_science::{
@@ -120,14 +131,10 @@ pub use motionforge_wgpu::{
     BufferReadback, BufferReadbackTicket, GpuHistory, GpuTemporalSession, ReadbackTicket,
     StorageBuffer, StorageBufferAccess, StorageBufferBinding, StorageBufferDescriptor,
     StorageBufferUsage, StorageComputePass, TemporalSessionError, WgpuBackend, WgpuBackendError,
-    WgpuEncoder, WgpuStorageCapabilities, WgpuSubmission,
+    WgpuEncoder, WgpuHostTensorBridge, WgpuStorageCapabilities, WgpuSubmission,
 };
 
-pub use pipeline::{FrameProcessor, Pipeline, PipelineError};
-#[cfg(feature = "wgpu")]
-pub use pipeline::{WgpuPipeline, WgpuProcessor};
-
-/// The small set of types commonly needed to construct and execute a pipeline.
+/// The small set of types commonly needed to construct and execute a graph.
 ///
 /// Domain-specific algorithms and effects intentionally stay out of this module. Import them
 /// from [`algorithms`], [`effects`], or [`color`] so adding a new feature does not silently change
@@ -139,11 +146,6 @@ pub mod prelude {
         ResourceDimension, ShaderEffect, TextureDesc, TextureUsage, Timestamp,
     };
 
-    pub use crate::{Pipeline, PipelineError};
-
-    #[cfg(feature = "wgpu")]
-    pub use crate::{WgpuPipeline, WgpuProcessor};
-
     #[cfg(feature = "ffmpeg")]
     pub use crate::{FrameEnvelope, FramePayload, FrameStream, PackedImage, Result};
 }
@@ -152,9 +154,6 @@ pub mod prelude {
 pub mod frame {
     pub use motionforge_core::{BufferError, Frame, FrameError, ImageBuffer};
 }
-
-/// High-level effect composition and frame processing.
-pub mod pipeline;
 
 /// Backend-independent image algorithms and their deterministic reference contracts.
 ///
@@ -177,10 +176,11 @@ pub mod algorithms {
             LENS_FLARE_MULTI_CONFIDENCE_WGSL, LENS_FLARE_MULTI_OCCLUDED_WGSL,
             LENS_FLARE_MULTI_WGSL, LENS_FLARE_OCCLUDED_WGSL, LENS_FLARE_WGSL, LEVELS_WGSL,
             LIFT_GAMMA_GAIN_WGSL, LUMINANCE_SOURCE_REDUCTION_WGSL, LUMINANCE_SOURCE_WGSL,
-            LUT3D_WGSL, PHASE_CORRELATION_CROSS_POWER_WGSL, PHASE_CORRELATION_LUMA_WGSL,
-            ROLLING_SHUTTER_WGSL, SATURATION_WGSL, SHARPEN_WGSL, SOBEL_WGSL, TEMPORAL_BLEND_WGSL,
-            TEMPORAL_DENOISE_WGSL, VIBRANCE_WGSL, WARP_AFFINE_WGSL, WARP_BILINEAR_TRANSLATION_WGSL,
-            WARP_PROJECTIVE_WGSL, WARP_TRANSLATION_WGSL, WHITE_BALANCE_WGSL,
+            LUT3D_WGSL, MORPHOLOGY_WGSL, PHASE_CORRELATION_CROSS_POWER_WGSL,
+            PHASE_CORRELATION_LUMA_WGSL, ROLLING_SHUTTER_WGSL, SATURATION_WGSL, SHARPEN_WGSL,
+            SOBEL_WGSL, TEMPORAL_BLEND_WGSL, TEMPORAL_DENOISE_WGSL, VIBRANCE_WGSL,
+            WARP_AFFINE_WGSL, WARP_BILINEAR_TRANSLATION_WGSL, WARP_PROJECTIVE_WGSL,
+            WARP_TRANSLATION_WGSL, WHITE_BALANCE_WGSL,
         };
     }
 }
@@ -285,10 +285,10 @@ pub mod dataset {
 #[cfg(feature = "onnx")]
 pub mod inference {
     pub use motionforge_onnx::{
-        InferenceBuildError, InferenceError, InferenceOpBuilder, InferenceOutputs,
-        InferencePlacement, InferenceReport, OnnxModel, OutputLookupError, ProviderCapabilities,
-        ProviderKind, ProviderPolicy, RuntimeConfig, Tensor, TensorError, TensorLayout,
-        TransferMetrics,
+        CudaZeroCopyCertificate, CudaZeroCopyError, CudaZeroCopyRuntime, InferenceBuildError,
+        InferenceError, InferenceOpBuilder, InferenceOutputs, InferencePlacement, InferenceReport,
+        OnnxModel, OutputLookupError, ProviderCapabilities, ProviderKind, ProviderPolicy,
+        RuntimeConfig, Tensor, TensorError, TensorLayout, TransferMetrics,
     };
 }
 
@@ -310,40 +310,75 @@ pub mod metal {
     pub use motionforge_metal::*;
 }
 
+mod algorithm_nodes;
 mod compositing;
+pub use compositing::{
+    FrameInterpolationNode, ImageToTensorNode, TemporalNode, TensorConversionError,
+    TensorToImageNode,
+};
 #[cfg(feature = "wgpu")]
 mod session;
 #[cfg(feature = "wgpu")]
-pub use session::{ProcessedFrame, ProcessingSessionError, WgpuProcessingSession};
+pub use session::{
+    GraphOutput, GraphOutputBatch, GraphOutputValue, GraphSession, GraphSessionOutput,
+    ProcessedFrame, ProcessingSessionError, SessionCapability, TemporalConfigurationError,
+    TemporalFrameReport,
+};
 
 /// Advanced graph types that remain available without exposing implementation crate names.
 ///
 /// This is the canonical low-level API for multi-input and custom GPU computation.
 pub mod graph {
-    pub use crate::compositing::{BlendNode, UnaryNode};
-    pub use motionforge_gpu::{
-        Access, Backend, ComputePass, ExecutionSegment, Executor, ExternalExecutionState,
-        ExternalInferencePass, ExternalOperationIdentity, ExternalPassExecutor,
-        ExternalResourceLease, ExternalTensorBinding, GraphError, GraphNode, HostStagedExecution,
-        HostTensorPayload, HostTensorPayloadError, InferencePlacement, MixedComputePass,
-        OptimizationReport, Pass, PassId, ProviderKind, ProviderPolicy, RenderGraph, RenderPlan,
-        SegmentedEvent, SegmentedExecution, SegmentedExecutionError, SegmentedExecutionReport,
-        SegmentedExecutor, ShaderId, SubmissionStatus, TensorDescriptor, TensorDimension, TensorId,
-        TensorMemory, TensorResource, TensorShape, TextureId, TextureResource,
+    pub use crate::algorithm_nodes::{
+        AutoLevelsNode, DenseOpticalFlowNode, EqualizationNode, FftNode, FlareSourceExtractionNode,
+        FlareVisibilityNode, GpuEqualizationGraphOutput, GpuHistogramGraphOutput, HistogramNode,
+        PhaseCorrelationNode, RollingShutterNode, StabilizationNode, TemporalBlendNode,
+        TemporalDenoiseNode, UnaryAlgorithmNode, UnaryGraphOperation, WatershedNode,
+        WatershedOutput,
     };
+    pub use crate::compositing::{
+        AffineWarpNode, BilinearWarpNode, BlendNode, BlurNode, BrightnessContrastNode,
+        ColorConversionNode, ColorGradeNode, CurvesNode, DeflickerNode, EffectChainNode,
+        ExposureNode, FrameInterpolationNode, GammaNode, HueRotateNode, ImageToTensorNode,
+        LevelsNode, LiftGammaGainNode, Lut3dNode, MorphologyNode, OpticalFlareNode,
+        ProjectiveWarpNode, SaturationNode, ShaderNode, SharpenNode, SobelNode, TemporalNode,
+        TensorConversionError, TensorToImageNode, UnaryEffectNode, UnaryNode, VibranceNode,
+        WarpNode, WhiteBalanceNode,
+    };
+    pub use motionforge_algorithms::{StatisticsGpuError, StatisticsGraphError};
+    pub use motionforge_gpu::{
+        Access, AllocationClass, AllocationInspection, AllocationPlan, AllocationReport,
+        AllocationResource, AllocationSlot, AllocationSlotId, Backend, ComputePass,
+        ExecutionReport, ExecutionSegment, Executor, ExternalExecutionState, ExternalInferencePass,
+        ExternalOperationIdentity, ExternalPassExecutor, ExternalResourceLease,
+        ExternalTensorBinding, FusionExecutionReport, GraphBindingError, GraphError, GraphInputs,
+        GraphNode, GraphOutputs, HostStagedExecution, HostTensorPayload, HostTensorPayloadError,
+        InferencePlacement, InputBinding, InputResource, MixedComputePass, OptimizationReport,
+        OutputBinding, OutputBindingError, OutputResource, Pass, PassId, PlanStep,
+        ProviderExecutionReport, ProviderKind, ProviderPolicy, RenderGraph, RenderPlan,
+        ReportUnavailable, ReportValue, ResourceAllocation, ResourceLifetime, SegmentedEvent,
+        SegmentedExecution, SegmentedExecutionError, SegmentedExecutionReport, SegmentedExecutor,
+        ShaderId, StepId, SubmissionStatus, TensorConversionExecution,
+        TensorConversionExecutionError, TensorConversionKind, TensorConversionPass,
+        TensorConversionPlacement, TensorDescriptor, TensorDescriptorError, TensorDimension,
+        TensorId, TensorMemory, TensorResource, TensorShape, TextureAllocationInspection,
+        TextureId, TextureLifetime, TextureResource, TileExecutionError, TileExecutionPlan,
+        TileExecutionReport, TileLoweringError, TilePassCompatibility, TilePassRejection,
+        TilePlanError,
+    };
+    #[cfg(feature = "onnx")]
+    pub use motionforge_onnx::{CudaZeroCopyCertificate, CudaZeroCopyError, CudaZeroCopyRuntime};
 }
 
-/// Advanced extension contracts used to implement custom processors and backend integrations.
+/// Advanced extension contracts used to implement custom graph runtimes and backend integrations.
 ///
-/// Most applications should use [`Pipeline`] or [`graph`] instead. These types remain public so
+/// Most applications should use [`graph`] and [`GraphSession`]. These types remain public so
 /// custom runtimes can integrate without depending on workspace implementation crates.
 pub mod advanced {
     pub use crate::{EffectChain, EffectContext, EffectError, EffectNode, Executor};
 
-    pub use crate::{FrameProcessor, PipelineError};
-
     #[cfg(feature = "wgpu")]
-    pub use crate::{ProcessingSessionError, WgpuProcessingSession, WgpuProcessor};
+    pub use crate::{GraphSession, ProcessingSessionError};
 }
 
 /// Deterministic backend utilities for testing custom effects and graph contracts.

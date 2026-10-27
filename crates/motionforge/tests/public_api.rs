@@ -671,42 +671,6 @@ fn gamma_executes_on_rgba32_float_without_normalizing_hdr_input() {
 }
 
 #[test]
-fn processing_session_bounds_submissions_and_preserves_order() {
-    let mut effects = EffectChain::new();
-    effects.push(GaussianBlurEffect::new(GaussianBlur::new(1, 1.0).unwrap()));
-    let mut session = match motionforge::WgpuProcessingSession::new(effects, 2) {
-        Ok(session) => session,
-        Err(_) => return,
-    };
-    let descriptor = FrameDesc {
-        image: TextureDesc::rgba8_2d(2, 1, TextureUsage::SAMPLED | TextureUsage::COPY_DST),
-        color: ColorMetadata {
-            color_space: ColorSpace::Srgb,
-            alpha_mode: AlphaMode::Straight,
-        },
-        timestamp: Timestamp(0.0),
-        index: 0,
-    };
-    for index in 0..2 {
-        let mut frame = descriptor;
-        frame.index = index;
-        frame.timestamp = Timestamp(index as f64 / 24.0);
-        session
-            .submit(frame, vec![255, 0, 0, 255, 0, 0, 255, 255])
-            .unwrap();
-    }
-    assert!(matches!(
-        session.submit(descriptor, vec![0; 8]),
-        Err(motionforge::ProcessingSessionError::QueueFull { capacity: 2 })
-    ));
-    let completed = session.finish().unwrap();
-    assert_eq!(completed.len(), 2);
-    assert_eq!(completed[0].descriptor.index, 0);
-    assert_eq!(completed[1].descriptor.index, 1);
-    assert_eq!(completed[0].pixels.len(), 8);
-}
-
-#[test]
 fn custom_shader_effect_is_declared_through_the_public_api() {
     let mut graph = RenderGraph::new();
     let input = graph

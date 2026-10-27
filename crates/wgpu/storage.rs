@@ -384,7 +384,7 @@ impl WgpuBackend {
     pub(crate) fn create_graph_buffer(
         &mut self,
         descriptor: BufferDesc,
-    ) -> Result<wgpu::Buffer, WgpuBackendError> {
+    ) -> Result<(wgpu::Buffer, bool), WgpuBackendError> {
         descriptor
             .validate()
             .map_err(WgpuBackendError::InvalidBufferDescriptor)?;
@@ -399,7 +399,7 @@ impl WgpuBackend {
             .get_mut(&descriptor)
             .and_then(Vec::pop)
         {
-            return Ok(buffer);
+            return Ok((buffer, true));
         }
         let mut usage = wgpu::BufferUsages::STORAGE;
         if descriptor.usage.contains(BufferUsage::COPY_SRC) {
@@ -408,15 +408,17 @@ impl WgpuBackend {
         if descriptor.usage.contains(BufferUsage::COPY_DST) {
             usage |= wgpu::BufferUsages::COPY_DST;
         }
-        Ok(self
-            .context
-            .device()
-            .create_buffer(&wgpu::BufferDescriptor {
-                label: Some("motionforge.graph.storage"),
-                size: descriptor.size,
-                usage,
-                mapped_at_creation: false,
-            }))
+        Ok((
+            self.context
+                .device()
+                .create_buffer(&wgpu::BufferDescriptor {
+                    label: Some("motionforge.graph.storage"),
+                    size: descriptor.size,
+                    usage,
+                    mapped_at_creation: false,
+                }),
+            false,
+        ))
     }
 
     pub(crate) fn recycle_graph_buffer(&mut self, descriptor: BufferDesc, buffer: wgpu::Buffer) {
@@ -764,6 +766,10 @@ impl WgpuBackend {
                     label: Some("motionforge.storage.encoder"),
                 },
             )),
+            upload_buffers: Vec::new(),
+            allocation_logical_slot_reuse: 0,
+            allocation_resource_handle_reuse: 0,
+            tracks_graph_allocations: false,
         }
     }
 
@@ -922,7 +928,31 @@ impl WgpuBackend {
         })
     }
 
-    fn arm_buffer_readback(&self, ticket: &mut BufferReadbackTicket) {
+    pub(crate) fn append_graph_buffer_readback(
+        &mut self,
+        encoder: &mut WgpuEncoder,
+        buffer: BufferId,
+        range: Range<u64>,
+    ) -> Result<BufferReadbackTicket, WgpuBackendError> {
+        let source = self
+            .frames
+            .get(&encoder.slot_id)
+            .and_then(|resources| resources.buffers.get(&buffer))
+            .cloned()
+            .ok_or(WgpuBackendError::UnknownBuffer { buffer })?;
+        validate_range(source.size(), range.clone())?;
+        if !range.start.is_multiple_of(4) || !range.end.is_multiple_of(4) {
+            return Err(WgpuBackendError::StorageBufferCopyAlignment);
+        }
+        let source_size = source.size();
+        let source = StorageBuffer {
+            buffer: source,
+            descriptor: StorageBufferDescriptor::storage_with_copy_src(source_size),
+        };
+        self.prepare_buffer_readback(encoder, &source, range)
+    }
+
+    pub(crate) fn arm_buffer_readback(&self, ticket: &mut BufferReadbackTicket) {
         let sender = ticket
             .map_sender
             .take()
@@ -950,6 +980,7 @@ impl WgpuBackend {
         Ok(WgpuSubmission {
             receiver,
             slot_id: u64::MAX,
+            upload_buffers: Vec::new(),
         })
     }
 }

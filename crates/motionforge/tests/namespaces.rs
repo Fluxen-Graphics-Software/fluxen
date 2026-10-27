@@ -2,7 +2,9 @@ use motionforge::advanced::EffectChain;
 use motionforge::algorithms::{Blend, BlendMode, GaussianBlur};
 use motionforge::effects::GaussianBlurEffect;
 use motionforge::graph::{
-    BlendNode, Executor, GraphNode, RenderGraph, SubmissionStatus, UnaryNode,
+    BlendNode, EffectChainNode, ExecutionReport, Executor, GraphNode, GraphOutputs, OutputBinding,
+    OutputResource, PlanStep, RenderGraph, ReportUnavailable, ReportValue, SubmissionStatus,
+    TilePassCompatibility, UnaryNode,
 };
 use motionforge::prelude::{
     AlphaMode, ColorMetadata, ColorSpace, FrameDesc, TextureDesc, TextureUsage, Timestamp,
@@ -61,8 +63,8 @@ fn graph_namespace_exposes_multi_input_blending() {
     let foreground = graph.import_texture(descriptor).unwrap();
     let config = Blend::new(BlendMode::Screen, 0.75).unwrap();
 
-    let output = BlendNode::new(background, foreground, config)
-        .attach(&mut graph)
+    let output = graph
+        .attach(BlendNode::new(background, foreground, config))
         .unwrap();
     let plan = graph.finish().unwrap();
 
@@ -84,4 +86,73 @@ fn graph_namespace_exposes_unary_effect_adapter() {
 
     assert_ne!(output, input);
     assert_eq!(graph.finish().unwrap().passes().len(), 2);
+}
+
+#[test]
+fn graph_namespace_composes_effect_chains_around_multi_input_nodes() {
+    let descriptor = TextureDesc::rgba8_2d(8, 8, TextureUsage::SAMPLED | TextureUsage::COPY_DST);
+    let mut graph = RenderGraph::new();
+    let background = graph.import_texture(descriptor).unwrap();
+    let foreground = graph.import_texture(descriptor).unwrap();
+    let mut pre = EffectChainNode::new(background);
+    pre.push(GaussianBlurEffect::new(GaussianBlur::new(1, 1.0).unwrap()));
+    let preprocessed = graph.attach(pre).unwrap();
+    let blended = graph
+        .attach(BlendNode::new(
+            preprocessed,
+            foreground,
+            Blend::new(BlendMode::Screen, 0.5).unwrap(),
+        ))
+        .unwrap();
+    let mut post = EffectChainNode::new(blended);
+    post.push(GaussianBlurEffect::new(GaussianBlur::new(1, 1.0).unwrap()));
+    let output = graph.attach(post).unwrap();
+
+    assert_ne!(output, blended);
+    assert_eq!(graph.finish().unwrap().passes().len(), 5);
+}
+
+#[test]
+fn facade_exposes_ordered_outputs_steps_and_unavailable_report() {
+    let descriptor = TextureDesc::rgba8_2d(8, 8, TextureUsage::SAMPLED | TextureUsage::STORAGE);
+    let mut graph = RenderGraph::new();
+    let input = graph.import_texture(descriptor).unwrap();
+    let output = UnaryNode::new(
+        input,
+        GaussianBlurEffect::new(GaussianBlur::new(1, 1.0).unwrap()),
+    )
+    .attach(&mut graph)
+    .unwrap();
+    let plan = graph.finish().unwrap();
+    let outputs = GraphOutputs::try_new(vec![OutputBinding::new(
+        "image",
+        OutputResource::Texture(output),
+    )])
+    .unwrap();
+
+    assert_eq!(outputs.bindings()[0].name, "image");
+    assert!(matches!(plan.steps()[0], PlanStep::Pass { .. }));
+    assert!(matches!(
+        ExecutionReport::unavailable().submissions,
+        ReportValue::Unavailable(ReportUnavailable::NotExecuted)
+    ));
+    assert_eq!(
+        TilePassCompatibility::HaloAware {
+            workgroup_size: [16, 16, 1],
+            halo: 1,
+        }
+        .halo_radius(),
+        1
+    );
+}
+
+#[cfg(feature = "onnx")]
+#[test]
+fn facade_exposes_cuda_zero_copy_contract_in_root_inference_and_graph_namespaces() {
+    let runtime = motionforge::CudaZeroCopyRuntime::contract("test-runtime");
+    assert_eq!(runtime.runtime_abi(), "test-runtime");
+
+    let _: motionforge::CudaZeroCopyError = motionforge::CudaZeroCopyError::FeatureDisabled;
+    let _: motionforge::inference::CudaZeroCopyCertificate;
+    let _: motionforge::graph::CudaZeroCopyRuntime;
 }

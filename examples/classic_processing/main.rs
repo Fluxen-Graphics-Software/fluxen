@@ -3,20 +3,21 @@ use std::{
     path::{Path, PathBuf},
 };
 
+use motionforge::graph::{AutoLevelsNode, GraphNode};
 use motionforge::{
-    AdaptiveThreshold, AlphaMode, AutoLevelsConfig, Backend, BinaryMorphologyConfig,
-    BinaryWatershedLabel, BinaryWatershedOptions, BorderPolicy, ClassicError, ColorMetadata,
-    ColorSpace, CropRect, FlipAxis, FrameDesc, FrameEnvelope, FramePayload, FrameRate, FrameSink,
-    FrameWriter, GpuStatisticsGraphBuilder, GrayscaleMorphologyConfig, HistogramAlphaPolicy,
-    HistogramDomain, HistogramRange, ImageBuffer, MorphologyConfig, MorphologyError,
-    MorphologyRadius, Output, PercentileRange, PseudocolorPalette, QuarterTurn, ResizeFilter,
-    SequenceFormat, StatisticsError, SubmissionStatus, TextureDesc, TextureUsage,
-    WatershedConnectivity, WgpuBackend, adaptive_threshold_rgba8, align_brightness_rgba8,
-    auto_contrast_rgba8, auto_levels_rgba8, binary_watershed, black_hat_rgba8,
-    brightness_histogram_rgba8, closing_rgba8, crop_rgba8, dilate_rgba8, equalize_brightness_rgba8,
-    equalize_rgb_rgba8, erode_rgba8, flip_rgba8, grayscale_rgba8, laplacian_rgba8,
-    morphological_gradient_rgba8, negative_rgba8, opening_rgba8, pseudocolor_rgba8, resize_rgba8,
-    rotate_quarter_rgba8, threshold_rgba8, top_hat_rgba8,
+    AdaptiveThreshold, AlphaMode, AutoLevelsConfig, AutoLevelsGpuConfig, Backend,
+    BinaryMorphologyConfig, BinaryWatershedLabel, BinaryWatershedOptions, BorderPolicy,
+    ClassicError, ColorMetadata, ColorSpace, CropRect, FlipAxis, FrameDesc, FrameEnvelope,
+    FramePayload, FrameRate, FrameSink, FrameWriter, GpuStatisticsGraphBuilder,
+    GrayscaleMorphologyConfig, HistogramAlphaPolicy, HistogramDomain, HistogramRange, ImageBuffer,
+    MorphologyConfig, MorphologyError, MorphologyRadius, Output, PercentileRange,
+    PseudocolorPalette, QuarterTurn, RenderGraph, ResizeFilter, SequenceFormat, StatisticsError,
+    SubmissionStatus, TextureDesc, TextureUsage, WatershedConnectivity, WgpuBackend,
+    adaptive_threshold_rgba8, align_brightness_rgba8, auto_contrast_rgba8, auto_levels_rgba8,
+    binary_watershed, black_hat_rgba8, brightness_histogram_rgba8, closing_rgba8, crop_rgba8,
+    dilate_rgba8, equalize_brightness_rgba8, equalize_rgb_rgba8, erode_rgba8, flip_rgba8,
+    grayscale_rgba8, laplacian_rgba8, morphological_gradient_rgba8, negative_rgba8, opening_rgba8,
+    pseudocolor_rgba8, resize_rgba8, rotate_quarter_rgba8, threshold_rgba8, top_hat_rgba8,
 };
 
 const WIDTH: u32 = 320;
@@ -259,6 +260,63 @@ fn main() -> Result<(), ExampleError> {
         std::thread::yield_now();
     }
     write_png(&output, "gpu-equalize", &gpu_equalized, WIDTH, HEIGHT)?;
+    let gpu_levels_config =
+        AutoLevelsGpuConfig::new(0.05, 0.95).map_err(|error| ExampleError(error.to_string()))?;
+    let mut gpu_levels_graph = RenderGraph::new();
+    let gpu_levels_input = gpu_levels_graph
+        .create_texture(TextureDesc::rgba8_2d(
+            WIDTH,
+            HEIGHT,
+            TextureUsage::SAMPLED | TextureUsage::COPY_DST,
+        ))
+        .map_err(|error| ExampleError(error.to_string()))?;
+    gpu_levels_graph
+        .add_upload(gpu_levels_input, input.clone())
+        .map_err(|error| ExampleError(error.to_string()))?;
+    let gpu_levels_output = AutoLevelsNode::new(
+        gpu_levels_input,
+        motionforge::Extent::new_2d(WIDTH, HEIGHT),
+        motionforge::PixelFormat::Rgba8,
+        gpu_levels_config,
+    )
+    .map_err(|error| ExampleError(error.to_string()))?
+    .attach(&mut gpu_levels_graph)
+    .map_err(|error| ExampleError(error.to_string()))?;
+    let gpu_levels_plan = gpu_levels_graph
+        .finish()
+        .map_err(|error| ExampleError(error.to_string()))?;
+    let mut gpu_levels_backend =
+        WgpuBackend::new().map_err(|error| ExampleError(error.to_string()))?;
+    let (mut gpu_levels_submission, mut gpu_levels_readback) = gpu_levels_backend
+        .execute_with_readback(
+            &frame,
+            &gpu_levels_plan,
+            gpu_levels_output.image,
+            WIDTH,
+            HEIGHT,
+        )
+        .map_err(|error| ExampleError(error.to_string()))?;
+    let mut gpu_levels_pixels = Vec::new();
+    while !gpu_levels_backend
+        .poll_readback_into(&mut gpu_levels_readback, &mut gpu_levels_pixels)
+        .map_err(|error| ExampleError(error.to_string()))?
+    {
+        std::thread::yield_now();
+    }
+    while gpu_levels_backend
+        .poll_submission(&mut gpu_levels_submission)
+        .map_err(|error| ExampleError(error.to_string()))?
+        != SubmissionStatus::Ready
+    {
+        std::thread::yield_now();
+    }
+    write_png(
+        &output,
+        "gpu-auto-levels",
+        &gpu_levels_pixels,
+        WIDTH,
+        HEIGHT,
+    )?;
     let percentiles = PercentileRange::new(0.01, 0.99)?;
     let levels = AutoLevelsConfig {
         percentiles,

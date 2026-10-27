@@ -5,8 +5,9 @@ mod error;
 mod storage;
 
 pub use backend::{
-    GpuHistory, GpuTemporalSession, ReadbackTicket, TemporalSessionError, WgpuBackend, WgpuEncoder,
-    WgpuSubmission,
+    GpuHistory, GpuTemporalSession, OutputReadback, OutputReadbackRequest, OutputReadbackTicket,
+    ReadbackTicket, TemporalExecution, TemporalSessionError, WgpuBackend, WgpuEncoder,
+    WgpuHostTensorBridge, WgpuSubmission,
 };
 pub use error::WgpuBackendError;
 pub use storage::{

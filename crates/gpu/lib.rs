@@ -8,6 +8,7 @@ use std::{
     error::Error,
     fmt,
     hash::{Hash, Hasher},
+    sync::atomic::{AtomicU64, Ordering},
 };
 
 mod interop;
@@ -16,6 +17,8 @@ pub mod trace;
 pub use interop::*;
 pub use trace::TraceExternalExecutor;
 pub use trace::{TraceBackend, TraceEncoder, TraceError, TraceEvent, TraceSubmission};
+
+static NEXT_GRAPH_ID: AtomicU64 = AtomicU64::new(1);
 
 /// A configured operation that can validate and attach itself to a render graph.
 ///
@@ -64,40 +67,70 @@ impl BackendCapabilities {
 }
 
 /// A graph-local identifier for a logical texture.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-pub struct TextureId(u32);
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct TextureId {
+    graph_id: u64,
+    index: u32,
+}
 
 impl TextureId {
     /// Returns the stable numeric value of this graph-local identifier.
     pub const fn index(self) -> u32 {
-        self.0
+        self.index
+    }
+}
+
+impl Hash for TextureId {
+    fn hash<H: Hasher>(&self, state: &mut H) {
+        self.index.hash(state);
     }
 }
 
 /// A graph-local identifier for a logical byte-addressable buffer.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-pub struct BufferId(u32);
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct BufferId {
+    graph_id: u64,
+    index: u32,
+}
 
 impl BufferId {
     /// Returns the stable numeric value of this graph-local identifier.
     pub const fn index(self) -> u32 {
-        self.0
+        self.index
+    }
+}
+
+impl Hash for BufferId {
+    fn hash<H: Hasher>(&self, state: &mut H) {
+        self.index.hash(state);
     }
 }
 
 /// A graph-local identifier for a logical tensor used by an external operation.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-pub struct TensorId(u32);
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct TensorId {
+    graph_id: u64,
+    index: u32,
+}
 
 impl TensorId {
     /// Returns the stable numeric value of this graph-local identifier.
     pub const fn index(self) -> u32 {
-        self.0
+        self.index
     }
 
     /// Creates a graph-local identifier for contract tests and adapter registries.
     pub const fn from_raw(value: u32) -> Self {
-        Self(value)
+        Self {
+            graph_id: 0,
+            index: value,
+        }
+    }
+}
+
+impl Hash for TensorId {
+    fn hash<H: Hasher>(&self, state: &mut H) {
+        self.index.hash(state);
     }
 }
 
@@ -420,15 +453,315 @@ impl fmt::Display for TensorDescriptorError {
 impl Error for TensorDescriptorError {}
 
 /// A graph-local identifier for a logical pass.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-pub struct PassId(u32);
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PassId {
+    graph_id: u64,
+    index: u32,
+}
 
 impl PassId {
     /// Returns the stable numeric value of this graph-local identifier.
     pub const fn index(self) -> u32 {
-        self.0
+        self.index
     }
 }
+
+impl Hash for PassId {
+    fn hash<H: Hasher>(&self, state: &mut H) {
+        self.index.hash(state);
+    }
+}
+
+/// Stable identity of one ordered execution step in a render plan.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct StepId {
+    graph_id: u64,
+    index: u32,
+}
+
+impl Hash for StepId {
+    fn hash<H: Hasher>(&self, state: &mut H) {
+        self.index.hash(state);
+    }
+}
+
+impl StepId {
+    /// Returns the stable graph-local index of this step.
+    pub const fn index(self) -> u32 {
+        self.index
+    }
+}
+
+/// One ordered operation in the canonical render-plan execution view.
+///
+/// The compatibility [`RenderPlan::passes`] view contains only ordinary passes. Executors that
+/// need to preserve image/tensor boundaries must consume [`RenderPlan::steps`] instead.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum PlanStep {
+    /// An ordinary graph pass with both its execution-step and legacy pass identity.
+    Pass {
+        /// Stable identity in the complete ordered plan.
+        id: StepId,
+        /// Compatibility identity used by output bindings and existing pass APIs.
+        pass_id: PassId,
+        /// Neutral operation to execute.
+        pass: Pass,
+    },
+    /// An explicit image/tensor boundary in the ordered plan.
+    TensorConversion {
+        /// Stable identity in the complete ordered plan.
+        id: StepId,
+        /// Conversion declaration and its copy policy.
+        conversion: TensorConversionPass,
+    },
+}
+
+impl PlanStep {
+    /// Returns the complete-plan identity of this step.
+    pub const fn id(&self) -> StepId {
+        match self {
+            Self::Pass { id, .. } | Self::TensorConversion { id, .. } => *id,
+        }
+    }
+
+    /// Returns the legacy pass identity when this is an ordinary pass.
+    pub const fn pass_id(&self) -> Option<PassId> {
+        match self {
+            Self::Pass { pass_id, .. } => Some(*pass_id),
+            Self::TensorConversion { .. } => None,
+        }
+    }
+}
+
+/// Selects one logical graph resource as an execution output.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub enum OutputResource {
+    /// A texture produced by the graph or supplied as an external input.
+    Texture(TextureId),
+    /// A storage buffer produced by the graph or supplied as an external input.
+    Buffer(BufferId),
+    /// A tensor produced by an external operation or conversion boundary.
+    Tensor(TensorId),
+    /// A named output of one external operation.
+    External(ExternalOutputId),
+}
+
+/// Selects a named external output for a graph result.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub struct ExternalOutputId {
+    /// External pass that owns the output binding.
+    pub pass: PassId,
+    /// Provider-facing output binding name.
+    pub name: String,
+    /// Tensor resource bound to the output.
+    pub tensor: TensorId,
+}
+
+/// Associates an application-facing name with a graph output resource.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub struct OutputBinding {
+    /// Stable name used by a session or host to retrieve the result.
+    pub name: String,
+    /// Logical resource selected as the result.
+    pub resource: OutputResource,
+}
+
+impl OutputBinding {
+    /// Creates a named output binding.
+    pub fn new(name: impl Into<String>, resource: OutputResource) -> Self {
+        Self {
+            name: name.into(),
+            resource,
+        }
+    }
+}
+
+/// A typed resource that enters a graph under a stable application-facing name.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub enum InputResource {
+    /// A logical texture input.
+    Texture(TextureId),
+    /// A logical storage-buffer input.
+    Buffer(BufferId),
+    /// A logical tensor input.
+    Tensor(TensorId),
+}
+
+/// Associates an application-facing name with a graph input resource.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub struct InputBinding {
+    /// Stable name used by a session or host to provide the input.
+    pub name: String,
+    /// Typed logical resource selected as the input.
+    pub resource: InputResource,
+}
+
+impl InputBinding {
+    /// Creates a named input binding.
+    pub fn new(name: impl Into<String>, resource: InputResource) -> Self {
+        Self {
+            name: name.into(),
+            resource,
+        }
+    }
+}
+
+/// Deterministic validation failures for named graph inputs and outputs.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum GraphBindingError {
+    /// A binding name is empty.
+    EmptyName,
+    /// Two bindings use the same name.
+    DuplicateName { name: String },
+}
+
+impl fmt::Display for GraphBindingError {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::EmptyName => formatter.write_str("graph binding name must not be empty"),
+            Self::DuplicateName { name } => {
+                write!(formatter, "graph binding name {name:?} is duplicated")
+            }
+        }
+    }
+}
+
+impl Error for GraphBindingError {}
+
+/// Ordered, typed graph inputs.
+///
+/// Bindings are stored in insertion order. This order is part of the contract and is never
+/// derived from a hash map, so hosts can serialize or bind inputs deterministically.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct GraphInputs {
+    bindings: Vec<InputBinding>,
+}
+
+impl GraphInputs {
+    /// Validates and creates an ordered input set.
+    pub fn try_new(bindings: Vec<InputBinding>) -> Result<Self, GraphBindingError> {
+        validate_binding_names(bindings.iter().map(|binding| binding.name.as_str()))?;
+        Ok(Self { bindings })
+    }
+
+    /// Returns input bindings in their stable application-defined order.
+    pub fn bindings(&self) -> &[InputBinding] {
+        &self.bindings
+    }
+
+    /// Consumes the set and returns bindings in their stable order.
+    pub fn into_bindings(self) -> Vec<InputBinding> {
+        self.bindings
+    }
+}
+
+/// Ordered, typed graph outputs.
+///
+/// Bindings are stored in insertion order. This order is part of the contract and is never
+/// derived from a hash map, so readback batches can preserve deterministic names and resource
+/// kinds without runtime type erasure.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct GraphOutputs {
+    bindings: Vec<OutputBinding>,
+}
+
+impl GraphOutputs {
+    /// Validates and creates an ordered output set.
+    pub fn try_new(bindings: Vec<OutputBinding>) -> Result<Self, GraphBindingError> {
+        validate_binding_names(bindings.iter().map(|binding| binding.name.as_str()))?;
+        Ok(Self { bindings })
+    }
+
+    /// Returns output bindings in their stable application-defined order.
+    pub fn bindings(&self) -> &[OutputBinding] {
+        &self.bindings
+    }
+
+    /// Consumes the set and returns bindings in their stable order.
+    pub fn into_bindings(self) -> Vec<OutputBinding> {
+        self.bindings
+    }
+}
+
+fn validate_binding_names<'a>(
+    names: impl IntoIterator<Item = &'a str>,
+) -> Result<(), GraphBindingError> {
+    let mut seen = HashSet::new();
+    for name in names {
+        if name.is_empty() {
+            return Err(GraphBindingError::EmptyName);
+        }
+        if !seen.insert(name) {
+            return Err(GraphBindingError::DuplicateName {
+                name: name.to_owned(),
+            });
+        }
+    }
+    Ok(())
+}
+
+/// Typed validation failures for named graph output bindings.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum OutputBindingError {
+    /// A result name is empty.
+    EmptyName,
+    /// Two result bindings use the same name.
+    DuplicateName { name: String },
+    /// The selected texture does not belong to the plan's graph.
+    UnknownTexture { texture: TextureId },
+    /// The selected buffer does not belong to the plan's graph.
+    UnknownBuffer { buffer: BufferId },
+    /// The selected tensor does not belong to the plan's graph.
+    UnknownTensor { tensor: TensorId },
+    /// The selected texture has no producer and is not external.
+    TextureNotProduced { texture: TextureId },
+    /// The selected buffer has no producer and is not external.
+    BufferNotProduced { buffer: BufferId },
+    /// The selected tensor has no producer and is not external.
+    TensorNotProduced { tensor: TensorId },
+    /// The selected external pass does not belong to the plan's graph.
+    UnknownExternalPass { pass: PassId },
+    /// The selected external output name and tensor do not match the pass.
+    ExternalOutputNotFound {
+        pass: PassId,
+        name: String,
+        tensor: TensorId,
+    },
+}
+
+impl fmt::Display for OutputBindingError {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::EmptyName => formatter.write_str("output binding name must not be empty"),
+            Self::DuplicateName { name } => {
+                write!(formatter, "output binding name {name:?} is duplicated")
+            }
+            Self::UnknownTexture { texture } => {
+                write!(formatter, "unknown output texture {texture:?}")
+            }
+            Self::UnknownBuffer { buffer } => write!(formatter, "unknown output buffer {buffer:?}"),
+            Self::UnknownTensor { tensor } => write!(formatter, "unknown output tensor {tensor:?}"),
+            Self::TextureNotProduced { texture } => {
+                write!(formatter, "output texture {texture:?} is not produced")
+            }
+            Self::BufferNotProduced { buffer } => {
+                write!(formatter, "output buffer {buffer:?} is not produced")
+            }
+            Self::TensorNotProduced { tensor } => {
+                write!(formatter, "output tensor {tensor:?} is not produced")
+            }
+            Self::UnknownExternalPass { pass } => {
+                write!(formatter, "unknown external output pass {pass:?}")
+            }
+            Self::ExternalOutputNotFound { pass, name, tensor } => write!(
+                formatter,
+                "external output {name:?} for pass {pass:?} does not select tensor {tensor:?}"
+            ),
+        }
+    }
+}
+
+impl Error for OutputBindingError {}
 
 /// A stable identifier for a shader known to a backend.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
@@ -472,6 +805,350 @@ pub struct ComputePass {
     pub workgroups: [u32; 3],
     /// Backend-neutral uniform or push-constant payload for the pass.
     pub parameters: Vec<u8>,
+}
+
+/// Semantic operation supported by the portable pointwise fusion contract.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum PointwiseOperation {
+    /// Adds an exposure value in stops to RGB channels.
+    Exposure,
+    /// Applies a power-law gamma transfer to RGB channels.
+    Gamma,
+    /// Remaps RGB values between input and output levels.
+    Levels,
+    /// Applies a 4x4 color matrix to the pixel channels.
+    ColorMatrix,
+    /// Clamps RGB values to a declared minimum and maximum.
+    Clamp,
+    /// Applies a declared transfer function to RGB channels.
+    TransferFunction,
+}
+
+/// Alpha-channel semantics declared by a pointwise operation.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum PointwiseAlphaBehavior {
+    /// The operation leaves alpha bit-for-bit unchanged.
+    Preserve,
+    /// The operation deliberately transforms alpha as part of its contract.
+    Transform,
+}
+
+/// Numeric domain in which a pointwise operation is evaluated.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum PointwiseNumericDomain {
+    /// Encoded transfer-function values.
+    Encoded,
+    /// Linear-light values.
+    Linear,
+    /// Scene-linear high-dynamic-range values.
+    SceneLinear,
+}
+
+/// Arithmetic precision promised by a pointwise operation.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum PointwisePrecision {
+    /// Use the backend-native arithmetic precision.
+    Native,
+    /// Require half precision arithmetic.
+    F16,
+    /// Require single precision arithmetic.
+    F32,
+}
+
+/// Backend-neutral semantic metadata for one pointwise shader.
+///
+/// Fusion uses this contract rather than parsing or concatenating WGSL. A shader without this
+/// metadata is a barrier, even when its identifier happens to resemble a built-in operation.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct PointwiseSemantics {
+    /// Semantic operation implemented by the shader.
+    pub operation: PointwiseOperation,
+    /// Bit mask of source channels read by the operation (`0b1111` is RGBA).
+    pub source_channels: u8,
+    /// Bit mask of destination channels written by the operation.
+    pub destination_channels: u8,
+    /// Alpha behavior that must remain stable across a fused chain.
+    pub alpha_behavior: PointwiseAlphaBehavior,
+    /// Numeric domain required by the operation.
+    pub numeric_domain: PointwiseNumericDomain,
+    /// Arithmetic precision required by the operation.
+    pub precision: PointwisePrecision,
+    /// Number of bytes consumed from this operation's parameter block.
+    pub parameter_size: usize,
+    /// Number of auxiliary resources sampled or written by the operation.
+    pub auxiliary_resources: usize,
+    /// Whether the operation has externally observable side effects.
+    pub side_effects: bool,
+    /// Explicit semantic barrier, even if the operation is otherwise pointwise.
+    pub barrier: bool,
+}
+
+impl PointwiseSemantics {
+    /// Creates the standard RGB-preserving semantics for a built-in operation.
+    pub const fn for_operation(operation: PointwiseOperation) -> Self {
+        let parameter_size = match operation {
+            PointwiseOperation::Levels => 32,
+            PointwiseOperation::ColorMatrix => 64,
+            PointwiseOperation::Exposure
+            | PointwiseOperation::Gamma
+            | PointwiseOperation::Clamp
+            | PointwiseOperation::TransferFunction => 16,
+        };
+        Self {
+            operation,
+            source_channels: 0b0111,
+            destination_channels: 0b0111,
+            alpha_behavior: PointwiseAlphaBehavior::Preserve,
+            numeric_domain: PointwiseNumericDomain::SceneLinear,
+            precision: PointwisePrecision::F32,
+            parameter_size,
+            auxiliary_resources: 0,
+            side_effects: false,
+            barrier: false,
+        }
+    }
+
+    /// Changes the alpha behavior declared by the operation.
+    pub const fn with_alpha_behavior(mut self, alpha_behavior: PointwiseAlphaBehavior) -> Self {
+        self.alpha_behavior = alpha_behavior;
+        self
+    }
+
+    /// Changes the parameter block size used by the standard semantic ABI.
+    pub const fn with_parameter_size(mut self, parameter_size: usize) -> Self {
+        self.parameter_size = parameter_size;
+        self
+    }
+
+    /// Marks the operation as an explicit fusion barrier.
+    pub const fn with_barrier(mut self, barrier: bool) -> Self {
+        self.barrier = barrier;
+        self
+    }
+
+    /// Changes the declared arithmetic precision.
+    pub const fn with_precision(mut self, precision: PointwisePrecision) -> Self {
+        self.precision = precision;
+        self
+    }
+
+    /// Changes the declared numeric domain.
+    pub const fn with_numeric_domain(mut self, numeric_domain: PointwiseNumericDomain) -> Self {
+        self.numeric_domain = numeric_domain;
+        self
+    }
+
+    /// Evaluates this semantic operation against one normalized RGBA pixel.
+    ///
+    /// The evaluator is a deterministic CPU reference for semantic fusion tests. It does not
+    /// parse or execute the registered WGSL source.
+    pub fn evaluate(
+        self,
+        pixel: [f32; 4],
+        parameters: &[u8],
+    ) -> Result<[f32; 4], PointwiseEvaluationError> {
+        let mut result = self.operation.evaluate(pixel, parameters)?;
+        if self.alpha_behavior == PointwiseAlphaBehavior::Preserve {
+            result[3] = pixel[3];
+        }
+        Ok(result)
+    }
+}
+
+/// Typed failures from the semantic pointwise CPU reference evaluator.
+#[derive(Clone, Debug, PartialEq)]
+pub enum PointwiseEvaluationError {
+    /// The operation parameter block is shorter than its semantic ABI requires.
+    ParameterLength { expected: usize, actual: usize },
+    /// A parameter contains a non-finite value or an invalid divisor.
+    InvalidParameter { operation: PointwiseOperation },
+}
+
+impl fmt::Display for PointwiseEvaluationError {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::ParameterLength { expected, actual } => write!(
+                formatter,
+                "pointwise parameter block has {actual} bytes, expected at least {expected}"
+            ),
+            Self::InvalidParameter { operation } => {
+                write!(
+                    formatter,
+                    "invalid parameters for pointwise operation {operation:?}"
+                )
+            }
+        }
+    }
+}
+
+impl Error for PointwiseEvaluationError {}
+
+impl PointwiseOperation {
+    /// Evaluates the operation on a normalized RGBA pixel without applying alpha policy.
+    pub fn evaluate(
+        self,
+        pixel: [f32; 4],
+        parameters: &[u8],
+    ) -> Result<[f32; 4], PointwiseEvaluationError> {
+        let required = self.parameter_size();
+        if parameters.len() < required {
+            return Err(PointwiseEvaluationError::ParameterLength {
+                expected: required,
+                actual: parameters.len(),
+            });
+        }
+        let read = |index: usize| {
+            let offset = index * std::mem::size_of::<f32>();
+            let bytes = parameters.get(offset..offset + 4).ok_or(
+                PointwiseEvaluationError::ParameterLength {
+                    expected: required,
+                    actual: parameters.len(),
+                },
+            )?;
+            Ok(f32::from_le_bytes(
+                bytes.try_into().expect("four-byte float"),
+            ))
+        };
+        let mut result = pixel;
+        match self {
+            Self::Exposure => {
+                let exposure = read(0)?;
+                if !exposure.is_finite() {
+                    return Err(PointwiseEvaluationError::InvalidParameter { operation: self });
+                }
+                let scale = 2.0_f32.powf(exposure);
+                for channel in &mut result[..3] {
+                    *channel = (*channel * scale).max(0.0);
+                }
+            }
+            Self::Gamma => {
+                let gamma = read(0)?;
+                if !gamma.is_finite() || gamma == 0.0 {
+                    return Err(PointwiseEvaluationError::InvalidParameter { operation: self });
+                }
+                for channel in &mut result[..3] {
+                    *channel = channel.max(0.0).powf(1.0 / gamma);
+                }
+            }
+            Self::Levels => {
+                let black = read(0)?;
+                let white = read(1)?;
+                let output_black = read(2)?;
+                let output_white = read(3)?;
+                if ![black, white, output_black, output_white]
+                    .iter()
+                    .all(|value| value.is_finite())
+                    || white <= black
+                {
+                    return Err(PointwiseEvaluationError::InvalidParameter { operation: self });
+                }
+                for channel in &mut result[..3] {
+                    let normalized = ((*channel - black) / (white - black)).clamp(0.0, 1.0);
+                    *channel = normalized * (output_white - output_black) + output_black;
+                }
+            }
+            Self::ColorMatrix => {
+                let mut transformed = [0.0; 4];
+                for (row, output) in transformed.iter_mut().enumerate() {
+                    for (column, input) in pixel.iter().enumerate() {
+                        *output += read(row * 4 + column)? * input;
+                    }
+                }
+                result = transformed;
+            }
+            Self::Clamp => {
+                let minimum = read(0)?;
+                let maximum = read(1)?;
+                if !minimum.is_finite() || !maximum.is_finite() || minimum > maximum {
+                    return Err(PointwiseEvaluationError::InvalidParameter { operation: self });
+                }
+                for channel in &mut result[..3] {
+                    *channel = channel.clamp(minimum, maximum);
+                }
+            }
+            Self::TransferFunction => {
+                let exponent = read(0)?;
+                if !exponent.is_finite() || exponent == 0.0 {
+                    return Err(PointwiseEvaluationError::InvalidParameter { operation: self });
+                }
+                for channel in &mut result[..3] {
+                    *channel = channel.max(0.0).powf(1.0 / exponent);
+                }
+            }
+        }
+        Ok(result)
+    }
+
+    fn parameter_size(self) -> usize {
+        match self {
+            Self::Levels => 32,
+            Self::ColorMatrix => 64,
+            Self::Exposure | Self::Gamma | Self::Clamp | Self::TransferFunction => 16,
+        }
+    }
+
+    fn wgsl_expression(self, parameter_offset: usize) -> String {
+        let parameter = |index: usize| {
+            wgsl_parameter_reference(parameter_offset + index * std::mem::size_of::<f32>())
+        };
+        match self {
+            Self::Exposure => format!(
+                "value = vec4<f32>(max(value.rgb * pow(vec3<f32>(2.0), vec3<f32>({})), vec3<f32>(0.0)), value.a);",
+                parameter(0)
+            ),
+            Self::Gamma | Self::TransferFunction => format!(
+                "value = vec4<f32>(pow(max(value.rgb, vec3<f32>(0.0)), vec3<f32>(1.0 / {})), value.a);",
+                parameter(0)
+            ),
+            Self::Levels => format!(
+                "value = vec4<f32>(clamp((value.rgb - vec3<f32>({black})) / vec3<f32>({white} - {black}), vec3<f32>(0.0), vec3<f32>(1.0)) * vec3<f32>({output_white} - {output_black}) + vec3<f32>({output_black}), value.a);",
+                black = parameter(0),
+                white = parameter(1),
+                output_black = parameter(2),
+                output_white = parameter(3),
+            ),
+            Self::Clamp => format!(
+                "value = vec4<f32>(clamp(value.rgb, vec3<f32>({minimum}), vec3<f32>({maximum})), value.a);",
+                minimum = parameter(0),
+                maximum = parameter(1),
+            ),
+            Self::ColorMatrix => {
+                let values = (0..4)
+                    .map(|row| {
+                        let terms = (0..4)
+                            .map(|column| {
+                                format!("{} * value[{}]", parameter(row * 4 + column), column)
+                            })
+                            .collect::<Vec<_>>()
+                            .join(" + ");
+                        format!("({terms})")
+                    })
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                format!("value = vec4<f32>({values});")
+            }
+        }
+    }
+}
+
+/// Evaluates a fused semantic chain using the same operation order as a generated dispatch.
+pub fn evaluate_fused_pointwise(
+    operations: &[PointwiseOperation],
+    parameter_blocks: &[&[u8]],
+    pixel: [f32; 4],
+) -> Result<[f32; 4], PointwiseEvaluationError> {
+    if operations.len() != parameter_blocks.len() {
+        return Err(PointwiseEvaluationError::ParameterLength {
+            expected: operations.len(),
+            actual: parameter_blocks.len(),
+        });
+    }
+    operations
+        .iter()
+        .zip(parameter_blocks)
+        .try_fold(pixel, |value, (operation, parameters)| {
+            operation.evaluate(value, parameters)
+        })
 }
 
 /// A compute pass that combines sampled/storage textures with storage buffers.
@@ -621,7 +1298,10 @@ impl TensorResource {
     /// [`RenderGraph::import_tensor`].
     pub fn new(label: impl Into<String>, descriptor: TensorDescriptor) -> Self {
         Self {
-            id: TensorId(u32::MAX),
+            id: TensorId {
+                graph_id: 0,
+                index: u32::MAX,
+            },
             label: label.into(),
             descriptor,
             external: false,
@@ -737,27 +1417,584 @@ pub struct ExternalInferencePass {
     pub placement: InferencePlacement,
 }
 
+/// Direction of a graph-declared image/tensor conversion boundary.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum TensorConversionKind {
+    /// Copies image data through host-visible staging into a tensor resource.
+    ImageToTensor,
+    /// Copies tensor data through host-visible staging into an image resource.
+    TensorToImage,
+}
+
+/// Physical placement currently declared for an image/tensor conversion.
+///
+/// The neutral graph does not claim device interop or zero-copy. Copy counts describe the
+/// logical staging boundary that a future executor must honor.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum TensorConversionPlacement {
+    /// Host-visible staging is required for the conversion.
+    HostStaging {
+        /// Logical image-to-host readback operations.
+        readback_copies: u8,
+        /// Logical host-to-image upload operations.
+        upload_copies: u8,
+    },
+}
+
+/// A neutral graph declaration for an image/tensor conversion.
+///
+/// This record is kept separate from ordinary compute passes until a backend executor owns the
+/// staging and synchronization protocol. It is still part of the immutable render plan, so
+/// providers and sessions can inspect the resource boundary without inferring it from labels.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub struct TensorConversionPass {
+    /// Human-readable conversion label.
+    pub label: String,
+    /// Conversion direction.
+    pub kind: TensorConversionKind,
+    /// Image resource participating in the conversion.
+    pub texture: TextureId,
+    /// Tensor resource participating in the conversion.
+    pub tensor: TensorId,
+    /// Explicit staging and logical-copy placement.
+    pub placement: TensorConversionPlacement,
+}
+
+/// A validated, backend-neutral tensor conversion operation ready for execution.
+///
+/// The operation owns both logical resource identifiers and the descriptors that define the
+/// conversion ABI. Backends must consume this contract rather than inferring shape, layout, or
+/// copy direction from labels or resource IDs.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct TensorConversionExecution {
+    /// Human-readable conversion label.
+    pub label: String,
+    /// Conversion direction.
+    pub kind: TensorConversionKind,
+    /// Image resource participating in the conversion.
+    pub texture: TextureId,
+    /// Validated image descriptor.
+    pub texture_desc: TextureDesc,
+    /// Tensor resource participating in the conversion.
+    pub tensor: TensorId,
+    /// Validated tensor descriptor.
+    pub tensor_desc: TensorDescriptor,
+    /// Explicit host-staging copy policy.
+    pub placement: TensorConversionPlacement,
+}
+
+/// Typed validation failures for an executable tensor conversion contract.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum TensorConversionExecutionError {
+    /// The conversion references a resource that is not declared by the plan.
+    UnknownTexture { texture: TextureId },
+    /// The conversion references a tensor that is not declared by the plan.
+    UnknownTensor { tensor: TensorId },
+    /// Only two-dimensional packed images are supported by this conversion slice.
+    UnsupportedTextureDimension {
+        texture: TextureId,
+        actual: ResourceDimension,
+    },
+    /// The image format is outside the packed RGBA conversion contract.
+    UnsupportedTextureFormat {
+        texture: TextureId,
+        format: PixelFormat,
+    },
+    /// The tensor descriptor is outside the static contiguous F32 contract.
+    InvalidTensorDescriptor(TensorDescriptorError),
+    /// The tensor layout does not expose a four-channel image extent.
+    UnsupportedTensorLayout { layout: TensorLayout },
+    /// The tensor shape does not describe four image channels.
+    UnsupportedChannelCount { channels: usize },
+    /// The image extent and tensor extent disagree.
+    ExtentMismatch { image: Extent, tensor: Extent },
+    /// The texture usage does not support the declared conversion direction.
+    MissingTextureUsage {
+        texture: TextureId,
+        required: TextureUsage,
+    },
+    /// The copy counts do not match the declared direction.
+    InvalidPlacement {
+        kind: TensorConversionKind,
+        placement: TensorConversionPlacement,
+    },
+}
+
+impl fmt::Display for TensorConversionExecutionError {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::UnknownTexture { texture } => {
+                write!(formatter, "unknown conversion texture {texture:?}")
+            }
+            Self::UnknownTensor { tensor } => {
+                write!(formatter, "unknown conversion tensor {tensor:?}")
+            }
+            Self::UnsupportedTextureDimension { texture, actual } => write!(
+                formatter,
+                "conversion texture {texture:?} has unsupported dimension {actual:?}"
+            ),
+            Self::UnsupportedTextureFormat { texture, format } => write!(
+                formatter,
+                "conversion texture {texture:?} has unsupported format {format:?}"
+            ),
+            Self::InvalidTensorDescriptor(error) => {
+                write!(formatter, "invalid conversion tensor descriptor: {error}")
+            }
+            Self::UnsupportedTensorLayout { layout } => {
+                write!(
+                    formatter,
+                    "tensor layout {layout:?} cannot represent an RGBA image"
+                )
+            }
+            Self::UnsupportedChannelCount { channels } => {
+                write!(
+                    formatter,
+                    "conversion tensor must have four channels, got {channels}"
+                )
+            }
+            Self::ExtentMismatch { image, tensor } => {
+                write!(
+                    formatter,
+                    "image extent {image:?} does not match tensor extent {tensor:?}"
+                )
+            }
+            Self::MissingTextureUsage { texture, required } => write!(
+                formatter,
+                "conversion texture {texture:?} is missing required usage {required:?}"
+            ),
+            Self::InvalidPlacement { kind, placement } => write!(
+                formatter,
+                "conversion direction {kind:?} is incompatible with placement {placement:?}"
+            ),
+        }
+    }
+}
+
+impl Error for TensorConversionExecutionError {
+    fn source(&self) -> Option<&(dyn Error + 'static)> {
+        match self {
+            Self::InvalidTensorDescriptor(error) => Some(error),
+            _ => None,
+        }
+    }
+}
+
 /// An immutable validated execution plan.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct RenderPlan {
+    graph_id: u64,
     textures: Vec<TextureResource>,
     buffers: Vec<BufferResource>,
     tensors: Vec<TensorResource>,
     passes: Vec<Pass>,
+    pass_ids: Vec<PassId>,
+    steps: Vec<PlanStep>,
+    tensor_conversions: Vec<TensorConversionPass>,
     shader_sources: Vec<(ShaderId, String)>,
+    pointwise_semantics: Vec<(ShaderId, PointwiseSemantics)>,
+    fused_operations: Vec<(ShaderId, Vec<PointwiseOperation>)>,
     history_textures: Vec<TextureId>,
+}
+
+/// Conservative logical lifetime of one graph resource in an immutable render plan.
+///
+/// Pass indices refer to the plan's execution order. An absent endpoint means that the resource
+/// is declared but never referenced by an executable pass. This is a logical schedule only; it
+/// does not extend the lifetime of backend allocations or synchronization leases.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ResourceLifetime {
+    /// First pass that reads or writes the texture.
+    pub first_use: Option<usize>,
+    /// Last pass that reads or writes the texture.
+    pub last_use: Option<usize>,
+}
+
+impl ResourceLifetime {
+    /// Returns whether two non-empty lifetimes overlap in execution order.
+    pub fn overlaps(self, other: Self) -> bool {
+        match (
+            self.first_use,
+            self.last_use,
+            other.first_use,
+            other.last_use,
+        ) {
+            (Some(left_first), Some(left_last), Some(right_first), Some(right_last)) => {
+                left_first <= right_last && right_first <= left_last
+            }
+            _ => false,
+        }
+    }
+}
+
+/// Backward-compatible name for texture-only lifetime queries.
+pub type TextureLifetime = ResourceLifetime;
+
+/// Selects a typed texture or storage-buffer resource for allocation planning.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum AllocationResource {
+    /// A logical texture allocation.
+    Texture(TextureId),
+    /// A logical storage-buffer allocation.
+    Buffer(BufferId),
+}
+
+impl AllocationResource {
+    /// Returns the selected texture, if this is a texture resource.
+    pub const fn texture(self) -> Option<TextureId> {
+        match self {
+            Self::Texture(texture) => Some(texture),
+            Self::Buffer(_) => None,
+        }
+    }
+
+    /// Returns the selected buffer, if this is a buffer resource.
+    pub const fn buffer(self) -> Option<BufferId> {
+        match self {
+            Self::Texture(_) => None,
+            Self::Buffer(buffer) => Some(buffer),
+        }
+    }
+
+    /// Returns whether this resource is a texture.
+    pub const fn is_texture(self) -> bool {
+        matches!(self, Self::Texture(_))
+    }
+
+    /// Returns whether this resource is a storage buffer.
+    pub const fn is_buffer(self) -> bool {
+        matches!(self, Self::Buffer(_))
+    }
+}
+
+/// The level at which two transient resources may be reused.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum AllocationReuseLevel {
+    /// The neutral planner assigned both logical resources to one transient slot.
+    LogicalSlot,
+    /// A backend reused one resource handle after the previous use completed.
+    ResourceHandle,
+    /// A backend proved that two resources share driver-managed memory.
+    PhysicalMemory,
+}
+
+/// A typed, backend-neutral decision to reuse one transient allocation slot.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct AllocationAliasDecision {
+    /// First logical resource in declaration/lifetime order.
+    pub first: AllocationResource,
+    /// Second logical resource that can reuse the slot after `first` completes.
+    pub second: AllocationResource,
+    /// Shared logical slot selected by the deterministic planner.
+    pub slot: AllocationSlotId,
+    /// Reuse level proven by this decision.
+    pub level: AllocationReuseLevel,
+}
+
+/// Why a requested logical alias decision is invalid.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum AllocationAliasError {
+    /// A resource does not belong to the allocation plan.
+    UnknownResource { resource: AllocationResource },
+    /// A resource cannot alias itself.
+    SameResource { resource: AllocationResource },
+    /// External resources are owned by the caller and cannot be transiently reused.
+    ExternalResource { resource: AllocationResource },
+    /// Persistent history resources cannot alias transient resources.
+    HistoryResource { resource: AllocationResource },
+    /// A declared resource is never used by an executable step.
+    UnusedResource { resource: AllocationResource },
+    /// Resource lifetimes overlap in the canonical execution order.
+    OverlappingLifetimes {
+        first: AllocationResource,
+        second: AllocationResource,
+    },
+    /// Descriptors or resource kinds are not physically compatible.
+    IncompatibleDescriptors {
+        first: AllocationResource,
+        second: AllocationResource,
+    },
+    /// The planner did not assign both resources to the same logical slot.
+    DifferentSlots {
+        first: AllocationResource,
+        second: AllocationResource,
+    },
+}
+
+impl fmt::Display for AllocationAliasError {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::UnknownResource { resource } => {
+                write!(formatter, "unknown allocation resource {resource:?}")
+            }
+            Self::SameResource { resource } => {
+                write!(formatter, "resource {resource:?} cannot alias itself")
+            }
+            Self::ExternalResource { resource } => write!(
+                formatter,
+                "external resource {resource:?} cannot be aliased"
+            ),
+            Self::HistoryResource { resource } => {
+                write!(formatter, "history resource {resource:?} cannot be aliased")
+            }
+            Self::UnusedResource { resource } => {
+                write!(formatter, "unused resource {resource:?} cannot be aliased")
+            }
+            Self::OverlappingLifetimes { first, second } => {
+                write!(
+                    formatter,
+                    "allocation lifetimes overlap for {first:?} and {second:?}"
+                )
+            }
+            Self::IncompatibleDescriptors { first, second } => {
+                write!(
+                    formatter,
+                    "allocation descriptors are incompatible for {first:?} and {second:?}"
+                )
+            }
+            Self::DifferentSlots { first, second } => {
+                write!(
+                    formatter,
+                    "resources {first:?} and {second:?} were not assigned to one slot"
+                )
+            }
+        }
+    }
+}
+
+impl Error for AllocationAliasError {}
+
+/// Typed physical-compatibility key used by the neutral allocation planner.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum AllocationClass {
+    /// Exact texture descriptor compatibility.
+    Texture(TextureDesc),
+    /// Exact storage-buffer descriptor compatibility.
+    Buffer(BufferDesc),
+}
+
+/// Stable identifier for a planned transient allocation slot.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub struct AllocationSlotId(u32);
+
+impl AllocationSlotId {
+    /// Returns the deterministic zero-based slot index.
+    pub const fn index(self) -> u32 {
+        self.0
+    }
+}
+
+/// One physical-compatibility class in a neutral allocation plan.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct AllocationSlot {
+    /// Stable slot identity assigned by the planner.
+    pub id: AllocationSlotId,
+    /// Exact descriptor class shared by resources assigned to this slot.
+    pub class: AllocationClass,
+}
+
+/// Lifetime and assignment facts for one logical texture or buffer.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ResourceAllocation {
+    /// Typed graph resource described by this record.
+    pub resource: AllocationResource,
+    /// Conservative plan-order lifetime.
+    pub lifetime: ResourceLifetime,
+    /// Whether the resource is supplied by the caller.
+    pub external: bool,
+    /// Whether the resource is persistent temporal history.
+    pub history: bool,
+    /// Planned transient slot, or `None` for excluded or unused resources.
+    pub slot: Option<AllocationSlotId>,
+}
+
+/// Deterministic backend-neutral allocation plan for graph textures and buffers.
+///
+/// The planner uses exact descriptor equality and non-overlapping executable lifetimes. External
+/// resources and persistent history textures are intentionally excluded from slot assignment.
+/// The result is a scheduling contract for a backend; it is not proof that physical memory was
+/// aliased. Backends must still account for usage compatibility, synchronization, and ownership.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct AllocationPlan {
+    resources: Vec<ResourceAllocation>,
+    slots: Vec<AllocationSlot>,
+    peak_live_resources: usize,
+}
+
+impl AllocationPlan {
+    /// Returns resource records in stable texture-then-buffer declaration order.
+    pub fn resources(&self) -> &[ResourceAllocation] {
+        &self.resources
+    }
+
+    /// Returns planned transient slots in ascending deterministic slot order.
+    pub fn slots(&self) -> &[AllocationSlot] {
+        &self.slots
+    }
+
+    /// Returns the planned record for one logical resource.
+    pub fn resource(&self, resource: impl Into<AllocationResource>) -> Option<&ResourceAllocation> {
+        let resource = resource.into();
+        self.resources
+            .iter()
+            .find(|record| record.resource == resource)
+    }
+
+    /// Returns the number of distinct transient allocation slots.
+    pub const fn slot_count(&self) -> usize {
+        self.slots.len()
+    }
+
+    /// Returns the maximum number of simultaneously live allocatable resources.
+    pub const fn peak_live_resources(&self) -> usize {
+        self.peak_live_resources
+    }
+
+    /// Returns how many logical resources reuse an already assigned transient slot.
+    pub fn logical_reuse_count(&self) -> usize {
+        self.resources
+            .iter()
+            .filter(|resource| resource.slot.is_some())
+            .count()
+            .saturating_sub(self.slots.len())
+    }
+
+    /// Validates and returns the deterministic logical-slot reuse decision for two resources.
+    pub fn logical_alias_decision(
+        &self,
+        first: AllocationResource,
+        second: AllocationResource,
+    ) -> Result<AllocationAliasDecision, AllocationAliasError> {
+        if first == second {
+            return Err(AllocationAliasError::SameResource { resource: first });
+        }
+        let first_record = self
+            .resource(first)
+            .ok_or(AllocationAliasError::UnknownResource { resource: first })?;
+        let second_record = self
+            .resource(second)
+            .ok_or(AllocationAliasError::UnknownResource { resource: second })?;
+        for record in [first_record, second_record] {
+            if record.external {
+                return Err(AllocationAliasError::ExternalResource {
+                    resource: record.resource,
+                });
+            }
+            if record.history {
+                return Err(AllocationAliasError::HistoryResource {
+                    resource: record.resource,
+                });
+            }
+            if record.lifetime.first_use.is_none() || record.lifetime.last_use.is_none() {
+                return Err(AllocationAliasError::UnusedResource {
+                    resource: record.resource,
+                });
+            }
+        }
+        let first_slot = self.allocation_slot(first);
+        let second_slot = self.allocation_slot(second);
+        if first_slot.map(|slot| slot.class) != second_slot.map(|slot| slot.class) {
+            return Err(AllocationAliasError::IncompatibleDescriptors { first, second });
+        }
+        if first_record.lifetime.overlaps(second_record.lifetime) {
+            return Err(AllocationAliasError::OverlappingLifetimes { first, second });
+        }
+        match (first_record.slot, second_record.slot) {
+            (Some(first_slot), Some(second_slot)) if first_slot == second_slot => {
+                Ok(AllocationAliasDecision {
+                    first,
+                    second,
+                    slot: first_slot,
+                    level: AllocationReuseLevel::LogicalSlot,
+                })
+            }
+            _ => Err(AllocationAliasError::DifferentSlots { first, second }),
+        }
+    }
+
+    fn allocation_slot(&self, resource: AllocationResource) -> Option<&AllocationSlot> {
+        self.resource(resource)
+            .and_then(|record| record.slot)
+            .and_then(|slot| self.slots.iter().find(|candidate| candidate.id == slot))
+    }
+}
+
+impl From<TextureId> for AllocationResource {
+    fn from(texture: TextureId) -> Self {
+        Self::Texture(texture)
+    }
+}
+
+impl From<BufferId> for AllocationResource {
+    fn from(buffer: BufferId) -> Self {
+        Self::Buffer(buffer)
+    }
+}
+
+/// Logical allocation facts for one graph texture.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct TextureAllocationInspection {
+    /// Logical texture described by this record.
+    pub texture: TextureId,
+    /// Conservative plan-order lifetime.
+    pub lifetime: TextureLifetime,
+    /// Whether the texture is supplied by the caller.
+    pub external: bool,
+    /// Whether the texture is persistent temporal history.
+    pub history: bool,
+}
+
+/// Backend-neutral allocation and lifetime inspection.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct AllocationInspection {
+    textures: Vec<TextureAllocationInspection>,
+    peak_live_textures: usize,
+    aliasing_candidates: Vec<(TextureId, TextureId)>,
+    aliasing_decisions: Vec<(TextureId, TextureId)>,
+}
+
+impl AllocationInspection {
+    /// Returns logical texture allocation records in declaration order.
+    pub fn textures(&self) -> &[TextureAllocationInspection] {
+        &self.textures
+    }
+
+    /// Returns one logical texture allocation record.
+    pub fn texture(&self, texture: TextureId) -> Option<&TextureAllocationInspection> {
+        self.textures
+            .iter()
+            .find(|record| record.texture == texture)
+    }
+
+    /// Returns the maximum number of simultaneously live logical textures.
+    pub const fn peak_live_textures(&self) -> usize {
+        self.peak_live_textures
+    }
+
+    /// Returns conservative pairs of transient textures whose logical lifetimes do not overlap.
+    ///
+    /// These are candidates for backend-owned physical reuse, not proof that two GPU handles
+    /// were aliased. A backend must still validate usage flags, allocation compatibility, and
+    /// synchronization before reusing storage.
+    pub fn aliasing_candidates(&self) -> &[(TextureId, TextureId)] {
+        &self.aliasing_candidates
+    }
+
+    /// Returns physical alias decisions, which are absent until a backend proves them.
+    pub fn aliasing_decisions(&self) -> &[(TextureId, TextureId)] {
+        &self.aliasing_decisions
+    }
 }
 
 /// One contiguous part of a validated render plan.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum ExecutionSegment {
-    /// Ordinary backend work represented by the half-open pass range.
+    /// Ordinary backend work represented by the half-open canonical step range.
     Gpu {
-        /// First pass included in the segment.
+        /// First [`PlanStep`] included in the segment.
         start: usize,
-        /// One past the last pass included in the segment.
+        /// One past the last [`PlanStep`] included in the segment.
         end: usize,
-        /// Label of the first pass, used for diagnostics.
+        /// Label of the first step, used for diagnostics.
         label: String,
     },
     /// A scheduling barrier handled by an external executor.
@@ -785,6 +2022,277 @@ impl ExecutionSegment {
 }
 
 impl RenderPlan {
+    /// Computes conservative lifetimes for all logical textures and storage buffers.
+    ///
+    /// The returned order is stable: textures in declaration order followed by buffers in
+    /// declaration order. Lifetimes are indexed by the canonical [`PlanStep`] sequence, so an
+    /// image/tensor conversion keeps its source texture live across the explicit boundary.
+    pub fn resource_lifetimes(&self) -> Vec<(AllocationResource, ResourceLifetime)> {
+        let mut lifetimes = self
+            .textures
+            .iter()
+            .map(|resource| {
+                (
+                    AllocationResource::Texture(resource.id),
+                    ResourceLifetime {
+                        first_use: None,
+                        last_use: None,
+                    },
+                )
+            })
+            .chain(self.buffers.iter().map(|resource| {
+                (
+                    AllocationResource::Buffer(resource.id),
+                    ResourceLifetime {
+                        first_use: None,
+                        last_use: None,
+                    },
+                )
+            }))
+            .collect::<Vec<_>>();
+
+        for (step_index, step) in self.steps.iter().enumerate() {
+            let resources = match step {
+                PlanStep::Pass { pass, .. } => pass_textures(pass)
+                    .map(AllocationResource::Texture)
+                    .chain(
+                        pass_buffers(pass)
+                            .into_iter()
+                            .map(AllocationResource::Buffer),
+                    )
+                    .collect::<Vec<_>>(),
+                PlanStep::TensorConversion { conversion, .. } => {
+                    vec![AllocationResource::Texture(conversion.texture)]
+                }
+            };
+            for resource in resources {
+                if let Some((_, lifetime)) = lifetimes
+                    .iter_mut()
+                    .find(|(declared, _)| *declared == resource)
+                {
+                    lifetime.first_use.get_or_insert(step_index);
+                    lifetime.last_use = Some(step_index);
+                }
+            }
+        }
+
+        lifetimes
+    }
+
+    /// Computes conservative lifetimes for all logical textures.
+    pub fn texture_lifetimes(&self) -> Vec<(TextureId, TextureLifetime)> {
+        self.resource_lifetimes()
+            .into_iter()
+            .filter_map(|(resource, lifetime)| match resource {
+                AllocationResource::Texture(texture) => Some((texture, lifetime)),
+                AllocationResource::Buffer(_) => None,
+            })
+            .collect()
+    }
+
+    /// Builds a deterministic transient allocation schedule for textures and storage buffers.
+    ///
+    /// Resources are considered in first-use order, then by resource kind and graph-local index.
+    /// A resource reuses the first compatible slot whose prior lifetime ended before its first
+    /// use. External resources, persistent history textures, and resources never referenced by
+    /// an executable pass receive no slot and never contribute to the peak transient count.
+    pub fn allocation_plan(&self) -> AllocationPlan {
+        let lifetimes = self.resource_lifetimes();
+        let mut resources = self
+            .textures
+            .iter()
+            .map(|resource| ResourceAllocation {
+                resource: AllocationResource::Texture(resource.id),
+                lifetime: lifetime_for(&lifetimes, AllocationResource::Texture(resource.id)),
+                external: resource.external,
+                history: self.is_history_texture(resource.id),
+                slot: None,
+            })
+            .chain(self.buffers.iter().map(|resource| ResourceAllocation {
+                resource: AllocationResource::Buffer(resource.id),
+                lifetime: lifetime_for(&lifetimes, AllocationResource::Buffer(resource.id)),
+                external: resource.external,
+                history: false,
+                slot: None,
+            }))
+            .collect::<Vec<_>>();
+
+        let mut candidates = resources
+            .iter()
+            .filter_map(|record| {
+                record.lifetime.first_use?;
+                record.lifetime.last_use?;
+                if record.external || record.history {
+                    return None;
+                }
+                Some((
+                    record.resource,
+                    record.lifetime,
+                    self.allocation_class(record.resource),
+                ))
+            })
+            .collect::<Vec<_>>();
+        candidates.sort_by_key(|(resource, lifetime, _)| {
+            (
+                lifetime.first_use.unwrap_or(usize::MAX),
+                allocation_resource_order(*resource),
+                lifetime.last_use.unwrap_or(usize::MAX),
+            )
+        });
+
+        struct SlotState {
+            slot: AllocationSlot,
+            last_use: usize,
+        }
+
+        let mut slot_states = Vec::<SlotState>::new();
+        for (resource, lifetime, class) in candidates {
+            let first_use = lifetime
+                .first_use
+                .expect("allocation candidates have a first use");
+            let last_use = lifetime
+                .last_use
+                .expect("allocation candidates have a last use");
+            let slot = slot_states
+                .iter_mut()
+                .find(|state| state.slot.class == class && state.last_use < first_use)
+                .map(|state| {
+                    state.last_use = last_use;
+                    state.slot.id
+                })
+                .unwrap_or_else(|| {
+                    let id = AllocationSlotId(slot_states.len() as u32);
+                    slot_states.push(SlotState {
+                        slot: AllocationSlot { id, class },
+                        last_use,
+                    });
+                    id
+                });
+            if let Some(record) = resources
+                .iter_mut()
+                .find(|record| record.resource == resource)
+            {
+                record.slot = Some(slot);
+            }
+        }
+
+        let peak_live_resources = (0..self.steps.len())
+            .map(|pass| {
+                resources
+                    .iter()
+                    .filter(|record| {
+                        record.slot.is_some()
+                            && record.lifetime.first_use.is_some_and(|first| first <= pass)
+                            && record.lifetime.last_use.is_some_and(|last| pass <= last)
+                    })
+                    .count()
+            })
+            .max()
+            .unwrap_or(0);
+
+        AllocationPlan {
+            resources,
+            slots: slot_states.into_iter().map(|state| state.slot).collect(),
+            peak_live_resources,
+        }
+    }
+
+    fn allocation_class(&self, resource: AllocationResource) -> AllocationClass {
+        match resource {
+            AllocationResource::Texture(texture) => AllocationClass::Texture(
+                self.textures
+                    .iter()
+                    .find(|declared| declared.id == texture)
+                    .expect("allocation resource belongs to this plan")
+                    .desc,
+            ),
+            AllocationResource::Buffer(buffer) => AllocationClass::Buffer(
+                self.buffers
+                    .iter()
+                    .find(|declared| declared.id == buffer)
+                    .expect("allocation resource belongs to this plan")
+                    .desc,
+            ),
+        }
+    }
+
+    /// Reports logical texture allocation facts derived from the immutable plan.
+    ///
+    /// The report includes conservative non-overlapping transient pairs that a backend may
+    /// consider for physical reuse. It does not claim that the backend actually aliased them.
+    pub fn allocation_inspection(&self) -> AllocationInspection {
+        let lifetimes = self.texture_lifetimes();
+        let textures = self
+            .textures
+            .iter()
+            .map(|resource| TextureAllocationInspection {
+                texture: resource.id,
+                lifetime: lifetimes
+                    .iter()
+                    .find(|(texture, _)| *texture == resource.id)
+                    .map(|(_, lifetime)| *lifetime)
+                    .expect("every texture has a lifetime report"),
+                external: resource.external,
+                history: self.is_history_texture(resource.id),
+            })
+            .collect::<Vec<_>>();
+        let peak_live_textures = (0..self.steps.len())
+            .map(|pass| {
+                textures
+                    .iter()
+                    .filter(|texture| {
+                        texture
+                            .lifetime
+                            .first_use
+                            .is_some_and(|first| first <= pass)
+                            && texture.lifetime.last_use.is_some_and(|last| pass <= last)
+                    })
+                    .count()
+            })
+            .max()
+            .unwrap_or(0);
+        let aliasing_candidates = textures
+            .iter()
+            .enumerate()
+            .flat_map(|(left_index, left)| {
+                textures
+                    .iter()
+                    .skip(left_index + 1)
+                    .filter_map(move |right| {
+                        if left.external
+                            || right.external
+                            || left.history
+                            || right.history
+                            || left.lifetime.first_use.is_none()
+                            || right.lifetime.first_use.is_none()
+                        {
+                            return None;
+                        }
+                        let left_resource = self
+                            .textures
+                            .iter()
+                            .find(|resource| resource.id == left.texture)?;
+                        let right_resource = self
+                            .textures
+                            .iter()
+                            .find(|resource| resource.id == right.texture)?;
+                        if left_resource.desc != right_resource.desc
+                            || lifetimes_overlap(left.lifetime, right.lifetime)
+                        {
+                            return None;
+                        }
+                        Some((left.texture, right.texture))
+                    })
+            })
+            .collect();
+        AllocationInspection {
+            textures,
+            peak_live_textures,
+            aliasing_candidates,
+            aliasing_decisions: Vec::new(),
+        }
+    }
+
     /// Returns all logical textures in declaration order.
     pub fn textures(&self) -> &[TextureResource] {
         &self.textures
@@ -803,8 +2311,57 @@ impl RenderPlan {
     /// Returns one logical tensor by graph-local identifier.
     pub fn tensor(&self, tensor: TensorId) -> Option<&TensorResource> {
         self.tensors
-            .get(tensor.0 as usize)
+            .get(tensor.index() as usize)
             .filter(|resource| resource.id == tensor)
+    }
+
+    /// Returns image/tensor conversion declarations in graph attachment order.
+    pub fn tensor_conversions(&self) -> &[TensorConversionPass] {
+        &self.tensor_conversions
+    }
+
+    /// Returns the canonical ordered execution steps, including tensor conversions.
+    pub fn steps(&self) -> &[PlanStep] {
+        &self.steps
+    }
+
+    /// Resolves and validates one conversion step into the backend-neutral execution ABI.
+    ///
+    /// This method is intentionally owned by the immutable plan. Executors therefore receive
+    /// descriptors that were validated against the plan's resource table instead of reconstructing
+    /// shape or direction from a conversion label.
+    pub fn tensor_conversion_execution(
+        &self,
+        conversion: &TensorConversionPass,
+    ) -> Result<TensorConversionExecution, TensorConversionExecutionError> {
+        let texture_resource = self
+            .textures
+            .get(conversion.texture.index() as usize)
+            .filter(|resource| resource.id == conversion.texture)
+            .ok_or(TensorConversionExecutionError::UnknownTexture {
+                texture: conversion.texture,
+            })?;
+        let tensor_resource = self
+            .tensors
+            .get(conversion.tensor.index() as usize)
+            .filter(|resource| resource.id == conversion.tensor)
+            .ok_or(TensorConversionExecutionError::UnknownTensor {
+                tensor: conversion.tensor,
+            })?;
+        validate_tensor_conversion_contract(
+            conversion,
+            texture_resource.desc,
+            &tensor_resource.descriptor,
+        )?;
+        Ok(TensorConversionExecution {
+            label: conversion.label.clone(),
+            kind: conversion.kind,
+            texture: conversion.texture,
+            texture_desc: texture_resource.desc,
+            tensor: conversion.tensor,
+            tensor_desc: tensor_resource.descriptor.clone(),
+            placement: conversion.placement,
+        })
     }
 
     /// Returns all passes in execution order.
@@ -812,18 +2369,203 @@ impl RenderPlan {
         &self.passes
     }
 
+    /// Returns graph-local pass identities in the same order as [`Self::passes`].
+    pub fn pass_ids(&self) -> &[PassId] {
+        &self.pass_ids
+    }
+
+    /// Returns the semantic operation sequence attached to a generated fused pass.
+    pub fn fused_operations(&self, pass: &PassId) -> Option<&[PointwiseOperation]> {
+        self.fused_operations
+            .iter()
+            .find(|(shader, _)| {
+                self.passes
+                    .iter()
+                    .zip(&self.pass_ids)
+                    .any(|(candidate, id)| id == pass && pass_shader(candidate) == Some(shader))
+            })
+            .map(|(_, operations)| operations.as_slice())
+    }
+
+    fn pointwise_semantics_for(&self, shader: &ShaderId) -> Option<PointwiseSemantics> {
+        self.pointwise_semantics
+            .iter()
+            .find(|(registered, _)| registered == shader)
+            .map(|(_, semantics)| *semantics)
+            .or_else(|| default_pointwise_semantics(shader))
+    }
+
+    /// Validates whether two adjacent passes can be represented by one semantic dispatch.
+    pub fn validate_pointwise_fusion(
+        &self,
+        first: PassId,
+        second: PassId,
+    ) -> Result<(), PointwiseFusionError> {
+        let first_index = self
+            .pass_ids
+            .iter()
+            .position(|pass| *pass == first)
+            .ok_or(PointwiseFusionError::UnknownPass { pass: first })?;
+        let second_index = self
+            .pass_ids
+            .iter()
+            .position(|pass| *pass == second)
+            .ok_or(PointwiseFusionError::UnknownPass { pass: second })?;
+        if second_index != first_index + 1 {
+            return Err(PointwiseFusionError::NonAdjacent { first, second });
+        }
+
+        let first_pass = match &self.passes[first_index] {
+            Pass::Compute(pass) => pass,
+            _ => return Err(PointwiseFusionError::NotPointwise { pass: first }),
+        };
+        let second_pass = match &self.passes[second_index] {
+            Pass::Compute(pass) => pass,
+            _ => return Err(PointwiseFusionError::NotPointwise { pass: second }),
+        };
+        if first_pass.reads.len() != 1
+            || first_pass.writes.len() != 1
+            || second_pass.reads.len() != 1
+            || second_pass.writes.len() != 1
+        {
+            return Err(PointwiseFusionError::NotPointwise { pass: first });
+        }
+        if first_pass.writes[0] != second_pass.reads[0] {
+            return Err(PointwiseFusionError::ResourceMismatch { first, second });
+        }
+        if first_pass.workgroups != second_pass.workgroups {
+            return Err(PointwiseFusionError::WorkgroupMismatch { first, second });
+        }
+
+        let first_semantics = self
+            .pointwise_semantics_for(&first_pass.shader)
+            .ok_or_else(|| PointwiseFusionError::MissingSemantics {
+                pass: first,
+                shader: first_pass.shader.clone(),
+            })?;
+        let second_semantics = self
+            .pointwise_semantics_for(&second_pass.shader)
+            .ok_or_else(|| PointwiseFusionError::MissingSemantics {
+                pass: second,
+                shader: second_pass.shader.clone(),
+            })?;
+        for (pass, shader, semantics) in [
+            (first, &first_pass.shader, first_semantics),
+            (second, &second_pass.shader, second_semantics),
+        ] {
+            if semantics.barrier || semantics.side_effects {
+                return Err(PointwiseFusionError::Barrier {
+                    pass,
+                    shader: shader.clone(),
+                });
+            }
+            if semantics.auxiliary_resources != 0 {
+                return Err(PointwiseFusionError::AuxiliaryResources {
+                    pass,
+                    shader: shader.clone(),
+                });
+            }
+            if semantics.source_channels == 0
+                || semantics.destination_channels == 0
+                || semantics.source_channels & !0b1111 != 0
+                || semantics.destination_channels & !0b1111 != 0
+            {
+                return Err(PointwiseFusionError::InvalidChannels {
+                    pass,
+                    shader: shader.clone(),
+                });
+            }
+            if semantics.parameter_size % std::mem::size_of::<f32>() != 0 {
+                return Err(PointwiseFusionError::ParameterLength {
+                    pass,
+                    expected: semantics.parameter_size,
+                    actual: pass_parameter_len(
+                        &self.passes[if pass == first {
+                            first_index
+                        } else {
+                            second_index
+                        }],
+                    ),
+                });
+            }
+        }
+        if first_semantics.alpha_behavior != second_semantics.alpha_behavior {
+            return Err(PointwiseFusionError::AlphaBehaviorMismatch {
+                first,
+                second,
+                first_behavior: first_semantics.alpha_behavior,
+                second_behavior: second_semantics.alpha_behavior,
+            });
+        }
+        if first_semantics.numeric_domain != second_semantics.numeric_domain {
+            return Err(PointwiseFusionError::NumericDomainMismatch {
+                first,
+                second,
+                first_domain: first_semantics.numeric_domain,
+                second_domain: second_semantics.numeric_domain,
+            });
+        }
+        if first_semantics.precision != second_semantics.precision {
+            return Err(PointwiseFusionError::PrecisionMismatch {
+                first,
+                second,
+                first_precision: first_semantics.precision,
+                second_precision: second_semantics.precision,
+            });
+        }
+        if first_semantics.destination_channels != second_semantics.source_channels {
+            return Err(PointwiseFusionError::InvalidChannels {
+                pass: second,
+                shader: second_pass.shader.clone(),
+            });
+        }
+        let first_format = self.textures[first_pass.writes[0].index() as usize]
+            .desc
+            .format;
+        let second_format = self.textures[second_pass.writes[0].index() as usize]
+            .desc
+            .format;
+        if first_format != second_format {
+            return Err(PointwiseFusionError::FormatMismatch {
+                first,
+                second,
+                first_format,
+                second_format,
+            });
+        }
+        if first_pass.parameters.len() != first_semantics.parameter_size {
+            return Err(PointwiseFusionError::ParameterLength {
+                pass: first,
+                expected: first_semantics.parameter_size,
+                actual: first_pass.parameters.len(),
+            });
+        }
+        if second_pass.parameters.len() != second_semantics.parameter_size {
+            return Err(PointwiseFusionError::ParameterLength {
+                pass: second,
+                expected: second_semantics.parameter_size,
+                actual: second_pass.parameters.len(),
+            });
+        }
+        Ok(())
+    }
+
     /// Splits the plan at external inference barriers without submitting or mapping anything.
     pub fn segments(&self) -> Vec<ExecutionSegment> {
         let mut segments = Vec::new();
         let mut gpu_start = None;
 
-        for (index, pass) in self.passes.iter().enumerate() {
-            if let Pass::ExternalInference(external) = pass {
+        for (index, step) in self.steps.iter().enumerate() {
+            if let PlanStep::Pass {
+                pass: Pass::ExternalInference(external),
+                ..
+            } = step
+            {
                 if let Some(start) = gpu_start.take() {
                     segments.push(ExecutionSegment::Gpu {
                         start,
                         end: index,
-                        label: self.pass_label(start),
+                        label: self.step_label(start),
                     });
                 }
                 segments.push(ExecutionSegment::External(external.clone()));
@@ -835,28 +2577,97 @@ impl RenderPlan {
         if let Some(start) = gpu_start {
             segments.push(ExecutionSegment::Gpu {
                 start,
-                end: self.passes.len(),
-                label: self.pass_label(start),
+                end: self.steps.len(),
+                label: self.step_label(start),
             });
         }
         segments
     }
 
-    fn pass_label(&self, index: usize) -> String {
-        match &self.passes[index] {
-            Pass::Upload { texture, .. } => format!("upload.texture.{}", texture.index()),
-            Pass::BufferUpload { buffer, .. } => format!("upload.buffer.{}", buffer.index()),
-            Pass::Compute(pass) => pass.label.clone(),
-            Pass::MixedCompute(pass) => pass.label.clone(),
-            Pass::BufferCompute(pass) => pass.label.clone(),
-            Pass::ExternalInference(pass) => pass.label.clone(),
+    fn step_label(&self, index: usize) -> String {
+        match &self.steps[index] {
+            PlanStep::Pass {
+                pass: Pass::Upload { texture, .. },
+                ..
+            } => format!("upload.texture.{}", texture.index()),
+            PlanStep::Pass {
+                pass: Pass::BufferUpload { buffer, .. },
+                ..
+            } => format!("upload.buffer.{}", buffer.index()),
+            PlanStep::Pass {
+                pass: Pass::Compute(pass),
+                ..
+            } => pass.label.clone(),
+            PlanStep::Pass {
+                pass: Pass::MixedCompute(pass),
+                ..
+            } => pass.label.clone(),
+            PlanStep::Pass {
+                pass: Pass::BufferCompute(pass),
+                ..
+            } => pass.label.clone(),
+            PlanStep::Pass {
+                pass: Pass::ExternalInference(pass),
+                ..
+            } => pass.label.clone(),
+            PlanStep::TensorConversion { conversion, .. } => conversion.label.clone(),
         }
     }
 
     fn gpu_subplan(&self, start: usize, end: usize) -> Self {
         let mut plan = self.clone();
-        plan.passes = self.passes[start..end].to_vec();
+        plan.steps = self.steps[start..end].to_vec();
+        plan.passes = plan
+            .steps
+            .iter()
+            .filter_map(|step| match step {
+                PlanStep::Pass { pass, .. } => Some(pass.clone()),
+                PlanStep::TensorConversion { .. } => None,
+            })
+            .collect();
+        plan.pass_ids = plan.steps.iter().filter_map(PlanStep::pass_id).collect();
+        plan.refresh_pass_steps();
         plan
+    }
+
+    fn gpu_subplan_without_conversions(&self, start: usize, end: usize) -> Self {
+        let mut plan = self.gpu_subplan(start, end);
+        plan.steps
+            .retain(|step| matches!(step, PlanStep::Pass { .. }));
+        plan.tensor_conversions.clear();
+        plan.passes = plan
+            .steps
+            .iter()
+            .filter_map(|step| match step {
+                PlanStep::Pass { pass, .. } => Some(pass.clone()),
+                PlanStep::TensorConversion { .. } => None,
+            })
+            .collect();
+        plan.pass_ids = plan.steps.iter().filter_map(PlanStep::pass_id).collect();
+        plan
+    }
+
+    fn refresh_pass_steps(&mut self) {
+        self.steps.retain(|step| match step {
+            PlanStep::Pass { pass_id, .. } => self.pass_ids.contains(pass_id),
+            PlanStep::TensorConversion { .. } => true,
+        });
+        for step in &mut self.steps {
+            let PlanStep::Pass { pass_id, pass, .. } = step else {
+                continue;
+            };
+            if let Some(index) = self.pass_ids.iter().position(|id| id == pass_id) {
+                *pass = self.passes[index].clone();
+            }
+        }
+        self.tensor_conversions = self
+            .steps
+            .iter()
+            .filter_map(|step| match step {
+                PlanStep::TensorConversion { conversion, .. } => Some(conversion.clone()),
+                PlanStep::Pass { .. } => None,
+            })
+            .collect();
     }
 
     /// Returns storage-buffer compute passes in plan order.
@@ -896,7 +2707,8 @@ impl RenderPlan {
     /// Callers must invoke this only after the backend has encoded the plan. The backend has
     /// already copied upload data into its command queue at that point.
     pub fn take_upload_buffers(&mut self) -> Vec<Vec<u8>> {
-        self.passes
+        let uploads = self
+            .passes
             .iter_mut()
             .filter_map(|pass| match pass {
                 Pass::Upload { data, .. } if !data.is_empty() => Some(std::mem::take(data)),
@@ -908,7 +2720,9 @@ impl RenderPlan {
                 Pass::Upload { .. } => None,
                 Pass::BufferUpload { .. } => None,
             })
-            .collect()
+            .collect();
+        self.refresh_pass_steps();
+        uploads
     }
 
     /// Replaces one upload payload while retaining the validated graph topology.
@@ -935,6 +2749,7 @@ impl RenderPlan {
                 actual: data.len(),
             });
         }
+        let mut previous = None;
         for pass in &mut self.passes {
             if let Pass::Upload {
                 texture: upload_texture,
@@ -942,10 +2757,16 @@ impl RenderPlan {
             } = pass
                 && *upload_texture == texture
             {
-                return Ok(std::mem::replace(payload, data));
+                previous = Some(std::mem::replace(payload, data));
+                break;
             }
         }
-        Err(GraphError::MissingUpload { texture })
+        if let Some(previous) = previous {
+            self.refresh_pass_steps();
+            Ok(previous)
+        } else {
+            Err(GraphError::MissingUpload { texture })
+        }
     }
 
     /// Returns whether a logical resource is a persistent history input.
@@ -959,82 +2780,97 @@ impl RenderPlan {
     /// sampled resources remain barriers because their side effects and binding semantics are not
     /// known to the neutral optimizer.
     pub fn pointwise_fusion_candidates(&self) -> Vec<FusionCandidate> {
-        self.passes
+        self.pass_ids
             .windows(2)
-            .enumerate()
-            .filter_map(|(index, passes)| {
-                let (Pass::Compute(first), Pass::Compute(second)) = (&passes[0], &passes[1]) else {
-                    return None;
-                };
-                let first_output = *first.writes.first()?;
-                let second_input = *second.reads.first()?;
-                if first.writes.len() != 1
-                    || second.reads.len() != 1
-                    || first_output != second_input
-                    || !is_pure_pointwise_shader(first.shader.as_str())
-                    || !is_pure_pointwise_shader(second.shader.as_str())
-                {
-                    return None;
-                }
-                Some(FusionCandidate {
-                    first: PassId(index as u32),
-                    second: PassId(index as u32 + 1),
-                })
+            .filter_map(|passes| {
+                self.validate_pointwise_fusion(passes[0], passes[1])
+                    .is_ok()
+                    .then_some(FusionCandidate {
+                        first: passes[0],
+                        second: passes[1],
+                    })
             })
             .collect()
     }
 
-    /// Fuses the typed exposure-then-gamma operation when it is safe to do so.
+    /// Fuses compatible adjacent semantic pointwise operations when it is safe to do so.
     ///
     /// This is an executable optimization: the returned plan contains a generated WGSL module,
     /// one dispatch instead of two, and no dependency on the intermediate texture contents.
     /// Unknown shaders and custom WGSL remain barriers by design.
     pub fn fuse_pointwise(&mut self) -> FusionReport {
-        let mut fused = 0;
+        let mut fused_passes = 0;
+        let mut fused_operations = 0;
         let mut index = 0;
         while index + 1 < self.passes.len() {
-            let candidate = match (&self.passes[index], &self.passes[index + 1]) {
-                (Pass::Compute(first), Pass::Compute(second))
-                    if first.shader.as_str() == "motionforge.exposure"
-                        && second.shader.as_str() == "motionforge.gamma"
-                        && first.writes.len() == 1
-                        && second.reads.len() == 1
-                        && second.reads[0] == first.writes[0]
-                        && first.parameters.len() == 16
-                        && second.parameters.len() == 16
-                        && first.reads.len() == 1
-                        && second.writes.len() == 1
-                        && first.workgroups == second.workgroups =>
-                {
-                    Some((first.clone(), second.clone()))
-                }
-                _ => None,
-            };
-            let Some((first, second)) = candidate else {
+            let mut end = index + 1;
+            while end < self.passes.len()
+                && self
+                    .validate_pointwise_fusion(self.pass_ids[end - 1], self.pass_ids[end])
+                    .is_ok()
+            {
+                end += 1;
+            }
+            if end == index + 1 {
                 index += 1;
                 continue;
-            };
+            }
 
-            let shader = ShaderId::new("motionforge.fused.exposure-gamma");
+            let pass_ids = self.pass_ids[index..end].to_vec();
+            let passes = self.passes[index..end].to_vec();
+            let operations = passes
+                .iter()
+                .map(|pass| {
+                    let shader = pass_shader(pass).expect("validated pointwise compute pass");
+                    self.pointwise_semantics_for(shader)
+                        .expect("validated pointwise semantics")
+                        .operation
+                })
+                .collect::<Vec<_>>();
+            let shader = ShaderId::new(fused_shader_name(&operations));
             if !self.shader_sources.iter().any(|(id, _)| id == &shader) {
                 self.shader_sources
-                    .push((shader.clone(), FUSED_EXPOSURE_GAMMA_WGSL.to_owned()));
+                    .push((shader.clone(), generate_fused_wgsl(&operations)));
             }
-            let mut parameters = first.parameters;
-            parameters.extend(second.parameters);
+            let mut parameters = Vec::new();
+            let mut labels = Vec::new();
+            for pass in &passes {
+                let Pass::Compute(compute) = pass else {
+                    unreachable!("validated pointwise chain contains only compute passes")
+                };
+                labels.push(compute.label.as_str());
+                parameters.extend_from_slice(&compute.parameters);
+            }
+            let first = match &passes[0] {
+                Pass::Compute(pass) => pass,
+                _ => unreachable!("validated pointwise chain starts with compute pass"),
+            };
+            let last = match &passes[passes.len() - 1] {
+                Pass::Compute(pass) => pass,
+                _ => unreachable!("validated pointwise chain ends with compute pass"),
+            };
             self.passes[index] = Pass::Compute(ComputePass {
-                label: format!("{} + {}", first.label, second.label),
-                shader,
-                reads: first.reads,
-                writes: second.writes,
+                label: labels.join(" + "),
+                shader: shader.clone(),
+                reads: first.reads.clone(),
+                writes: last.writes.clone(),
                 workgroups: first.workgroups,
                 parameters,
             });
-            self.passes.remove(index + 1);
-            fused += 1;
+            self.passes.drain(index + 1..end);
+            self.pass_ids.drain(index + 1..end);
+            self.fused_operations
+                .retain(|(existing, _)| existing != &shader);
+            self.fused_operations.push((shader, operations.clone()));
+            fused_passes += 1;
+            fused_operations += operations.len();
+            let _ = pass_ids;
+            index += 1;
         }
+        self.refresh_pass_steps();
         FusionReport {
-            fused_passes: fused,
+            fused_passes,
+            fused_operations,
         }
     }
 
@@ -1049,6 +2885,21 @@ impl RenderPlan {
         grid: TileGrid,
         roi: Roi,
     ) -> Result<TileExecutionPlan, TileLoweringError> {
+        self.lower_tiles_with_border(output, grid, roi, motionforge_core::BorderPolicy::Clamp)
+    }
+
+    /// Lowers a plan into executable tile dispatches with an explicit border policy.
+    ///
+    /// The compatibility [`Self::lower_tiles`] helper uses clamp borders. Backends must consume
+    /// the returned dispatch ABI through [`Backend::execute_tile_plan`]; the windows are not a
+    /// request to replay a full-frame dispatch.
+    pub fn lower_tiles_with_border(
+        &self,
+        output: TextureId,
+        grid: TileGrid,
+        roi: Roi,
+        border_policy: motionforge_core::BorderPolicy,
+    ) -> Result<TileExecutionPlan, TileLoweringError> {
         let resource = self
             .textures
             .iter()
@@ -1060,12 +2911,66 @@ impl RenderPlan {
                 actual: grid.extent,
             });
         }
+        let mut tile_passes = Vec::new();
+        for (index, pass) in self.passes.iter().enumerate() {
+            let rejection = match pass {
+                Pass::Upload { .. } | Pass::BufferUpload { .. } => None,
+                Pass::Compute(compute) => {
+                    if compute.reads.len() != 1 || compute.writes.len() != 1 {
+                        Some(TilePassRejection::Unsupported)
+                    } else {
+                        tile_rejection_for_shader(compute.shader.as_str())
+                    }
+                }
+                Pass::MixedCompute(_) | Pass::BufferCompute(_) => Some(TilePassRejection::Global),
+                Pass::ExternalInference(_) => Some(TilePassRejection::Barrier),
+            };
+            if let Some(reason) = rejection {
+                return Err(TileLoweringError::NonTileablePass { index, reason });
+            }
+            if let Pass::Compute(compute) = pass {
+                tile_passes.push(TilePass {
+                    pass_index: index,
+                    shader: compute.shader.clone(),
+                    compatibility: tile_compatibility_for_pass(compute, grid.shape.halo),
+                });
+            }
+        }
         let windows = grid.windows_for_roi(roi).map_err(TileLoweringError::Grid)?;
+        let dispatches = tile_passes
+            .iter()
+            .flat_map(|pass| {
+                windows
+                    .iter()
+                    .enumerate()
+                    .map(move |(tile_index, window)| TileDispatch {
+                        pass_index: pass.pass_index,
+                        tile_index,
+                        window: *window,
+                        border_policy,
+                        compatibility: pass.compatibility,
+                        workgroups: [
+                            window
+                                .core
+                                .width
+                                .div_ceil(pass.compatibility.workgroup_size()[0]),
+                            window
+                                .core
+                                .height
+                                .div_ceil(pass.compatibility.workgroup_size()[1]),
+                            1,
+                        ],
+                    })
+            })
+            .collect();
         Ok(TileExecutionPlan {
             output,
             grid,
             windows,
             pass_count: self.passes.len(),
+            border_policy,
+            tile_passes,
+            dispatches,
         })
     }
 
@@ -1074,70 +2979,343 @@ impl RenderPlan {
     /// The optimizer preserves pass order, resource descriptors, shader sources, and all
     /// dependencies of the selected output. Backends can execute the returned plan without
     /// knowing whether optimization was applied.
-    pub fn optimize_for(
-        mut self,
-        output: TextureId,
-    ) -> Result<(Self, OptimizationReport), GraphError> {
-        if !self.textures.iter().any(|resource| resource.id == output) {
-            return Err(GraphError::UnknownTexture { texture: output });
+    pub fn optimize_for(self, output: TextureId) -> Result<(Self, OptimizationReport), GraphError> {
+        self.optimize_for_outputs(&[OutputResource::Texture(output)])
+    }
+
+    /// Validates named output bindings against this immutable plan.
+    pub fn validate_output_bindings(
+        &self,
+        bindings: &[OutputBinding],
+    ) -> Result<(), OutputBindingError> {
+        let mut names = HashSet::new();
+        for binding in bindings {
+            if binding.name.is_empty() {
+                return Err(OutputBindingError::EmptyName);
+            }
+            if !names.insert(binding.name.as_str()) {
+                return Err(OutputBindingError::DuplicateName {
+                    name: binding.name.clone(),
+                });
+            }
+            self.validate_output_resource(&binding.resource)?;
         }
-        let output_resource = self
-            .textures
-            .iter()
-            .find(|resource| resource.id == output)
-            .expect("output existence was checked");
-        if !output_resource.external
-            && !self.passes.iter().any(|pass| match pass {
-                Pass::Upload { texture, .. } => *texture == output,
-                Pass::Compute(compute) => compute.writes.contains(&output),
-                Pass::BufferUpload { .. }
-                | Pass::MixedCompute(_)
-                | Pass::BufferCompute(_)
-                | Pass::ExternalInference(_) => false,
-            })
-        {
-            return Err(GraphError::OutputNotProduced { texture: output });
+        Ok(())
+    }
+
+    /// Removes passes that cannot contribute to any selected texture, buffer, or tensor output.
+    ///
+    /// Output selection is validated before pruning. External outputs select a named binding on
+    /// a specific external pass, while the returned plan retains the complete transitive input
+    /// chain for every selected resource. The existing [`Self::optimize_for`] method is a thin
+    /// single-texture wrapper around this contract.
+    pub fn optimize_for_outputs(
+        mut self,
+        outputs: &[OutputResource],
+    ) -> Result<(Self, OptimizationReport), GraphError> {
+        if outputs.is_empty() {
+            return Err(GraphError::EmptyOutputSelection);
+        }
+        for output in outputs {
+            self.validate_output_resource_for_optimization(output)?;
         }
 
-        let mut live = HashSet::from([output]);
-        let mut keep = vec![false; self.passes.len()];
-        for (index, pass) in self.passes.iter().enumerate().rev() {
-            match pass {
-                Pass::Upload { texture, .. } => {
-                    if live.contains(texture) {
-                        keep[index] = true;
-                    }
+        let mut live_textures = HashSet::new();
+        let mut live_buffers = HashSet::new();
+        let mut live_tensors = HashSet::new();
+        for output in outputs {
+            match output {
+                OutputResource::Texture(texture) => {
+                    live_textures.insert(*texture);
                 }
-                Pass::Compute(compute) => {
-                    if compute.writes.iter().any(|texture| live.contains(texture)) {
-                        keep[index] = true;
-                        for texture in &compute.writes {
-                            live.remove(texture);
+                OutputResource::Buffer(buffer) => {
+                    live_buffers.insert(*buffer);
+                }
+                OutputResource::Tensor(tensor) => {
+                    live_tensors.insert(*tensor);
+                }
+                OutputResource::External(external) => {
+                    live_tensors.insert(external.tensor);
+                }
+            }
+        }
+
+        let mut keep_pass_ids = HashSet::new();
+        let mut keep_step_ids = HashSet::new();
+        for step in self.steps.iter().rev() {
+            match step {
+                PlanStep::TensorConversion { id, conversion } => {
+                    let keep = match conversion.kind {
+                        TensorConversionKind::ImageToTensor
+                            if live_tensors.contains(&conversion.tensor) =>
+                        {
+                            live_tensors.remove(&conversion.tensor);
+                            live_textures.insert(conversion.texture);
+                            true
                         }
-                        live.extend(compute.reads.iter().copied());
+                        TensorConversionKind::TensorToImage
+                            if live_textures.contains(&conversion.texture) =>
+                        {
+                            live_textures.remove(&conversion.texture);
+                            live_tensors.insert(conversion.tensor);
+                            true
+                        }
+                        TensorConversionKind::ImageToTensor
+                        | TensorConversionKind::TensorToImage => false,
+                    };
+                    if keep {
+                        keep_step_ids.insert(*id);
                     }
                 }
-                Pass::BufferUpload { .. }
-                | Pass::MixedCompute(_)
-                | Pass::BufferCompute(_)
-                | Pass::ExternalInference(_) => {}
+                PlanStep::Pass { id, pass_id, pass } => {
+                    let keep = match pass {
+                        Pass::Upload { texture, .. } => live_textures.contains(texture),
+                        Pass::BufferUpload { buffer, .. } => live_buffers.contains(buffer),
+                        Pass::Compute(compute) => {
+                            if compute
+                                .writes
+                                .iter()
+                                .any(|texture| live_textures.contains(texture))
+                            {
+                                for texture in &compute.writes {
+                                    live_textures.remove(texture);
+                                }
+                                live_textures.extend(compute.reads.iter().copied());
+                                true
+                            } else {
+                                false
+                            }
+                        }
+                        Pass::MixedCompute(compute) => {
+                            let contributes_texture = compute
+                                .writes
+                                .iter()
+                                .any(|texture| live_textures.contains(texture));
+                            let contributes_buffer = compute
+                                .buffer_writes
+                                .iter()
+                                .any(|buffer| live_buffers.contains(buffer));
+                            if contributes_texture || contributes_buffer {
+                                for texture in &compute.writes {
+                                    live_textures.remove(texture);
+                                }
+                                live_textures.extend(compute.reads.iter().copied());
+                                for buffer in &compute.buffer_writes {
+                                    live_buffers.remove(buffer);
+                                }
+                                live_buffers.extend(compute.buffer_reads.iter().copied());
+                                true
+                            } else {
+                                false
+                            }
+                        }
+                        Pass::BufferCompute(compute) => {
+                            if compute
+                                .writes
+                                .iter()
+                                .any(|buffer| live_buffers.contains(buffer))
+                            {
+                                for buffer in &compute.writes {
+                                    live_buffers.remove(buffer);
+                                }
+                                live_buffers.extend(compute.reads.iter().copied());
+                                true
+                            } else {
+                                false
+                            }
+                        }
+                        Pass::ExternalInference(inference) => {
+                            if inference
+                                .outputs
+                                .iter()
+                                .any(|binding| live_tensors.contains(&binding.tensor))
+                            {
+                                for binding in &inference.outputs {
+                                    live_tensors.remove(&binding.tensor);
+                                }
+                                live_tensors
+                                    .extend(inference.inputs.iter().map(|binding| binding.tensor));
+                                true
+                            } else {
+                                false
+                            }
+                        }
+                    };
+                    if keep {
+                        keep_step_ids.insert(*id);
+                        keep_pass_ids.insert(*pass_id);
+                    }
+                }
             }
         }
 
         let original_passes = self.passes.len();
-        self.passes = self
+        let (passes, pass_ids): (Vec<_>, Vec<_>) = self
             .passes
-            .into_iter()
-            .enumerate()
-            .filter_map(|(index, pass)| keep[index].then_some(pass))
-            .collect();
+            .drain(..)
+            .zip(self.pass_ids.drain(..))
+            .filter(|(_, pass_id)| keep_pass_ids.contains(pass_id))
+            .unzip();
+        self.passes = passes;
+        self.pass_ids = pass_ids;
+        self.steps.retain(|step| keep_step_ids.contains(&step.id()));
+        self.refresh_pass_steps();
         Ok((
             self,
             OptimizationReport {
                 original_passes,
-                retained_passes: original_passes - (keep.iter().filter(|value| !**value).count()),
+                retained_passes: keep_pass_ids.len(),
             },
         ))
+    }
+
+    fn validate_output_resource(&self, output: &OutputResource) -> Result<(), OutputBindingError> {
+        match output {
+            OutputResource::Texture(texture) => {
+                if !self.textures.iter().any(|resource| resource.id == *texture) {
+                    return Err(OutputBindingError::UnknownTexture { texture: *texture });
+                }
+                if self
+                    .textures
+                    .iter()
+                    .find(|resource| resource.id == *texture)
+                    .is_some_and(|resource| resource.external)
+                    || self.texture_is_produced(*texture)
+                {
+                    Ok(())
+                } else {
+                    Err(OutputBindingError::TextureNotProduced { texture: *texture })
+                }
+            }
+            OutputResource::Buffer(buffer) => {
+                if !self.buffers.iter().any(|resource| resource.id == *buffer) {
+                    return Err(OutputBindingError::UnknownBuffer { buffer: *buffer });
+                }
+                if self
+                    .buffers
+                    .iter()
+                    .find(|resource| resource.id == *buffer)
+                    .is_some_and(|resource| resource.external)
+                    || self.buffer_is_produced(*buffer)
+                {
+                    Ok(())
+                } else {
+                    Err(OutputBindingError::BufferNotProduced { buffer: *buffer })
+                }
+            }
+            OutputResource::Tensor(tensor) => {
+                if !self.tensors.iter().any(|resource| resource.id == *tensor) {
+                    return Err(OutputBindingError::UnknownTensor { tensor: *tensor });
+                }
+                if self
+                    .tensors
+                    .iter()
+                    .find(|resource| resource.id == *tensor)
+                    .is_some_and(|resource| resource.external)
+                    || self.tensor_is_produced(*tensor)
+                {
+                    Ok(())
+                } else {
+                    Err(OutputBindingError::TensorNotProduced { tensor: *tensor })
+                }
+            }
+            OutputResource::External(external) => {
+                let Some(index) = self.pass_ids.iter().position(|id| *id == external.pass) else {
+                    return Err(OutputBindingError::UnknownExternalPass {
+                        pass: external.pass,
+                    });
+                };
+                let Some(Pass::ExternalInference(pass)) = self.passes.get(index) else {
+                    return Err(OutputBindingError::UnknownExternalPass {
+                        pass: external.pass,
+                    });
+                };
+                if pass.outputs.iter().any(|binding| {
+                    binding.name == external.name && binding.tensor == external.tensor
+                }) {
+                    Ok(())
+                } else {
+                    Err(OutputBindingError::ExternalOutputNotFound {
+                        pass: external.pass,
+                        name: external.name.clone(),
+                        tensor: external.tensor,
+                    })
+                }
+            }
+        }
+    }
+
+    fn validate_output_resource_for_optimization(
+        &self,
+        output: &OutputResource,
+    ) -> Result<(), GraphError> {
+        match self.validate_output_resource(output) {
+            Ok(()) => Ok(()),
+            Err(OutputBindingError::UnknownTexture { texture }) => {
+                Err(GraphError::UnknownTexture { texture })
+            }
+            Err(OutputBindingError::UnknownBuffer { buffer }) => {
+                Err(GraphError::UnknownBuffer { buffer })
+            }
+            Err(OutputBindingError::UnknownTensor { tensor }) => {
+                Err(GraphError::UnknownTensor { tensor })
+            }
+            Err(OutputBindingError::TextureNotProduced { texture }) => {
+                Err(GraphError::OutputNotProduced { texture })
+            }
+            Err(OutputBindingError::BufferNotProduced { buffer }) => {
+                Err(GraphError::BufferOutputNotProduced { buffer })
+            }
+            Err(OutputBindingError::TensorNotProduced { tensor }) => {
+                Err(GraphError::TensorOutputNotProduced { tensor })
+            }
+            Err(OutputBindingError::UnknownExternalPass { pass }) => {
+                Err(GraphError::UnknownExternalPass { pass })
+            }
+            Err(OutputBindingError::ExternalOutputNotFound { pass, name, tensor }) => {
+                Err(GraphError::ExternalOutputNotFound { pass, name, tensor })
+            }
+            Err(OutputBindingError::EmptyName | OutputBindingError::DuplicateName { .. }) => {
+                unreachable!("resource validation does not validate binding names")
+            }
+        }
+    }
+
+    fn texture_is_produced(&self, texture: TextureId) -> bool {
+        self.passes.iter().any(|pass| match pass {
+            Pass::Upload {
+                texture: written, ..
+            } => *written == texture,
+            Pass::Compute(compute) => compute.writes.contains(&texture),
+            Pass::MixedCompute(compute) => compute.writes.contains(&texture),
+            Pass::BufferUpload { .. } | Pass::BufferCompute(_) | Pass::ExternalInference(_) => {
+                false
+            }
+        }) || self.tensor_conversions.iter().any(|conversion| {
+            conversion.kind == TensorConversionKind::TensorToImage && conversion.texture == texture
+        })
+    }
+
+    fn buffer_is_produced(&self, buffer: BufferId) -> bool {
+        self.passes.iter().any(|pass| match pass {
+            Pass::BufferUpload {
+                buffer: written, ..
+            } => *written == buffer,
+            Pass::MixedCompute(compute) => compute.buffer_writes.contains(&buffer),
+            Pass::BufferCompute(compute) => compute.writes.contains(&buffer),
+            Pass::Upload { .. } | Pass::Compute(_) | Pass::ExternalInference(_) => false,
+        })
+    }
+
+    fn tensor_is_produced(&self, tensor: TensorId) -> bool {
+        self.passes.iter().any(|pass| {
+            matches!(pass, Pass::ExternalInference(inference) if inference
+                .outputs
+                .iter()
+                .any(|binding| binding.tensor == tensor))
+        }) || self.tensor_conversions.iter().any(|conversion| {
+            conversion.kind == TensorConversionKind::ImageToTensor && conversion.tensor == tensor
+        })
     }
 
     /// Removes external inference passes that cannot contribute to the requested tensor output.
@@ -1186,6 +3364,13 @@ impl RenderPlan {
             .enumerate()
             .filter_map(|(index, pass)| keep[index].then_some(pass))
             .collect();
+        self.pass_ids = self
+            .pass_ids
+            .iter()
+            .copied()
+            .enumerate()
+            .filter_map(|(index, pass_id)| keep[index].then_some(pass_id))
+            .collect();
         Ok((
             self,
             OptimizationReport {
@@ -1227,6 +3412,7 @@ impl RenderPlan {
             resource.descriptor.hash(&mut hasher);
             resource.external.hash(&mut hasher);
         }
+        self.tensor_conversions.hash(&mut hasher);
         for pass in &self.passes {
             match pass {
                 Pass::Upload { texture, data } => {
@@ -1276,9 +3462,47 @@ impl RenderPlan {
                 }
             }
         }
+        for step in &self.steps {
+            match step {
+                PlanStep::Pass { id, pass_id, .. } => {
+                    6_u8.hash(&mut hasher);
+                    id.hash(&mut hasher);
+                    pass_id.hash(&mut hasher);
+                }
+                PlanStep::TensorConversion { id, conversion } => {
+                    7_u8.hash(&mut hasher);
+                    id.hash(&mut hasher);
+                    conversion.hash(&mut hasher);
+                }
+            }
+        }
         self.shader_sources.hash(&mut hasher);
+        self.pointwise_semantics.hash(&mut hasher);
+        self.fused_operations.hash(&mut hasher);
         self.history_textures.hash(&mut hasher);
         hasher.finish()
+    }
+}
+
+fn lifetimes_overlap(left: TextureLifetime, right: TextureLifetime) -> bool {
+    left.overlaps(right)
+}
+
+fn lifetime_for(
+    lifetimes: &[(AllocationResource, ResourceLifetime)],
+    resource: AllocationResource,
+) -> ResourceLifetime {
+    lifetimes
+        .iter()
+        .find(|(declared, _)| *declared == resource)
+        .map(|(_, lifetime)| *lifetime)
+        .expect("every graph resource has a lifetime report")
+}
+
+fn allocation_resource_order(resource: AllocationResource) -> (u8, u32) {
+    match resource {
+        AllocationResource::Texture(texture) => (0, texture.index()),
+        AllocationResource::Buffer(buffer) => (1, buffer.index()),
     }
 }
 
@@ -1296,6 +3520,110 @@ fn is_pure_pointwise_shader(shader: &str) -> bool {
             | "motionforge.hue-rotate"
             | "motionforge.color-grade"
             | "motionforge.deflicker"
+    )
+}
+
+fn pass_shader(pass: &Pass) -> Option<&ShaderId> {
+    match pass {
+        Pass::Compute(compute) => Some(&compute.shader),
+        Pass::Upload { .. }
+        | Pass::BufferUpload { .. }
+        | Pass::MixedCompute(_)
+        | Pass::BufferCompute(_)
+        | Pass::ExternalInference(_) => None,
+    }
+}
+
+fn pass_parameter_len(pass: &Pass) -> usize {
+    match pass {
+        Pass::Compute(compute) => compute.parameters.len(),
+        Pass::Upload { .. }
+        | Pass::BufferUpload { .. }
+        | Pass::MixedCompute(_)
+        | Pass::BufferCompute(_)
+        | Pass::ExternalInference(_) => 0,
+    }
+}
+
+fn default_pointwise_semantics(shader: &ShaderId) -> Option<PointwiseSemantics> {
+    if !is_pure_pointwise_shader(shader.as_str()) {
+        return None;
+    }
+    let operation = match shader.as_str() {
+        "motionforge.levels" => PointwiseOperation::Levels,
+        "motionforge.exposure" => PointwiseOperation::Exposure,
+        "motionforge.brightness-contrast" => PointwiseOperation::Exposure,
+        "motionforge.gamma" => PointwiseOperation::Gamma,
+        "motionforge.white-balance" => PointwiseOperation::ColorMatrix,
+        "motionforge.lift-gamma-gain" => PointwiseOperation::Levels,
+        "motionforge.saturation" => PointwiseOperation::ColorMatrix,
+        "motionforge.vibrance" => PointwiseOperation::ColorMatrix,
+        "motionforge.hue-rotate" => PointwiseOperation::ColorMatrix,
+        "motionforge.color-grade" => PointwiseOperation::ColorMatrix,
+        "motionforge.deflicker" => PointwiseOperation::Exposure,
+        _ => return None,
+    };
+    Some(PointwiseSemantics::for_operation(operation))
+}
+
+fn fused_shader_name(operations: &[PointwiseOperation]) -> String {
+    let names = operations
+        .iter()
+        .map(|operation| match operation {
+            PointwiseOperation::Exposure => "exposure",
+            PointwiseOperation::Gamma => "gamma",
+            PointwiseOperation::Levels => "levels",
+            PointwiseOperation::ColorMatrix => "color-matrix",
+            PointwiseOperation::Clamp => "clamp",
+            PointwiseOperation::TransferFunction => "transfer-function",
+        })
+        .collect::<Vec<_>>();
+    format!("motionforge.fused.{}", names.join("-"))
+}
+
+fn wgsl_parameter_reference(byte_offset: usize) -> String {
+    let vector = byte_offset / 16;
+    let component = match (byte_offset % 16) / 4 {
+        0 => "x",
+        1 => "y",
+        2 => "z",
+        3 => "w",
+        _ => unreachable!("parameter offsets are aligned to f32"),
+    };
+    format!("params.values[{vector}].{component}")
+}
+
+fn generate_fused_wgsl(operations: &[PointwiseOperation]) -> String {
+    if operations == [PointwiseOperation::Exposure, PointwiseOperation::Gamma] {
+        return FUSED_EXPOSURE_GAMMA_WGSL.to_owned();
+    }
+
+    let parameter_slots = operations
+        .iter()
+        .map(|operation| operation.parameter_size())
+        .sum::<usize>()
+        .div_ceil(16)
+        .max(1);
+    let mut expressions = Vec::new();
+    let mut parameter_offset = 0;
+    for operation in operations {
+        expressions.push(operation.wgsl_expression(parameter_offset));
+        parameter_offset += operation.parameter_size();
+    }
+    format!(
+        "struct Params {{ values: array<vec4<f32>, {parameter_slots}>; }};\n\
+         @group(0) @binding(0) var input_texture: texture_2d<f32>;\n\
+         @group(0) @binding(1) var output_texture: texture_storage_2d<rgba8unorm, write>;\n\
+         @group(0) @binding(2) var<uniform> params: Params;\n\
+         @compute @workgroup_size(16, 16, 1)\n\
+         fn main(@builtin(global_invocation_id) id: vec3<u32>) {{\n\
+             let size = textureDimensions(input_texture);\n\
+             if (id.x >= size.x || id.y >= size.y) {{ return; }}\n\
+             var value = textureLoad(input_texture, vec2<i32>(id.xy), 0);\n\
+            {expressions}\n\
+             textureStore(output_texture, vec2<i32>(id.xy), value);\n\
+         }}",
+        expressions = expressions.join("\n             ")
     )
 }
 
@@ -1333,20 +3661,574 @@ pub struct FusionCandidate {
     pub second: PassId,
 }
 
+/// Typed reason why two render-plan passes cannot be fused as one semantic pointwise dispatch.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum PointwiseFusionError {
+    /// A requested pass identity is not present in this plan.
+    UnknownPass { pass: PassId },
+    /// The pass identities are not adjacent in execution order.
+    NonAdjacent { first: PassId, second: PassId },
+    /// The pass is not a single-input/single-output compute pass.
+    NotPointwise { pass: PassId },
+    /// The shader has no registered semantic contract.
+    MissingSemantics { pass: PassId, shader: ShaderId },
+    /// The registered semantic contract contains a barrier or side effect.
+    Barrier { pass: PassId, shader: ShaderId },
+    /// The operation reads auxiliary resources that the fused ABI cannot preserve.
+    AuxiliaryResources { pass: PassId, shader: ShaderId },
+    /// The operation declares an invalid channel mask.
+    InvalidChannels { pass: PassId, shader: ShaderId },
+    /// Adjacent operations disagree about the alpha contract.
+    AlphaBehaviorMismatch {
+        first: PassId,
+        second: PassId,
+        first_behavior: PointwiseAlphaBehavior,
+        second_behavior: PointwiseAlphaBehavior,
+    },
+    /// The operation chain changes numeric domain.
+    NumericDomainMismatch {
+        first: PassId,
+        second: PassId,
+        first_domain: PointwiseNumericDomain,
+        second_domain: PointwiseNumericDomain,
+    },
+    /// The operation chain changes arithmetic precision.
+    PrecisionMismatch {
+        first: PassId,
+        second: PassId,
+        first_precision: PointwisePrecision,
+        second_precision: PointwisePrecision,
+    },
+    /// The connected resources use different pixel formats.
+    FormatMismatch {
+        first: PassId,
+        second: PassId,
+        first_format: PixelFormat,
+        second_format: PixelFormat,
+    },
+    /// The first pass output is not the second pass input.
+    ResourceMismatch { first: PassId, second: PassId },
+    /// The adjacent passes dispatch different workgroup shapes.
+    WorkgroupMismatch { first: PassId, second: PassId },
+    /// The declared parameter ABI does not match the supplied payload.
+    ParameterLength {
+        pass: PassId,
+        expected: usize,
+        actual: usize,
+    },
+}
+
+impl fmt::Display for PointwiseFusionError {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::UnknownPass { pass } => write!(formatter, "unknown fusion pass {pass:?}"),
+            Self::NonAdjacent { first, second } => {
+                write!(
+                    formatter,
+                    "fusion passes {first:?} and {second:?} are not adjacent"
+                )
+            }
+            Self::NotPointwise { pass } => write!(formatter, "pass {pass:?} is not pointwise"),
+            Self::MissingSemantics { pass, shader } => write!(
+                formatter,
+                "pointwise semantics are not registered for {shader:?} on {pass:?}"
+            ),
+            Self::Barrier { pass, shader } => {
+                write!(
+                    formatter,
+                    "shader {shader:?} on {pass:?} is a fusion barrier"
+                )
+            }
+            Self::AuxiliaryResources { pass, shader } => write!(
+                formatter,
+                "shader {shader:?} on {pass:?} uses auxiliary resources"
+            ),
+            Self::InvalidChannels { pass, shader } => write!(
+                formatter,
+                "shader {shader:?} on {pass:?} declares invalid channel masks"
+            ),
+            Self::AlphaBehaviorMismatch { first, second, .. } => write!(
+                formatter,
+                "fusion passes {first:?} and {second:?} disagree about alpha behavior"
+            ),
+            Self::NumericDomainMismatch { first, second, .. } => write!(
+                formatter,
+                "fusion passes {first:?} and {second:?} use different numeric domains"
+            ),
+            Self::PrecisionMismatch { first, second, .. } => write!(
+                formatter,
+                "fusion passes {first:?} and {second:?} use different arithmetic precision"
+            ),
+            Self::FormatMismatch { first, second, .. } => write!(
+                formatter,
+                "fusion passes {first:?} and {second:?} use incompatible texture formats"
+            ),
+            Self::ResourceMismatch { first, second } => write!(
+                formatter,
+                "fusion passes {first:?} and {second:?} do not share one intermediate texture"
+            ),
+            Self::WorkgroupMismatch { first, second } => write!(
+                formatter,
+                "fusion passes {first:?} and {second:?} use different workgroup shapes"
+            ),
+            Self::ParameterLength {
+                pass,
+                expected,
+                actual,
+            } => write!(
+                formatter,
+                "fusion pass {pass:?} has {actual} parameter bytes, expected {expected}"
+            ),
+        }
+    }
+}
+
+impl Error for PointwiseFusionError {}
+
 /// Summary of executable pointwise fusion performed on a render plan.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct FusionReport {
-    /// Number of adjacent pass pairs replaced by fused dispatches.
+    /// Number of adjacent pass groups replaced by fused dispatches.
     pub fused_passes: usize,
+    /// Number of semantic operations represented by the fused dispatches.
+    pub fused_operations: usize,
+}
+
+/// Why a runtime metric is not available in an execution report.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ReportUnavailable {
+    /// No runtime execution has produced the metric yet.
+    NotExecuted,
+    /// The selected executor cannot report this metric.
+    Unsupported,
+}
+
+/// A runtime metric that distinguishes an observed zero from an unavailable measurement.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ReportValue<T> {
+    /// The executor observed this value.
+    Available(T),
+    /// The executor did not produce this measurement.
+    Unavailable(ReportUnavailable),
+}
+
+/// Why a backend cannot prove an allocation capability.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum AllocationCapabilityUnavailable {
+    /// The backend does not expose or guarantee this operation.
+    Unsupported,
+    /// No execution has taken place yet.
+    NotExecuted,
+    /// The backend has no explicit proof required for this capability.
+    NoProof,
+}
+
+/// Availability of one allocation or aliasing capability.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum AllocationCapability {
+    /// The backend explicitly supports and can report this capability.
+    Available,
+    /// The capability is not available or has not been proven.
+    Unavailable(AllocationCapabilityUnavailable),
+}
+
+/// Capabilities that separate logical reuse, handle reuse, and driver-memory aliasing.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct AllocationCapabilities {
+    /// Whether backend-owned resource handles can be safely reused after completion.
+    pub resource_handle_reuse: AllocationCapability,
+    /// Whether driver-level memory aliasing is explicitly proven by the backend.
+    pub physical_memory_aliasing: AllocationCapability,
+}
+
+impl AllocationCapabilities {
+    /// Returns a conservative capability set for a backend without reuse guarantees.
+    pub const fn unavailable() -> Self {
+        Self {
+            resource_handle_reuse: AllocationCapability::Unavailable(
+                AllocationCapabilityUnavailable::Unsupported,
+            ),
+            physical_memory_aliasing: AllocationCapability::Unavailable(
+                AllocationCapabilityUnavailable::Unsupported,
+            ),
+        }
+    }
+
+    /// Returns the capability set for a backend with safe handle pools but no memory proof.
+    pub const fn resource_handles_only() -> Self {
+        Self {
+            resource_handle_reuse: AllocationCapability::Available,
+            physical_memory_aliasing: AllocationCapability::Unavailable(
+                AllocationCapabilityUnavailable::Unsupported,
+            ),
+        }
+    }
+}
+
+/// Allocation facts shared by GPU-only and segmented execution reports.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct AllocationReport {
+    /// Number of logical transient slots reused by the executor.
+    pub logical_slot_reuse: ReportValue<usize>,
+    /// Number of backend resource handles physically reused.
+    pub physical_resource_reuse: ReportValue<usize>,
+    /// Number of driver-level memory allocations physically aliased.
+    pub physical_memory_reuse: ReportValue<usize>,
+    /// Capability evidence used to interpret the reuse counters.
+    pub capabilities: AllocationCapabilities,
+}
+
+impl AllocationReport {
+    /// Creates a report for an executor that has not run a plan.
+    pub const fn unavailable() -> Self {
+        Self::unavailable_with(AllocationCapabilities::unavailable())
+    }
+
+    /// Creates an unavailable report while retaining backend capability evidence.
+    pub const fn unavailable_with(capabilities: AllocationCapabilities) -> Self {
+        Self {
+            logical_slot_reuse: ReportValue::Unavailable(ReportUnavailable::NotExecuted),
+            physical_resource_reuse: ReportValue::Unavailable(ReportUnavailable::NotExecuted),
+            physical_memory_reuse: ReportValue::Unavailable(ReportUnavailable::NotExecuted),
+            capabilities,
+        }
+    }
+
+    /// Creates an observed report with explicit capability semantics.
+    pub const fn observed(
+        logical_slot_reuse: usize,
+        physical_resource_reuse: usize,
+        physical_memory_reuse: ReportValue<usize>,
+        capabilities: AllocationCapabilities,
+    ) -> Self {
+        Self {
+            logical_slot_reuse: ReportValue::Available(logical_slot_reuse),
+            physical_resource_reuse: ReportValue::Available(physical_resource_reuse),
+            physical_memory_reuse,
+            capabilities,
+        }
+    }
+}
+
+/// Fusion facts shared by GPU-only and segmented execution reports.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct FusionExecutionReport {
+    /// Number of fused dispatches actually executed.
+    pub fused_dispatches: ReportValue<usize>,
+}
+
+/// Tile facts shared by GPU-only and segmented execution reports.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct TileExecutionReport {
+    /// Number of tile dispatches actually executed.
+    pub dispatched_tiles: ReportValue<usize>,
+}
+
+/// External-provider facts shared by GPU-only and segmented execution reports.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ProviderExecutionReport {
+    /// Provider selected for an external operation, when one was executed.
+    pub provider: ReportValue<ProviderKind>,
+    /// Number of external provider invocations completed.
+    pub invocations: ReportValue<usize>,
+}
+
+/// Typed report contract for one graph execution.
+///
+/// This is a data contract only. It does not imply that a backend has executed the plan; the
+/// unavailable constructor intentionally keeps that distinction visible to callers.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ExecutionReport {
+    /// Number of submitted GPU command batches.
+    pub submissions: ReportValue<usize>,
+    /// Host bytes copied into the graph.
+    pub host_input_bytes: ReportValue<u64>,
+    /// Host bytes copied out of the graph.
+    pub host_output_bytes: ReportValue<u64>,
+    /// Number of GPU-side copies recorded by the executor.
+    pub gpu_copy_count: ReportValue<usize>,
+    /// Number of host-side copies recorded by the executor.
+    pub host_copy_count: ReportValue<usize>,
+    /// Allocation reuse and aliasing facts.
+    pub allocations: AllocationReport,
+    /// Executed fusion facts.
+    pub fusion: FusionExecutionReport,
+    /// Executed tile facts.
+    pub tiling: TileExecutionReport,
+    /// Executed provider facts.
+    pub provider: ProviderExecutionReport,
+}
+
+impl ExecutionReport {
+    /// Creates a report for a plan that has not been executed by a runtime.
+    pub fn unavailable() -> Self {
+        let unavailable_usize = ReportValue::Unavailable(ReportUnavailable::NotExecuted);
+        let unavailable_u64 = ReportValue::Unavailable(ReportUnavailable::NotExecuted);
+        Self {
+            submissions: unavailable_usize.clone(),
+            host_input_bytes: unavailable_u64.clone(),
+            host_output_bytes: unavailable_u64,
+            gpu_copy_count: unavailable_usize.clone(),
+            host_copy_count: unavailable_usize.clone(),
+            allocations: AllocationReport {
+                logical_slot_reuse: unavailable_usize.clone(),
+                physical_resource_reuse: unavailable_usize.clone(),
+                physical_memory_reuse: unavailable_usize.clone(),
+                capabilities: AllocationCapabilities::unavailable(),
+            },
+            fusion: FusionExecutionReport {
+                fused_dispatches: unavailable_usize.clone(),
+            },
+            tiling: TileExecutionReport {
+                dispatched_tiles: unavailable_usize,
+            },
+            provider: ProviderExecutionReport {
+                provider: ReportValue::Unavailable(ReportUnavailable::NotExecuted),
+                invocations: ReportValue::Unavailable(ReportUnavailable::NotExecuted),
+            },
+        }
+    }
 }
 
 /// A backend-neutral lowered tile schedule for one render-plan output.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct TileExecutionPlan {
     output: TextureId,
     grid: TileGrid,
     windows: Vec<TileWindow>,
     pass_count: usize,
+    border_policy: motionforge_core::BorderPolicy,
+    tile_passes: Vec<TilePass>,
+    dispatches: Vec<TileDispatch>,
+}
+
+/// Compatibility class and ABI width for one executable tile pass.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TilePassCompatibility {
+    /// A pass reads and writes one pixel independently of neighboring pixels.
+    Pointwise { workgroup_size: [u32; 3] },
+    /// A pass reads a bounded neighborhood around each output pixel.
+    HaloAware {
+        /// Threads per tile workgroup.
+        workgroup_size: [u32; 3],
+        /// Radius of the neighborhood required by the shader.
+        halo: u32,
+    },
+}
+
+impl TilePassCompatibility {
+    /// Returns the threads per tile workgroup declared by the ABI.
+    pub const fn workgroup_size(self) -> [u32; 3] {
+        match self {
+            Self::Pointwise { workgroup_size } | Self::HaloAware { workgroup_size, .. } => {
+                workgroup_size
+            }
+        }
+    }
+
+    /// Returns the neighborhood radius required by the tile shader.
+    pub const fn halo_radius(self) -> u32 {
+        match self {
+            Self::Pointwise { .. } => 0,
+            Self::HaloAware { halo, .. } => halo,
+        }
+    }
+}
+
+/// One pass selected for executable tiled dispatch.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct TilePass {
+    /// Zero-based index into [`RenderPlan::passes`].
+    pub pass_index: usize,
+    /// Logical shader identity declared by the pass.
+    pub shader: ShaderId,
+    /// Validated tile ABI compatibility.
+    pub compatibility: TilePassCompatibility,
+}
+
+/// Complete backend-neutral ABI for one tile dispatch.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct TileDispatch {
+    pass_index: usize,
+    tile_index: usize,
+    window: TileWindow,
+    border_policy: motionforge_core::BorderPolicy,
+    compatibility: TilePassCompatibility,
+    workgroups: [u32; 3],
+}
+
+impl TileDispatch {
+    /// Returns the pass index in the immutable render plan.
+    pub const fn pass_index(self) -> usize {
+        self.pass_index
+    }
+
+    /// Returns the deterministic row-major tile index.
+    pub const fn tile_index(self) -> usize {
+        self.tile_index
+    }
+
+    /// Returns the explicit core/source/halo window.
+    pub const fn window(self) -> TileWindow {
+        self.window
+    }
+
+    /// Returns the border policy that the shader ABI must apply.
+    pub const fn border_policy(self) -> motionforge_core::BorderPolicy {
+        self.border_policy
+    }
+
+    /// Returns the validated compatibility class.
+    pub const fn compatibility(self) -> TilePassCompatibility {
+        self.compatibility
+    }
+
+    /// Returns the dispatch dimensions for the tile core.
+    pub const fn workgroups(self) -> [u32; 3] {
+        self.workgroups
+    }
+}
+
+/// Reason a pass cannot be lowered as an independent tile operation.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TilePassRejection {
+    /// The pass requires whole-image or cross-tile state.
+    Global,
+    /// The pass crosses an ordering or ownership boundary.
+    Barrier,
+    /// The pass has no declared tile-coordinate ABI.
+    Unsupported,
+}
+
+/// Validation failures for an executable tile schedule.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum TilePlanError {
+    /// The schedule refers to an output that is not part of the render plan.
+    UnknownOutput { texture: TextureId },
+    /// The schedule was built for a different number of plan passes.
+    PassCountMismatch { expected: usize, actual: usize },
+    /// A tile pass refers to a pass outside the render plan.
+    UnknownPass { pass_index: usize },
+    /// A tile pass points at a pass that cannot be dispatched independently.
+    NonTileablePass { pass_index: usize },
+    /// The schedule contains an unexpected number of explicit dispatches.
+    DispatchCountMismatch { expected: usize, actual: usize },
+    /// A dispatch refers to a window outside the selected window list.
+    TileIndexOutOfRange { dispatch: usize, tile_index: usize },
+    /// A window does not match the grid's canonical core, source, or padding.
+    WindowMismatch { dispatch: usize, tile_index: usize },
+    /// A dispatch does not use the pass compatibility class declared by lowering.
+    CompatibilityMismatch { dispatch: usize, pass_index: usize },
+    /// A dispatch does not use the schedule's explicit border policy.
+    BorderPolicyMismatch { dispatch: usize },
+    /// A dispatch does not use the ABI workgroup dimensions derived from its core.
+    WorkgroupsMismatch { dispatch: usize },
+    /// A halo-aware pass was lowered with insufficient source overlap.
+    InsufficientHalo {
+        /// Zero-based pass index in the render plan.
+        pass_index: usize,
+        /// Neighborhood radius required by the shader ABI.
+        required: u32,
+        /// Halo supplied by the tile grid.
+        actual: u32,
+    },
+    /// Dispatches are not ordered pass-major and row-major.
+    NonDeterministicOrder { dispatch: usize },
+}
+
+impl fmt::Display for TilePlanError {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::UnknownOutput { texture } => write!(formatter, "unknown tile output {texture:?}"),
+            Self::PassCountMismatch { expected, actual } => write!(
+                formatter,
+                "tile plan contains {actual} passes, expected {expected}"
+            ),
+            Self::UnknownPass { pass_index } => {
+                write!(formatter, "tile plan references unknown pass {pass_index}")
+            }
+            Self::NonTileablePass { pass_index } => {
+                write!(formatter, "pass {pass_index} is not tileable")
+            }
+            Self::DispatchCountMismatch { expected, actual } => write!(
+                formatter,
+                "tile plan contains {actual} dispatches, expected {expected}"
+            ),
+            Self::TileIndexOutOfRange {
+                dispatch,
+                tile_index,
+            } => write!(
+                formatter,
+                "dispatch {dispatch} references unknown tile {tile_index}"
+            ),
+            Self::WindowMismatch {
+                dispatch,
+                tile_index,
+            } => write!(
+                formatter,
+                "dispatch {dispatch} does not match tile window {tile_index}"
+            ),
+            Self::CompatibilityMismatch {
+                dispatch,
+                pass_index,
+            } => write!(
+                formatter,
+                "dispatch {dispatch} does not match tile pass {pass_index} compatibility"
+            ),
+            Self::BorderPolicyMismatch { dispatch } => {
+                write!(
+                    formatter,
+                    "dispatch {dispatch} changes the tile border policy"
+                )
+            }
+            Self::WorkgroupsMismatch { dispatch } => {
+                write!(formatter, "dispatch {dispatch} has invalid tile workgroups")
+            }
+            Self::InsufficientHalo {
+                pass_index,
+                required,
+                actual,
+            } => write!(
+                formatter,
+                "tile pass {pass_index} requires halo {required}, grid provides {actual}"
+            ),
+            Self::NonDeterministicOrder { dispatch } => {
+                write!(
+                    formatter,
+                    "dispatch {dispatch} is out of deterministic tile order"
+                )
+            }
+        }
+    }
+}
+
+impl Error for TilePlanError {}
+
+/// Failure returned by [`Executor::execute_tiles`].
+#[derive(Debug)]
+pub enum TileExecutionError<E> {
+    /// The explicit tile ABI was invalid before backend execution began.
+    InvalidPlan(TilePlanError),
+    /// The selected backend rejected or failed tile execution.
+    Backend(E),
+}
+
+impl<E: fmt::Display> fmt::Display for TileExecutionError<E> {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::InvalidPlan(error) => write!(formatter, "invalid tile execution plan: {error}"),
+            Self::Backend(error) => write!(formatter, "tile backend execution failed: {error}"),
+        }
+    }
+}
+
+impl<E: Error + 'static> Error for TileExecutionError<E> {
+    fn source(&self) -> Option<&(dyn Error + 'static)> {
+        match self {
+            Self::InvalidPlan(error) => Some(error),
+            Self::Backend(error) => Some(error),
+        }
+    }
 }
 
 impl TileExecutionPlan {
@@ -1365,9 +4247,188 @@ impl TileExecutionPlan {
         &self.windows
     }
 
+    /// Returns the explicit border policy carried by every dispatch.
+    pub const fn border_policy(&self) -> motionforge_core::BorderPolicy {
+        self.border_policy
+    }
+
+    /// Returns compatible compute passes in plan order.
+    pub fn tile_passes(&self) -> &[TilePass] {
+        &self.tile_passes
+    }
+
+    /// Returns executable dispatches in pass-major, row-major order.
+    pub fn dispatches(&self) -> &[TileDispatch] {
+        &self.dispatches
+    }
+
     /// Returns the number of passes a tile-aware backend must lower per window.
     pub const fn pass_count(&self) -> usize {
         self.pass_count
+    }
+
+    /// Validates every explicit tile window and dispatch ABI against a render plan.
+    pub fn validate(&self, plan: &RenderPlan) -> Result<(), TilePlanError> {
+        if !plan
+            .textures
+            .iter()
+            .any(|resource| resource.id == self.output)
+        {
+            return Err(TilePlanError::UnknownOutput {
+                texture: self.output,
+            });
+        }
+        if self.pass_count != plan.passes.len() {
+            return Err(TilePlanError::PassCountMismatch {
+                expected: plan.passes.len(),
+                actual: self.pass_count,
+            });
+        }
+
+        let mut previous_tile_index = None;
+        for (tile_index, window) in self.windows.iter().enumerate() {
+            let expected =
+                self.grid
+                    .window(window.coord)
+                    .map_err(|_| TilePlanError::WindowMismatch {
+                        dispatch: tile_index,
+                        tile_index,
+                    })?;
+            if *window != expected {
+                return Err(TilePlanError::WindowMismatch {
+                    dispatch: tile_index,
+                    tile_index,
+                });
+            }
+            let linear_index = u64::from(window.coord.y)
+                .saturating_mul(u64::from(self.grid.columns()))
+                .saturating_add(u64::from(window.coord.x));
+            if previous_tile_index.is_some_and(|previous| linear_index <= previous) {
+                return Err(TilePlanError::NonDeterministicOrder {
+                    dispatch: tile_index,
+                });
+            }
+            previous_tile_index = Some(linear_index);
+        }
+
+        let mut tile_pass_positions = HashMap::new();
+        for (position, tile_pass) in self.tile_passes.iter().enumerate() {
+            if tile_pass_positions
+                .insert(tile_pass.pass_index, position)
+                .is_some()
+            {
+                return Err(TilePlanError::NonDeterministicOrder { dispatch: position });
+            }
+            let Some(pass) = plan.passes.get(tile_pass.pass_index) else {
+                return Err(TilePlanError::UnknownPass {
+                    pass_index: tile_pass.pass_index,
+                });
+            };
+            let Pass::Compute(compute) = pass else {
+                return Err(TilePlanError::NonTileablePass {
+                    pass_index: tile_pass.pass_index,
+                });
+            };
+            if compute.shader != tile_pass.shader {
+                return Err(TilePlanError::CompatibilityMismatch {
+                    dispatch: position,
+                    pass_index: tile_pass.pass_index,
+                });
+            }
+            if let TilePassCompatibility::HaloAware { halo, .. } = tile_pass.compatibility
+                && self.grid.shape.halo < halo
+            {
+                return Err(TilePlanError::InsufficientHalo {
+                    pass_index: tile_pass.pass_index,
+                    required: halo,
+                    actual: self.grid.shape.halo,
+                });
+            }
+        }
+
+        for (pass_index, pass) in plan.passes.iter().enumerate() {
+            match pass {
+                Pass::Upload { .. } | Pass::BufferUpload { .. } => {}
+                Pass::Compute(_) if tile_pass_positions.contains_key(&pass_index) => {}
+                Pass::Compute(_)
+                | Pass::MixedCompute(_)
+                | Pass::BufferCompute(_)
+                | Pass::ExternalInference(_) => {
+                    return Err(TilePlanError::NonTileablePass { pass_index });
+                }
+            }
+        }
+
+        let expected_dispatches = self.tile_passes.len().saturating_mul(self.windows.len());
+        if self.dispatches.len() != expected_dispatches {
+            return Err(TilePlanError::DispatchCountMismatch {
+                expected: expected_dispatches,
+                actual: self.dispatches.len(),
+            });
+        }
+        for (dispatch_index, dispatch) in self.dispatches.iter().enumerate() {
+            let Some(tile_pass_position) = tile_pass_positions.get(&dispatch.pass_index) else {
+                return Err(TilePlanError::UnknownPass {
+                    pass_index: dispatch.pass_index,
+                });
+            };
+            let expected_pass = self.tile_passes[*tile_pass_position].pass_index;
+            let expected_tile_index = if self.windows.is_empty() {
+                0
+            } else {
+                dispatch_index % self.windows.len()
+            };
+            let expected_pass_position = if self.windows.is_empty() {
+                0
+            } else {
+                dispatch_index / self.windows.len()
+            };
+            if expected_pass_position >= self.tile_passes.len()
+                || expected_pass != self.tile_passes[expected_pass_position].pass_index
+                || dispatch.tile_index != expected_tile_index
+            {
+                return Err(TilePlanError::NonDeterministicOrder {
+                    dispatch: dispatch_index,
+                });
+            }
+            if dispatch.tile_index >= self.windows.len() {
+                return Err(TilePlanError::TileIndexOutOfRange {
+                    dispatch: dispatch_index,
+                    tile_index: dispatch.tile_index,
+                });
+            }
+            let expected_window = self.windows[dispatch.tile_index];
+            if dispatch.window != expected_window {
+                return Err(TilePlanError::WindowMismatch {
+                    dispatch: dispatch_index,
+                    tile_index: dispatch.tile_index,
+                });
+            }
+            let tile_pass = &self.tile_passes[*tile_pass_position];
+            if dispatch.compatibility != tile_pass.compatibility {
+                return Err(TilePlanError::CompatibilityMismatch {
+                    dispatch: dispatch_index,
+                    pass_index: dispatch.pass_index,
+                });
+            }
+            if dispatch.border_policy != self.border_policy {
+                return Err(TilePlanError::BorderPolicyMismatch {
+                    dispatch: dispatch_index,
+                });
+            }
+            let workgroup_size = tile_pass.compatibility.workgroup_size();
+            let expected_workgroups = [
+                expected_window.core.width.div_ceil(workgroup_size[0]),
+                expected_window.core.height.div_ceil(workgroup_size[1]),
+                1,
+            ];
+            if dispatch.workgroups != expected_workgroups {
+                return Err(TilePlanError::WorkgroupsMismatch {
+                    dispatch: dispatch_index,
+                });
+            }
+        }
+        Ok(())
     }
 }
 
@@ -1380,6 +4441,13 @@ pub enum TileLoweringError {
     ExtentMismatch { expected: Extent, actual: Extent },
     /// The tile grid rejected the requested ROI.
     Grid(TileGridError),
+    /// A pass in the plan has no safe tile lowering.
+    NonTileablePass {
+        /// Zero-based pass index in execution order.
+        index: usize,
+        /// Why the pass must remain full-frame.
+        reason: TilePassRejection,
+    },
 }
 
 impl fmt::Display for TileLoweringError {
@@ -1393,6 +4461,72 @@ impl fmt::Display for TileLoweringError {
                 "tile extent {actual:?} does not match resource extent {expected:?}"
             ),
             Self::Grid(error) => write!(formatter, "invalid tile grid: {error}"),
+            Self::NonTileablePass { index, reason } => {
+                write!(formatter, "pass {index} is not tileable: {reason:?}")
+            }
+        }
+    }
+}
+
+fn tile_rejection_for_shader(shader: &str) -> Option<TilePassRejection> {
+    if shader.starts_with("motionforge.tileable.")
+        || matches!(
+            shader,
+            "motionforge.gaussian.horizontal" | "motionforge.gaussian.vertical"
+        )
+    {
+        None
+    } else if shader.starts_with("motionforge.global.") {
+        Some(TilePassRejection::Global)
+    } else if shader.starts_with("motionforge.barrier.") {
+        Some(TilePassRejection::Barrier)
+    } else {
+        Some(TilePassRejection::Unsupported)
+    }
+}
+
+fn tile_compatibility_for_pass(pass: &ComputePass, grid_halo: u32) -> TilePassCompatibility {
+    if matches!(
+        pass.shader.as_str(),
+        "motionforge.gaussian.horizontal" | "motionforge.gaussian.vertical"
+    ) {
+        let radius = pass
+            .parameters
+            .get(8..12)
+            .and_then(|bytes| bytes.try_into().ok())
+            .map(u32::from_ne_bytes)
+            .unwrap_or(grid_halo);
+        return TilePassCompatibility::HaloAware {
+            workgroup_size: [16, 16, 1],
+            halo: radius,
+        };
+    }
+    tile_compatibility_for_shader(pass.shader.as_str(), grid_halo)
+}
+
+fn tile_compatibility_for_shader(shader: &str, grid_halo: u32) -> TilePassCompatibility {
+    if let Some(suffix) = shader.strip_prefix("motionforge.tileable.halo") {
+        let required_halo = if let Some(suffix) = suffix.strip_prefix('.') {
+            suffix
+                .split('.')
+                .next()
+                .and_then(|value| (!value.is_empty()).then_some(value))
+                .and_then(|value| value.parse::<u32>().ok())
+                .unwrap_or(grid_halo)
+        } else {
+            let digit_count = suffix.bytes().take_while(u8::is_ascii_digit).count();
+            suffix
+                .get(..digit_count)
+                .and_then(|value| value.parse::<u32>().ok())
+                .unwrap_or(grid_halo)
+        };
+        TilePassCompatibility::HaloAware {
+            workgroup_size: [16, 16, 1],
+            halo: required_halo,
+        }
+    } else {
+        TilePassCompatibility::Pointwise {
+            workgroup_size: [16, 16, 1],
         }
     }
 }
@@ -1412,34 +4546,236 @@ fn hash_image<H: Hasher>(image: Option<&ImageDesc>, hasher: &mut H) {
     }
 }
 
+fn validate_tensor_conversion_contract(
+    conversion: &TensorConversionPass,
+    texture_desc: TextureDesc,
+    tensor_desc: &TensorDescriptor,
+) -> Result<(), TensorConversionExecutionError> {
+    if texture_desc.dimension != ResourceDimension::D2 {
+        return Err(
+            TensorConversionExecutionError::UnsupportedTextureDimension {
+                texture: conversion.texture,
+                actual: texture_desc.dimension,
+            },
+        );
+    }
+    match texture_desc.format {
+        PixelFormat::Rgba8
+        | PixelFormat::Rgba16
+        | PixelFormat::Rgba16Float
+        | PixelFormat::Rgba32Float => {}
+    }
+    tensor_desc
+        .validate()
+        .map_err(TensorConversionExecutionError::InvalidTensorDescriptor)?;
+    let (tensor_extent, channels) = tensor_image_extent_for_conversion(tensor_desc)?;
+    if channels != 4 {
+        return Err(TensorConversionExecutionError::UnsupportedChannelCount { channels });
+    }
+    if texture_desc.extent != tensor_extent {
+        return Err(TensorConversionExecutionError::ExtentMismatch {
+            image: texture_desc.extent,
+            tensor: tensor_extent,
+        });
+    }
+    let required_usage = match conversion.kind {
+        TensorConversionKind::ImageToTensor => TextureUsage::COPY_SRC,
+        TensorConversionKind::TensorToImage => TextureUsage::COPY_DST,
+    };
+    if !texture_desc.usage.contains(required_usage) {
+        return Err(TensorConversionExecutionError::MissingTextureUsage {
+            texture: conversion.texture,
+            required: required_usage,
+        });
+    }
+    let expected_placement = match conversion.kind {
+        TensorConversionKind::ImageToTensor => TensorConversionPlacement::HostStaging {
+            readback_copies: 1,
+            upload_copies: 0,
+        },
+        TensorConversionKind::TensorToImage => TensorConversionPlacement::HostStaging {
+            readback_copies: 0,
+            upload_copies: 1,
+        },
+    };
+    if conversion.placement != expected_placement {
+        return Err(TensorConversionExecutionError::InvalidPlacement {
+            kind: conversion.kind,
+            placement: conversion.placement,
+        });
+    }
+    Ok(())
+}
+
+fn tensor_image_extent_for_conversion(
+    descriptor: &TensorDescriptor,
+) -> Result<(Extent, usize), TensorConversionExecutionError> {
+    let TensorShape::Static(shape) = &descriptor.shape else {
+        return Err(TensorConversionExecutionError::InvalidTensorDescriptor(
+            TensorDescriptorError::SymbolicShapeUnsupported,
+        ));
+    };
+    let (width, height, channels) = match descriptor.layout {
+        TensorLayout::CHW if shape.len() == 3 => (shape[2], shape[1], shape[0]),
+        TensorLayout::HWC if shape.len() == 3 => (shape[1], shape[0], shape[2]),
+        TensorLayout::NCHW if shape.len() == 4 && shape[0] == 1 => (shape[3], shape[2], shape[1]),
+        TensorLayout::NHWC if shape.len() == 4 && shape[0] == 1 => (shape[2], shape[1], shape[3]),
+        _ => {
+            return Err(TensorConversionExecutionError::UnsupportedTensorLayout {
+                layout: descriptor.layout.clone(),
+            });
+        }
+    };
+    let width = u32::try_from(width).map_err(|_| {
+        TensorConversionExecutionError::InvalidTensorDescriptor(TensorDescriptorError::SizeOverflow)
+    })?;
+    let height = u32::try_from(height).map_err(|_| {
+        TensorConversionExecutionError::InvalidTensorDescriptor(TensorDescriptorError::SizeOverflow)
+    })?;
+    Ok((
+        Extent {
+            width,
+            height,
+            depth: 1,
+        },
+        channels,
+    ))
+}
+
 /// A mutable builder for graph-local resources and passes.
 #[derive(Default)]
 pub struct RenderGraph {
+    graph_id: u64,
     textures: Vec<TextureResource>,
     buffers: Vec<BufferResource>,
     tensors: Vec<TensorResource>,
     passes: Vec<Pass>,
+    steps: Vec<PlanStep>,
+    tensor_conversions: Vec<TensorConversionPass>,
     shader_sources: Vec<(ShaderId, String)>,
+    pointwise_semantics: Vec<(ShaderId, PointwiseSemantics)>,
     history_textures: Vec<TextureId>,
+}
+
+#[derive(Clone)]
+struct GraphState {
+    graph_id: u64,
+    textures: Vec<TextureResource>,
+    buffers: Vec<BufferResource>,
+    tensors: Vec<TensorResource>,
+    passes: Vec<Pass>,
+    steps: Vec<PlanStep>,
+    tensor_conversions: Vec<TensorConversionPass>,
+    shader_sources: Vec<(ShaderId, String)>,
+    pointwise_semantics: Vec<(ShaderId, PointwiseSemantics)>,
+    history_textures: Vec<TextureId>,
+}
+
+impl GraphState {
+    fn capture(graph: &RenderGraph) -> Self {
+        Self {
+            graph_id: graph.graph_id,
+            textures: graph.textures.clone(),
+            buffers: graph.buffers.clone(),
+            tensors: graph.tensors.clone(),
+            passes: graph.passes.clone(),
+            steps: graph.steps.clone(),
+            tensor_conversions: graph.tensor_conversions.clone(),
+            shader_sources: graph.shader_sources.clone(),
+            pointwise_semantics: graph.pointwise_semantics.clone(),
+            history_textures: graph.history_textures.clone(),
+        }
+    }
+
+    fn restore(self, graph: &mut RenderGraph) {
+        graph.graph_id = self.graph_id;
+        graph.textures = self.textures;
+        graph.buffers = self.buffers;
+        graph.tensors = self.tensors;
+        graph.passes = self.passes;
+        graph.steps = self.steps;
+        graph.tensor_conversions = self.tensor_conversions;
+        graph.shader_sources = self.shader_sources;
+        graph.pointwise_semantics = self.pointwise_semantics;
+        graph.history_textures = self.history_textures;
+    }
 }
 
 impl RenderGraph {
     /// Creates an empty graph.
     pub const fn new() -> Self {
         Self {
+            graph_id: 0,
             textures: Vec::new(),
             buffers: Vec::new(),
             tensors: Vec::new(),
             passes: Vec::new(),
+            steps: Vec::new(),
+            tensor_conversions: Vec::new(),
             shader_sources: Vec::new(),
+            pointwise_semantics: Vec::new(),
             history_textures: Vec::new(),
         }
+    }
+
+    /// Validates and attaches a configured graph operation.
+    ///
+    /// The operation is still represented by the graph's neutral intermediate form. Backend
+    /// dispatch, pass fusion, resource lifetime analysis, and execution happen after
+    /// [`Self::finish`] compiles the complete graph.
+    pub fn attach<N: GraphNode>(&mut self, node: N) -> Result<N::Output, N::Error> {
+        let state = GraphState::capture(self);
+        match node.attach(self) {
+            Ok(output) => Ok(output),
+            Err(error) => {
+                state.restore(self);
+                Err(error)
+            }
+        }
+    }
+
+    fn ensure_graph_id(&mut self) -> u64 {
+        if self.graph_id == 0 {
+            let graph_id = NEXT_GRAPH_ID.fetch_add(1, Ordering::Relaxed);
+            assert_ne!(graph_id, 0, "render graph identity space exhausted");
+            self.graph_id = graph_id;
+        }
+        self.graph_id
+    }
+
+    fn next_pass_id(&mut self) -> PassId {
+        PassId {
+            graph_id: self.ensure_graph_id(),
+            index: self.passes.len() as u32,
+        }
+    }
+
+    fn next_step_id(&mut self) -> StepId {
+        StepId {
+            graph_id: self.ensure_graph_id(),
+            index: self.steps.len() as u32,
+        }
+    }
+
+    fn push_pass(&mut self, pass: Pass) -> PassId {
+        let pass_id = self.next_pass_id();
+        let step_id = self.next_step_id();
+        self.passes.push(pass.clone());
+        self.steps.push(PlanStep::Pass {
+            id: step_id,
+            pass_id,
+            pass,
+        });
+        pass_id
     }
 
     /// Declares a transient logical texture.
     pub fn create_texture(&mut self, desc: TextureDesc) -> Result<TextureId, GraphError> {
         desc.validate().map_err(GraphError::InvalidDescriptor)?;
-        let id = TextureId(self.textures.len() as u32);
+        let id = TextureId {
+            graph_id: self.ensure_graph_id(),
+            index: self.textures.len() as u32,
+        };
         self.textures.push(TextureResource {
             id,
             desc,
@@ -1452,7 +4788,10 @@ impl RenderGraph {
     /// Imports a caller-owned logical texture into the graph.
     pub fn import_texture(&mut self, desc: TextureDesc) -> Result<TextureId, GraphError> {
         desc.validate().map_err(GraphError::InvalidDescriptor)?;
-        let id = TextureId(self.textures.len() as u32);
+        let id = TextureId {
+            graph_id: self.ensure_graph_id(),
+            index: self.textures.len() as u32,
+        };
         self.textures.push(TextureResource {
             id,
             desc,
@@ -1465,7 +4804,10 @@ impl RenderGraph {
     /// Imports a logical texture resolved from a persistent temporal history binding.
     pub fn import_history_texture(&mut self, desc: TextureDesc) -> Result<TextureId, GraphError> {
         desc.validate().map_err(GraphError::InvalidDescriptor)?;
-        let id = TextureId(self.textures.len() as u32);
+        let id = TextureId {
+            graph_id: self.ensure_graph_id(),
+            index: self.textures.len() as u32,
+        };
         self.textures.push(TextureResource {
             id,
             desc,
@@ -1482,7 +4824,10 @@ impl RenderGraph {
             .texture
             .validate()
             .map_err(GraphError::InvalidDescriptor)?;
-        let id = TextureId(self.textures.len() as u32);
+        let id = TextureId {
+            graph_id: self.ensure_graph_id(),
+            index: self.textures.len() as u32,
+        };
         self.textures.push(TextureResource {
             id,
             desc: image.texture,
@@ -1498,7 +4843,10 @@ impl RenderGraph {
             .texture
             .validate()
             .map_err(GraphError::InvalidDescriptor)?;
-        let id = TextureId(self.textures.len() as u32);
+        let id = TextureId {
+            graph_id: self.ensure_graph_id(),
+            index: self.textures.len() as u32,
+        };
         self.textures.push(TextureResource {
             id,
             desc: image.texture,
@@ -1511,7 +4859,10 @@ impl RenderGraph {
     /// Declares a transient logical buffer.
     pub fn create_buffer(&mut self, desc: BufferDesc) -> Result<BufferId, GraphError> {
         desc.validate().map_err(GraphError::InvalidDescriptor)?;
-        let id = BufferId(self.buffers.len() as u32);
+        let id = BufferId {
+            graph_id: self.ensure_graph_id(),
+            index: self.buffers.len() as u32,
+        };
         self.buffers.push(BufferResource {
             id,
             desc,
@@ -1523,7 +4874,10 @@ impl RenderGraph {
     /// Imports a caller-owned logical buffer into the graph.
     pub fn import_buffer(&mut self, desc: BufferDesc) -> Result<BufferId, GraphError> {
         desc.validate().map_err(GraphError::InvalidDescriptor)?;
-        let id = BufferId(self.buffers.len() as u32);
+        let id = BufferId {
+            graph_id: self.ensure_graph_id(),
+            index: self.buffers.len() as u32,
+        };
         self.buffers.push(BufferResource {
             id,
             desc,
@@ -1538,7 +4892,10 @@ impl RenderGraph {
         if resource.label.is_empty() {
             return Err(GraphError::EmptyTensorLabel);
         }
-        let id = TensorId(self.tensors.len() as u32);
+        let id = TensorId {
+            graph_id: self.ensure_graph_id(),
+            index: self.tensors.len() as u32,
+        };
         resource.id = id;
         resource.external = false;
         self.tensors.push(resource);
@@ -1551,7 +4908,10 @@ impl RenderGraph {
         if resource.label.is_empty() {
             return Err(GraphError::EmptyTensorLabel);
         }
-        let id = TensorId(self.tensors.len() as u32);
+        let id = TensorId {
+            graph_id: self.ensure_graph_id(),
+            index: self.tensors.len() as u32,
+        };
         resource.id = id;
         resource.external = true;
         self.tensors.push(resource);
@@ -1569,6 +4929,44 @@ impl RenderGraph {
         self.tensor_resource(tensor)
     }
 
+    /// Records an explicit host-staged image/tensor conversion in the graph.
+    ///
+    /// The conversion is deliberately not lowered to a backend compute pass. A concrete session
+    /// owns the readback/upload operations and must report their completion separately.
+    pub fn add_tensor_conversion_pass(
+        &mut self,
+        pass: TensorConversionPass,
+    ) -> Result<(), GraphError> {
+        if pass.label.is_empty() {
+            return Err(GraphError::EmptyTensorConversionLabel);
+        }
+        if !self.has_texture(pass.texture) {
+            return Err(GraphError::UnknownTexture {
+                texture: pass.texture,
+            });
+        }
+        if !self.has_tensor(pass.tensor) {
+            return Err(GraphError::UnknownTensor {
+                tensor: pass.tensor,
+            });
+        }
+        let texture_desc = self
+            .texture_desc(pass.texture)
+            .expect("conversion texture was checked above");
+        let tensor_desc = self
+            .tensor_descriptor(pass.tensor)
+            .expect("conversion tensor was checked above");
+        validate_tensor_conversion_contract(&pass, texture_desc, tensor_desc)
+            .map_err(GraphError::InvalidTensorConversion)?;
+        let id = self.next_step_id();
+        self.steps.push(PlanStep::TensorConversion {
+            id,
+            conversion: pass.clone(),
+        });
+        self.tensor_conversions.push(pass);
+        Ok(())
+    }
+
     /// Validates that graph tensors carry enough metadata for a future physical interop plan.
     ///
     /// This method performs no provider discovery and never claims that a native allocation is
@@ -1579,20 +4977,15 @@ impl RenderGraph {
             .iter()
             .any(|resource| resource.descriptor.memory == TensorMemory::SharedExternal)
         {
-            return Err(GraphError::ZeroCopy(Box::new(
-                ZeroCopyError::CapabilityMissing {
-                    provider: requested_zero_copy_provider(&request),
-                    reason: "the graph has no shared external tensor resource".into(),
-                },
-            )));
-        }
-        Err(GraphError::ZeroCopy(Box::new(
-            ZeroCopyError::CapabilityMissing {
+            return Err(GraphError::ZeroCopy(ZeroCopyError::CapabilityMissing {
                 provider: requested_zero_copy_provider(&request),
-                reason: "physical provider capabilities were not supplied to the neutral graph"
-                    .into(),
-            },
-        )))
+                reason: "the graph has no shared external tensor resource".into(),
+            }));
+        }
+        Err(GraphError::ZeroCopy(ZeroCopyError::CapabilityMissing {
+            provider: requested_zero_copy_provider(&request),
+            reason: "physical provider capabilities were not supplied to the neutral graph".into(),
+        }))
     }
 
     /// Adds a validated external inference boundary to the graph.
@@ -1654,15 +5047,13 @@ impl RenderGraph {
             }
         }
 
-        let id = PassId(self.passes.len() as u32);
-        self.passes.push(Pass::ExternalInference(pass));
-        Ok(id)
+        Ok(self.push_pass(Pass::ExternalInference(pass)))
     }
 
     /// Returns the descriptor of a declared logical buffer.
     pub fn buffer_desc(&self, buffer: BufferId) -> Option<BufferDesc> {
         self.buffers
-            .get(buffer.0 as usize)
+            .get(buffer.index() as usize)
             .filter(|resource| resource.id == buffer)
             .map(|resource| resource.desc)
     }
@@ -1670,7 +5061,7 @@ impl RenderGraph {
     /// Returns the descriptor of a declared logical texture.
     pub fn texture_desc(&self, texture: TextureId) -> Option<TextureDesc> {
         self.textures
-            .get(texture.0 as usize)
+            .get(texture.index() as usize)
             .filter(|resource| resource.id == texture)
             .map(|resource| resource.desc)
     }
@@ -1679,7 +5070,7 @@ impl RenderGraph {
     /// or `import_image`.
     pub fn image_desc(&self, texture: TextureId) -> Option<&ImageDesc> {
         self.textures
-            .get(texture.0 as usize)
+            .get(texture.index() as usize)
             .filter(|resource| resource.id == texture)
             .and_then(|resource| resource.image.as_ref())
     }
@@ -1726,9 +5117,7 @@ impl RenderGraph {
             return Err(GraphError::ReadWriteAlias { label: pass.label });
         }
 
-        let id = PassId(self.passes.len() as u32);
-        self.passes.push(Pass::Compute(pass));
-        Ok(id)
+        Ok(self.push_pass(Pass::Compute(pass)))
     }
 
     /// Adds a storage-buffer compute pass after validating resources and binding metadata.
@@ -1792,9 +5181,7 @@ impl RenderGraph {
             }
         }
 
-        let id = PassId(self.passes.len() as u32);
-        self.passes.push(Pass::BufferCompute(pass));
-        Ok(id)
+        Ok(self.push_pass(Pass::BufferCompute(pass)))
     }
 
     /// Adds a mixed texture/storage-buffer compute pass after validating every binding.
@@ -1890,9 +5277,7 @@ impl RenderGraph {
         {
             return Err(GraphError::NonSequentialBindingSlot { label: pass.label });
         }
-        let id = PassId(self.passes.len() as u32);
-        self.passes.push(Pass::MixedCompute(pass));
-        Ok(id)
+        Ok(self.push_pass(Pass::MixedCompute(pass)))
     }
 
     /// Registers portable WGSL for a logical shader used by a compute pass.
@@ -1912,11 +5297,37 @@ impl RenderGraph {
         Ok(())
     }
 
+    /// Registers WGSL together with the semantic contract required for pointwise fusion.
+    ///
+    /// The source is retained for ordinary backend execution. Fusion never parses or
+    /// concatenates it; it uses only the typed [`PointwiseSemantics`] record and generates a
+    /// shader from the supported semantic operations.
+    pub fn register_pointwise_wgsl(
+        &mut self,
+        shader: ShaderId,
+        source: impl Into<String>,
+        semantics: PointwiseSemantics,
+    ) -> Result<(), GraphError> {
+        self.register_wgsl(shader.clone(), source)?;
+        if let Some((_, existing)) = self
+            .pointwise_semantics
+            .iter()
+            .find(|(registered, _)| registered == &shader)
+        {
+            if existing != &semantics {
+                return Err(GraphError::PointwiseSemanticsConflict { shader });
+            }
+            return Ok(());
+        }
+        self.pointwise_semantics.push((shader, semantics));
+        Ok(())
+    }
+
     /// Adds an explicit tightly packed upload operation for an RGBA8 texture.
     pub fn add_upload(&mut self, texture: TextureId, data: Vec<u8>) -> Result<PassId, GraphError> {
         let resource = self
             .textures
-            .get(texture.0 as usize)
+            .get(texture.index() as usize)
             .filter(|resource| resource.id == texture)
             .ok_or(GraphError::UnknownTexture { texture })?;
         if !resource.desc.usage.contains(TextureUsage::COPY_DST) {
@@ -1939,9 +5350,7 @@ impl RenderGraph {
             });
         }
 
-        let id = PassId(self.passes.len() as u32);
-        self.passes.push(Pass::Upload { texture, data });
-        Ok(id)
+        Ok(self.push_pass(Pass::Upload { texture, data }))
     }
 
     /// Adds a tightly packed upload operation for a logical buffer.
@@ -1952,7 +5361,7 @@ impl RenderGraph {
     ) -> Result<PassId, GraphError> {
         let resource = self
             .buffers
-            .get(buffer.0 as usize)
+            .get(buffer.index() as usize)
             .filter(|resource| resource.id == buffer)
             .ok_or(GraphError::UnknownBuffer { buffer })?;
         if !resource.desc.usage.contains(BufferUsage::COPY_DST) {
@@ -1970,9 +5379,7 @@ impl RenderGraph {
                 actual: data.len(),
             });
         }
-        let id = PassId(self.passes.len() as u32);
-        self.passes.push(Pass::BufferUpload { buffer, data });
-        Ok(id)
+        Ok(self.push_pass(Pass::BufferUpload { buffer, data }))
     }
 
     /// Validates and freezes the graph into an immutable render plan.
@@ -2017,6 +5424,65 @@ impl RenderGraph {
             }
         }
 
+        let conversion_tensor_outputs = self
+            .tensor_conversions
+            .iter()
+            .filter_map(|conversion| {
+                (conversion.kind == TensorConversionKind::ImageToTensor)
+                    .then_some(conversion.tensor)
+            })
+            .collect::<HashSet<_>>();
+        let conversion_texture_outputs = self
+            .tensor_conversions
+            .iter()
+            .filter_map(|conversion| {
+                (conversion.kind == TensorConversionKind::TensorToImage)
+                    .then_some(conversion.texture)
+            })
+            .collect::<HashSet<_>>();
+        for conversion in &self.tensor_conversions {
+            if !self.has_texture(conversion.texture) {
+                return Err(GraphError::UnknownTexture {
+                    texture: conversion.texture,
+                });
+            }
+            if !self.has_tensor(conversion.tensor) {
+                return Err(GraphError::UnknownTensor {
+                    tensor: conversion.tensor,
+                });
+            }
+            match conversion.kind {
+                TensorConversionKind::ImageToTensor => {
+                    let imported = self
+                        .textures
+                        .get(conversion.texture.index() as usize)
+                        .is_some_and(|resource| resource.external);
+                    if !imported
+                        && !writers.contains_key(&conversion.texture)
+                        && !conversion_texture_outputs.contains(&conversion.texture)
+                    {
+                        return Err(GraphError::ReadBeforeWrite {
+                            texture: conversion.texture,
+                        });
+                    }
+                }
+                TensorConversionKind::TensorToImage => {
+                    let imported = self
+                        .tensors
+                        .get(conversion.tensor.index() as usize)
+                        .is_some_and(|resource| resource.external);
+                    if !imported
+                        && !tensor_writers.contains_key(&conversion.tensor)
+                        && !conversion_tensor_outputs.contains(&conversion.tensor)
+                    {
+                        return Err(GraphError::ReadBeforeWriteTensor {
+                            tensor: conversion.tensor,
+                        });
+                    }
+                }
+            }
+        }
+
         let mut edges = vec![HashSet::<usize>::new(); self.passes.len()];
         let mut add_edge = |from: usize, to: usize| {
             if from != to && edges[from].insert(to) {
@@ -2041,7 +5507,7 @@ impl RenderGraph {
                     add_edge(writer, index);
                 } else if !self
                     .textures
-                    .get(texture.0 as usize)
+                    .get(texture.index() as usize)
                     .is_some_and(|resource| resource.external)
                 {
                     return Err(GraphError::ReadBeforeWrite { texture: *texture });
@@ -2066,7 +5532,7 @@ impl RenderGraph {
                     add_edge(writer, index);
                 } else if !self
                     .buffers
-                    .get(buffer.0 as usize)
+                    .get(buffer.index() as usize)
                     .is_some_and(|resource| resource.external)
                 {
                     return Err(GraphError::ReadBeforeWriteBuffer { buffer: *buffer });
@@ -2091,7 +5557,7 @@ impl RenderGraph {
                     add_edge(writer, index);
                 } else if !self
                     .tensors
-                    .get(tensor.0 as usize)
+                    .get(tensor.index() as usize)
                     .is_some_and(|resource| resource.external)
                 {
                     return Err(GraphError::ReadBeforeWriteTensor { tensor: *tensor });
@@ -2104,9 +5570,12 @@ impl RenderGraph {
                     for texture in &compute.reads {
                         let imported = self
                             .textures
-                            .get(texture.0 as usize)
+                            .get(texture.index() as usize)
                             .is_some_and(|resource| resource.external);
-                        if !imported && !writers.contains_key(texture) {
+                        if !imported
+                            && !writers.contains_key(texture)
+                            && !conversion_texture_outputs.contains(texture)
+                        {
                             return Err(GraphError::ReadBeforeWrite { texture: *texture });
                         }
                     }
@@ -2115,16 +5584,19 @@ impl RenderGraph {
                     for texture in &compute.reads {
                         let imported = self
                             .textures
-                            .get(texture.0 as usize)
+                            .get(texture.index() as usize)
                             .is_some_and(|resource| resource.external);
-                        if !imported && !writers.contains_key(texture) {
+                        if !imported
+                            && !writers.contains_key(texture)
+                            && !conversion_texture_outputs.contains(texture)
+                        {
                             return Err(GraphError::ReadBeforeWrite { texture: *texture });
                         }
                     }
                     for buffer in &compute.buffer_reads {
                         let imported = self
                             .buffers
-                            .get(buffer.0 as usize)
+                            .get(buffer.index() as usize)
                             .is_some_and(|resource| resource.external);
                         if !imported && !buffer_writers.contains_key(buffer) {
                             return Err(GraphError::ReadBeforeWriteBuffer { buffer: *buffer });
@@ -2135,7 +5607,7 @@ impl RenderGraph {
                     for buffer in &compute.reads {
                         let imported = self
                             .buffers
-                            .get(buffer.0 as usize)
+                            .get(buffer.index() as usize)
                             .is_some_and(|resource| resource.external);
                         if !imported && !buffer_writers.contains_key(buffer) {
                             return Err(GraphError::ReadBeforeWriteBuffer { buffer: *buffer });
@@ -2146,9 +5618,12 @@ impl RenderGraph {
                     for binding in &inference.inputs {
                         let imported = self
                             .tensors
-                            .get(binding.tensor.0 as usize)
+                            .get(binding.tensor.index() as usize)
                             .is_some_and(|resource| resource.external);
-                        if !imported && !tensor_writers.contains_key(&binding.tensor) {
+                        if !imported
+                            && !tensor_writers.contains_key(&binding.tensor)
+                            && !conversion_tensor_outputs.contains(&binding.tensor)
+                        {
                             return Err(GraphError::ReadBeforeWriteTensor {
                                 tensor: binding.tensor,
                             });
@@ -2181,48 +5656,118 @@ impl RenderGraph {
         if order.len() != self.passes.len() {
             return Err(GraphError::DependencyCycle);
         }
-        let passes = order
-            .into_iter()
-            .map(|index| self.passes[index].clone())
+        let mut pass_step_indices = vec![usize::MAX; self.passes.len()];
+        for (step_index, step) in self.steps.iter().enumerate() {
+            if let PlanStep::Pass { pass_id, .. } = step {
+                pass_step_indices[pass_id.index as usize] = step_index;
+            }
+        }
+
+        let mut step_edges = vec![HashSet::<usize>::new(); self.steps.len()];
+        for (from_pass, outgoing) in edges.iter().enumerate() {
+            for &to_pass in outgoing {
+                step_edges[pass_step_indices[from_pass]].insert(pass_step_indices[to_pass]);
+            }
+        }
+        for (left_index, pair) in self.steps.windows(2).enumerate() {
+            let left_is_conversion = matches!(pair[0], PlanStep::TensorConversion { .. });
+            let right_is_conversion = matches!(pair[1], PlanStep::TensorConversion { .. });
+            if left_is_conversion || right_is_conversion {
+                step_edges[left_index].insert(left_index + 1);
+            }
+        }
+
+        let mut step_indegree = vec![0_usize; self.steps.len()];
+        for outgoing in &step_edges {
+            for &target in outgoing {
+                step_indegree[target] += 1;
+            }
+        }
+        let mut ready = (0..self.steps.len())
+            .filter(|index| step_indegree[*index] == 0)
+            .collect::<BTreeSet<_>>();
+        let mut step_order = Vec::with_capacity(self.steps.len());
+        while let Some(index) = ready.pop_first() {
+            step_order.push(index);
+            for &target in &step_edges[index] {
+                step_indegree[target] -= 1;
+                if step_indegree[target] == 0 {
+                    ready.insert(target);
+                }
+            }
+        }
+        if step_order.len() != self.steps.len() {
+            return Err(GraphError::DependencyCycle);
+        }
+
+        let steps = step_order
+            .iter()
+            .map(|index| self.steps[*index].clone())
+            .collect::<Vec<_>>();
+        let pass_ids = steps
+            .iter()
+            .filter_map(|step| match step {
+                PlanStep::Pass { pass_id, .. } => Some(*pass_id),
+                PlanStep::TensorConversion { .. } => None,
+            })
+            .collect();
+        let passes = steps
+            .iter()
+            .filter_map(|step| match step {
+                PlanStep::Pass { pass, .. } => Some(pass.clone()),
+                PlanStep::TensorConversion { .. } => None,
+            })
             .collect();
 
         Ok(RenderPlan {
+            graph_id: self.graph_id,
             textures: self.textures,
             buffers: self.buffers,
             tensors: self.tensors,
             passes,
+            pass_ids,
+            steps,
+            tensor_conversions: self.tensor_conversions,
             shader_sources: self.shader_sources,
+            pointwise_semantics: self.pointwise_semantics,
+            fused_operations: Vec::new(),
             history_textures: self.history_textures,
         })
     }
 
     fn has_texture(&self, id: TextureId) -> bool {
         self.textures
-            .get(id.0 as usize)
+            .get(id.index() as usize)
             .is_some_and(|resource| resource.id == id)
     }
 
     fn has_buffer(&self, id: BufferId) -> bool {
         self.buffers
-            .get(id.0 as usize)
+            .get(id.index() as usize)
+            .is_some_and(|resource| resource.id == id)
+    }
+
+    fn has_tensor(&self, id: TensorId) -> bool {
+        self.tensors
+            .get(id.index() as usize)
             .is_some_and(|resource| resource.id == id)
     }
 
     fn texture_resource(&self, id: TextureId) -> Option<&TextureResource> {
         self.textures
-            .get(id.0 as usize)
+            .get(id.index() as usize)
             .filter(|resource| resource.id == id)
     }
 
     fn buffer_resource(&self, id: BufferId) -> Option<&BufferResource> {
         self.buffers
-            .get(id.0 as usize)
+            .get(id.index() as usize)
             .filter(|resource| resource.id == id)
     }
 
     fn tensor_resource(&self, id: TensorId) -> Option<&TensorResource> {
         self.tensors
-            .get(id.0 as usize)
+            .get(id.index() as usize)
             .filter(|resource| resource.id == id)
     }
 }
@@ -2235,6 +5780,69 @@ fn pass_reads(pass: &Pass, texture: TextureId) -> bool {
         | Pass::ExternalInference(_) => false,
         Pass::Compute(compute) => compute.reads.contains(&texture),
         Pass::MixedCompute(compute) => compute.reads.contains(&texture),
+    }
+}
+
+fn pass_textures(pass: &Pass) -> impl Iterator<Item = TextureId> + '_ {
+    match pass {
+        Pass::Upload { texture, .. } => EitherTextureIter::One(std::iter::once(*texture)),
+        Pass::Compute(compute) => {
+            EitherTextureIter::Many(compute.reads.iter().chain(compute.writes.iter()).copied())
+        }
+        Pass::MixedCompute(compute) => {
+            EitherTextureIter::Many(compute.reads.iter().chain(compute.writes.iter()).copied())
+        }
+        Pass::BufferUpload { .. } | Pass::BufferCompute(_) | Pass::ExternalInference(_) => {
+            EitherTextureIter::Empty
+        }
+    }
+}
+
+fn pass_buffers(pass: &Pass) -> Vec<BufferId> {
+    match pass {
+        Pass::BufferUpload { buffer, .. } => vec![*buffer],
+        Pass::MixedCompute(compute) => compute
+            .buffer_reads
+            .iter()
+            .chain(&compute.buffer_writes)
+            .chain(
+                compute
+                    .buffer_bindings
+                    .iter()
+                    .map(|binding| &binding.buffer),
+            )
+            .copied()
+            .collect(),
+        Pass::BufferCompute(compute) => compute
+            .reads
+            .iter()
+            .chain(&compute.writes)
+            .chain(compute.bindings.iter().map(|binding| &binding.buffer))
+            .copied()
+            .collect(),
+        Pass::Upload { .. } | Pass::Compute(_) | Pass::ExternalInference(_) => Vec::new(),
+    }
+}
+
+enum EitherTextureIter<A, B> {
+    Empty,
+    One(A),
+    Many(B),
+}
+
+impl<A, B> Iterator for EitherTextureIter<A, B>
+where
+    A: Iterator<Item = TextureId>,
+    B: Iterator<Item = TextureId>,
+{
+    type Item = TextureId;
+
+    fn next(&mut self) -> Option<Self::Item> {
+        match self {
+            Self::Empty => None,
+            Self::One(iterator) => iterator.next(),
+            Self::Many(iterator) => iterator.next(),
+        }
     }
 }
 
@@ -2296,14 +5904,14 @@ fn requested_zero_copy_provider(request: &ZeroCopyRequest) -> ProviderKind {
 }
 
 /// Errors returned while building or validating a render graph.
-#[derive(Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub enum GraphError {
     /// A resource descriptor is invalid.
     InvalidDescriptor(DescriptorError),
     /// A tensor descriptor is outside the implemented neutral graph contract.
     InvalidTensorDescriptor(TensorDescriptorError),
     /// The graph cannot prove a physical external-memory contract without a provider adapter.
-    ZeroCopy(Box<ZeroCopyError>),
+    ZeroCopy(ZeroCopyError),
     /// A pass references a resource that is not declared in this graph.
     UnknownTexture { texture: TextureId },
     /// A pass references a buffer that is not declared in this graph.
@@ -2312,6 +5920,12 @@ pub enum GraphError {
     UnknownTensor { tensor: TensorId },
     /// A tensor resource needs a non-empty diagnostic label.
     EmptyTensorLabel,
+    /// A conversion pass needs a non-empty diagnostic label.
+    EmptyTensorConversionLabel,
+    /// A conversion pass must use the copy direction declared by its kind.
+    InvalidTensorConversionPlacement { label: String },
+    /// A conversion pass does not satisfy the executable image/tensor contract.
+    InvalidTensorConversion(TensorConversionExecutionError),
     /// An external inference pass needs a non-empty diagnostic label.
     EmptyExternalPassLabel,
     /// An external inference pass has no stable operation or runtime ABI identity.
@@ -2393,8 +6007,22 @@ pub enum GraphError {
     },
     /// A logical shader ID was registered with two different sources.
     ShaderSourceConflict { shader: ShaderId },
+    /// A logical shader ID was registered with conflicting pointwise semantics.
+    PointwiseSemanticsConflict { shader: ShaderId },
     /// A validated plan does not contain an upload for the requested texture.
     MissingUpload { texture: TextureId },
+    /// No logical output was supplied to the multi-output optimizer.
+    EmptyOutputSelection,
+    /// A transient buffer output has no upload or compute pass producing its contents.
+    BufferOutputNotProduced { buffer: BufferId },
+    /// An external output refers to a pass outside this plan.
+    UnknownExternalPass { pass: PassId },
+    /// An external output name/tensor pair is not declared by its pass.
+    ExternalOutputNotFound {
+        pass: PassId,
+        name: String,
+        tensor: TensorId,
+    },
     /// A transient output has no upload or compute pass producing its contents.
     OutputNotProduced { texture: TextureId },
     /// A transient tensor output has no external operation producing its contents.
@@ -2417,6 +6045,16 @@ impl fmt::Display for GraphError {
             Self::UnknownBuffer { buffer } => write!(formatter, "unknown buffer {buffer:?}"),
             Self::UnknownTensor { tensor } => write!(formatter, "unknown tensor {tensor:?}"),
             Self::EmptyTensorLabel => formatter.write_str("tensor label must not be empty"),
+            Self::EmptyTensorConversionLabel => {
+                formatter.write_str("tensor conversion label must not be empty")
+            }
+            Self::InvalidTensorConversionPlacement { label } => write!(
+                formatter,
+                "tensor conversion {label:?} has an invalid staging copy placement"
+            ),
+            Self::InvalidTensorConversion(error) => {
+                write!(formatter, "invalid tensor conversion: {error}")
+            }
             Self::EmptyExternalPassLabel => {
                 formatter.write_str("external inference pass label must not be empty")
             }
@@ -2546,9 +6184,29 @@ impl fmt::Display for GraphError {
                     "shader {shader:?} was registered with conflicting sources"
                 )
             }
+            Self::PointwiseSemanticsConflict { shader } => write!(
+                formatter,
+                "shader {shader:?} was registered with conflicting pointwise semantics"
+            ),
             Self::MissingUpload { texture } => {
                 write!(formatter, "plan has no upload for texture {texture:?}")
             }
+            Self::EmptyOutputSelection => {
+                formatter.write_str("at least one graph output is required")
+            }
+            Self::BufferOutputNotProduced { buffer } => {
+                write!(
+                    formatter,
+                    "transient output buffer {buffer:?} is never produced"
+                )
+            }
+            Self::UnknownExternalPass { pass } => {
+                write!(formatter, "unknown external output pass {pass:?}")
+            }
+            Self::ExternalOutputNotFound { pass, name, tensor } => write!(
+                formatter,
+                "external output {name:?} for pass {pass:?} does not select tensor {tensor:?}"
+            ),
             Self::OutputNotProduced { texture } => {
                 write!(formatter, "transient output {texture:?} is never produced")
             }
@@ -2565,7 +6223,18 @@ impl fmt::Display for GraphError {
     }
 }
 
-impl Error for GraphError {}
+impl Error for GraphError {
+    fn source(&self) -> Option<&(dyn Error + 'static)> {
+        match self {
+            Self::InvalidDescriptor(error) => Some(error),
+            Self::InvalidTensorDescriptor(error) => Some(error),
+            Self::InvalidTensorConversion(error) => Some(error),
+            Self::ZeroCopy(error) => Some(error),
+            Self::InvalidBufferRange(error) => Some(error),
+            _ => None,
+        }
+    }
+}
 
 /// Tensor resources kept alive while an external operation owns a staged invocation.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -2632,6 +6301,58 @@ pub trait ExternalPassExecutor {
     }
 }
 
+/// Owns the backend-specific readback and upload operations at a host-staged tensor boundary.
+///
+/// The segmented executor calls this trait only after a GPU segment has completed and before the
+/// next segment is submitted. Implementations must not submit work independently; the encoder
+/// supplied to [`Self::write_tensor`] belongs to the executor's next GPU segment.
+pub trait HostTensorBridge<B: Backend> {
+    /// Typed error returned by the bridge.
+    type Error: Error + Send + Sync + 'static;
+
+    /// Appends an image-to-tensor readback copy to the current GPU encoder.
+    ///
+    /// The default is a compatibility hook for bridges whose readback source is already owned
+    /// by the host. A backend-backed bridge overrides it to retain an asynchronous ticket until
+    /// the encoder submission has completed.
+    fn prepare_read_tensor(
+        &mut self,
+        _backend: &mut B,
+        _conversion: &TensorConversionExecution,
+        _encoder: &mut B::Encoder,
+    ) -> Result<(), Self::Error> {
+        Ok(())
+    }
+
+    /// Reads an image-backed tensor into validated host-owned bytes.
+    fn read_tensor(
+        &mut self,
+        backend: &mut B,
+        conversion: &TensorConversionExecution,
+    ) -> Result<HostTensorPayload, Self::Error>;
+
+    /// Polls a prepared asynchronous readback without blocking the caller.
+    ///
+    /// The default delegates to [`Self::read_tensor`] for bridges that do not need a separate
+    /// ticket. GPU bridges return `Ok(None)` until their map callback has completed.
+    fn poll_read_tensor(
+        &mut self,
+        backend: &mut B,
+        conversion: &TensorConversionExecution,
+    ) -> Result<Option<HostTensorPayload>, Self::Error> {
+        self.read_tensor(backend, conversion).map(Some)
+    }
+
+    /// Encodes or queues the host tensor upload for the next GPU segment.
+    fn write_tensor(
+        &mut self,
+        backend: &mut B,
+        conversion: &TensorConversionExecution,
+        payload: &HostTensorPayload,
+        encoder: &mut B::Encoder,
+    ) -> Result<(), Self::Error>;
+}
+
 /// Lifecycle state of a segmented external execution.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ExternalExecutionState {
@@ -2662,6 +6383,10 @@ pub enum SegmentedEvent {
     StagingUpload { label: String },
     /// All resources retained for an external pass were released.
     ResourcesRetired { label: String },
+    /// A tensor was copied from a completed GPU segment into host memory.
+    TensorReadback { tensor: TensorId, bytes: usize },
+    /// A host tensor was made available to a following GPU segment.
+    TensorUpload { tensor: TensorId, bytes: usize },
 }
 
 /// Report returned by a completed or failed segmented execution.
@@ -2673,6 +6398,9 @@ pub struct SegmentedExecutionReport {
     external_invocations: usize,
     retired_leases: usize,
     used_single_submit_fast_path: bool,
+    host_readback_bytes: usize,
+    host_upload_bytes: usize,
+    host_copy_count: usize,
 }
 
 impl SegmentedExecutionReport {
@@ -2705,6 +6433,26 @@ impl SegmentedExecutionReport {
     pub const fn used_single_submit_fast_path(&self) -> bool {
         self.used_single_submit_fast_path
     }
+
+    /// Returns the number of bytes copied from GPU staging into host memory.
+    pub const fn host_readback_bytes(&self) -> usize {
+        self.host_readback_bytes
+    }
+
+    /// Returns the number of bytes copied from host memory into GPU staging/resources.
+    pub const fn host_upload_bytes(&self) -> usize {
+        self.host_upload_bytes
+    }
+
+    /// Returns the number of explicit host-staging copy operations.
+    pub const fn host_copy_count(&self) -> usize {
+        self.host_copy_count
+    }
+
+    /// Returns the number of provider invocations represented by this execution.
+    pub const fn provider_invocations(&self) -> usize {
+        self.external_invocations
+    }
 }
 
 /// Successful segmented execution report.
@@ -2716,9 +6464,19 @@ pub type HostStagedExecution<BackendError, ExternalError> = Result<
     SegmentedExecutionError<BackendError, ExternalError>,
 >;
 
+/// Result returned by a host-staged execution that owns a backend tensor bridge.
+pub type HostStagedExecutionWithBridge<BackendError, ExternalError, BridgeError> = Result<
+    (SegmentedExecution, Vec<HostTensorPayload>),
+    SegmentedExecutionError<BackendError, ExternalError, BridgeError>,
+>;
+
 /// Typed failure from either the selected backend or external executor.
 #[derive(Debug)]
-pub enum SegmentedExecutionError<BackendError, ExternalError> {
+pub enum SegmentedExecutionError<
+    BackendError,
+    ExternalError,
+    BridgeError = std::convert::Infallible,
+> {
     /// Backend segment submission or completion failed.
     Backend {
         /// Backend error.
@@ -2733,10 +6491,31 @@ pub enum SegmentedExecutionError<BackendError, ExternalError> {
         /// Events observed before the failure.
         report: SegmentedExecutionReport,
     },
+    /// Backend tensor readback or upload failed.
+    Bridge {
+        /// Bridge error.
+        source: BridgeError,
+        /// Events observed before the failure.
+        report: SegmentedExecutionReport,
+    },
+    /// The immutable plan could not resolve a conversion execution contract.
+    Plan {
+        /// Typed plan validation error.
+        source: TensorConversionExecutionError,
+        /// Events observed before the failure.
+        report: SegmentedExecutionReport,
+    },
+    /// A tensor-to-image conversion had no provider output payload.
+    MissingHostTensor {
+        /// Missing graph tensor.
+        tensor: TensorId,
+        /// Events observed before the failure.
+        report: SegmentedExecutionReport,
+    },
 }
 
-impl<BackendError: fmt::Display, ExternalError: fmt::Display> fmt::Display
-    for SegmentedExecutionError<BackendError, ExternalError>
+impl<BackendError: fmt::Display, ExternalError: fmt::Display, BridgeError: fmt::Display>
+    fmt::Display for SegmentedExecutionError<BackendError, ExternalError, BridgeError>
 {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
@@ -2746,35 +6525,62 @@ impl<BackendError: fmt::Display, ExternalError: fmt::Display> fmt::Display
             Self::External { source, .. } => {
                 write!(formatter, "external execution failed: {source}")
             }
+            Self::Bridge { source, .. } => {
+                write!(formatter, "host tensor bridge failed: {source}")
+            }
+            Self::Plan { source, .. } => write!(formatter, "host-staged plan is invalid: {source}"),
+            Self::MissingHostTensor { tensor, .. } => {
+                write!(
+                    formatter,
+                    "host-staged output tensor {tensor:?} is unavailable"
+                )
+            }
         }
     }
 }
 
-impl<BackendError, ExternalError> Error for SegmentedExecutionError<BackendError, ExternalError>
+impl<BackendError, ExternalError, BridgeError> Error
+    for SegmentedExecutionError<BackendError, ExternalError, BridgeError>
 where
     BackendError: Error + 'static,
     ExternalError: Error + 'static,
+    BridgeError: Error + 'static,
 {
 }
 
-impl<BackendError, ExternalError> SegmentedExecutionError<BackendError, ExternalError> {
+impl<BackendError, ExternalError, BridgeError>
+    SegmentedExecutionError<BackendError, ExternalError, BridgeError>
+{
     /// Returns the final lifecycle state at the point of failure.
     pub const fn state(&self) -> ExternalExecutionState {
         match self {
-            Self::Backend { report, .. } | Self::External { report, .. } => report.state,
+            Self::Backend { report, .. }
+            | Self::External { report, .. }
+            | Self::Bridge { report, .. }
+            | Self::Plan { report, .. }
+            | Self::MissingHostTensor { report, .. } => report.state,
         }
     }
 
     /// Returns the partial execution report.
     pub const fn report(&self) -> &SegmentedExecutionReport {
         match self {
-            Self::Backend { report, .. } | Self::External { report, .. } => report,
+            Self::Backend { report, .. }
+            | Self::External { report, .. }
+            | Self::Bridge { report, .. }
+            | Self::Plan { report, .. }
+            | Self::MissingHostTensor { report, .. } => report,
         }
     }
 
     /// Returns whether the failure originated in the external executor.
     pub const fn is_external_failure(&self) -> bool {
         matches!(self, Self::External { .. })
+    }
+
+    /// Returns whether the failure originated in the backend tensor bridge.
+    pub const fn is_bridge_failure(&self) -> bool {
+        matches!(self, Self::Bridge { .. })
     }
 }
 
@@ -2811,6 +6617,10 @@ impl<B, E> SegmentedExecutor<B, E> {
     }
 }
 
+type SegmentedBridgeResult<T, BackendError, ExternalError, BridgeError> =
+    Result<T, SegmentedExecutionError<BackendError, ExternalError, BridgeError>>;
+
+#[allow(clippy::result_large_err)]
 impl<B, E> SegmentedExecutor<B, E>
 where
     B: Backend,
@@ -2844,6 +6654,281 @@ where
         self.execute_internal(frame, plan, Some(inputs))
     }
 
+    /// Executes a plan with backend-owned tensor readback and upload operations.
+    ///
+    /// Tensor conversions are treated as explicit synchronization boundaries. The executor
+    /// submits the GPU prefix, asks the bridge for validated host bytes, invokes the selected
+    /// external provider, encodes the provider output upload into the next GPU segment, and then
+    /// submits the suffix. Plans without an external pass retain the ordinary one-submit path.
+    pub fn execute_host_staged_with_bridge<H>(
+        &mut self,
+        frame: &FrameDesc,
+        plan: &RenderPlan,
+        bridge: &mut H,
+    ) -> HostStagedExecutionWithBridge<B::Error, E::Error, H::Error>
+    where
+        H: HostTensorBridge<B>,
+    {
+        let mut report = SegmentedExecutionReport {
+            events: Vec::new(),
+            state: ExternalExecutionState::GpuPrefixSubmitted,
+            gpu_submissions: 0,
+            external_invocations: 0,
+            retired_leases: 0,
+            used_single_submit_fast_path: false,
+            host_readback_bytes: 0,
+            host_upload_bytes: 0,
+            host_copy_count: 0,
+        };
+        let mut host_inputs = Vec::new();
+        let mut host_outputs = Vec::new();
+        let mut provider_outputs: Vec<HostTensorPayload> = Vec::new();
+        let mut pending_uploads = Vec::<(TensorConversionExecution, HostTensorPayload)>::new();
+        let mut range_start = 0;
+        let mut gpu_segment = 0;
+        let mut saw_external = false;
+
+        let mut flush_gpu = |this: &mut Self,
+                             start: usize,
+                             end: usize,
+                             report: &mut SegmentedExecutionReport,
+                             pending: &mut Vec<(TensorConversionExecution, HostTensorPayload)>,
+                             bridge: &mut H,
+                             read: Option<&TensorConversionExecution>|
+         -> SegmentedBridgeResult<
+            Option<HostTensorPayload>,
+            B::Error,
+            E::Error,
+            H::Error,
+        > {
+            if start == end && pending.is_empty() && read.is_none() {
+                return Ok(None);
+            }
+            let mut encoder = match this.backend.begin_frame(frame) {
+                Ok(encoder) => encoder,
+                Err(source) => {
+                    report.state = ExternalExecutionState::Failed;
+                    return Err(SegmentedExecutionError::Backend {
+                        source,
+                        report: report.clone(),
+                    });
+                }
+            };
+            let subplan = plan.gpu_subplan_without_conversions(start, end);
+            for (conversion, payload) in pending.drain(..) {
+                if let Err(source) =
+                    bridge.write_tensor(&mut this.backend, &conversion, &payload, &mut encoder)
+                {
+                    this.backend.abort(encoder);
+                    report.state = ExternalExecutionState::Failed;
+                    return Err(SegmentedExecutionError::Bridge {
+                        source,
+                        report: report.clone(),
+                    });
+                }
+                report.host_upload_bytes += payload.bytes().len();
+                report.host_copy_count += 1;
+                report.events.push(SegmentedEvent::TensorUpload {
+                    tensor: conversion.tensor,
+                    bytes: payload.bytes().len(),
+                });
+            }
+            if let Err(source) = this.backend.execute_plan(&subplan, &mut encoder) {
+                this.backend.abort(encoder);
+                report.state = ExternalExecutionState::Failed;
+                return Err(SegmentedExecutionError::Backend {
+                    source,
+                    report: report.clone(),
+                });
+            }
+            if let Some(conversion) = read
+                && let Err(source) =
+                    bridge.prepare_read_tensor(&mut this.backend, conversion, &mut encoder)
+            {
+                this.backend.abort(encoder);
+                report.state = ExternalExecutionState::Failed;
+                return Err(SegmentedExecutionError::Bridge {
+                    source,
+                    report: report.clone(),
+                });
+            }
+            let mut submission = match this.backend.submit(encoder) {
+                Ok(submission) => submission,
+                Err(source) => {
+                    report.state = ExternalExecutionState::Failed;
+                    return Err(SegmentedExecutionError::Backend {
+                        source,
+                        report: report.clone(),
+                    });
+                }
+            };
+            loop {
+                match this.backend.poll_submission(&mut submission) {
+                    Ok(SubmissionStatus::Ready) => break,
+                    Ok(SubmissionStatus::Pending) => std::thread::yield_now(),
+                    Err(source) => {
+                        report.state = ExternalExecutionState::Failed;
+                        return Err(SegmentedExecutionError::Backend {
+                            source,
+                            report: report.clone(),
+                        });
+                    }
+                }
+            }
+            report.gpu_submissions += 1;
+            report.events.push(SegmentedEvent::GpuSubmitted {
+                segment: gpu_segment,
+            });
+            gpu_segment += 1;
+            let Some(conversion) = read else {
+                return Ok(None);
+            };
+            loop {
+                match bridge.poll_read_tensor(&mut this.backend, conversion) {
+                    Ok(Some(payload)) => return Ok(Some(payload)),
+                    Ok(None) => std::thread::yield_now(),
+                    Err(source) => {
+                        report.state = ExternalExecutionState::Failed;
+                        return Err(SegmentedExecutionError::Bridge {
+                            source,
+                            report: report.clone(),
+                        });
+                    }
+                }
+            }
+        };
+
+        for (index, step) in plan.steps().iter().enumerate() {
+            match step {
+                PlanStep::TensorConversion { conversion, .. } => {
+                    let operation = match plan.tensor_conversion_execution(conversion) {
+                        Ok(operation) => operation,
+                        Err(source) => {
+                            report.state = ExternalExecutionState::Failed;
+                            return Err(SegmentedExecutionError::Plan { source, report });
+                        }
+                    };
+                    match operation.kind {
+                        TensorConversionKind::ImageToTensor => {
+                            let payload = match flush_gpu(
+                                self,
+                                range_start,
+                                index,
+                                &mut report,
+                                &mut pending_uploads,
+                                bridge,
+                                Some(&operation),
+                            ) {
+                                Ok(Some(payload)) => payload,
+                                Ok(None) => unreachable!("readback bridge must return a payload"),
+                                Err(error) => return Err(error),
+                            };
+                            report.host_readback_bytes += payload.bytes().len();
+                            report.host_copy_count += 1;
+                            report.events.push(SegmentedEvent::TensorReadback {
+                                tensor: operation.tensor,
+                                bytes: payload.bytes().len(),
+                            });
+                            if saw_external {
+                                host_outputs.push(payload);
+                            } else {
+                                host_inputs.push(payload);
+                            }
+                            range_start = index + 1;
+                        }
+                        TensorConversionKind::TensorToImage => {
+                            let payload = match provider_outputs
+                                .iter()
+                                .find(|payload| payload.tensor() == operation.tensor)
+                                .cloned()
+                            {
+                                Some(payload) => payload,
+                                None => {
+                                    report.state = ExternalExecutionState::Failed;
+                                    return Err(SegmentedExecutionError::MissingHostTensor {
+                                        tensor: operation.tensor,
+                                        report,
+                                    });
+                                }
+                            };
+                            pending_uploads.push((operation, payload));
+                            range_start = index + 1;
+                        }
+                    }
+                }
+                PlanStep::Pass {
+                    pass: Pass::ExternalInference(pass),
+                    ..
+                } => {
+                    flush_gpu(
+                        self,
+                        range_start,
+                        index,
+                        &mut report,
+                        &mut pending_uploads,
+                        bridge,
+                        None,
+                    )?;
+                    range_start = index + 1;
+                    saw_external = true;
+                    report.state = ExternalExecutionState::AwaitingStaging;
+                    report.events.push(SegmentedEvent::StagingReadback {
+                        label: pass.label.clone(),
+                    });
+                    let mut lease = ExternalResourceLease::for_pass(pass);
+                    report.state = ExternalExecutionState::InferenceRunning;
+                    report.external_invocations += 1;
+                    report.events.push(SegmentedEvent::ExternalInvoked {
+                        label: pass.label.clone(),
+                    });
+                    let outputs =
+                        match self
+                            .external
+                            .execute_host_staged(pass, &lease, &host_inputs)
+                        {
+                            Ok(outputs) => outputs,
+                            Err(source) => {
+                                lease.release();
+                                report.retired_leases += 1;
+                                report.events.push(SegmentedEvent::ResourcesRetired {
+                                    label: pass.label.clone(),
+                                });
+                                report.state = ExternalExecutionState::Failed;
+                                return Err(SegmentedExecutionError::External { source, report });
+                            }
+                        };
+                    provider_outputs = outputs.clone();
+                    host_outputs.extend(outputs);
+                    report.events.push(SegmentedEvent::StagingUpload {
+                        label: pass.label.clone(),
+                    });
+                    host_inputs.clear();
+                    lease.release();
+                    report.retired_leases += 1;
+                    report.events.push(SegmentedEvent::ResourcesRetired {
+                        label: pass.label.clone(),
+                    });
+                }
+                PlanStep::Pass { .. } => {}
+            }
+        }
+
+        flush_gpu(
+            self,
+            range_start,
+            plan.steps().len(),
+            &mut report,
+            &mut pending_uploads,
+            bridge,
+            None,
+        )?;
+        if report.gpu_submissions == 0 && report.external_invocations == 0 {
+            report.used_single_submit_fast_path = true;
+        }
+        report.state = ExternalExecutionState::Completed;
+        Ok((report, host_outputs))
+    }
+
     fn execute_internal(
         &mut self,
         frame: &FrameDesc,
@@ -2858,6 +6943,9 @@ where
             external_invocations: 0,
             retired_leases: 0,
             used_single_submit_fast_path: false,
+            host_readback_bytes: 0,
+            host_upload_bytes: 0,
+            host_copy_count: 0,
         };
         let mut host_outputs = Vec::new();
 
@@ -2966,6 +7054,16 @@ pub trait Backend {
         }
     }
 
+    /// Returns explicit allocation and aliasing capabilities for this backend.
+    fn allocation_capabilities(&self) -> AllocationCapabilities {
+        AllocationCapabilities::unavailable()
+    }
+
+    /// Returns allocation evidence from the most recent execution.
+    fn allocation_report(&self) -> AllocationReport {
+        AllocationReport::unavailable_with(self.allocation_capabilities())
+    }
+
     /// Begins encoding work for one semantic frame.
     fn begin_frame(&mut self, frame: &FrameDesc) -> Result<Self::Encoder, Self::Error>;
 
@@ -2973,6 +7071,29 @@ pub trait Backend {
     fn execute_plan(
         &mut self,
         plan: &RenderPlan,
+        encoder: &mut Self::Encoder,
+    ) -> Result<(), Self::Error>;
+
+    /// Executes one validated image/tensor conversion in the current frame.
+    ///
+    /// The operation is passed as an explicit typed ABI. A backend that requires a host boundary
+    /// must either encode that boundary through its own session API or return a precise typed
+    /// unsupported error; it must never silently discard the step.
+    fn execute_tensor_conversion(
+        &mut self,
+        conversion: &TensorConversionExecution,
+        encoder: &mut Self::Encoder,
+    ) -> Result<(), Self::Error>;
+
+    /// Encodes the explicit tile dispatches in a validated tile execution plan.
+    ///
+    /// Implementations must consume [`TileDispatch`] windows rather than replaying the full
+    /// frame pass for every tile. A backend without an executable tile ABI returns a typed
+    /// unsupported error from this method.
+    fn execute_tile_plan(
+        &mut self,
+        plan: &RenderPlan,
+        tile_plan: &TileExecutionPlan,
         encoder: &mut Self::Encoder,
     ) -> Result<(), Self::Error>;
 
@@ -3021,6 +7142,16 @@ impl<B> Executor<B> {
 }
 
 impl<B: Backend> Executor<B> {
+    /// Returns allocation capabilities advertised by the concrete backend.
+    pub fn allocation_capabilities(&self) -> AllocationCapabilities {
+        self.backend.allocation_capabilities()
+    }
+
+    /// Returns allocation evidence from the most recent backend execution.
+    pub fn allocation_report(&self) -> AllocationReport {
+        self.backend.allocation_report()
+    }
+
     /// Encodes and submits a complete plan as one backend submission.
     pub fn execute(
         &mut self,
@@ -3049,6 +7180,40 @@ impl<B: Backend> Executor<B> {
         let report = optimized.fuse_pointwise();
         self.execute(frame, &optimized)
             .map(|submission| (submission, report))
+    }
+
+    /// Validates and executes an explicit tile schedule as one backend submission.
+    pub fn execute_tiles(
+        &mut self,
+        frame: &FrameDesc,
+        plan: &RenderPlan,
+        tile_plan: &TileExecutionPlan,
+    ) -> Result<(B::Submission, ExecutionReport), TileExecutionError<B::Error>> {
+        tile_plan
+            .validate(plan)
+            .map_err(TileExecutionError::InvalidPlan)?;
+        let mut encoder = self
+            .backend
+            .begin_frame(frame)
+            .map_err(TileExecutionError::Backend)?;
+        if let Err(error) = self
+            .backend
+            .execute_tile_plan(plan, tile_plan, &mut encoder)
+        {
+            self.backend.abort(encoder);
+            return Err(TileExecutionError::Backend(error));
+        }
+        let submission = self
+            .backend
+            .submit(encoder)
+            .map_err(TileExecutionError::Backend)?;
+        let mut report = ExecutionReport::unavailable();
+        report.submissions = ReportValue::Available(1);
+        report.tiling = TileExecutionReport {
+            dispatched_tiles: ReportValue::Available(tile_plan.dispatches.len()),
+        };
+        report.allocations = self.backend.allocation_report();
+        Ok((submission, report))
     }
 
     /// Polls a submission without blocking the caller.

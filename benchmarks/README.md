@@ -16,10 +16,11 @@ The harness emits five measurements for the same `1920x1080` RGBA8 frame and nin
   and completion without staging the output back to the host.
 - `session_with_readback` measures the bounded streaming session, including asynchronous output
   readback and packed host pixels.
-- `high_level_sync` measures one public `Pipeline::wgpu().process` call at a time, including
+- `high_level_sync` measures one public `GraphSession::process` call at a time, including
   synchronous readback.
-- `high_level` measures the public `Pipeline::wgpu().process_frames` path. It automatically keeps
-  several submissions in flight, like the lower-level session, while preserving a facade-only API.
+- `high_level` measures the public `GraphSession::process_frames` path. It automatically keeps
+  several submissions in flight, like the lower-level session, while preserving the graph/session
+  API.
   It uses a shorter sample count to keep the host fixture allocation bounded.
 
 The engine automatically fuses compatible color stages and reuses the validated graph plan,

@@ -12,3 +12,4 @@ result-*
 **/output/*
 !**/output/README.md
 !**/output/.gitkeep
+claudedocs/

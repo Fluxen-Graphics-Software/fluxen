@@ -1,9 +1,10 @@
 use std::path::PathBuf;
 
+use motionforge::graph::EffectChainNode;
 use motionforge::{
-    AlphaMode, ColorMetadata, ColorSpace, EffectChain, Error, Executor, FrameEnvelope,
-    FramePayload, FrameRate, FrameSink, FrameWriter, GaussianBlur, GaussianBlurEffect, ImageBuffer,
-    Output, RenderGraph, Result, SequenceFormat, WgpuBackend,
+    AlphaMode, ColorMetadata, ColorSpace, Error, FrameEnvelope, FramePayload, FrameRate, FrameSink,
+    FrameWriter, GaussianBlur, GaussianBlurEffect, GraphSession, ImageBuffer, Output, RenderGraph,
+    Result, SequenceFormat,
 };
 
 fn main() -> Result<()> {
@@ -20,30 +21,28 @@ fn main() -> Result<()> {
     graph
         .add_upload(input, image.pixels.clone())
         .map_err(|error| Error::InvalidArgument(error.to_string()))?;
-    let mut effects = EffectChain::new();
-    effects.push(GaussianBlurEffect::new(
-        GaussianBlur::new(3, 1.2).map_err(|error| Error::InvalidArgument(error.to_string()))?,
-    ));
-    let output = effects
-        .build(&mut graph, input)
+    let output = graph
+        .attach(
+            EffectChainNode::new(input).with_effect(GaussianBlurEffect::new(
+                GaussianBlur::new(3, 1.2)
+                    .map_err(|error| Error::InvalidArgument(error.to_string()))?,
+            )),
+        )
         .map_err(|error| Error::InvalidArgument(error.to_string()))?;
-    let plan = graph
-        .finish()
+    let mut session = GraphSession::new(graph, input, output, 2)
         .map_err(|error| Error::InvalidArgument(error.to_string()))?;
-    let mut executor = Executor::new(
-        WgpuBackend::new().map_err(|error| Error::InvalidArgument(error.to_string()))?,
-    );
-    executor
-        .execute(&descriptor, &plan)
-        .map_err(|error| Error::InvalidArgument(error.to_string()))?;
-    let pixels = executor
-        .backend_mut()
-        .readback_rgba8(output, width, height)
+    let processed = session
+        .process(descriptor, image.pixels)
         .map_err(|error| Error::InvalidArgument(error.to_string()))?;
     let result = FrameEnvelope::new(
         0,
         0.0,
-        FramePayload::Packed(ImageBuffer::rgba8(width, height, pixels, color())?),
+        FramePayload::Packed(ImageBuffer::rgba8(
+            width,
+            height,
+            processed.pixels,
+            color(),
+        )?),
     )?;
     let mut writer = FrameWriter::open(Output::Sequence {
         pattern: root.join("low_level_graph/output/frame-%03d.png"),

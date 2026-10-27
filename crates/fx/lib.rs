@@ -10,7 +10,8 @@ use motionforge_algorithms::{
     FrameInterpolation, GAMMA_WGSL, Gamma, GaussianBlur, HUE_ROTATE_WGSL, HueRotate,
     INTERPOLATE_WGSL, LENS_FLARE_MULTI_CONFIDENCE_WGSL, LENS_FLARE_MULTI_OCCLUDED_WGSL,
     LENS_FLARE_MULTI_WGSL, LENS_FLARE_WGSL, LEVELS_WGSL, LIFT_GAMMA_GAIN_WGSL, LUT3D_WGSL,
-    LensFlare, Levels, LiftGammaGain, Lut3d, ProjectiveWarp, ROLLING_SHUTTER_WGSL,
+    LensFlare, Levels, LiftGammaGain, Lut3d, MorphologyConfig, MorphologyGraphError,
+    MorphologyOperation, MorphologyTransform, ProjectiveWarp, ROLLING_SHUTTER_WGSL,
     RollingShutterCorrection, SATURATION_WGSL, SHARPEN_WGSL, Saturation, Sharpen, Sobel,
     SourceConfidenceReduction, StabilizationTransform, TEMPORAL_BLEND_WGSL, TEMPORAL_DENOISE_WGSL,
     TemporalBlend, TemporalDenoise, TransferFunction, TranslationWarp, VIBRANCE_WGSL, Vibrance,
@@ -393,6 +394,8 @@ pub enum EffectError {
     MissingParameters { shader: String },
     /// An effect configuration failed validation.
     InvalidParameters(String),
+    /// Morphology configuration could not be lowered into the graph.
+    Morphology(MorphologyGraphError),
     /// A temporal effect was built without a history texture.
     MissingHistory,
     /// The effect received both a matte and a source-confidence map.
@@ -419,6 +422,7 @@ impl std::fmt::Display for EffectError {
             Self::InvalidParameters(error) => {
                 write!(formatter, "invalid effect parameters: {error}")
             }
+            Self::Morphology(error) => write!(formatter, "morphology effect error: {error}"),
             Self::MissingHistory => formatter.write_str("effect requires a bound history texture"),
             Self::ConflictingOcclusionInputs => formatter.write_str(
                 "lens flares cannot combine an external matte with a source-confidence map",
@@ -436,6 +440,12 @@ impl std::error::Error for EffectError {}
 impl From<GraphError> for EffectError {
     fn from(error: GraphError) -> Self {
         Self::Graph(error)
+    }
+}
+
+impl From<MorphologyGraphError> for EffectError {
+    fn from(error: MorphologyGraphError) -> Self {
+        Self::Morphology(error)
     }
 }
 
@@ -592,7 +602,7 @@ impl<'a> EffectContext<'a> {
             pass,
             Some(TextureDesc {
                 format: output_format,
-                usage: TextureUsage::SAMPLED | TextureUsage::STORAGE,
+                usage: TextureUsage::SAMPLED | TextureUsage::STORAGE | TextureUsage::COPY_SRC,
                 ..input_desc
             }),
             input_desc.extent,
@@ -660,7 +670,7 @@ impl<'a> EffectContext<'a> {
         }
         let output_texture = requested_output.unwrap_or(TextureDesc {
             format: input_desc.format,
-            usage: TextureUsage::SAMPLED | TextureUsage::STORAGE,
+            usage: TextureUsage::SAMPLED | TextureUsage::STORAGE | TextureUsage::COPY_SRC,
             ..input_desc
         });
         if output_texture.dimension == ResourceDimension::D1
@@ -864,6 +874,60 @@ fn merge_color_grade(mut base: ColorGrade, fragment: ColorGrade) -> ColorGrade {
 pub struct GaussianBlurEffect {
     /// Blur kernel configuration.
     pub config: GaussianBlur,
+}
+
+/// A backend-neutral RGBA8 morphology effect supporting binary/grayscale primitives and
+/// composite transforms.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct MorphologyEffect {
+    /// Morphology configuration for the RGBA8 graph contract.
+    pub config: MorphologyConfig,
+    /// Primitive or composite transform.
+    pub transform: MorphologyTransform,
+    /// Neighborhood reduction operation retained for source compatibility.
+    pub operation: MorphologyOperation,
+}
+
+impl MorphologyEffect {
+    /// Creates a typed morphology effect with an explicit operation.
+    pub const fn new(config: MorphologyConfig, operation: MorphologyOperation) -> Self {
+        Self {
+            config,
+            transform: MorphologyTransform::Primitive(operation),
+            operation,
+        }
+    }
+
+    /// Creates a morphology effect for a primitive or composite transform.
+    pub const fn with_transform(config: MorphologyConfig, transform: MorphologyTransform) -> Self {
+        let operation = match transform {
+            MorphologyTransform::Primitive(operation) => operation,
+            MorphologyTransform::Opening
+            | MorphologyTransform::Closing
+            | MorphologyTransform::Gradient
+            | MorphologyTransform::TopHat
+            | MorphologyTransform::BlackHat => MorphologyOperation::Dilate,
+        };
+        Self {
+            config,
+            transform,
+            operation,
+        }
+    }
+}
+
+impl EffectNode for MorphologyEffect {
+    fn reset(&mut self) {}
+
+    fn build(
+        &mut self,
+        context: &mut EffectContext<'_>,
+        input: TextureId,
+    ) -> Result<TextureId, EffectError> {
+        self.config
+            .add_transform_to_graph(context.graph, input, self.transform)
+            .map_err(EffectError::from)
+    }
 }
 
 impl GaussianBlurEffect {

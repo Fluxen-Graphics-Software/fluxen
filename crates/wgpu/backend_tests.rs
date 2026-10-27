@@ -4,23 +4,32 @@ use crate::{
     StorageComputePass,
 };
 use motionforge_algorithms::{
-    AffineWarp, BLEND_WGSL, BRIGHTNESS_CONTRAST_WGSL, BilinearTranslationWarp, Blend, BlendMode,
-    COLOR_GRADE_LUT_WGSL, COLOR_GRADE_WGSL, ColorGrade, Complex32, DenseOpticalFlow, EXPOSURE_WGSL,
-    EqualizationConfig, Fft2d, GAMMA_WGSL, GaussianBlur, GpuStatisticsGraphBuilder,
-    HUE_ROTATE_WGSL, LENS_FLARE_MULTI_WGSL, LENS_FLARE_WGSL, LEVELS_WGSL, LIFT_GAMMA_GAIN_WGSL,
-    LUMINANCE_SOURCE_REDUCTION_WGSL, LUMINANCE_SOURCE_WGSL, LUT3D_WGSL, Lut3d, PhaseCorrelation,
-    ProjectiveWarp, SATURATION_WGSL, TranslationWarp, VIBRANCE_WGSL, WHITE_BALANCE_WGSL,
-    blend_rgba8, blur_rgba8, dense_optical_flow_rgba8, equalize_rgb_rgba8, fft_2d,
+    AffineWarp, AutoLevelsGpuConfig, BLEND_WGSL, BRIGHTNESS_CONTRAST_WGSL, BilinearTranslationWarp,
+    BinaryMorphologyConfig, Blend, BlendMode, COLOR_GRADE_LUT_WGSL, COLOR_GRADE_WGSL, ColorGrade,
+    Complex32, DenseOpticalFlow, EXPOSURE_WGSL, EqualizationConfig, Fft2d, GAMMA_WGSL,
+    GaussianBlur, GpuStatisticsGraphBuilder, GrayscaleMorphologyConfig, HUE_ROTATE_WGSL,
+    HistogramAlphaPolicy, LENS_FLARE_MULTI_WGSL, LENS_FLARE_WGSL, LEVELS_WGSL,
+    LIFT_GAMMA_GAIN_WGSL, LUMINANCE_SOURCE_REDUCTION_WGSL, LUMINANCE_SOURCE_WGSL, LUT3D_WGSL,
+    Lut3d, MorphologyConfig, MorphologyOperation, MorphologyRadius, MorphologyTransform,
+    PhaseCorrelation, ProjectiveWarp, SATURATION_WGSL, TranslationWarp, VIBRANCE_WGSL,
+    WHITE_BALANCE_WGSL, auto_levels_rgba8, black_hat_rgba8, blend_rgba8, blur_rgba8, closing_rgba8,
+    dense_optical_flow_rgba8, dilate_rgba8, equalize_rgb_rgba8, erode_rgba8, fft_2d,
+    morphological_gradient_rgba8, opening_rgba8, top_hat_rgba8,
     translation_from_correlation_surface, warp_rgba8_affine, warp_rgba8_bilinear_translation,
     warp_rgba8_projective, warp_rgba8_translation,
 };
 use motionforge_core::{
-    AlphaMode, ColorMetadata, ColorSpace, DiscontinuityPolicy, FrameDesc, TextureDesc,
-    TextureUsage, Timestamp,
+    AlphaMode, BorderPolicy, ColorMetadata, ColorSpace, DiscontinuityPolicy, Extent, FrameDesc,
+    Roi, ScalarType, TensorLayout, TextureDesc, TextureUsage, TileShape, Timestamp,
 };
 use motionforge_gpu::{
-    Access, BufferBinding, BufferComputePass, BufferDesc, BufferUsage, ComputePass, Executor,
-    RenderGraph, ShaderId,
+    Access, AllocationCapability, AllocationCapabilityUnavailable, Backend, BufferBinding,
+    BufferComputePass, BufferDesc, BufferUsage, ComputePass, Executor, ExternalInferencePass,
+    ExternalOperationIdentity, ExternalPassExecutor, ExternalResourceLease, ExternalTensorBinding,
+    InferencePlacement, PlanStep, ProviderKind, ProviderPolicy, RenderGraph, ReportValue,
+    SegmentedEvent, SegmentedExecutor, ShaderId, TensorConversionKind, TensorConversionPass,
+    TensorConversionPlacement, TensorDescriptor, TensorMemory, TensorResource, TensorShape,
+    TileExecutionError,
 };
 
 #[test]
@@ -105,6 +114,45 @@ fn main(@builtin(global_invocation_id) id: vec3<u32>) {
     assert_eq!(
         backend.poll_submission(&mut submission).unwrap(),
         SubmissionStatus::Ready
+    );
+    let first_report = Backend::allocation_report(&backend);
+    assert_eq!(
+        first_report.physical_resource_reuse,
+        ReportValue::Available(0)
+    );
+    assert_eq!(
+        first_report.physical_memory_reuse,
+        ReportValue::Unavailable(motionforge_gpu::ReportUnavailable::Unsupported)
+    );
+
+    let (mut second_submission, mut second_ticket) = backend
+        .execute_with_buffer_readback(&frame, &plan, output_buffer, 0..(37 * 4))
+        .unwrap();
+    let second_values = loop {
+        if let Some(readback) = backend.poll_buffer_readback(&mut second_ticket).unwrap() {
+            break readback.into_u32s().unwrap();
+        }
+        std::thread::yield_now();
+    };
+    assert_eq!(
+        second_values,
+        input.iter().map(|value| value * 2).collect::<Vec<_>>()
+    );
+    assert_eq!(
+        backend.poll_submission(&mut second_submission).unwrap(),
+        SubmissionStatus::Ready
+    );
+    let second_report = Backend::allocation_report(&backend);
+    assert!(
+        matches!(
+            second_report.physical_resource_reuse,
+            ReportValue::Available(value) if value >= 2
+        ),
+        "the second graph-buffer frame must reuse pooled handles: {second_report:?}"
+    );
+    assert_eq!(
+        second_report.physical_memory_reuse,
+        ReportValue::Unavailable(motionforge_gpu::ReportUnavailable::Unsupported)
     );
 }
 
@@ -236,6 +284,394 @@ fn typed_buffer_readback_rejects_misaligned_values() {
         readback.into_u32s(),
         Err(WgpuBackendError::ReadbackType { .. })
     ));
+}
+
+#[test]
+fn graph_tensor_conversion_is_not_silently_skipped_by_wgpu() {
+    let backend = match WgpuBackend::new() {
+        Ok(backend) => backend,
+        Err(error) => {
+            eprintln!("skipping tensor conversion boundary validation: {error}");
+            return;
+        }
+    };
+    let descriptor = TextureDesc::rgba8_2d(1, 1, TextureUsage::COPY_SRC | TextureUsage::SAMPLED);
+    let mut graph = RenderGraph::new();
+    let texture = graph.import_texture(descriptor).unwrap();
+    let tensor = graph
+        .import_tensor(TensorResource::new(
+            "host.tensor",
+            TensorDescriptor {
+                scalar: ScalarType::F32,
+                shape: TensorShape::Static(vec![1, 1, 1, 4]),
+                layout: TensorLayout::NHWC,
+                strides: vec![16, 16, 16, 4],
+                alignment: 4,
+                memory: TensorMemory::Host,
+            },
+        ))
+        .unwrap();
+    graph
+        .add_tensor_conversion_pass(TensorConversionPass {
+            label: "image-to-host.tensor".into(),
+            kind: TensorConversionKind::ImageToTensor,
+            texture,
+            tensor,
+            placement: TensorConversionPlacement::HostStaging {
+                readback_copies: 1,
+                upload_copies: 0,
+            },
+        })
+        .unwrap();
+    let plan = graph.finish().unwrap();
+    assert_eq!(plan.steps().len(), 1);
+    assert!(matches!(
+        &plan.steps()[0],
+        PlanStep::TensorConversion { conversion, .. }
+            if conversion.label == "image-to-host.tensor"
+    ));
+
+    let frame = FrameDesc {
+        image: descriptor,
+        color: ColorMetadata {
+            color_space: ColorSpace::Srgb,
+            alpha_mode: AlphaMode::Opaque,
+        },
+        timestamp: Timestamp(0.0),
+        index: 0,
+    };
+    let mut executor = Executor::new(backend);
+    let error = match executor.execute(&frame, &plan) {
+        Ok(_) => panic!("wgpu must reject the unimplemented tensor conversion boundary"),
+        Err(error) => error,
+    };
+    assert!(matches!(
+        error,
+        WgpuBackendError::UnsupportedTensorConversion {
+            label,
+            kind: TensorConversionKind::ImageToTensor,
+            reason,
+        } if label == "image-to-host.tensor"
+            && reason.contains("Slice 3")
+    ));
+}
+
+#[test]
+fn execute_tiles_rejects_unregistered_shader_with_typed_pass_context() {
+    let backend = match WgpuBackend::new() {
+        Ok(backend) => backend,
+        Err(error) => {
+            if std::env::var_os("MOTIONFORGE_REQUIRE_GPU").is_some() {
+                panic!(
+                    "MOTIONFORGE_REQUIRE_GPU is set, but no usable wgpu adapter is available: {error}"
+                );
+            }
+            eprintln!("skipping tiled execution boundary validation: {error}");
+            return;
+        }
+    };
+    let descriptor = TextureDesc::rgba8_2d(1, 1, TextureUsage::SAMPLED | TextureUsage::STORAGE);
+    let mut graph = RenderGraph::new();
+    let input = graph.import_texture(descriptor).unwrap();
+    let output = graph.create_texture(descriptor).unwrap();
+    graph
+        .add_compute_pass(ComputePass {
+            label: "tile boundary pass".into(),
+            shader: ShaderId::new("motionforge.tileable.pointwise"),
+            reads: vec![input],
+            writes: vec![output],
+            workgroups: [1, 1, 1],
+            parameters: Vec::new(),
+        })
+        .unwrap();
+    let plan = graph.finish().unwrap();
+    let grid =
+        motionforge_gpu::TileGrid::new(Extent::new_2d(1, 1), TileShape::new(1, 1, 0).unwrap())
+            .unwrap();
+    let tile_plan = plan
+        .lower_tiles(output, grid, Roi::new(0, 0, 1, 1).unwrap())
+        .unwrap();
+    let frame = FrameDesc {
+        image: descriptor,
+        color: ColorMetadata {
+            color_space: ColorSpace::Srgb,
+            alpha_mode: AlphaMode::Opaque,
+        },
+        timestamp: Timestamp(0.0),
+        index: 0,
+    };
+
+    let mut executor = Executor::new(backend);
+    let error = match executor.execute_tiles(&frame, &plan, &tile_plan) {
+        Ok(_) => panic!("wgpu must not silently accept an unsupported tile ABI"),
+        Err(error) => error,
+    };
+    match error {
+        TileExecutionError::Backend(WgpuBackendError::UnsupportedTileExecution {
+            pass_index,
+            label,
+            reason,
+        }) => {
+            assert_eq!(pass_index, 0);
+            assert_eq!(label, "tile boundary pass");
+            assert!(
+                reason.contains("no tile-coordinate WGSL source is registered"),
+                "unexpected tile capability reason: {reason}"
+            );
+        }
+        other => panic!("expected typed tile capability boundary, got {other:?}"),
+    }
+}
+
+#[derive(Default)]
+struct AddOneHostProvider;
+
+impl ExternalPassExecutor for AddOneHostProvider {
+    type Error = motionforge_gpu::TraceError;
+
+    fn execute(
+        &mut self,
+        _pass: &ExternalInferencePass,
+        _lease: &ExternalResourceLease,
+    ) -> Result<(), Self::Error> {
+        Ok(())
+    }
+
+    fn execute_host_staged(
+        &mut self,
+        pass: &ExternalInferencePass,
+        _lease: &ExternalResourceLease,
+        inputs: &[motionforge_gpu::HostTensorPayload],
+    ) -> Result<Vec<motionforge_gpu::HostTensorPayload>, Self::Error> {
+        let input = inputs.first().expect("the provider receives one tensor");
+        let output = pass
+            .outputs
+            .first()
+            .expect("the provider produces one tensor");
+        let bytes = input
+            .bytes()
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .flat_map(|chunk| (f32::from_ne_bytes(*chunk) + 1.0).to_ne_bytes())
+            .collect::<Vec<_>>();
+        motionforge_gpu::HostTensorPayload::from_binding(output, bytes)
+            .map(|payload| vec![payload])
+            .map_err(|_| motionforge_gpu::TraceError)
+    }
+}
+
+#[test]
+fn host_staged_wgpu_bridge_round_trips_rgba32f_with_two_submissions() {
+    let backend = match WgpuBackend::new() {
+        Ok(backend) => backend,
+        Err(error) => {
+            if std::env::var_os("MOTIONFORGE_REQUIRE_GPU").is_some() {
+                panic!(
+                    "MOTIONFORGE_REQUIRE_GPU is set, but no usable wgpu adapter is available: {error}"
+                );
+            }
+            eprintln!("skipping host-staged wgpu bridge validation: {error}");
+            return;
+        }
+    };
+    let descriptor = TextureDesc::rgba32_float_2d(
+        1,
+        1,
+        TextureUsage::SAMPLED
+            | TextureUsage::STORAGE
+            | TextureUsage::COPY_SRC
+            | TextureUsage::COPY_DST,
+    );
+    let frame = FrameDesc {
+        image: descriptor,
+        color: ColorMetadata {
+            color_space: ColorSpace::Linear,
+            alpha_mode: AlphaMode::Opaque,
+        },
+        timestamp: Timestamp(0.0),
+        index: 0,
+    };
+    let tensor_descriptor = TensorDescriptor {
+        scalar: ScalarType::F32,
+        shape: TensorShape::Static(vec![1, 1, 1, 4]),
+        layout: TensorLayout::NHWC,
+        strides: vec![16, 16, 16, 4],
+        alignment: 4,
+        memory: TensorMemory::Host,
+    };
+
+    let mut graph = RenderGraph::new();
+    let source = graph.import_texture(descriptor).unwrap();
+    graph
+        .add_upload(
+            source,
+            [1.0_f32, 2.0, 3.0, 4.0]
+                .into_iter()
+                .flat_map(f32::to_ne_bytes)
+                .collect(),
+        )
+        .unwrap();
+    let prefix = graph.create_texture(descriptor).unwrap();
+    let provider_texture = graph.create_texture(descriptor).unwrap();
+    let output = graph.create_texture(descriptor).unwrap();
+    let input_tensor = graph
+        .create_tensor(TensorResource::new(
+            "prefix.tensor",
+            tensor_descriptor.clone(),
+        ))
+        .unwrap();
+    let output_tensor = graph
+        .create_tensor(TensorResource::new(
+            "provider.tensor",
+            tensor_descriptor.clone(),
+        ))
+        .unwrap();
+    let final_tensor = graph
+        .create_tensor(TensorResource::new(
+            "final.tensor",
+            tensor_descriptor.clone(),
+        ))
+        .unwrap();
+
+    let prefix_shader = ShaderId::new("motionforge.test.host-prefix");
+    graph
+        .register_wgsl(
+            prefix_shader.clone(),
+            r#"
+@group(0) @binding(0) var input_texture: texture_2d<f32>;
+@group(0) @binding(1) var output_texture: texture_storage_2d<rgba32float, write>;
+@compute @workgroup_size(1, 1, 1)
+fn main(@builtin(global_invocation_id) id: vec3<u32>) {
+    textureStore(output_texture, vec2<i32>(id.xy), textureLoad(input_texture, vec2<i32>(id.xy), 0));
+}
+"#,
+        )
+        .unwrap();
+    graph
+        .add_compute_pass(ComputePass {
+            label: "gpu.prefix".into(),
+            shader: prefix_shader,
+            reads: vec![source],
+            writes: vec![prefix],
+            workgroups: [1, 1, 1],
+            parameters: Vec::new(),
+        })
+        .unwrap();
+    graph
+        .add_tensor_conversion_pass(TensorConversionPass {
+            label: "prefix-to-host".into(),
+            kind: TensorConversionKind::ImageToTensor,
+            texture: prefix,
+            tensor: input_tensor,
+            placement: TensorConversionPlacement::HostStaging {
+                readback_copies: 1,
+                upload_copies: 0,
+            },
+        })
+        .unwrap();
+    graph
+        .add_external_inference_pass(ExternalInferencePass {
+            label: "provider.add-one".into(),
+            operation: "test.add-one".into(),
+            identity: ExternalOperationIdentity {
+                model_hash: [7; 32],
+                signature_hash: [8; 32],
+                runtime_abi: "test-provider-1".into(),
+            },
+            inputs: vec![ExternalTensorBinding {
+                name: "input".into(),
+                tensor: input_tensor,
+                descriptor: tensor_descriptor.clone(),
+            }],
+            outputs: vec![ExternalTensorBinding {
+                name: "output".into(),
+                tensor: output_tensor,
+                descriptor: tensor_descriptor.clone(),
+            }],
+            provider: ProviderPolicy::required(ProviderKind::Cpu),
+            placement: InferencePlacement::HostStaging,
+        })
+        .unwrap();
+    graph
+        .add_tensor_conversion_pass(TensorConversionPass {
+            label: "host-to-provider-image".into(),
+            kind: TensorConversionKind::TensorToImage,
+            texture: provider_texture,
+            tensor: output_tensor,
+            placement: TensorConversionPlacement::HostStaging {
+                readback_copies: 0,
+                upload_copies: 1,
+            },
+        })
+        .unwrap();
+
+    let suffix_shader = ShaderId::new("motionforge.test.host-suffix");
+    graph
+        .register_wgsl(
+            suffix_shader.clone(),
+            r#"
+@group(0) @binding(0) var input_texture: texture_2d<f32>;
+@group(0) @binding(1) var output_texture: texture_storage_2d<rgba32float, write>;
+@compute @workgroup_size(1, 1, 1)
+fn main(@builtin(global_invocation_id) id: vec3<u32>) {
+    textureStore(output_texture, vec2<i32>(id.xy), textureLoad(input_texture, vec2<i32>(id.xy), 0));
+}
+"#,
+        )
+        .unwrap();
+    graph
+        .add_compute_pass(ComputePass {
+            label: "gpu.suffix".into(),
+            shader: suffix_shader,
+            reads: vec![provider_texture],
+            writes: vec![output],
+            workgroups: [1, 1, 1],
+            parameters: Vec::new(),
+        })
+        .unwrap();
+    graph
+        .add_tensor_conversion_pass(TensorConversionPass {
+            label: "final-to-host".into(),
+            kind: TensorConversionKind::ImageToTensor,
+            texture: output,
+            tensor: final_tensor,
+            placement: TensorConversionPlacement::HostStaging {
+                readback_copies: 1,
+                upload_copies: 0,
+            },
+        })
+        .unwrap();
+    let plan = graph.finish().unwrap();
+
+    let mut executor = SegmentedExecutor::new(backend, AddOneHostProvider);
+    let mut bridge = WgpuHostTensorBridge::new();
+    let (report, outputs) = executor
+        .execute_host_staged_with_bridge(&frame, &plan, &mut bridge)
+        .unwrap();
+
+    let expected_output = [2.0_f32, 3.0, 4.0, 5.0]
+        .into_iter()
+        .flat_map(f32::to_ne_bytes)
+        .collect::<Vec<_>>();
+    assert_eq!(report.gpu_submissions(), 2);
+    assert_eq!(report.host_readback_bytes(), 32);
+    assert_eq!(report.host_upload_bytes(), 16);
+    assert_eq!(report.host_copy_count(), 3);
+    assert!(
+        report
+            .events()
+            .contains(&SegmentedEvent::GpuSubmitted { segment: 0 })
+    );
+    assert!(
+        report
+            .events()
+            .contains(&SegmentedEvent::GpuSubmitted { segment: 1 })
+    );
+    assert_eq!(outputs[0].tensor(), output_tensor);
+    assert_eq!(outputs[1].tensor(), final_tensor);
+    assert_eq!(outputs[0].bytes(), expected_output.as_slice());
+    assert_eq!(outputs[1].bytes(), expected_output.as_slice());
 }
 
 fn as_bytes(values: &[u32]) -> Vec<u8> {
@@ -436,6 +872,7 @@ fn binds_latest_history_texture_as_a_graph_sampled_input() {
 fn main(@builtin(global_invocation_id) id: vec3<u32>) {
 textureStore(output_texture, vec2<i32>(id.xy), textureLoad(input_texture, vec2<i32>(id.xy), 0));
 }
+
 "#,
         )
         .unwrap();
@@ -462,6 +899,90 @@ textureStore(output_texture, vec2<i32>(id.xy), textureLoad(input_texture, vec2<i
         executor.poll_submission(&mut submission).unwrap(),
         SubmissionStatus::Ready
     );
+}
+
+#[test]
+fn temporal_submission_publishes_history_only_after_completion() {
+    let mut backend = match WgpuBackend::new() {
+        Ok(backend) => backend,
+        Err(error) => {
+            eprintln!("skipping temporal submission ordering validation: {error}");
+            return;
+        }
+    };
+    let descriptor = TextureDesc::rgba8_2d(
+        1,
+        1,
+        TextureUsage::COPY_DST | TextureUsage::SAMPLED | TextureUsage::STORAGE,
+    );
+    let mut graph = RenderGraph::new();
+    let input = graph.import_texture(descriptor).unwrap();
+    let history = graph.import_history_texture(descriptor).unwrap();
+    let output = graph.create_texture(descriptor).unwrap();
+    graph.add_upload(input, vec![255, 0, 0, 255]).unwrap();
+    let shader = ShaderId::new("test.temporal.ordering");
+    graph
+        .register_wgsl(
+            shader.clone(),
+            r#"
+@group(0) @binding(0) var input_image: texture_2d<f32>;
+@group(0) @binding(1) var output_image: texture_storage_2d<rgba8unorm, write>;
+@group(0) @binding(2) var<uniform> parameters: vec4<f32>;
+@group(0) @binding(3) var history_image: texture_2d<f32>;
+@compute @workgroup_size(1, 1, 1)
+fn main(@builtin(global_invocation_id) id: vec3<u32>) {
+    textureStore(output_image, vec2<i32>(id.xy), textureLoad(input_image, vec2<i32>(id.xy), 0));
+}
+"#,
+        )
+        .unwrap();
+    graph
+        .add_compute_pass(ComputePass {
+            label: "temporal ordering".into(),
+            shader,
+            reads: vec![input, history],
+            writes: vec![output],
+            workgroups: [1, 1, 1],
+            parameters: vec![0; 16],
+        })
+        .unwrap();
+    let plan = graph.finish().unwrap();
+    let frame = FrameDesc {
+        image: descriptor,
+        color: ColorMetadata {
+            color_space: ColorSpace::Srgb,
+            alpha_mode: AlphaMode::Opaque,
+        },
+        timestamp: Timestamp(0.0),
+        index: 0,
+    };
+    let mut history_state = backend.create_history(descriptor, 1).unwrap();
+    let (mut submission, mut readback, slot) = backend
+        .execute_temporal_with_readback(
+            &frame,
+            &plan,
+            output,
+            (1, 1),
+            TemporalExecution {
+                history: &mut history_state,
+                history_texture: history,
+                seed_from_input: true,
+                input_texture: input,
+            },
+        )
+        .unwrap();
+    assert!(!history_state.is_initialized());
+    loop {
+        if backend.poll_readback(&mut readback).unwrap().is_some()
+            && backend.poll_submission(&mut submission).unwrap() == SubmissionStatus::Ready
+        {
+            break;
+        }
+        std::thread::yield_now();
+    }
+    assert!(!history_state.is_initialized());
+    history_state.publish_write_slot(slot);
+    assert!(history_state.is_initialized());
 }
 
 #[test]
@@ -535,6 +1056,779 @@ fn executes_a_graph_plan_and_reads_back_the_result() {
 }
 
 #[test]
+fn native_wgpu_pointwise_tiles_match_cpu_reference_on_partial_tiles() {
+    let backend = match WgpuBackend::new() {
+        Ok(backend) => backend,
+        Err(error) => {
+            if std::env::var_os("MOTIONFORGE_REQUIRE_GPU").is_some() {
+                panic!(
+                    "MOTIONFORGE_REQUIRE_GPU is set, but no usable wgpu adapter is available: {error}"
+                );
+            }
+            eprintln!("skipping native pointwise tile validation: {error}");
+            return;
+        }
+    };
+    let width = 19_u32;
+    let height = 13_u32;
+    let input = (0..(width * height * 4))
+        .map(|index| ((index * 29 + 7) % 256) as u8)
+        .collect::<Vec<_>>();
+    let (pixels, remainder) = input.as_chunks::<4>();
+    assert!(remainder.is_empty());
+    let expected = pixels
+        .iter()
+        .flat_map(|pixel| [255 - pixel[0], 255 - pixel[1], 255 - pixel[2], pixel[3]])
+        .collect::<Vec<_>>();
+
+    let mut graph = RenderGraph::new();
+    let input_texture = graph
+        .import_texture(TextureDesc::rgba8_2d(
+            width,
+            height,
+            TextureUsage::SAMPLED | TextureUsage::COPY_DST,
+        ))
+        .unwrap();
+    let output_texture = graph
+        .create_texture(TextureDesc::rgba8_2d(
+            width,
+            height,
+            TextureUsage::SAMPLED | TextureUsage::STORAGE | TextureUsage::COPY_SRC,
+        ))
+        .unwrap();
+    graph.add_upload(input_texture, input).unwrap();
+    let shader = ShaderId::new("motionforge.tileable.pointwise.invert");
+    graph
+        .register_wgsl(
+            shader.clone(),
+            r#"
+struct TileParams {
+    core_origin: vec2<u32>,
+    core_extent: vec2<u32>,
+    source_origin: vec2<u32>,
+    source_extent: vec2<u32>,
+    image_extent: vec2<u32>,
+    border_policy: u32,
+    _padding: u32,
+};
+@group(0) @binding(0) var input_texture: texture_2d<f32>;
+@group(0) @binding(1) var output_texture: texture_storage_2d<rgba8unorm, write>;
+@group(0) @binding(2) var<uniform> tile: TileParams;
+@compute @workgroup_size(16, 16, 1)
+fn main(@builtin(global_invocation_id) id: vec3<u32>) {
+    if (id.x >= tile.core_extent.x || id.y >= tile.core_extent.y) { return; }
+    let coordinate = tile.core_origin + id.xy;
+    let value = textureLoad(input_texture, vec2<i32>(coordinate), 0);
+    textureStore(output_texture, vec2<i32>(coordinate), vec4<f32>(1.0 - value.rgb, value.a));
+}
+"#,
+        )
+        .unwrap();
+    graph
+        .add_compute_pass(ComputePass {
+            label: "tile pointwise invert".into(),
+            shader,
+            reads: vec![input_texture],
+            writes: vec![output_texture],
+            workgroups: [2, 1, 1],
+            parameters: Vec::new(),
+        })
+        .unwrap();
+    let plan = graph.finish().unwrap();
+    let tiles = plan
+        .lower_tiles_with_border(
+            output_texture,
+            motionforge_core::TileGrid::new(
+                Extent::new_2d(width, height),
+                TileShape::new(7, 5, 0).unwrap(),
+            )
+            .unwrap(),
+            Roi::new(0, 0, width, height).unwrap(),
+            BorderPolicy::Clamp,
+        )
+        .unwrap();
+    let frame = FrameDesc {
+        image: TextureDesc::rgba8_2d(width, height, TextureUsage::SAMPLED),
+        color: ColorMetadata {
+            color_space: ColorSpace::Srgb,
+            alpha_mode: AlphaMode::Opaque,
+        },
+        timestamp: Timestamp(0.0),
+        index: 0,
+    };
+    let mut executor = Executor::new(backend);
+    let (mut submission, report) = executor
+        .execute_tiles(&frame, &plan, &tiles)
+        .expect("pointwise tile plan must execute on wgpu");
+    let mut readback = executor
+        .backend_mut()
+        .begin_readback_for_submission(&submission, output_texture, width, height)
+        .expect("pointwise tile output must remain readable through its submission");
+    let actual = loop {
+        if let Some(bytes) = executor.backend_mut().poll_readback(&mut readback).unwrap() {
+            break bytes;
+        }
+        std::thread::yield_now();
+    };
+    while executor.poll_submission(&mut submission).unwrap() == SubmissionStatus::Pending {
+        std::thread::yield_now();
+    }
+    assert_eq!(report.submissions, ReportValue::Available(1));
+    assert_eq!(report.tiling.dispatched_tiles, ReportValue::Available(9));
+    assert_eq!(actual, expected);
+}
+
+#[test]
+fn native_wgpu_tiled_gaussian_matches_independent_cpu_reference() {
+    let backend = match WgpuBackend::new() {
+        Ok(backend) => backend,
+        Err(error) => {
+            if std::env::var_os("MOTIONFORGE_REQUIRE_GPU").is_some() {
+                panic!(
+                    "MOTIONFORGE_REQUIRE_GPU is set, but no usable wgpu adapter is available: {error}"
+                );
+            }
+            eprintln!("skipping native Gaussian tile validation: {error}");
+            return;
+        }
+    };
+    let width = 19_u32;
+    let height = 13_u32;
+    let input = (0..(width * height * 4))
+        .map(|index| ((index * 17 + 3) % 256) as u8)
+        .collect::<Vec<_>>();
+    let blur = GaussianBlur::new(2, 1.0).unwrap();
+    let expected = blur_rgba8(&input, width, height, blur).unwrap();
+
+    let mut graph = RenderGraph::new();
+    let input_texture = graph
+        .import_texture(TextureDesc::rgba8_2d(
+            width,
+            height,
+            TextureUsage::SAMPLED | TextureUsage::COPY_DST,
+        ))
+        .unwrap();
+    graph.add_upload(input_texture, input).unwrap();
+    let output_texture = blur.add_to_graph(&mut graph, input_texture).unwrap();
+    let plan = graph.finish().unwrap();
+    let tiles = plan
+        .lower_tiles_with_border(
+            output_texture,
+            motionforge_core::TileGrid::new(
+                Extent::new_2d(width, height),
+                TileShape::new(7, 5, blur.radius).unwrap(),
+            )
+            .unwrap(),
+            Roi::new(0, 0, width, height).unwrap(),
+            BorderPolicy::Clamp,
+        )
+        .unwrap();
+    let frame = FrameDesc {
+        image: TextureDesc::rgba8_2d(width, height, TextureUsage::SAMPLED),
+        color: ColorMetadata {
+            color_space: ColorSpace::Srgb,
+            alpha_mode: AlphaMode::Opaque,
+        },
+        timestamp: Timestamp(0.0),
+        index: 0,
+    };
+    let mut executor = Executor::new(backend);
+    let (mut submission, report) = executor
+        .execute_tiles(&frame, &plan, &tiles)
+        .expect("Gaussian tile plan must execute on wgpu");
+    let mut readback = executor
+        .backend_mut()
+        .begin_readback_for_submission(&submission, output_texture, width, height)
+        .expect("Gaussian tile output must remain readable through its submission");
+    let actual = loop {
+        if let Some(bytes) = executor.backend_mut().poll_readback(&mut readback).unwrap() {
+            break bytes;
+        }
+        std::thread::yield_now();
+    };
+    while executor.poll_submission(&mut submission).unwrap() == SubmissionStatus::Pending {
+        std::thread::yield_now();
+    }
+    assert_eq!(report.tiling.dispatched_tiles, ReportValue::Available(18));
+    for (index, (actual, expected)) in actual.iter().zip(expected.iter()).enumerate() {
+        assert!(
+            (*actual as i16 - *expected as i16).abs() <= 2,
+            "tiled Gaussian byte {index} differs: GPU={actual}, CPU={expected}"
+        );
+    }
+}
+
+#[test]
+fn allocation_report_proves_graph_pool_handle_reuse_without_memory_aliasing_claims() {
+    let mut backend = match WgpuBackend::new() {
+        Ok(backend) => backend,
+        Err(error) => {
+            if std::env::var_os("MOTIONFORGE_REQUIRE_GPU").is_some() {
+                panic!(
+                    "MOTIONFORGE_REQUIRE_GPU is set, but no usable wgpu adapter is available: {error}"
+                );
+            }
+            eprintln!("skipping allocation reuse validation: {error}");
+            return;
+        }
+    };
+    assert_eq!(
+        Backend::allocation_capabilities(&backend).resource_handle_reuse,
+        AllocationCapability::Available
+    );
+    assert_eq!(
+        Backend::allocation_capabilities(&backend).physical_memory_aliasing,
+        AllocationCapability::Unavailable(AllocationCapabilityUnavailable::Unsupported)
+    );
+
+    let width = 4;
+    let height = 4;
+    let descriptor = TextureDesc::rgba8_2d(
+        width,
+        height,
+        TextureUsage::SAMPLED | TextureUsage::COPY_DST,
+    );
+    let mut graph = RenderGraph::new();
+    let input = graph.import_texture(descriptor).unwrap();
+    graph
+        .add_upload(input, vec![127; (width * height * 4) as usize])
+        .unwrap();
+    let blur = GaussianBlur::new(1, 1.0).unwrap();
+    let intermediate = blur.add_to_graph(&mut graph, input).unwrap();
+    let output = blur.add_to_graph(&mut graph, intermediate).unwrap();
+    let plan = graph.finish().unwrap();
+    let logical_reuse_count = plan.allocation_plan().logical_reuse_count();
+    assert!(
+        logical_reuse_count >= 1,
+        "the graph must contain compatible non-overlapping transient resources"
+    );
+
+    let frame = FrameDesc {
+        image: TextureDesc::rgba8_2d(width, height, TextureUsage::SAMPLED),
+        color: ColorMetadata {
+            color_space: ColorSpace::Srgb,
+            alpha_mode: AlphaMode::Opaque,
+        },
+        timestamp: Timestamp(0.0),
+        index: 0,
+    };
+
+    for index in 0..2 {
+        let mut frame = frame;
+        frame.index = index;
+        let (mut submission, mut ticket) = backend
+            .execute_with_readback(&frame, &plan, output, width, height)
+            .unwrap();
+        loop {
+            if backend.poll_readback(&mut ticket).unwrap().is_some() {
+                break;
+            }
+            std::thread::yield_now();
+        }
+        drop(ticket);
+        loop {
+            if backend.poll_submission(&mut submission).unwrap() == SubmissionStatus::Ready {
+                break;
+            }
+            std::thread::yield_now();
+        }
+
+        let report = Backend::allocation_report(&backend);
+        assert_eq!(
+            report.logical_slot_reuse,
+            ReportValue::Available(logical_reuse_count),
+            "logical reuse must come from the neutral allocation plan"
+        );
+        assert_eq!(
+            report.physical_memory_reuse,
+            ReportValue::Unavailable(motionforge_gpu::ReportUnavailable::Unsupported),
+            "wgpu cannot prove driver-memory aliasing"
+        );
+        if index == 0 {
+            assert_eq!(report.physical_resource_reuse, ReportValue::Available(0));
+        } else {
+            assert!(
+                matches!(
+                    report.physical_resource_reuse,
+                    ReportValue::Available(value) if value >= 2
+                ),
+                "the second compatible frame must reuse both pooled transient textures: {report:?}"
+            );
+        }
+    }
+}
+
+#[test]
+fn executes_grayscale_morphology_against_cpu_reference_on_non_aligned_rgba8_input() {
+    let width = 17;
+    let height = 9;
+    let input_data = (0..width * height * 4)
+        .map(|index| ((index * 29 + 7) % 256) as u8)
+        .collect::<Vec<_>>();
+    let config = GrayscaleMorphologyConfig::new(MorphologyRadius::square(1).unwrap());
+    let expected_dilate = dilate_rgba8(&input_data, width, height, config).unwrap();
+    let expected_erode = erode_rgba8(&input_data, width, height, config).unwrap();
+    let frame = FrameDesc {
+        image: TextureDesc::rgba8_2d(width, height, TextureUsage::SAMPLED),
+        color: ColorMetadata {
+            color_space: ColorSpace::Srgb,
+            alpha_mode: AlphaMode::Opaque,
+        },
+        timestamp: Timestamp(0.0),
+        index: 0,
+    };
+
+    for (operation, expected) in [
+        (MorphologyOperation::Dilate, expected_dilate),
+        (MorphologyOperation::Erode, expected_erode),
+    ] {
+        let mut graph = RenderGraph::new();
+        let input = graph
+            .import_texture(TextureDesc::rgba8_2d(
+                width,
+                height,
+                TextureUsage::SAMPLED | TextureUsage::COPY_DST,
+            ))
+            .unwrap();
+        graph.add_upload(input, input_data.clone()).unwrap();
+        let output = config.add_to_graph(&mut graph, input, operation).unwrap();
+        let plan = graph.finish().unwrap();
+        let backend = match WgpuBackend::new() {
+            Ok(backend) => backend,
+            Err(error) => {
+                eprintln!("skipping morphology GPU validation: {error}");
+                return;
+            }
+        };
+        let mut executor = Executor::new(backend);
+        let (mut submission, mut readback) = executor
+            .backend_mut()
+            .execute_with_readback(&frame, &plan, output, width, height)
+            .unwrap();
+        let mut actual = Vec::with_capacity(expected.len());
+        let actual = loop {
+            if executor
+                .backend_mut()
+                .poll_readback_into(&mut readback, &mut actual)
+                .unwrap()
+            {
+                break actual;
+            }
+            std::thread::yield_now();
+        };
+        assert_eq!(
+            actual, expected,
+            "GPU morphology mismatch for {operation:?}"
+        );
+        assert_eq!(
+            executor.poll_submission(&mut submission).unwrap(),
+            SubmissionStatus::Ready
+        );
+    }
+}
+
+#[test]
+fn executes_luminance_morphology_with_exact_reference_quantization() {
+    let backend = match WgpuBackend::new() {
+        Ok(backend) => backend,
+        Err(error) => {
+            eprintln!("skipping morphology luminance validation: {error}");
+            return;
+        }
+    };
+    let width = 3;
+    let height = 1;
+    let input_data = vec![
+        255, 0, 0, 17, // red
+        0, 255, 0, 29, // green
+        0, 0, 255, 43, // blue
+    ];
+    let config = GrayscaleMorphologyConfig::new(MorphologyRadius::square(1).unwrap());
+    let expected = dilate_rgba8(&input_data, width, height, config).unwrap();
+    let mut graph = RenderGraph::new();
+    let input = graph
+        .import_texture(TextureDesc::rgba8_2d(
+            width,
+            height,
+            TextureUsage::SAMPLED | TextureUsage::COPY_DST,
+        ))
+        .unwrap();
+    graph.add_upload(input, input_data).unwrap();
+    let output = config
+        .add_to_graph(&mut graph, input, MorphologyOperation::Dilate)
+        .unwrap();
+    let plan = graph.finish().unwrap();
+    let frame = FrameDesc {
+        image: TextureDesc::rgba8_2d(width, height, TextureUsage::SAMPLED),
+        color: ColorMetadata {
+            color_space: ColorSpace::Srgb,
+            alpha_mode: AlphaMode::Opaque,
+        },
+        timestamp: Timestamp(0.0),
+        index: 0,
+    };
+    let mut executor = Executor::new(backend);
+    let (mut submission, mut readback) = executor
+        .backend_mut()
+        .execute_with_readback(&frame, &plan, output, width, height)
+        .unwrap();
+    let mut actual = Vec::new();
+    loop {
+        if executor
+            .backend_mut()
+            .poll_readback_into(&mut readback, &mut actual)
+            .unwrap()
+        {
+            break;
+        }
+        std::thread::yield_now();
+    }
+    assert_eq!(actual, expected);
+    assert_eq!(
+        executor.poll_submission(&mut submission).unwrap(),
+        SubmissionStatus::Ready
+    );
+}
+
+#[test]
+fn executes_binary_morphology_composites_against_independent_fixture() {
+    let width = 3;
+    let height = 3;
+    let input = [
+        0, 0, 0, 73, 0, 0, 0, 73, 0, 0, 0, 73, 0, 0, 0, 73, 255, 255, 255, 73, 0, 0, 0, 73, 0, 0,
+        0, 73, 0, 0, 0, 73, 0, 0, 0, 73,
+    ];
+    let black = [0, 0, 0, 73].repeat(9);
+    let white = [255, 255, 255, 73].repeat(9);
+    let center = input.to_vec();
+    let mut all_except_center = white.clone();
+    all_except_center[16..19].fill(0);
+    let config = BinaryMorphologyConfig::new(128, MorphologyRadius::square(1).unwrap());
+    let frame = FrameDesc {
+        image: TextureDesc::rgba8_2d(width, height, TextureUsage::SAMPLED),
+        color: ColorMetadata {
+            color_space: ColorSpace::Srgb,
+            alpha_mode: AlphaMode::Opaque,
+        },
+        timestamp: Timestamp(0.0),
+        index: 0,
+    };
+
+    for (transform, expected) in [
+        (
+            MorphologyTransform::Primitive(MorphologyOperation::Dilate),
+            white.clone(),
+        ),
+        (
+            MorphologyTransform::Primitive(MorphologyOperation::Erode),
+            black.clone(),
+        ),
+        (MorphologyTransform::Opening, black.clone()),
+        (MorphologyTransform::Closing, white.clone()),
+        (MorphologyTransform::Gradient, white.clone()),
+        (MorphologyTransform::TopHat, center),
+        (MorphologyTransform::BlackHat, all_except_center),
+    ] {
+        let mut graph = RenderGraph::new();
+        let input_texture = graph
+            .import_texture(TextureDesc::rgba8_2d(
+                width,
+                height,
+                TextureUsage::SAMPLED | TextureUsage::COPY_DST,
+            ))
+            .unwrap();
+        graph.add_upload(input_texture, input.to_vec()).unwrap();
+        let output = MorphologyConfig::from(config)
+            .add_transform_to_graph(&mut graph, input_texture, transform)
+            .unwrap();
+        let plan = graph.finish().unwrap();
+        let backend = match WgpuBackend::new() {
+            Ok(backend) => backend,
+            Err(error) => {
+                eprintln!("skipping binary morphology GPU validation: {error}");
+                return;
+            }
+        };
+        let mut executor = Executor::new(backend);
+        let (mut submission, mut readback) = executor
+            .backend_mut()
+            .execute_with_readback(&frame, &plan, output, width, height)
+            .unwrap();
+        let mut actual = Vec::new();
+        while !executor
+            .backend_mut()
+            .poll_readback_into(&mut readback, &mut actual)
+            .unwrap()
+        {
+            std::thread::yield_now();
+        }
+        assert_eq!(actual, expected, "binary transform {transform:?} mismatch");
+        assert_eq!(
+            executor.poll_submission(&mut submission).unwrap(),
+            SubmissionStatus::Ready
+        );
+    }
+}
+
+#[test]
+fn executes_binary_and_composite_morphology_against_cpu_reference_on_partial_workgroups() {
+    let backend = match WgpuBackend::new() {
+        Ok(backend) => backend,
+        Err(error) => {
+            eprintln!("skipping binary morphology GPU validation: {error}");
+            return;
+        }
+    };
+    let width = 7;
+    let height = 5;
+    let input = (0..width * height)
+        .flat_map(|index| {
+            let value = if index % 7 == 0 || index == 16 {
+                255
+            } else {
+                0
+            };
+            [value, value, value, 37]
+        })
+        .collect::<Vec<_>>();
+    let config = motionforge_algorithms::BinaryMorphologyConfig::new(
+        128,
+        MorphologyRadius::square(1).unwrap(),
+    );
+    let transforms = [
+        (
+            MorphologyTransform::Primitive(MorphologyOperation::Dilate),
+            dilate_rgba8(&input, width, height, config).unwrap(),
+        ),
+        (
+            MorphologyTransform::Primitive(MorphologyOperation::Erode),
+            erode_rgba8(&input, width, height, config).unwrap(),
+        ),
+        (
+            MorphologyTransform::Opening,
+            opening_rgba8(&input, width, height, config).unwrap(),
+        ),
+        (
+            MorphologyTransform::Closing,
+            closing_rgba8(&input, width, height, config).unwrap(),
+        ),
+        (
+            MorphologyTransform::Gradient,
+            morphological_gradient_rgba8(&input, width, height, config).unwrap(),
+        ),
+        (
+            MorphologyTransform::TopHat,
+            top_hat_rgba8(&input, width, height, config).unwrap(),
+        ),
+        (
+            MorphologyTransform::BlackHat,
+            black_hat_rgba8(&input, width, height, config).unwrap(),
+        ),
+    ];
+    let frame = FrameDesc {
+        image: TextureDesc::rgba8_2d(width, height, TextureUsage::SAMPLED),
+        color: ColorMetadata {
+            color_space: ColorSpace::Srgb,
+            alpha_mode: AlphaMode::Opaque,
+        },
+        timestamp: Timestamp(0.0),
+        index: 0,
+    };
+    let mut executor = Executor::new(backend);
+
+    for (transform, expected) in transforms {
+        let mut graph = RenderGraph::new();
+        let input_texture = graph
+            .import_texture(TextureDesc::rgba8_2d(
+                width,
+                height,
+                TextureUsage::SAMPLED | TextureUsage::COPY_DST,
+            ))
+            .unwrap();
+        graph.add_upload(input_texture, input.clone()).unwrap();
+        let output = MorphologyConfig::from(config)
+            .add_transform_to_graph(&mut graph, input_texture, transform)
+            .unwrap();
+        let plan = graph.finish().unwrap();
+        let (mut submission, mut readback) = executor
+            .backend_mut()
+            .execute_with_readback(&frame, &plan, output, width, height)
+            .unwrap();
+        let mut actual = Vec::new();
+        loop {
+            if executor
+                .backend_mut()
+                .poll_readback_into(&mut readback, &mut actual)
+                .unwrap()
+            {
+                break;
+            }
+            std::thread::yield_now();
+        }
+        assert_eq!(
+            actual, expected,
+            "GPU morphology mismatch for {transform:?}"
+        );
+        assert_eq!(
+            executor.poll_submission(&mut submission).unwrap(),
+            SubmissionStatus::Ready
+        );
+    }
+}
+
+#[test]
+fn executes_binary_morphology_transforms_against_an_independent_reference() {
+    let width = 7;
+    let height = 5;
+    let input = (0..width * height)
+        .flat_map(|index| {
+            let foreground = index == 8 || index == 16 || index == 17 || index == 18;
+            let value = if foreground { 255 } else { 0 };
+            [value, value, value, 77]
+        })
+        .collect::<Vec<_>>();
+    let config = BinaryMorphologyConfig::new(128, MorphologyRadius::square(1).unwrap());
+    let frame = FrameDesc {
+        image: TextureDesc::rgba8_2d(width, height, TextureUsage::SAMPLED),
+        color: ColorMetadata {
+            color_space: ColorSpace::Srgb,
+            alpha_mode: AlphaMode::Opaque,
+        },
+        timestamp: Timestamp(0.0),
+        index: 0,
+    };
+
+    for transform in [
+        MorphologyTransform::Primitive(MorphologyOperation::Dilate),
+        MorphologyTransform::Primitive(MorphologyOperation::Erode),
+        MorphologyTransform::Opening,
+        MorphologyTransform::Closing,
+        MorphologyTransform::Gradient,
+        MorphologyTransform::TopHat,
+        MorphologyTransform::BlackHat,
+    ] {
+        let mut graph = RenderGraph::new();
+        let input_texture = graph
+            .import_texture(TextureDesc::rgba8_2d(
+                width,
+                height,
+                TextureUsage::SAMPLED | TextureUsage::COPY_DST,
+            ))
+            .unwrap();
+        graph.add_upload(input_texture, input.clone()).unwrap();
+        let output = MorphologyConfig::from(config)
+            .add_transform_to_graph(&mut graph, input_texture, transform)
+            .unwrap();
+        let plan = graph.finish().unwrap();
+        let expected = binary_reference_transform(&input, width, height, transform);
+        let backend = match WgpuBackend::new() {
+            Ok(backend) => backend,
+            Err(error) => {
+                eprintln!("skipping binary morphology validation: {error}");
+                return;
+            }
+        };
+        let mut executor = Executor::new(backend);
+        let (mut submission, mut readback) = executor
+            .backend_mut()
+            .execute_with_readback(&frame, &plan, output, width, height)
+            .unwrap();
+        let actual = loop {
+            if let Some(bytes) = executor.backend_mut().poll_readback(&mut readback).unwrap() {
+                break bytes;
+            }
+            std::thread::yield_now();
+        };
+        assert_eq!(
+            actual, expected,
+            "binary morphology mismatch for {transform:?}"
+        );
+        assert_eq!(
+            executor.poll_submission(&mut submission).unwrap(),
+            SubmissionStatus::Ready
+        );
+    }
+}
+
+fn binary_reference_transform(
+    input: &[u8],
+    width: u32,
+    height: u32,
+    transform: MorphologyTransform,
+) -> Vec<u8> {
+    let primitive = |source: &[u8], dilate: bool| {
+        let mut output = vec![0; source.len()];
+        for y in 0..height {
+            for x in 0..width {
+                let mut value = if dilate { 0 } else { 255 };
+                for offset_y in -1_i32..=1 {
+                    for offset_x in -1_i32..=1 {
+                        let sample_x = (x as i32 + offset_x).clamp(0, width as i32 - 1) as u32;
+                        let sample_y = (y as i32 + offset_y).clamp(0, height as i32 - 1) as u32;
+                        let index = ((sample_y * width + sample_x) * 4) as usize;
+                        let sample = if source[index] >= 128 { 255 } else { 0 };
+                        value = if dilate {
+                            value.max(sample)
+                        } else {
+                            value.min(sample)
+                        };
+                    }
+                }
+                let index = ((y * width + x) * 4) as usize;
+                output[index..index + 3].fill(value);
+                output[index + 3] = 77;
+            }
+        }
+        output
+    };
+    let subtract = |minuend: &[u8], subtrahend: &[u8]| {
+        let (minuend, minuend_remainder) = minuend.as_chunks::<4>();
+        let (subtrahend, subtrahend_remainder) = subtrahend.as_chunks::<4>();
+        assert!(minuend_remainder.is_empty() && subtrahend_remainder.is_empty());
+        minuend
+            .iter()
+            .zip(subtrahend)
+            .flat_map(|(left, right)| {
+                [
+                    left[0].saturating_sub(right[0]),
+                    left[1].saturating_sub(right[1]),
+                    left[2].saturating_sub(right[2]),
+                    77,
+                ]
+            })
+            .collect::<Vec<_>>()
+    };
+
+    match transform {
+        MorphologyTransform::Primitive(MorphologyOperation::Dilate) => primitive(input, true),
+        MorphologyTransform::Primitive(MorphologyOperation::Erode) => primitive(input, false),
+        MorphologyTransform::Opening => {
+            let eroded = primitive(input, false);
+            primitive(&eroded, true)
+        }
+        MorphologyTransform::Closing => {
+            let dilated = primitive(input, true);
+            primitive(&dilated, false)
+        }
+        MorphologyTransform::Gradient => {
+            let dilated = primitive(input, true);
+            let eroded = primitive(input, false);
+            subtract(&dilated, &eroded)
+        }
+        MorphologyTransform::TopHat => {
+            let eroded = primitive(input, false);
+            let opened = primitive(&eroded, true);
+            subtract(input, &opened)
+        }
+        MorphologyTransform::BlackHat => {
+            let dilated = primitive(input, true);
+            let closed = primitive(&dilated, false);
+            subtract(&closed, input)
+        }
+    }
+}
+
+#[test]
 fn executes_gpu_equalization_with_texture_and_storage_stages() {
     let backend = match WgpuBackend::new() {
         Ok(backend) => backend,
@@ -597,6 +1891,90 @@ fn executes_gpu_equalization_with_texture_and_storage_stages() {
                 "equalization mismatch at byte {index}: actual={actual} expected={expected}"
             );
         }
+    }
+    assert_eq!(
+        executor.poll_submission(&mut submission).unwrap(),
+        SubmissionStatus::Ready
+    );
+}
+
+#[test]
+fn executes_gpu_auto_levels_with_percentile_parameters() {
+    let backend = match WgpuBackend::new() {
+        Ok(backend) => backend,
+        Err(error) => {
+            eprintln!("skipping auto-levels GPU validation: {error}");
+            return;
+        }
+    };
+    let width = 17;
+    let height = 13;
+    let input = (0..width * height)
+        .flat_map(|index| {
+            let value = ((index * 17 + 23) % 256) as u8;
+            [value, value, value, 255]
+        })
+        .collect::<Vec<_>>();
+    let config = AutoLevelsGpuConfig::new(0.05, 0.95).unwrap();
+    let expected = auto_levels_rgba8(
+        &input,
+        width,
+        height,
+        motionforge_algorithms::AutoLevelsConfig {
+            percentiles: motionforge_algorithms::PercentileRange::new(
+                config.low_percentile,
+                config.high_percentile,
+            )
+            .unwrap(),
+            alpha: HistogramAlphaPolicy::IncludeAll,
+        },
+    )
+    .unwrap();
+    let mut graph = RenderGraph::new();
+    let input_texture = graph
+        .create_texture(TextureDesc::rgba8_2d(
+            width,
+            height,
+            TextureUsage::SAMPLED | TextureUsage::COPY_DST,
+        ))
+        .unwrap();
+    graph.add_upload(input_texture, input).unwrap();
+    let output = GpuStatisticsGraphBuilder::new(
+        motionforge_core::Extent::new_2d(width, height),
+        motionforge_core::PixelFormat::Rgba8,
+    )
+    .build_auto_levels(config)
+    .unwrap()
+    .add_auto_levels_to_graph(&mut graph, input_texture)
+    .unwrap();
+    let plan = graph.finish().unwrap();
+    let frame = FrameDesc {
+        image: TextureDesc::rgba8_2d(width, height, TextureUsage::SAMPLED),
+        color: ColorMetadata {
+            color_space: ColorSpace::Srgb,
+            alpha_mode: AlphaMode::Opaque,
+        },
+        timestamp: Timestamp(0.0),
+        index: 0,
+    };
+    let mut executor = Executor::new(backend);
+    let (mut submission, mut readback) = executor
+        .backend_mut()
+        .execute_with_readback(&frame, &plan, output.image, width, height)
+        .unwrap();
+    let mut actual = Vec::new();
+    while !executor
+        .backend_mut()
+        .poll_readback_into(&mut readback, &mut actual)
+        .unwrap()
+    {
+        std::thread::yield_now();
+    }
+    for (index, (actual, expected)) in actual.iter().zip(expected.iter()).enumerate() {
+        assert!(
+            (*actual as i16 - *expected as i16).abs() <= 2,
+            "auto-levels mismatch at byte {index}: actual={actual} expected={expected}"
+        );
     }
     assert_eq!(
         executor.poll_submission(&mut submission).unwrap(),

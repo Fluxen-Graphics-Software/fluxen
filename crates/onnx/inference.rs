@@ -1,15 +1,16 @@
 use crate::tensor::{Tensor, TensorError, TensorLayout};
 use motionforge_core::ScalarType;
 use motionforge_gpu::{
-    BackendApi, ExternalInferencePass, ExternalMemoryKind, ExternalOperationIdentity,
-    ExternalPassExecutor, ExternalProviderCapabilities, ExternalResourceLease, GraphNode,
-    HostTensorPayload, HostTensorPayloadError, InferencePlacement as GraphInferencePlacement,
-    IoBindingCapabilities, SyncMechanism, TensorId, TensorInteropCapabilities, TensorResource,
-    ZeroCopyError, ZeroCopyRequest, ZeroCopyStrictness,
+    BackendApi, DeviceIdentity, ExternalAllocationId, ExternalInferencePass, ExternalMemoryKind,
+    ExternalOperationIdentity, ExternalPassExecutor, ExternalProviderCapabilities,
+    ExternalResourceLease, GraphNode, HostTensorPayload, HostTensorPayloadError,
+    InferencePlacement as GraphInferencePlacement, IoBindingCapabilities, IoBindingPlan,
+    MemoryOwner, SyncMechanism, SyncProducer, TensorId, TensorInteropCapabilities, TensorResource,
+    ZeroCopyError, ZeroCopyExecutionReport, ZeroCopyPlan, ZeroCopyRequest, ZeroCopyStrictness,
 };
 use motionforge_gpu::{ExternalTensorBinding, GraphError, PassId, RenderGraph, TensorDescriptor};
 pub use motionforge_gpu::{InferencePlacement, ProviderKind, ProviderPolicy};
-#[cfg(feature = "coreml")]
+#[cfg(any(feature = "cuda", feature = "coreml"))]
 use ort::ep::ExecutionProvider;
 use ort::{session::Session, value::Tensor as OrtTensor};
 use sha2::{Digest, Sha256};
@@ -89,6 +90,278 @@ impl ModelDescriptor {
 pub struct ProviderCapabilities {
     supported: Vec<ProviderKind>,
     available: Vec<ProviderKind>,
+}
+
+/// Runtime evidence supplied by a CUDA-capable ONNX Runtime adapter.
+///
+/// This is deliberately separate from `ProviderCapabilities`: an execution provider being
+/// compiled into ONNX Runtime does not prove that it can import a particular native allocation.
+/// A concrete CUDA adapter must provide this evidence only after loading the provider runtime and
+/// enabling its I/O-binding path.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CudaZeroCopyRuntime {
+    runtime_abi: String,
+}
+
+/// Typed failures while discovering or validating the CUDA zero-copy proof boundary.
+#[derive(Clone, Debug, Error, PartialEq, Eq)]
+pub enum CudaZeroCopyError {
+    /// The ONNX Runtime CUDA provider feature was not compiled into this adapter.
+    #[error("CUDA zero-copy support is disabled; enable the `cuda` feature")]
+    FeatureDisabled,
+    /// The CUDA-capable ONNX Runtime or its provider could not be discovered.
+    #[error("CUDA zero-copy runtime is unavailable: {message}")]
+    RuntimeUnavailable { message: String },
+    /// The supplied allocation/device family is not CUDA.
+    #[error("CUDA zero-copy requires the CUDA backend, got {actual:?}")]
+    BackendApiMismatch { actual: BackendApi },
+    /// The provider capability report is for a different provider.
+    #[error("CUDA zero-copy requires the CUDA provider, got {actual:?}")]
+    ProviderMismatch { actual: ProviderKind },
+    /// The provider or backend capability report is incomplete for this proof.
+    #[error("CUDA zero-copy capability is missing: {reason}")]
+    CapabilityMissing { reason: String },
+    /// An interop binding failed neutral allocation, lease, or descriptor validation.
+    #[error("CUDA zero-copy interop validation failed: {0}")]
+    Interop(#[from] ZeroCopyError),
+    /// The provider must retain shared ownership of every certified allocation.
+    #[error("CUDA zero-copy requires shared ownership for allocation {allocation:?}")]
+    SharedOwnershipRequired { allocation: ExternalAllocationId },
+    /// The provider did not publish a completion token for an allocation.
+    #[error("CUDA provider completion is missing for allocation {allocation:?}")]
+    ProviderCompletionMissing { allocation: ExternalAllocationId },
+    /// The provider completion token does not match the certified CUDA device/event contract.
+    #[error("CUDA provider synchronization does not match allocation {allocation:?}")]
+    ProviderSynchronizationMismatch { allocation: ExternalAllocationId },
+    /// Any host payload copy invalidates the device-interoperability certificate.
+    #[error("CUDA zero-copy proof observed a host payload copy")]
+    HostCopyObserved,
+}
+
+impl CudaZeroCopyRuntime {
+    /// Creates adapter-supplied runtime evidence for contract integration.
+    pub fn contract(runtime_abi: impl Into<String>) -> Self {
+        Self {
+            runtime_abi: runtime_abi.into(),
+        }
+    }
+
+    /// Discovers a CUDA execution-provider runtime without claiming allocation interop.
+    ///
+    /// Normal runs return `Ok(None)` when the optional provider is unavailable. Setting
+    /// `MOTIONFORGE_REQUIRE_ZERO_COPY=1` turns the same absence into a typed error.
+    pub fn from_environment() -> Result<Option<Self>, CudaZeroCopyError> {
+        match Self::discover() {
+            Ok(runtime) => Ok(Some(runtime)),
+            Err(error) if !zero_copy_is_required() => {
+                eprintln!("SKIP: CUDA zero-copy runtime unavailable: {error}");
+                Ok(None)
+            }
+            Err(error) => Err(error),
+        }
+    }
+
+    /// Returns the runtime ABI evidence used in the certificate identity.
+    pub fn runtime_abi(&self) -> &str {
+        &self.runtime_abi
+    }
+
+    fn discover() -> Result<Self, CudaZeroCopyError> {
+        #[cfg(not(feature = "cuda"))]
+        {
+            Err(CudaZeroCopyError::FeatureDisabled)
+        }
+        #[cfg(feature = "cuda")]
+        {
+            let available = ort::ep::CUDA::is_available().map_err(|error| {
+                CudaZeroCopyError::RuntimeUnavailable {
+                    message: error.to_string(),
+                }
+            })?;
+            if !available {
+                return Err(CudaZeroCopyError::RuntimeUnavailable {
+                    message: "ONNX Runtime does not advertise CUDAExecutionProvider".into(),
+                });
+            }
+            Ok(Self::contract(format!("{RUNTIME_ABI}-cuda-zero-copy-v1")))
+        }
+    }
+}
+
+/// Provider-specific proof that CUDA and MotionForge retain the same native allocations.
+///
+/// The certificate is an interop contract, not a claim that wgpu memory is CUDA memory. It can
+/// only be issued for `BackendApi::Cuda`, CUDA I/O binding, shared leases, matching descriptors,
+/// and completed backend/provider synchronization tokens. Host copies are structurally zero.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CudaZeroCopyCertificate {
+    runtime_abi: String,
+    device: DeviceIdentity,
+    plan: ZeroCopyPlan,
+    input_allocations: Vec<ExternalAllocationId>,
+    output_allocations: Vec<ExternalAllocationId>,
+    report: ZeroCopyExecutionReport,
+}
+
+impl CudaZeroCopyCertificate {
+    /// Issues a certificate after validating the complete CUDA interop proof boundary.
+    pub fn issue(
+        runtime: CudaZeroCopyRuntime,
+        capabilities: ExternalProviderCapabilities,
+        device: DeviceIdentity,
+        input_bindings: Vec<IoBindingPlan>,
+        output_bindings: Vec<IoBindingPlan>,
+    ) -> Result<Self, CudaZeroCopyError> {
+        if runtime.runtime_abi.is_empty() {
+            return Err(CudaZeroCopyError::RuntimeUnavailable {
+                message: "CUDA runtime ABI identity is empty".into(),
+            });
+        }
+        if device.api != BackendApi::Cuda {
+            return Err(CudaZeroCopyError::BackendApiMismatch { actual: device.api });
+        }
+        if capabilities.provider != ProviderKind::Cuda {
+            return Err(CudaZeroCopyError::ProviderMismatch {
+                actual: capabilities.provider,
+            });
+        }
+        if capabilities.device != device {
+            return Err(CudaZeroCopyError::Interop(ZeroCopyError::DeviceMismatch {
+                requested: Box::new(device),
+                available: Box::new(capabilities.device),
+            }));
+        }
+        if !capabilities
+            .memory
+            .contains(&ExternalMemoryKind::CudaBuffer)
+            || !capabilities
+                .synchronization
+                .contains(&SyncMechanism::CudaEvent)
+            || !capabilities.io_binding.inputs
+            || !capabilities.io_binding.outputs
+            || !capabilities.io_binding.aliases
+        {
+            return Err(CudaZeroCopyError::CapabilityMissing {
+                reason:
+                    "CUDA buffer import/export, I/O binding aliases, or CUDA events are missing"
+                        .into(),
+            });
+        }
+
+        if input_bindings.is_empty() || output_bindings.is_empty() {
+            return Err(CudaZeroCopyError::Interop(ZeroCopyError::EmptyBindings));
+        }
+        let request = ZeroCopyRequest {
+            provider: ProviderPolicy::RequiredWithSync {
+                provider: ProviderKind::Cuda,
+                sync: SyncMechanism::CudaEvent,
+            },
+            device,
+            strictness: ZeroCopyStrictness::Required,
+            input_bindings: input_bindings.clone(),
+            output_bindings: output_bindings.clone(),
+        };
+        let plan = request.negotiate(&capabilities)?;
+        let all_bindings = input_bindings
+            .iter()
+            .chain(&output_bindings)
+            .collect::<Vec<_>>();
+        for binding in &all_bindings {
+            let lease = binding.lease().ok_or_else(|| {
+                CudaZeroCopyError::Interop(ZeroCopyError::MissingLease {
+                    name: binding.model_port().into(),
+                })
+            })?;
+            if lease.owner() != MemoryOwner::Shared {
+                return Err(CudaZeroCopyError::SharedOwnershipRequired {
+                    allocation: binding.allocation(),
+                });
+            }
+            let completion =
+                lease
+                    .completion()
+                    .ok_or(CudaZeroCopyError::ProviderCompletionMissing {
+                        allocation: binding.allocation(),
+                    })?;
+            if completion.producer() != SyncProducer::Provider
+                || completion.device() != device
+                || completion.mechanism() != SyncMechanism::CudaEvent
+                || completion.generation() < lease.ready().generation()
+            {
+                return Err(CudaZeroCopyError::ProviderSynchronizationMismatch {
+                    allocation: binding.allocation(),
+                });
+            }
+        }
+        let report = ZeroCopyExecutionReport::from_bindings(
+            ProviderKind::Cuda,
+            GraphInferencePlacement::DeviceInterop,
+            input_bindings
+                .iter()
+                .chain(&output_bindings)
+                .cloned()
+                .collect(),
+        )?;
+        if report.host_copy_count() != 0 {
+            return Err(CudaZeroCopyError::HostCopyObserved);
+        }
+        Ok(Self {
+            runtime_abi: runtime.runtime_abi,
+            device,
+            plan,
+            input_allocations: input_bindings
+                .iter()
+                .map(IoBindingPlan::allocation)
+                .collect(),
+            output_allocations: output_bindings
+                .iter()
+                .map(IoBindingPlan::allocation)
+                .collect(),
+            report,
+        })
+    }
+
+    /// Returns the provider identity proven by this certificate.
+    pub const fn provider(&self) -> ProviderKind {
+        ProviderKind::Cuda
+    }
+
+    /// Returns the CUDA device identity proven by this certificate.
+    pub const fn device(&self) -> DeviceIdentity {
+        self.device
+    }
+
+    /// Returns the runtime ABI identity supplied by the provider adapter.
+    pub fn runtime_abi(&self) -> &str {
+        &self.runtime_abi
+    }
+
+    /// Returns the immutable negotiated device-interoperability plan.
+    pub const fn plan(&self) -> &ZeroCopyPlan {
+        &self.plan
+    }
+
+    /// Returns the exact input allocation identities bound to CUDA.
+    pub fn input_allocations(&self) -> &[ExternalAllocationId] {
+        &self.input_allocations
+    }
+
+    /// Returns the exact output allocation identities bound to CUDA.
+    pub fn output_allocations(&self) -> &[ExternalAllocationId] {
+        &self.output_allocations
+    }
+
+    /// Returns the zero-copy execution report. Host copies are always zero for a valid proof.
+    pub const fn report(&self) -> &ZeroCopyExecutionReport {
+        &self.report
+    }
+}
+
+fn zero_copy_is_required() -> bool {
+    matches!(
+        env::var("MOTIONFORGE_REQUIRE_ZERO_COPY").ok().as_deref(),
+        Some("1") | Some("true") | Some("TRUE")
+    )
 }
 
 impl ProviderCapabilities {

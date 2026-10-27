@@ -1,5 +1,8 @@
 use motionforge_core::{Extent, PixelFormat, ResourceDimension, TextureDesc};
-use motionforge_gpu::{BufferId, TextureId};
+use motionforge_gpu::{
+    BufferId, HostTensorPayloadError, TensorConversionExecutionError, TensorConversionKind,
+    TensorDescriptorError, TensorId, TensorLayout, TextureId,
+};
 use std::{error::Error, fmt};
 
 /// Errors returned by the plan-driven wgpu backend.
@@ -38,6 +41,43 @@ pub enum WgpuBackendError {
     InvalidMaxInFlight,
     /// A graph pass requires an operation not supported by this initial backend slice.
     UnsupportedPass { label: String },
+    /// A tensor conversion requires an explicit host boundary not owned by this backend slice.
+    UnsupportedTensorConversion {
+        /// Conversion label.
+        label: String,
+        /// Conversion direction.
+        kind: TensorConversionKind,
+        /// Stable reason for the capability boundary.
+        reason: &'static str,
+    },
+    /// Tiled execution requires a backend tile-coordinate ABI not implemented by this slice.
+    UnsupportedTileExecution {
+        /// Zero-based render-plan pass index that requested tiled execution.
+        pass_index: usize,
+        /// Human-readable render-plan pass label.
+        label: String,
+        /// Stable capability-boundary reason.
+        reason: &'static str,
+    },
+    /// The neutral conversion contract was invalid at the backend boundary.
+    InvalidTensorConversion(TensorConversionExecutionError),
+    /// The host bridge received a tensor descriptor that cannot be represented by this backend.
+    InvalidHostTensorDescriptor(TensorDescriptorError),
+    /// A host tensor payload failed descriptor or byte-length validation.
+    HostTensorPayload(HostTensorPayloadError),
+    /// A host tensor payload has a byte length different from the target image.
+    HostTensorByteLength { expected: usize, actual: usize },
+    /// The host bridge supports only the contiguous NHWC image layout in this slice.
+    UnsupportedHostTensorLayout { layout: TensorLayout },
+    /// A readback was requested while another bridge ticket was still active.
+    HostTensorBridgeAlreadyPending,
+    /// A readback was polled without first preparing a ticket.
+    HostTensorBridgeNotPrepared,
+    /// A bridge ticket was polled for a different logical tensor.
+    HostTensorBridgeTensorMismatch {
+        expected: TensorId,
+        actual: TensorId,
+    },
     /// A graph texture is outside the supported format or dimension slice.
     UnsupportedTexture {
         /// Requested texture dimensionality.
@@ -120,6 +160,53 @@ impl fmt::Display for WgpuBackendError {
                 formatter.write_str("maximum in-flight frame count must be positive")
             }
             Self::UnsupportedPass { label } => write!(formatter, "unsupported pass: {label}"),
+            Self::UnsupportedTensorConversion {
+                label,
+                kind,
+                reason,
+            } => write!(
+                formatter,
+                "unsupported tensor conversion {label:?} ({kind:?}): {reason}"
+            ),
+            Self::UnsupportedTileExecution {
+                pass_index,
+                label,
+                reason,
+            } => {
+                write!(
+                    formatter,
+                    "unsupported tiled execution for pass {pass_index} ({label:?}): {reason}"
+                )
+            }
+            Self::InvalidTensorConversion(error) => {
+                write!(
+                    formatter,
+                    "invalid tensor conversion at wgpu boundary: {error}"
+                )
+            }
+            Self::InvalidHostTensorDescriptor(error) => {
+                write!(formatter, "invalid host tensor descriptor: {error}")
+            }
+            Self::HostTensorPayload(error) => {
+                write!(formatter, "invalid host tensor payload: {error}")
+            }
+            Self::HostTensorByteLength { expected, actual } => write!(
+                formatter,
+                "host tensor has {actual} bytes, expected {expected}"
+            ),
+            Self::UnsupportedHostTensorLayout { layout } => {
+                write!(formatter, "unsupported host tensor layout {layout:?}")
+            }
+            Self::HostTensorBridgeAlreadyPending => {
+                formatter.write_str("host tensor bridge already owns a pending readback")
+            }
+            Self::HostTensorBridgeNotPrepared => {
+                formatter.write_str("host tensor bridge has no prepared readback")
+            }
+            Self::HostTensorBridgeTensorMismatch { expected, actual } => write!(
+                formatter,
+                "host tensor bridge ticket is for {expected:?}, not {actual:?}"
+            ),
             Self::UnsupportedTexture { dimension, format } => {
                 write!(formatter, "unsupported texture {dimension:?} {format:?}")
             }
@@ -175,4 +262,13 @@ impl fmt::Display for WgpuBackendError {
     }
 }
 
-impl Error for WgpuBackendError {}
+impl Error for WgpuBackendError {
+    fn source(&self) -> Option<&(dyn Error + 'static)> {
+        match self {
+            Self::InvalidTensorConversion(error) => Some(error),
+            Self::InvalidHostTensorDescriptor(error) => Some(error),
+            Self::HostTensorPayload(error) => Some(error),
+            _ => None,
+        }
+    }
+}

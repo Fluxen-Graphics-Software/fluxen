@@ -6,8 +6,8 @@ use motionforge_gpu::{
     ComputePass, ExternalExecutionState, ExternalInferencePass, ExternalOperationIdentity,
     ExternalPassExecutor, ExternalResourceLease, ExternalTensorBinding, InferencePlacement,
     ProviderKind, ProviderPolicy, RenderGraph, SegmentedEvent, SegmentedExecutor, ShaderId,
-    TensorDescriptor, TensorMemory, TensorResource, TensorShape, TraceBackend,
-    TraceExternalExecutor,
+    TensorConversionKind, TensorConversionPass, TensorConversionPlacement, TensorDescriptor,
+    TensorMemory, TensorResource, TensorShape, TraceBackend, TraceEvent, TraceExternalExecutor,
 };
 
 fn frame() -> FrameDesc {
@@ -39,6 +39,17 @@ fn tensor_descriptor() -> TensorDescriptor {
         shape: TensorShape::Static(vec![1, 1, 1, 1]),
         layout: TensorLayout::NHWC,
         strides: vec![4, 4, 4, 4],
+        alignment: 4,
+        memory: TensorMemory::Host,
+    }
+}
+
+fn rgba_tensor_descriptor() -> TensorDescriptor {
+    TensorDescriptor {
+        scalar: ScalarType::F32,
+        shape: TensorShape::Static(vec![1, 1, 1, 4]),
+        layout: TensorLayout::NHWC,
+        strides: vec![16, 16, 16, 4],
         alignment: 4,
         memory: TensorMemory::Host,
     }
@@ -185,6 +196,47 @@ fn graphs_without_external_passes_keep_the_single_submit_fast_path() {
     assert!(execution.used_single_submit_fast_path());
     assert_eq!(execution.external_invocations(), 0);
     assert_eq!(execution.gpu_submissions(), 1);
+}
+
+#[test]
+fn trace_backend_encodes_tensor_conversion_in_canonical_step_order() {
+    let mut graph = RenderGraph::new();
+    let texture = graph
+        .import_texture(motionforge_core::TextureDesc::rgba8_2d(
+            1,
+            1,
+            motionforge_core::TextureUsage::COPY_SRC,
+        ))
+        .unwrap();
+    let tensor = graph
+        .create_tensor(TensorResource::new("image", rgba_tensor_descriptor()))
+        .unwrap();
+    graph
+        .add_tensor_conversion_pass(TensorConversionPass {
+            label: "image-to-tensor".into(),
+            kind: TensorConversionKind::ImageToTensor,
+            texture,
+            tensor,
+            placement: TensorConversionPlacement::HostStaging {
+                readback_copies: 1,
+                upload_copies: 0,
+            },
+        })
+        .unwrap();
+    let plan = graph.finish().unwrap();
+    let mut executor = motionforge_gpu::Executor::new(TraceBackend::new());
+    let _submission = executor.execute(&frame(), &plan).unwrap();
+    assert!(matches!(
+        executor.backend().events(),
+        [
+            TraceEvent::BeginFrame { .. },
+            TraceEvent::EncodeTensorConversion {
+                kind: TensorConversionKind::ImageToTensor,
+                ..
+            },
+            TraceEvent::Submit { .. },
+        ]
+    ));
 }
 
 #[test]

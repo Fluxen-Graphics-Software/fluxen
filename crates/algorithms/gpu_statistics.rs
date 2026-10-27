@@ -1,4 +1,4 @@
-use motionforge_core::{BufferDesc, Extent, PixelFormat, TextureDesc, TextureUsage};
+use motionforge_core::{BufferDesc, BufferUsage, Extent, PixelFormat, TextureDesc, TextureUsage};
 use motionforge_gpu::{
     Access, BufferBinding, BufferComputePass, GraphError, MixedComputePass, RenderGraph,
     RenderPlan, ShaderId, TextureId,
@@ -162,6 +162,70 @@ impl std::fmt::Display for StatisticsGpuError {
 
 impl std::error::Error for StatisticsGpuError {}
 
+/// Errors raised while attaching a GPU statistics operation to an existing graph.
+#[derive(Debug, PartialEq, Eq)]
+pub enum StatisticsGraphError {
+    /// The graph operation failed validation or could not be recorded.
+    Graph(GraphError),
+    /// The graph input does not match the validated operation extent.
+    InputExtentMismatch { expected: Extent, actual: Extent },
+    /// The graph input does not match the validated operation format.
+    InputFormatMismatch {
+        expected: PixelFormat,
+        actual: PixelFormat,
+    },
+}
+
+impl std::fmt::Display for StatisticsGraphError {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Graph(error) => error.fmt(formatter),
+            Self::InputExtentMismatch { expected, actual } => {
+                write!(
+                    formatter,
+                    "GPU statistics require extent {expected:?}, got {actual:?}"
+                )
+            }
+            Self::InputFormatMismatch { expected, actual } => {
+                write!(
+                    formatter,
+                    "GPU statistics require format {expected:?}, got {actual:?}"
+                )
+            }
+        }
+    }
+}
+
+impl std::error::Error for StatisticsGraphError {}
+
+impl From<GraphError> for StatisticsGraphError {
+    fn from(error: GraphError) -> Self {
+        Self::Graph(error)
+    }
+}
+
+/// Buffer resources produced by a graph-local GPU histogram operation.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct GpuHistogramGraphOutput {
+    /// Final 256-bin brightness histogram.
+    pub histogram: motionforge_gpu::BufferId,
+    /// Per-workgroup partial histogram consumed by the reduction pass.
+    pub partials: motionforge_gpu::BufferId,
+}
+
+/// Resources produced by a graph-local GPU equalization operation.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct GpuEqualizationGraphOutput {
+    /// Equalized RGBA8 image.
+    pub image: TextureId,
+    /// Final 256-bin brightness histogram.
+    pub histogram: motionforge_gpu::BufferId,
+    /// Per-workgroup partial histogram.
+    pub partials: motionforge_gpu::BufferId,
+    /// Transfer LUT applied to the output image.
+    pub lut: motionforge_gpu::BufferId,
+}
+
 /// A complete backend-neutral GPU statistics plan.
 #[derive(Clone, Debug, PartialEq)]
 pub struct GpuStatisticsPlan {
@@ -203,6 +267,226 @@ impl GpuStatisticsPlan {
     /// Returns the WGSL source associated with a stage.
     pub const fn shader_source(&self, stage: StatisticsStage) -> &'static str {
         stage.shader_source()
+    }
+
+    /// Adds the histogram and reduction stages to an existing graph.
+    pub fn add_histogram_to_graph(
+        &self,
+        graph: &mut RenderGraph,
+        input: TextureId,
+    ) -> Result<GpuHistogramGraphOutput, StatisticsGraphError> {
+        self.validate_graph_input(graph, input)?;
+        if self.dispatches.len() < 3 {
+            return Err(StatisticsGraphError::Graph(GraphError::InvalidDescriptor(
+                motionforge_core::DescriptorError::ZeroBufferSize,
+            )));
+        }
+        let (histogram, partials, _groups) = self.add_histogram_passes(graph, input)?;
+        Ok(GpuHistogramGraphOutput {
+            histogram,
+            partials,
+        })
+    }
+
+    /// Adds the complete RGBA8 equalization pipeline to an existing graph.
+    pub fn add_equalization_to_graph(
+        &self,
+        graph: &mut RenderGraph,
+        input: TextureId,
+    ) -> Result<GpuEqualizationGraphOutput, StatisticsGraphError> {
+        self.add_lut_pipeline_to_graph(
+            graph,
+            input,
+            "motionforge.statistics.equalization-lut",
+            GPU_STATISTICS_BUILD_EQUALIZATION_LUT_WGSL,
+            "build equalization LUT",
+            Vec::new(),
+        )
+    }
+
+    /// Adds the complete percentile-based auto-levels pipeline to an existing graph.
+    pub fn add_auto_levels_to_graph(
+        &self,
+        graph: &mut RenderGraph,
+
+        input: TextureId,
+    ) -> Result<GpuEqualizationGraphOutput, StatisticsGraphError> {
+        self.add_lut_pipeline_to_graph(
+            graph,
+            input,
+            "motionforge.statistics.auto-levels-lut",
+            GPU_STATISTICS_BUILD_LUT_WGSL,
+            "build auto-levels LUT",
+            [
+                self.parameters.low_percentile.to_ne_bytes(),
+                self.parameters.high_percentile.to_ne_bytes(),
+                [0; 4],
+                [0; 4],
+            ]
+            .into_iter()
+            .flatten()
+            .collect(),
+        )
+    }
+
+    fn add_lut_pipeline_to_graph(
+        &self,
+        graph: &mut RenderGraph,
+        input: TextureId,
+        lut_label: &'static str,
+        lut_shader_source: &'static str,
+        lut_pass_label: &'static str,
+        lut_parameters: Vec<u8>,
+    ) -> Result<GpuEqualizationGraphOutput, StatisticsGraphError> {
+        self.validate_graph_input(graph, input)?;
+        if self.dispatches.len() != StatisticsStage::ALL.len() {
+            return Err(StatisticsGraphError::Graph(GraphError::InvalidDescriptor(
+                motionforge_core::DescriptorError::ZeroBufferSize,
+            )));
+        }
+        let (histogram, partials, groups) = self.add_histogram_passes(graph, input)?;
+        let lut = graph.create_buffer(BufferDesc::new(
+            256 * 4,
+            BufferUsage::STORAGE | BufferUsage::COPY_SRC,
+        ))?;
+        let lut_shader = ShaderId::new(lut_label);
+        graph.register_wgsl(lut_shader.clone(), lut_shader_source)?;
+        graph.add_mixed_compute_pass(MixedComputePass {
+            label: lut_pass_label.into(),
+            shader: lut_shader,
+            reads: Vec::new(),
+            writes: Vec::new(),
+            buffer_bindings: vec![
+                BufferBinding::storage(0, histogram, Access::Read),
+                BufferBinding::storage(1, lut, Access::Write),
+            ],
+            workgroups: [1, 1, 1],
+            parameters: lut_parameters,
+            buffer_reads: vec![histogram],
+            buffer_writes: vec![lut],
+        })?;
+        let output = graph.create_texture(TextureDesc::rgba8_2d(
+            self.extent.width,
+            self.extent.height,
+            TextureUsage::STORAGE | TextureUsage::COPY_SRC,
+        ))?;
+        let apply_shader = ShaderId::new("motionforge.statistics.apply-lut");
+        graph.register_wgsl(apply_shader.clone(), GPU_STATISTICS_APPLY_LUT_WGSL)?;
+        graph.add_mixed_compute_pass(MixedComputePass {
+            label: "apply equalization LUT".into(),
+            shader: apply_shader,
+            reads: vec![input],
+            writes: vec![output],
+            buffer_bindings: vec![BufferBinding::storage(2, lut, Access::Read)],
+            buffer_reads: vec![lut],
+            buffer_writes: Vec::new(),
+            workgroups: groups,
+            parameters: Vec::new(),
+        })?;
+        Ok(GpuEqualizationGraphOutput {
+            image: output,
+            histogram,
+            partials,
+            lut,
+        })
+    }
+
+    fn validate_graph_input(
+        &self,
+        graph: &RenderGraph,
+        input: TextureId,
+    ) -> Result<(), StatisticsGraphError> {
+        let descriptor = graph
+            .texture_desc(input)
+            .ok_or(GraphError::UnknownTexture { texture: input })?;
+        if descriptor.extent != self.extent {
+            return Err(StatisticsGraphError::InputExtentMismatch {
+                expected: self.extent,
+                actual: descriptor.extent,
+            });
+        }
+        if descriptor.format != self.format {
+            return Err(StatisticsGraphError::InputFormatMismatch {
+                expected: self.format,
+                actual: descriptor.format,
+            });
+        }
+        Ok(())
+    }
+
+    fn add_histogram_passes(
+        &self,
+        graph: &mut RenderGraph,
+        input: TextureId,
+    ) -> Result<
+        (
+            motionforge_gpu::BufferId,
+            motionforge_gpu::BufferId,
+            [u32; 3],
+        ),
+        GraphError,
+    > {
+        let groups = [
+            self.extent.width.div_ceil(16),
+            self.extent.height.div_ceil(16),
+            1,
+        ];
+        let partial_bytes = u64::from(groups[0])
+            .checked_mul(u64::from(groups[1]))
+            .and_then(|groups| groups.checked_mul(256 * 4))
+            .ok_or(GraphError::InvalidDescriptor(
+                motionforge_core::DescriptorError::ZeroBufferSize,
+            ))?;
+        let histogram = graph.create_buffer(BufferDesc::new(
+            256 * 4,
+            BufferUsage::STORAGE | BufferUsage::COPY_SRC,
+        ))?;
+        let partials = graph.create_buffer(BufferDesc::storage(partial_bytes))?;
+        let clear_shader = ShaderId::new("motionforge.statistics.clear");
+        graph.register_wgsl(clear_shader.clone(), GPU_STATISTICS_CLEAR_HISTOGRAM_WGSL)?;
+        graph.add_buffer_compute_pass(BufferComputePass {
+            label: "clear statistics buffers".into(),
+            shader: clear_shader,
+            reads: Vec::new(),
+            writes: vec![histogram, partials],
+            bindings: vec![
+                BufferBinding::storage(0, histogram, Access::Write),
+                BufferBinding::storage(1, partials, Access::Write),
+            ],
+            workgroups: [groups[0] * groups[1], 1, 1],
+            parameters: Vec::new(),
+        })?;
+        let histogram_shader = ShaderId::new("motionforge.statistics.build-histogram");
+        graph.register_wgsl(
+            histogram_shader.clone(),
+            GPU_STATISTICS_BUILD_HISTOGRAM_WGSL,
+        )?;
+        graph.add_mixed_compute_pass(MixedComputePass {
+            label: "build statistics histogram".into(),
+            shader: histogram_shader,
+            reads: vec![input],
+            writes: Vec::new(),
+            buffer_bindings: vec![BufferBinding::storage(1, partials, Access::ReadWrite)],
+            buffer_reads: vec![partials],
+            buffer_writes: vec![partials],
+            workgroups: groups,
+            parameters: Vec::new(),
+        })?;
+        let reduce_shader = ShaderId::new("motionforge.statistics.reduce");
+        graph.register_wgsl(reduce_shader.clone(), GPU_STATISTICS_REDUCE_HISTOGRAM_WGSL)?;
+        graph.add_buffer_compute_pass(BufferComputePass {
+            label: "reduce statistics histogram".into(),
+            shader: reduce_shader,
+            reads: vec![partials],
+            writes: vec![histogram],
+            bindings: vec![
+                BufferBinding::storage(0, partials, Access::Read),
+                BufferBinding::storage(1, histogram, Access::Write),
+            ],
+            workgroups: [1, 1, 1],
+            parameters: Vec::new(),
+        })?;
+        Ok((histogram, partials, groups))
     }
 
     /// Builds an executable RGBA8 equalization graph with no CPU round-trip between stages.

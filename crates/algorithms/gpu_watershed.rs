@@ -1,6 +1,9 @@
 //! Portable bounded GPU watershed propagation contracts.
 
-use motionforge_core::Extent;
+use motionforge_core::{BufferDesc, BufferUsage, Extent};
+use motionforge_gpu::{
+    Access, BufferBinding, BufferId, GraphError, MixedComputePass, RenderGraph, ShaderId,
+};
 
 /// Configuration for the first GPU watershed implementation.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -102,6 +105,95 @@ impl std::fmt::Display for GpuWatershedError {
     }
 }
 impl std::error::Error for GpuWatershedError {}
+
+/// The resources returned by a bounded graph watershed operation.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct WatershedOutput {
+    /// In-place marker labels after the configured propagation budget.
+    pub labels: BufferId,
+    /// The configured propagation budget, not a convergence claim.
+    pub max_iterations: u32,
+    /// The deterministic marker tie policy used by every propagation pass.
+    pub tie_policy: GpuWatershedTiePolicy,
+}
+
+impl GpuWatershedConfig {
+    /// Adds bounded in-place propagation passes to an existing graph.
+    ///
+    /// `labels` must contain row-major `u32` marker labels and `foreground` must contain one
+    /// row-major `u32` foreground value per pixel. The labels buffer is intentionally returned
+    /// in place. This graph contract reports the configured budget and policy, but does not
+    /// manufacture a convergence report because the checked-in shader has no convergence
+    /// reduction stage.
+    pub fn add_to_graph(
+        self,
+        graph: &mut RenderGraph,
+        labels: BufferId,
+        foreground: BufferId,
+    ) -> Result<WatershedOutput, GraphError> {
+        let expected_size = u64::from(self.width)
+            .checked_mul(u64::from(self.height))
+            .and_then(|pixels| pixels.checked_mul(4))
+            .ok_or(GraphError::InvalidDescriptor(
+                motionforge_core::DescriptorError::ZeroBufferSize,
+            ))?;
+        for (buffer, name) in [(labels, "labels"), (foreground, "foreground")] {
+            let descriptor = graph
+                .buffer_desc(buffer)
+                .ok_or(GraphError::UnknownBuffer { buffer })?;
+            if descriptor.size != expected_size {
+                return Err(GraphError::BufferUploadLength {
+                    buffer,
+                    expected: usize::try_from(expected_size).unwrap_or(usize::MAX),
+                    actual: usize::try_from(descriptor.size).unwrap_or(usize::MAX),
+                });
+            }
+            if !descriptor.usage.contains(BufferUsage::STORAGE) {
+                return Err(GraphError::MissingBufferUsage {
+                    buffer,
+                    required: BufferUsage::STORAGE,
+                });
+            }
+            let _ = name;
+        }
+
+        let dimensions = graph.create_buffer(BufferDesc::new(
+            12,
+            BufferUsage::STORAGE | BufferUsage::COPY_DST,
+        ))?;
+        graph.add_buffer_upload(
+            dimensions,
+            [self.width, self.height, self.tie_policy_word()]
+                .into_iter()
+                .flat_map(u32::to_ne_bytes)
+                .collect(),
+        )?;
+        let shader = ShaderId::new("motionforge.gpu-watershed");
+        graph.register_wgsl(shader.clone(), GPU_WATERSHED_WGSL)?;
+        for iteration in 0..self.max_iterations {
+            graph.add_mixed_compute_pass(MixedComputePass {
+                label: format!("GPU watershed propagation {iteration}"),
+                shader: shader.clone(),
+                reads: Vec::new(),
+                writes: Vec::new(),
+                buffer_bindings: vec![
+                    BufferBinding::storage(0, labels, Access::ReadWrite),
+                    BufferBinding::storage(1, foreground, Access::Read),
+                    BufferBinding::storage(2, dimensions, Access::Read),
+                ],
+                buffer_reads: vec![labels, foreground, dimensions],
+                buffer_writes: vec![labels],
+                workgroups: self.workgroups(),
+                parameters: Vec::new(),
+            })?;
+        }
+        Ok(WatershedOutput {
+            labels,
+            max_iterations: self.max_iterations,
+            tie_policy: self.tie_policy,
+        })
+    }
+}
 
 /// WGSL in-place wavefront propagation for a row-major `atomic<u32>` label buffer.
 pub const GPU_WATERSHED_WGSL: &str = include_str!("shaders/gpu_watershed.wgsl");

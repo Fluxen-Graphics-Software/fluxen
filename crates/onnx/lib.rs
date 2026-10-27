@@ -7,11 +7,12 @@ mod inference;
 mod tensor;
 
 pub use inference::{
-    CompiledInferencePlan, ExecutionDecision, InferenceBuildError, InferenceError,
-    InferenceGraphNode, InferenceNode, InferenceOpBuilder, InferenceOutputs, InferencePlacement,
-    InferencePlanCache, InferencePlanKey, InferenceReport, ModelDescriptor, ModelHash,
-    OnnxExternalExecutor, OnnxModel, OutputLookupError, ProviderCapabilities, ProviderKind,
-    ProviderPolicy, RUNTIME_ABI, RuntimeConfig, TensorBinding, TransferMetrics,
+    CompiledInferencePlan, CudaZeroCopyCertificate, CudaZeroCopyError, CudaZeroCopyRuntime,
+    ExecutionDecision, InferenceBuildError, InferenceError, InferenceGraphNode, InferenceNode,
+    InferenceOpBuilder, InferenceOutputs, InferencePlacement, InferencePlanCache, InferencePlanKey,
+    InferenceReport, ModelDescriptor, ModelHash, OnnxExternalExecutor, OnnxModel,
+    OutputLookupError, ProviderCapabilities, ProviderKind, ProviderPolicy, RUNTIME_ABI,
+    RuntimeConfig, TensorBinding, TransferMetrics,
 };
 pub use tensor::{Tensor, TensorError, TensorLayout};
 

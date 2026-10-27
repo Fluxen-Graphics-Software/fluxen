@@ -2,10 +2,11 @@
 
 use std::path::PathBuf;
 
+use motionforge::graph::TemporalNode;
 use motionforge::{
-    CachePaths, DiscontinuityPolicy, EffectChain, Error, FrameDesc, FrameHistory, FrameRate,
-    FrameSequence, FrameSink, FrameStream, FrameWriter, Input, Output, RenderGraph, Result,
-    SequenceFormat, TemporalBlend, TemporalBlendEffect, TemporalFrameAction, TemporalRequirements,
+    CachePaths, DiscontinuityPolicy, Error, FrameDesc, FrameHistory, FrameRate, FrameSequence,
+    FrameSink, FrameStream, FrameWriter, Input, Output, RenderGraph, Result, SequenceFormat,
+    TemporalBlend, TemporalBlendEffect, TemporalFrameAction, TemporalRequirements,
     TemporalScheduler, TextureDesc, TextureUsage, Timestamp, temporal_blend_rgba8,
 };
 
@@ -22,12 +23,14 @@ fn main() -> Result<()> {
         .import_history_texture(TextureDesc::rgba8_2d(1920, 1080, TextureUsage::SAMPLED))
         .expect("history descriptor must be valid");
 
-    let mut chain = EffectChain::new();
-    chain.push(TemporalBlendEffect::new(
-        TemporalBlend::new(0.85).expect("history weight must be in [0, 1]"),
-    ));
-    let output = chain
-        .build_with_history(&mut graph, frame_texture, history)
+    let output = graph
+        .attach(TemporalNode::new_with_history(
+            frame_texture,
+            history,
+            TemporalBlendEffect::new(
+                TemporalBlend::new(0.85).expect("history weight must be in [0, 1]"),
+            ),
+        ))
         .expect("temporal graph must build");
     let plan = graph.finish().expect("graph must be valid");
 

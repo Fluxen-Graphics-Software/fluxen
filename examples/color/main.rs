@@ -1,10 +1,11 @@
 #[path = "../support.rs"]
 mod support;
 
+use motionforge::graph::{ColorGradeNode, CurvesNode};
+use motionforge::io::Result;
 use motionforge::{
-    BrightnessContrast, ColorGrade, ColorGradeEffect, Curves, CurvesEffect, Error, Exposure, Gamma,
-    HueRotate, ImageDesc, Levels, LiftGammaGain, MemoryBudget, Pipeline, Result, Saturation,
-    Vibrance, WhiteBalance,
+    BrightnessContrast, ColorGrade, Curves, Error, Exposure, Gamma, HueRotate, ImageDesc, Levels,
+    LiftGammaGain, MemoryBudget, Saturation, Vibrance, WhiteBalance,
 };
 
 fn main() -> Result<()> {
@@ -14,7 +15,6 @@ fn main() -> Result<()> {
         Exposure::new(0.35).map_err(|error| Error::InvalidArgument(error.to_string()))?;
     let brightness_contrast = BrightnessContrast::new(0.02, 1.12)
         .map_err(|error| Error::InvalidArgument(error.to_string()))?;
-
     let grade = ColorGrade::builder()
         .levels(levels)
         .exposure(exposure)
@@ -34,21 +34,15 @@ fn main() -> Result<()> {
         .vibrance(Vibrance::new(0.12).map_err(|error| Error::InvalidArgument(error.to_string()))?)
         .hue_rotate(HueRotate::default())
         .build();
-    let mut pipeline =
-        Pipeline::wgpu().map_err(|error| Error::InvalidArgument(error.to_string()))?;
-    pipeline.push(ColorGradeEffect::new(grade));
-    pipeline.push(CurvesEffect::new(
-        Curves::new(
-            [0.0, 0.22, 0.52, 0.82, 1.0],
-            [0.0, 0.2, 0.5, 0.8, 1.0],
-            [0.0, 0.28, 0.58, 0.86, 1.0],
-        )
-        .map_err(|error| Error::InvalidArgument(error.to_string()))?,
-    ));
+    let curves = Curves::new(
+        [0.0, 0.22, 0.52, 0.82, 1.0],
+        [0.0, 0.2, 0.5, 0.8, 1.0],
+        [0.0, 0.28, 0.58, 0.86, 1.0],
+    )
+    .map_err(|error| Error::InvalidArgument(error.to_string()))?;
     let image = ImageDesc::rgba8_color(640, 360)
         .map_err(|error| Error::InvalidArgument(error.to_string()))?;
-    let budget = MemoryBudget::new(64 * 1024 * 1024);
-    budget
+    MemoryBudget::new(64 * 1024 * 1024)
         .check(image.texture.byte_size().unwrap_or(0))
         .map_err(|error| Error::InvalidArgument(error.to_string()))?;
     println!(
@@ -56,5 +50,9 @@ fn main() -> Result<()> {
         image.kind,
         image.texture.byte_size().unwrap()
     );
-    support::run_sequence("color", pipeline)
+
+    support::run_sequence("color", move |graph, input| {
+        let graded = support::attach(graph, ColorGradeNode::new(input, grade))?;
+        support::attach(graph, CurvesNode::new(graded, curves))
+    })
 }

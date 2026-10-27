@@ -84,6 +84,21 @@ pub const GAUSSIAN_HORIZONTAL_WGSL: &str = include_str!("shaders/gaussian_horizo
 /// Shader source for the vertical Gaussian pass.
 pub const GAUSSIAN_VERTICAL_WGSL: &str = include_str!("shaders/gaussian_vertical_wgsl.wgsl");
 
+/// WGSL source for the tile-coordinate horizontal Gaussian pass.
+pub const GAUSSIAN_HORIZONTAL_TILED_WGSL: &str =
+    include_str!("shaders/gaussian_horizontal_tiled_wgsl.wgsl");
+
+/// WGSL source for the tile-coordinate vertical Gaussian pass.
+pub const GAUSSIAN_VERTICAL_TILED_WGSL: &str =
+    include_str!("shaders/gaussian_vertical_tiled_wgsl.wgsl");
+
+/// WGSL implementation of binary/grayscale RGBA8 dilation and erosion.
+pub const MORPHOLOGY_WGSL: &str = include_str!("shaders/morphology_wgsl.wgsl");
+
+/// WGSL implementation of morphology subtraction and input projection transforms.
+pub const MORPHOLOGY_ARITHMETIC_WGSL: &str =
+    include_str!("shaders/morphology_arithmetic_wgsl.wgsl");
+
 /// WGSL implementation of one radix-2 FFT stage over rows or columns.
 pub const FFT_STAGE_WGSL: &str = include_str!("shaders/fft_stage_wgsl.wgsl");
 

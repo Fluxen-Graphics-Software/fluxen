@@ -1,20 +1,27 @@
 use crate::GraphicsContext;
 use crate::WgpuBackendError;
-use crate::storage::StorageRuntime;
-use motionforge_algorithms::{GAUSSIAN_HORIZONTAL_WGSL, GAUSSIAN_VERTICAL_WGSL, SOBEL_WGSL};
+use crate::storage::{BufferReadback, BufferReadbackTicket, StorageRuntime};
+use motionforge_algorithms::{
+    GAUSSIAN_HORIZONTAL_TILED_WGSL, GAUSSIAN_HORIZONTAL_WGSL, GAUSSIAN_VERTICAL_TILED_WGSL,
+    GAUSSIAN_VERTICAL_WGSL, SOBEL_WGSL,
+};
 use motionforge_core::{
-    FrameDesc, PixelFormat, ResourceDimension, TemporalFrameAction, TemporalRequirements,
-    TemporalScheduleError, TemporalScheduler, TextureDesc, TimelineError,
+    BorderPolicy, FrameDesc, PixelFormat, ResourceDimension, TemporalFrameAction,
+    TemporalRequirements, TemporalScheduleError, TemporalScheduler, TextureDesc, TileWindow,
+    TimelineError,
 };
 use motionforge_gpu::{
-    Access, Backend, BufferId, MixedComputePass, Pass, RenderPlan, ShaderId, SubmissionStatus,
-    TextureId, TextureResource,
+    Access, AllocationCapabilities, AllocationReport, Backend, BufferId, HostTensorBridge,
+    HostTensorPayload, MixedComputePass, Pass, PlanStep, RenderPlan, ReportUnavailable,
+    ReportValue, ShaderId, SubmissionStatus, TensorConversionExecution, TensorConversionKind,
+    TensorId, TensorLayout, TextureId, TextureResource, TileExecutionPlan, TilePassCompatibility,
 };
 use std::{
     collections::HashMap,
     error::Error,
     fmt,
     hash::{Hash, Hasher},
+    ops::Range,
     sync::{
         Arc,
         atomic::{AtomicUsize, Ordering},
@@ -87,12 +94,72 @@ fn wgpu_sample_type(format: PixelFormat) -> wgpu::TextureSampleType {
 pub struct WgpuSubmission {
     pub(crate) receiver: std::sync::mpsc::Receiver<()>,
     pub(crate) slot_id: u64,
+    pub(crate) upload_buffers: Vec<wgpu::Buffer>,
 }
 
 /// Commands recorded for one in-flight frame.
 pub struct WgpuEncoder {
     pub(crate) slot_id: u64,
     pub(crate) command: Option<wgpu::CommandEncoder>,
+    pub(crate) upload_buffers: Vec<wgpu::Buffer>,
+    pub(crate) allocation_logical_slot_reuse: usize,
+    pub(crate) allocation_resource_handle_reuse: usize,
+    pub(crate) tracks_graph_allocations: bool,
+}
+
+/// A typed readback request appended to one graph command submission.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum OutputReadbackRequest {
+    /// Read a two-dimensional graph texture into a tightly packed host buffer.
+    Texture {
+        /// Logical graph texture to copy.
+        texture: TextureId,
+        /// Texture width in texels.
+        width: u32,
+        /// Texture height in texels.
+        height: u32,
+    },
+    /// Read a graph storage buffer range into a host buffer.
+    Buffer {
+        /// Logical graph buffer to copy.
+        buffer: BufferId,
+        /// Byte range to copy.
+        range: Range<u64>,
+    },
+}
+
+/// A readback ticket produced by one multi-output graph submission.
+pub enum OutputReadbackTicket {
+    /// Asynchronous texture readback.
+    Texture(ReadbackTicket),
+    /// Asynchronous storage-buffer readback.
+    Buffer(BufferReadbackTicket),
+}
+
+/// A completed typed readback from a multi-output graph submission.
+pub enum OutputReadback {
+    /// Tightly packed texture bytes.
+    Texture(Vec<u8>),
+    /// Storage-buffer bytes with their source offset.
+    Buffer(BufferReadback),
+}
+
+struct HistorySeed {
+    history_texture: TextureId,
+    source: TextureId,
+    destination: wgpu::Texture,
+}
+
+/// Per-frame state used by the bounded temporal executor.
+pub struct TemporalExecution<'a> {
+    /// Persistent history ring owned by the caller's temporal session.
+    pub history: &'a mut GpuHistory,
+    /// Logical history texture declared by the graph.
+    pub history_texture: TextureId,
+    /// Whether the current input must seed history before graph dispatch.
+    pub seed_from_input: bool,
+    /// Logical uploaded input texture used for seeding.
+    pub input_texture: TextureId,
 }
 
 /// A persistent GPU-resident ring of temporal textures.
@@ -106,6 +173,7 @@ pub struct GpuHistory {
     textures: Vec<wgpu::Texture>,
     next_slot: usize,
     latest_slot: Option<usize>,
+    pending_slot: Option<usize>,
     generation: u64,
 }
 
@@ -143,10 +211,23 @@ impl GpuHistory {
     }
 
     fn reserve_write_slot(&mut self) -> usize {
+        if let Some(slot) = self.pending_slot {
+            return slot;
+        }
         let slot = self.next_slot;
-        self.next_slot = (self.next_slot + 1) % self.textures.len();
-        self.latest_slot = Some(slot);
+        self.pending_slot = Some(slot);
         slot
+    }
+
+    fn publish_write_slot(&mut self, slot: usize) {
+        debug_assert_eq!(self.pending_slot, Some(slot));
+        self.pending_slot = None;
+        self.next_slot = (slot + 1) % self.textures.len();
+        self.latest_slot = Some(slot);
+    }
+
+    fn cancel_pending_write(&mut self) {
+        self.pending_slot = None;
     }
 }
 
@@ -177,6 +258,11 @@ impl GpuTemporalSession {
     /// Returns the persistent history ring managed by this session.
     pub const fn history(&self) -> &GpuHistory {
         &self.history
+    }
+
+    /// Returns mutable history state for the owning execution session.
+    pub fn history_mut(&mut self) -> &mut GpuHistory {
+        &mut self.history
     }
 
     /// Returns the current history generation.
@@ -226,6 +312,28 @@ impl GpuTemporalSession {
         backend
             .copy_texture_to_history(encoder, source, &mut self.history)
             .map_err(TemporalSessionError::Backend)
+    }
+
+    /// Records a GPU seed copy for a first or reset frame.
+    pub fn seed_frame(
+        &mut self,
+        backend: &mut WgpuBackend,
+        history_texture: TextureId,
+        source: TextureId,
+    ) -> Result<(), TemporalSessionError> {
+        backend
+            .prepare_history_seed(&mut self.history, history_texture, source)
+            .map_err(TemporalSessionError::Backend)
+    }
+
+    /// Publishes a history slot after its command submission has completed.
+    pub fn publish(&mut self, slot: usize) {
+        self.history.publish_write_slot(slot);
+    }
+
+    /// Returns the requirements enforced by this temporal session.
+    pub const fn requirements(&self) -> TemporalRequirements {
+        self.scheduler.requirements()
     }
 }
 
@@ -283,6 +391,160 @@ pub struct ReadbackTicket {
     lease_released: bool,
 }
 
+struct PendingHostTensorReadback {
+    tensor: TensorId,
+    descriptor: motionforge_gpu::TensorDescriptor,
+    ticket: ReadbackTicket,
+    armed: bool,
+}
+
+/// wgpu host-staging bridge for the executable RGBA32F image/tensor boundary.
+///
+/// The bridge appends a texture-to-staging copy to the caller's encoder, arms the asynchronous
+/// map only after that encoder is submitted, and retains the ticket until the mapped bytes have
+/// been consumed. Provider output is uploaded through a staging buffer and copied into the suffix
+/// texture by the same suffix encoder.
+pub struct WgpuHostTensorBridge {
+    pending_readback: Option<PendingHostTensorReadback>,
+}
+
+impl WgpuHostTensorBridge {
+    /// Creates an empty wgpu host-staging bridge.
+    pub const fn new() -> Self {
+        Self {
+            pending_readback: None,
+        }
+    }
+}
+
+impl Default for WgpuHostTensorBridge {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl HostTensorBridge<WgpuBackend> for WgpuHostTensorBridge {
+    type Error = WgpuBackendError;
+
+    fn prepare_read_tensor(
+        &mut self,
+        backend: &mut WgpuBackend,
+        conversion: &TensorConversionExecution,
+        encoder: &mut WgpuEncoder,
+    ) -> Result<(), Self::Error> {
+        if conversion.kind != TensorConversionKind::ImageToTensor {
+            return Err(WgpuBackendError::UnsupportedTensorConversion {
+                label: conversion.label.clone(),
+                kind: conversion.kind,
+                reason: "the wgpu host bridge prepares only image-to-tensor readbacks",
+            });
+        }
+        if self.pending_readback.is_some() {
+            return Err(WgpuBackendError::HostTensorBridgeAlreadyPending);
+        }
+        validate_rgba32f_host_conversion(conversion)?;
+        let ticket = backend.append_rgba32_float_readback(encoder, conversion)?;
+        self.pending_readback = Some(PendingHostTensorReadback {
+            tensor: conversion.tensor,
+            descriptor: conversion.tensor_desc.clone(),
+            ticket,
+            armed: false,
+        });
+        Ok(())
+    }
+
+    fn read_tensor(
+        &mut self,
+        _backend: &mut WgpuBackend,
+        _conversion: &TensorConversionExecution,
+    ) -> Result<HostTensorPayload, Self::Error> {
+        Err(WgpuBackendError::HostTensorBridgeNotPrepared)
+    }
+
+    fn poll_read_tensor(
+        &mut self,
+        backend: &mut WgpuBackend,
+        conversion: &TensorConversionExecution,
+    ) -> Result<Option<HostTensorPayload>, Self::Error> {
+        let pending = self
+            .pending_readback
+            .as_mut()
+            .ok_or(WgpuBackendError::HostTensorBridgeNotPrepared)?;
+        if pending.tensor != conversion.tensor {
+            return Err(WgpuBackendError::HostTensorBridgeTensorMismatch {
+                expected: pending.tensor,
+                actual: conversion.tensor,
+            });
+        }
+        if !pending.armed {
+            backend.arm_readback(&mut pending.ticket);
+            pending.armed = true;
+        }
+        let Some(bytes) = backend.poll_readback(&mut pending.ticket)? else {
+            return Ok(None);
+        };
+        let pending = self
+            .pending_readback
+            .take()
+            .expect("pending readback remains present until completion");
+        HostTensorPayload::new(pending.tensor, pending.descriptor, bytes)
+            .map(Some)
+            .map_err(WgpuBackendError::HostTensorPayload)
+    }
+
+    fn write_tensor(
+        &mut self,
+        backend: &mut WgpuBackend,
+        conversion: &TensorConversionExecution,
+        payload: &HostTensorPayload,
+        encoder: &mut WgpuEncoder,
+    ) -> Result<(), Self::Error> {
+        if conversion.kind != TensorConversionKind::TensorToImage {
+            return Err(WgpuBackendError::UnsupportedTensorConversion {
+                label: conversion.label.clone(),
+                kind: conversion.kind,
+                reason: "the wgpu host bridge writes only tensor-to-image uploads",
+            });
+        }
+        validate_rgba32f_host_conversion(conversion)?;
+        if payload.tensor() != conversion.tensor {
+            return Err(WgpuBackendError::HostTensorBridgeTensorMismatch {
+                expected: conversion.tensor,
+                actual: payload.tensor(),
+            });
+        }
+        if payload.descriptor() != &conversion.tensor_desc {
+            return Err(WgpuBackendError::HostTensorPayload(
+                motionforge_gpu::HostTensorPayloadError::InvalidDescriptor(
+                    motionforge_gpu::TensorDescriptorError::NonContiguousStrides {
+                        expected: conversion.tensor_desc.strides.clone(),
+                        actual: payload.descriptor().strides.clone(),
+                    },
+                ),
+            ));
+        }
+        backend.append_rgba32_float_upload(encoder, conversion, payload.bytes())
+    }
+}
+
+fn validate_rgba32f_host_conversion(
+    conversion: &TensorConversionExecution,
+) -> Result<(), WgpuBackendError> {
+    if conversion.texture_desc.format != PixelFormat::Rgba32Float {
+        return Err(WgpuBackendError::UnsupportedTensorConversion {
+            label: conversion.label.clone(),
+            kind: conversion.kind,
+            reason: "WgpuHostTensorBridge currently supports only RGBA32F textures",
+        });
+    }
+    if conversion.tensor_desc.layout != TensorLayout::NHWC {
+        return Err(WgpuBackendError::UnsupportedHostTensorLayout {
+            layout: conversion.tensor_desc.layout.clone(),
+        });
+    }
+    Ok(())
+}
+
 impl Drop for ReadbackTicket {
     fn drop(&mut self) {
         if !self.lease_released {
@@ -308,7 +570,9 @@ pub struct WgpuBackend {
     parameter_pool: HashMap<usize, Vec<wgpu::Buffer>>,
     readback_pool: HashMap<u64, Vec<wgpu::Buffer>>,
     history_bindings: HashMap<TextureId, GpuHistory>,
+    pending_history_seed: Option<HistorySeed>,
     pub(crate) storage_runtime: StorageRuntime,
+    last_allocation_report: AllocationReport,
 }
 
 impl WgpuBackend {
@@ -465,7 +729,11 @@ impl WgpuBackend {
             parameter_pool: HashMap::new(),
             readback_pool: HashMap::new(),
             history_bindings: HashMap::new(),
+            pending_history_seed: None,
             storage_runtime: StorageRuntime::new(),
+            last_allocation_report: AllocationReport::unavailable_with(
+                AllocationCapabilities::resource_handles_only(),
+            ),
         })
     }
 
@@ -552,12 +820,86 @@ impl WgpuBackend {
             textures,
             next_slot: 0,
             latest_slot: None,
+            pending_slot: None,
             generation: 0,
         })
     }
 
     /// Copies an active-frame texture into the next persistent history slot.
     pub fn copy_texture_to_history(
+        &mut self,
+        encoder: &mut WgpuEncoder,
+        source: TextureId,
+        history: &mut GpuHistory,
+    ) -> Result<usize, WgpuBackendError> {
+        let slot_id = self.active_slot_id.ok_or(WgpuBackendError::NoActiveFrame)?;
+        let resources = self
+            .frames
+            .get(&slot_id)
+            .ok_or(WgpuBackendError::NoActiveFrame)?;
+        let source_desc = resources
+            .texture_descs
+            .get(&source)
+            .copied()
+            .ok_or(WgpuBackendError::UnknownTexture { texture: source })?;
+        if source_desc != history.descriptor {
+            return Err(WgpuBackendError::HistoryDescriptorMismatch {
+                expected: history.descriptor,
+                actual: source_desc,
+            });
+        }
+        let source_texture = resources
+            .textures
+            .get(&source)
+            .ok_or(WgpuBackendError::UnknownTexture { texture: source })?;
+        let slot = history.reserve_write_slot();
+        let command = encoder
+            .command
+            .as_mut()
+            .ok_or(WgpuBackendError::NoActiveFrame)?;
+        command.copy_texture_to_texture(
+            wgpu::TexelCopyTextureInfo {
+                texture: source_texture,
+                mip_level: 0,
+                origin: wgpu::Origin3d::ZERO,
+                aspect: wgpu::TextureAspect::All,
+            },
+            wgpu::TexelCopyTextureInfo {
+                texture: &history.textures[slot],
+                mip_level: 0,
+                origin: wgpu::Origin3d::ZERO,
+                aspect: wgpu::TextureAspect::All,
+            },
+            wgpu::Extent3d {
+                width: source_desc.extent.width,
+                height: source_desc.extent.height,
+                depth_or_array_layers: source_desc.extent.depth,
+            },
+        );
+        history.publish_write_slot(slot);
+        Ok(slot)
+    }
+
+    /// Reserves a history destination for the current frame without publishing it.
+    pub fn prepare_history_seed(
+        &mut self,
+        history: &mut GpuHistory,
+        history_texture: TextureId,
+        source: TextureId,
+    ) -> Result<(), WgpuBackendError> {
+        let slot = history.reserve_write_slot();
+        self.pending_history_seed = Some(HistorySeed {
+            history_texture,
+            source,
+            destination: history.textures[slot].clone(),
+        });
+        self.history_bindings
+            .insert(history_texture, history.clone());
+        Ok(())
+    }
+
+    /// Copies a completed frame into a reserved history slot without publishing it.
+    pub fn copy_texture_to_history_pending(
         &mut self,
         encoder: &mut WgpuEncoder,
         source: TextureId,
@@ -826,6 +1168,173 @@ impl WgpuBackend {
         Ok((submission, ticket))
     }
 
+    /// Executes a graph and appends every requested output readback before one queue submit.
+    ///
+    /// The returned tickets retain the request order. Texture and storage-buffer copies share
+    /// the same command encoder and completion token, so callers can retire the complete output
+    /// batch atomically without submitting once per output.
+    pub fn execute_with_output_readbacks(
+        &mut self,
+        frame: &FrameDesc,
+        plan: &RenderPlan,
+        requests: &[OutputReadbackRequest],
+    ) -> Result<(WgpuSubmission, Vec<OutputReadbackTicket>), WgpuBackendError> {
+        let mut encoder = <Self as Backend>::begin_frame(self, frame)?;
+        if let Err(error) = <Self as Backend>::execute_plan(self, plan, &mut encoder) {
+            <Self as Backend>::abort(self, encoder);
+            return Err(error);
+        }
+
+        let mut tickets = Vec::with_capacity(requests.len());
+        for request in requests {
+            let ticket = match request {
+                OutputReadbackRequest::Texture {
+                    texture,
+                    width,
+                    height,
+                } => {
+                    let (ticket, layout) = match self.prepare_readback_for_slot(
+                        encoder.slot_id,
+                        *texture,
+                        *width,
+                        *height,
+                        1,
+                    ) {
+                        Ok(prepared) => prepared,
+                        Err(error) => {
+                            <Self as Backend>::abort(self, encoder);
+                            return Err(error);
+                        }
+                    };
+                    if let Err(error) = self.append_readback_copy(
+                        &mut encoder,
+                        *texture,
+                        wgpu::Extent3d {
+                            width: *width,
+                            height: *height,
+                            depth_or_array_layers: 1,
+                        },
+                        layout,
+                        &ticket,
+                    ) {
+                        <Self as Backend>::abort(self, encoder);
+                        return Err(error);
+                    }
+                    OutputReadbackTicket::Texture(ticket)
+                }
+                OutputReadbackRequest::Buffer { buffer, range } => {
+                    let ticket = match self.append_graph_buffer_readback(
+                        &mut encoder,
+                        *buffer,
+                        range.clone(),
+                    ) {
+                        Ok(ticket) => ticket,
+                        Err(error) => {
+                            <Self as Backend>::abort(self, encoder);
+                            return Err(error);
+                        }
+                    };
+                    OutputReadbackTicket::Buffer(ticket)
+                }
+            };
+            tickets.push(ticket);
+        }
+
+        let submission = <Self as Backend>::submit(self, encoder)?;
+        for ticket in &mut tickets {
+            match ticket {
+                OutputReadbackTicket::Texture(ticket) => self.arm_readback(ticket),
+                OutputReadbackTicket::Buffer(ticket) => self.arm_buffer_readback(ticket),
+            }
+        }
+        Ok((submission, tickets))
+    }
+
+    /// Polls one typed output ticket without blocking.
+    pub fn poll_output_readback(
+        &mut self,
+        ticket: &mut OutputReadbackTicket,
+    ) -> Result<Option<OutputReadback>, WgpuBackendError> {
+        match ticket {
+            OutputReadbackTicket::Texture(ticket) => self
+                .poll_readback(ticket)
+                .map(|value| value.map(OutputReadback::Texture)),
+            OutputReadbackTicket::Buffer(ticket) => self
+                .poll_buffer_readback(ticket)
+                .map(|value| value.map(OutputReadback::Buffer)),
+        }
+    }
+
+    /// Executes one graph frame with a bounded GPU history commit in the same submission.
+    pub fn execute_temporal_with_readback(
+        &mut self,
+        frame: &FrameDesc,
+        plan: &RenderPlan,
+        texture: TextureId,
+        extent: (u32, u32),
+        execution: TemporalExecution<'_>,
+    ) -> Result<(WgpuSubmission, ReadbackTicket, usize), WgpuBackendError> {
+        let (width, height) = extent;
+        let TemporalExecution {
+            history,
+            history_texture,
+            seed_from_input,
+            input_texture,
+        } = execution;
+        let mut encoder = <Self as Backend>::begin_frame(self, frame)?;
+        if seed_from_input {
+            self.prepare_history_seed(history, history_texture, input_texture)?;
+        }
+        if let Err(error) = <Self as Backend>::execute_plan(self, plan, &mut encoder) {
+            history.cancel_pending_write();
+            self.pending_history_seed = None;
+            <Self as Backend>::abort(self, encoder);
+            return Err(error);
+        }
+        self.pending_history_seed = None;
+        let (mut ticket, layout) =
+            match self.prepare_readback_for_slot(encoder.slot_id, texture, width, height, 1) {
+                Ok(prepared) => prepared,
+                Err(error) => {
+                    history.cancel_pending_write();
+                    <Self as Backend>::abort(self, encoder);
+                    return Err(error);
+                }
+            };
+        if let Err(error) = self.append_readback_copy(
+            &mut encoder,
+            texture,
+            wgpu::Extent3d {
+                width,
+                height,
+                depth_or_array_layers: 1,
+            },
+            layout,
+            &ticket,
+        ) {
+            history.cancel_pending_write();
+            <Self as Backend>::abort(self, encoder);
+            return Err(error);
+        }
+        let slot = match self.copy_texture_to_history_pending(&mut encoder, texture, history) {
+            Ok(slot) => slot,
+            Err(error) => {
+                history.cancel_pending_write();
+                <Self as Backend>::abort(self, encoder);
+                return Err(error);
+            }
+        };
+        let submission = match <Self as Backend>::submit(self, encoder) {
+            Ok(submission) => submission,
+            Err(error) => {
+                history.cancel_pending_write();
+                return Err(error);
+            }
+        };
+        self.arm_readback(&mut ticket);
+        Ok((submission, ticket, slot))
+    }
+
     /// Starts copying an RGBA8 texture into a persistently owned staging buffer.
     pub fn begin_readback_rgba8(
         &mut self,
@@ -1066,6 +1575,133 @@ impl WgpuBackend {
         Ok(())
     }
 
+    pub(crate) fn append_rgba32_float_readback(
+        &mut self,
+        encoder: &mut WgpuEncoder,
+        conversion: &TensorConversionExecution,
+    ) -> Result<ReadbackTicket, WgpuBackendError> {
+        if conversion.texture_desc.format != PixelFormat::Rgba32Float {
+            return Err(WgpuBackendError::UnsupportedTensorConversion {
+                label: conversion.label.clone(),
+                kind: conversion.kind,
+                reason: "WgpuHostTensorBridge currently supports only RGBA32F textures",
+            });
+        }
+        let width = conversion.texture_desc.extent.width;
+        let height = conversion.texture_desc.extent.height;
+        let (ticket, layout) =
+            self.prepare_readback_for_slot(encoder.slot_id, conversion.texture, width, height, 1)?;
+        self.append_readback_copy(
+            encoder,
+            conversion.texture,
+            wgpu::Extent3d {
+                width,
+                height,
+                depth_or_array_layers: 1,
+            },
+            layout,
+            &ticket,
+        )?;
+        Ok(ticket)
+    }
+
+    pub(crate) fn append_rgba32_float_upload(
+        &mut self,
+        encoder: &mut WgpuEncoder,
+        conversion: &TensorConversionExecution,
+        bytes: &[u8],
+    ) -> Result<(), WgpuBackendError> {
+        if conversion.texture_desc.format != PixelFormat::Rgba32Float {
+            return Err(WgpuBackendError::UnsupportedTensorConversion {
+                label: conversion.label.clone(),
+                kind: conversion.kind,
+                reason: "WgpuHostTensorBridge currently supports only RGBA32F textures",
+            });
+        }
+        let expected = conversion
+            .tensor_desc
+            .byte_len()
+            .map_err(WgpuBackendError::InvalidHostTensorDescriptor)?;
+        if bytes.len() != expected {
+            return Err(WgpuBackendError::HostTensorByteLength {
+                expected,
+                actual: bytes.len(),
+            });
+        }
+        if self.ensure_graph_texture(
+            encoder.slot_id,
+            conversion.texture,
+            conversion.texture_desc,
+        )? {
+            encoder.allocation_resource_handle_reuse += 1;
+        }
+        let width = conversion.texture_desc.extent.width;
+        let height = conversion.texture_desc.extent.height;
+        let bytes_per_row = width
+            .checked_mul(PixelFormat::Rgba32Float.bytes_per_texel() as u32)
+            .ok_or(WgpuBackendError::ReadbackTooLarge {
+                texture: conversion.texture,
+            })?;
+        let padded_bytes_per_row = bytes_per_row.div_ceil(wgpu::COPY_BYTES_PER_ROW_ALIGNMENT)
+            * wgpu::COPY_BYTES_PER_ROW_ALIGNMENT;
+        let buffer_size = padded_bytes_per_row as usize * height as usize;
+        let mut padded = vec![0_u8; buffer_size];
+        for row in 0..height as usize {
+            let source_start = row * bytes_per_row as usize;
+            let target_start = row * padded_bytes_per_row as usize;
+            padded[target_start..target_start + bytes_per_row as usize]
+                .copy_from_slice(&bytes[source_start..source_start + bytes_per_row as usize]);
+        }
+        let buffer = self
+            .context
+            .device()
+            .create_buffer(&wgpu::BufferDescriptor {
+                label: Some("motionforge.host-tensor.upload"),
+                size: buffer_size as u64,
+                usage: wgpu::BufferUsages::COPY_SRC | wgpu::BufferUsages::COPY_DST,
+                mapped_at_creation: false,
+            });
+        self.context.queue().write_buffer(&buffer, 0, &padded);
+        encoder.upload_buffers.push(buffer);
+        let buffer = encoder
+            .upload_buffers
+            .last()
+            .expect("upload buffer was inserted");
+        let target = self
+            .frames
+            .get(&encoder.slot_id)
+            .and_then(|resources| resources.textures.get(&conversion.texture))
+            .ok_or(WgpuBackendError::UnknownTexture {
+                texture: conversion.texture,
+            })?;
+        let command = encoder
+            .command
+            .as_mut()
+            .ok_or(WgpuBackendError::NoActiveFrame)?;
+        command.copy_buffer_to_texture(
+            wgpu::TexelCopyBufferInfo {
+                buffer,
+                layout: wgpu::TexelCopyBufferLayout {
+                    offset: 0,
+                    bytes_per_row: Some(padded_bytes_per_row),
+                    rows_per_image: Some(height),
+                },
+            },
+            wgpu::TexelCopyTextureInfo {
+                texture: target,
+                mip_level: 0,
+                origin: wgpu::Origin3d::ZERO,
+                aspect: wgpu::TextureAspect::All,
+            },
+            wgpu::Extent3d {
+                width,
+                height,
+                depth_or_array_layers: 1,
+            },
+        );
+        Ok(())
+    }
+
     /// Polls a readback without blocking and returns pixels only when mapping completed.
     pub fn poll_readback(
         &mut self,
@@ -1162,7 +1798,27 @@ impl WgpuBackend {
             .map(String::as_str)
             .or(plan_source)
             .or(builtin)
-            .ok_or_else(|| WgpuBackendError::UnknownShader(shader.as_str().to_owned()))?;
+            .ok_or_else(|| WgpuBackendError::UnknownShader(shader.as_str().to_owned()))?
+            .to_owned();
+        self.ensure_pipeline_source(
+            shader,
+            &source,
+            dimension,
+            input_format,
+            output_format,
+            extra_dimensions,
+        )
+    }
+
+    fn ensure_pipeline_source(
+        &mut self,
+        shader: &motionforge_gpu::ShaderId,
+        source: &str,
+        dimension: ResourceDimension,
+        input_format: PixelFormat,
+        output_format: PixelFormat,
+        extra_dimensions: &[ResourceDimension],
+    ) -> Result<&wgpu::ComputePipeline, WgpuBackendError> {
         let mut source_hasher = std::collections::hash_map::DefaultHasher::new();
         source.hash(&mut source_hasher);
         output_format.hash(&mut source_hasher);
@@ -1218,7 +1874,10 @@ impl WgpuBackend {
             .expect("pipeline inserted before lookup"))
     }
 
-    fn create_texture(&mut self, desc: TextureDesc) -> Result<wgpu::Texture, WgpuBackendError> {
+    fn create_texture(
+        &mut self,
+        desc: TextureDesc,
+    ) -> Result<(wgpu::Texture, bool), WgpuBackendError> {
         if !matches!(
             desc.dimension,
             ResourceDimension::D2 | ResourceDimension::D3
@@ -1231,32 +1890,60 @@ impl WgpuBackend {
             });
         }
         if let Some(texture) = self.texture_pool.get_mut(&desc).and_then(Vec::pop) {
-            return Ok(texture);
+            return Ok((texture, true));
         }
-        Ok(self
-            .context
-            .device()
-            .create_texture(&wgpu::TextureDescriptor {
-                label: Some("motionforge.plan.texture"),
-                size: wgpu::Extent3d {
-                    width: desc.extent.width,
-                    height: desc.extent.height,
-                    depth_or_array_layers: desc.extent.depth,
-                },
-                mip_level_count: desc.mip_levels,
-                sample_count: 1,
-                dimension: match desc.dimension {
-                    ResourceDimension::D2 => wgpu::TextureDimension::D2,
-                    ResourceDimension::D3 => wgpu::TextureDimension::D3,
-                    ResourceDimension::D1 => unreachable!("validated unsupported 1D texture"),
-                },
-                format: wgpu_texture_format(desc.format),
-                usage: wgpu::TextureUsages::TEXTURE_BINDING
-                    | wgpu::TextureUsages::STORAGE_BINDING
-                    | wgpu::TextureUsages::COPY_DST
-                    | wgpu::TextureUsages::COPY_SRC,
-                view_formats: &[],
-            }))
+        Ok((
+            self.context
+                .device()
+                .create_texture(&wgpu::TextureDescriptor {
+                    label: Some("motionforge.plan.texture"),
+                    size: wgpu::Extent3d {
+                        width: desc.extent.width,
+                        height: desc.extent.height,
+                        depth_or_array_layers: desc.extent.depth,
+                    },
+                    mip_level_count: desc.mip_levels,
+                    sample_count: 1,
+                    dimension: match desc.dimension {
+                        ResourceDimension::D2 => wgpu::TextureDimension::D2,
+                        ResourceDimension::D3 => wgpu::TextureDimension::D3,
+                        ResourceDimension::D1 => unreachable!("validated unsupported 1D texture"),
+                    },
+                    format: wgpu_texture_format(desc.format),
+                    usage: wgpu::TextureUsages::TEXTURE_BINDING
+                        | wgpu::TextureUsages::STORAGE_BINDING
+                        | wgpu::TextureUsages::COPY_DST
+                        | wgpu::TextureUsages::COPY_SRC,
+                    view_formats: &[],
+                }),
+            false,
+        ))
+    }
+
+    fn ensure_graph_texture(
+        &mut self,
+        slot_id: u64,
+        texture_id: TextureId,
+        descriptor: TextureDesc,
+    ) -> Result<bool, WgpuBackendError> {
+        if self
+            .frames
+            .get(&slot_id)
+            .and_then(|resources| resources.textures.get(&texture_id))
+            .is_some()
+        {
+            return Ok(false);
+        }
+        let (texture, reused) = self.create_texture(descriptor)?;
+        let view = texture.create_view(&wgpu::TextureViewDescriptor::default());
+        let resources = self
+            .frames
+            .get_mut(&slot_id)
+            .ok_or(WgpuBackendError::NoActiveFrame)?;
+        resources.textures.insert(texture_id, texture);
+        resources.views.insert(texture_id, view);
+        resources.texture_descs.insert(texture_id, descriptor);
+        Ok(reused)
     }
 
     fn recycle_textures(&mut self) {
@@ -1311,6 +1998,68 @@ impl WgpuBackend {
         }
         self.recycle_slot(slot_id);
     }
+
+    fn tile_shader_source(&self, plan: &RenderPlan, shader: &ShaderId) -> Option<String> {
+        match shader.as_str() {
+            "motionforge.gaussian.horizontal" => Some(GAUSSIAN_HORIZONTAL_TILED_WGSL.to_owned()),
+            "motionforge.gaussian.vertical" => Some(GAUSSIAN_VERTICAL_TILED_WGSL.to_owned()),
+            _ => self
+                .shader_sources
+                .get(shader.as_str())
+                .cloned()
+                .or_else(|| plan.shader_source(shader).map(str::to_owned)),
+        }
+    }
+
+    fn tile_uniform(
+        window: TileWindow,
+        image_extent: motionforge_core::Extent,
+        compatibility: TilePassCompatibility,
+        border_policy: BorderPolicy,
+        shader: &ShaderId,
+        parameters: &[u8],
+    ) -> Result<Vec<u8>, &'static str> {
+        if !matches!(border_policy, BorderPolicy::Clamp) {
+            return Err("the native tile ABI currently supports only clamp borders");
+        }
+        let mut uniform = vec![
+            0_u8;
+            match compatibility {
+                TilePassCompatibility::Pointwise { .. } => 48,
+                TilePassCompatibility::HaloAware { .. } => 304,
+            }
+        ];
+        fn write_u32(uniform: &mut [u8], offset: usize, value: u32) {
+            uniform[offset..offset + 4].copy_from_slice(&value.to_ne_bytes());
+        }
+        write_u32(&mut uniform, 0, window.core.x);
+        write_u32(&mut uniform, 4, window.core.y);
+        write_u32(&mut uniform, 8, window.core.width);
+        write_u32(&mut uniform, 12, window.core.height);
+        write_u32(&mut uniform, 16, window.source.x);
+        write_u32(&mut uniform, 20, window.source.y);
+        write_u32(&mut uniform, 24, window.source.width);
+        write_u32(&mut uniform, 28, window.source.height);
+        write_u32(&mut uniform, 32, image_extent.width);
+        write_u32(&mut uniform, 36, image_extent.height);
+        write_u32(&mut uniform, 40, 0);
+        write_u32(&mut uniform, 44, 0);
+        if matches!(compatibility, TilePassCompatibility::HaloAware { .. }) {
+            if !matches!(
+                shader.as_str(),
+                "motionforge.gaussian.horizontal" | "motionforge.gaussian.vertical"
+            ) || parameters.len() < 272
+            {
+                return Err("the halo tile ABI is currently reserved for Gaussian shaders");
+            }
+            uniform[48..304].copy_from_slice(&parameters[16..272]);
+            let TilePassCompatibility::HaloAware { halo, .. } = compatibility else {
+                unreachable!("halo compatibility checked above")
+            };
+            write_u32(&mut uniform, 40, halo);
+        }
+        Ok(uniform)
+    }
 }
 
 impl Backend for WgpuBackend {
@@ -1332,6 +2081,14 @@ impl Backend for WgpuBackend {
             max_additional_sampled_resources: 4,
             supports_native_shaders: false,
         }
+    }
+
+    fn allocation_capabilities(&self) -> AllocationCapabilities {
+        AllocationCapabilities::resource_handles_only()
+    }
+
+    fn allocation_report(&self) -> AllocationReport {
+        self.last_allocation_report.clone()
     }
 
     fn begin_frame(&mut self, frame: &FrameDesc) -> Result<Self::Encoder, Self::Error> {
@@ -1371,6 +2128,10 @@ impl Backend for WgpuBackend {
                     label: Some("motionforge.plan.encoder"),
                 },
             )),
+            upload_buffers: Vec::new(),
+            allocation_logical_slot_reuse: 0,
+            allocation_resource_handle_reuse: 0,
+            tracks_graph_allocations: true,
         })
     }
 
@@ -1383,9 +2144,17 @@ impl Backend for WgpuBackend {
         if !self.frames.contains_key(&slot_id) {
             return Err(WgpuBackendError::NoActiveFrame);
         }
+        let mut resource_handle_reuse = 0;
         for resource in plan.textures() {
             let persistent = plan.is_history_texture(resource.id);
-            let texture = if persistent {
+            let existing = self
+                .frames
+                .get(&slot_id)
+                .and_then(|resources| resources.textures.get(&resource.id))
+                .cloned();
+            let (texture, reused) = if let Some(texture) = existing {
+                (texture, false)
+            } else if persistent {
                 let history = self.history_bindings.get(&resource.id).ok_or(
                     WgpuBackendError::UnboundHistory {
                         texture: resource.id,
@@ -1397,11 +2166,20 @@ impl Backend for WgpuBackend {
                         actual: history.descriptor,
                     });
                 }
-                let slot = history.latest_slot.ok_or(WgpuBackendError::HistoryEmpty)?;
-                history.textures[slot].clone()
+                let texture = match history.latest_slot {
+                    Some(slot) => history.textures[slot].clone(),
+                    None => self
+                        .pending_history_seed
+                        .as_ref()
+                        .filter(|seed| seed.history_texture == resource.id)
+                        .map(|seed| seed.destination.clone())
+                        .ok_or(WgpuBackendError::HistoryEmpty)?,
+                };
+                (texture, false)
             } else {
                 self.create_texture(resource.desc)?
             };
+            resource_handle_reuse += usize::from(reused);
             let resources = self
                 .frames
                 .get_mut(&slot_id)
@@ -1420,7 +2198,8 @@ impl Backend for WgpuBackend {
         }
 
         for resource in plan.buffers() {
-            let buffer = self.create_graph_buffer(resource.desc)?;
+            let (buffer, reused) = self.create_graph_buffer(resource.desc)?;
+            resource_handle_reuse += usize::from(reused);
             let resources = self
                 .frames
                 .get_mut(&slot_id)
@@ -1429,7 +2208,423 @@ impl Backend for WgpuBackend {
             resources.buffer_descs.insert(resource.id, resource.desc);
         }
 
-        for pass in plan.passes() {
+        for step in plan.steps() {
+            match step {
+                PlanStep::TensorConversion { conversion, .. } => {
+                    let operation = plan
+                        .tensor_conversion_execution(conversion)
+                        .map_err(WgpuBackendError::InvalidTensorConversion)?;
+                    self.execute_tensor_conversion(&operation, encoder)?;
+                }
+                PlanStep::Pass { pass, .. } => match pass {
+                    Pass::Upload { texture, data } => {
+                        let target = self
+                            .frames
+                            .get(&slot_id)
+                            .and_then(|resources| resources.textures.get(texture))
+                            .ok_or(WgpuBackendError::UnknownTexture { texture: *texture })?;
+                        let desc = plan_texture(plan, *texture)?.desc;
+                        self.context.queue().write_texture(
+                            wgpu::TexelCopyTextureInfo {
+                                texture: target,
+                                mip_level: 0,
+                                origin: wgpu::Origin3d::ZERO,
+                                aspect: wgpu::TextureAspect::All,
+                            },
+                            data,
+                            wgpu::TexelCopyBufferLayout {
+                                offset: 0,
+                                bytes_per_row: Some(
+                                    desc.extent.width * desc.format.bytes_per_texel() as u32,
+                                ),
+                                rows_per_image: Some(desc.extent.height),
+                            },
+                            wgpu::Extent3d {
+                                width: desc.extent.width,
+                                height: desc.extent.height,
+                                depth_or_array_layers: desc.extent.depth,
+                            },
+                        );
+                        if let Some(seed) = self
+                            .pending_history_seed
+                            .as_ref()
+                            .filter(|seed| seed.source == *texture)
+                        {
+                            let desc = plan_texture(plan, *texture)?.desc;
+                            if desc != plan_texture(plan, seed.history_texture)?.desc {
+                                return Err(WgpuBackendError::HistoryDescriptorMismatch {
+                                    expected: plan_texture(plan, seed.history_texture)?.desc,
+                                    actual: desc,
+                                });
+                            }
+                            let source = self
+                                .frames
+                                .get(&slot_id)
+                                .and_then(|resources| resources.textures.get(texture))
+                                .ok_or(WgpuBackendError::UnknownTexture { texture: *texture })?;
+                            let command = encoder
+                                .command
+                                .as_mut()
+                                .ok_or(WgpuBackendError::NoActiveFrame)?;
+                            command.copy_texture_to_texture(
+                                wgpu::TexelCopyTextureInfo {
+                                    texture: source,
+                                    mip_level: 0,
+                                    origin: wgpu::Origin3d::ZERO,
+                                    aspect: wgpu::TextureAspect::All,
+                                },
+                                wgpu::TexelCopyTextureInfo {
+                                    texture: &seed.destination,
+                                    mip_level: 0,
+                                    origin: wgpu::Origin3d::ZERO,
+                                    aspect: wgpu::TextureAspect::All,
+                                },
+                                wgpu::Extent3d {
+                                    width: desc.extent.width,
+                                    height: desc.extent.height,
+                                    depth_or_array_layers: desc.extent.depth,
+                                },
+                            );
+                        }
+                    }
+                    Pass::Compute(compute) => {
+                        if compute.reads.is_empty()
+                            || compute.reads.len() > 5
+                            || compute.writes.len() != 1
+                        {
+                            return Err(WgpuBackendError::UnsupportedPass {
+                                label: compute.label.clone(),
+                            });
+                        }
+                        let (input_view, output_view) = self
+                            .frames
+                            .get(&slot_id)
+                            .and_then(|resources| {
+                                Some((
+                                    resources.views.get(&compute.reads[0])?.clone(),
+                                    resources.views.get(&compute.writes[0])?.clone(),
+                                ))
+                            })
+                            .ok_or(WgpuBackendError::UnknownTexture {
+                                texture: compute.reads[0],
+                            })?;
+                        let input_desc = plan_texture(plan, compute.reads[0])?.desc;
+                        let output_desc = plan_texture(plan, compute.writes[0])?.desc;
+                        if input_desc.dimension != output_desc.dimension {
+                            return Err(WgpuBackendError::UnsupportedPass {
+                                label: compute.label.clone(),
+                            });
+                        }
+                        let extra_descriptors = compute
+                            .reads
+                            .iter()
+                            .skip(1)
+                            .map(|texture| plan_texture(plan, *texture))
+                            .collect::<Result<Vec<_>, _>>()?;
+                        let extra_dimensions = extra_descriptors
+                            .iter()
+                            .map(|resource| resource.desc.dimension)
+                            .collect::<Vec<_>>();
+                        if extra_descriptors
+                            .iter()
+                            .any(|resource| resource.desc.format != input_desc.format)
+                        {
+                            return Err(WgpuBackendError::UnsupportedPass {
+                                label: compute.label.clone(),
+                            });
+                        }
+                        let supported_extra_layout = match input_desc.dimension {
+                            ResourceDimension::D2 if extra_dimensions.is_empty() => true,
+                            ResourceDimension::D3 if extra_dimensions.is_empty() => true,
+                            ResourceDimension::D2
+                                if extra_dimensions.len() == 1
+                                    && matches!(
+                                        extra_dimensions[0],
+                                        ResourceDimension::D2 | ResourceDimension::D3
+                                    ) =>
+                            {
+                                true
+                            }
+                            ResourceDimension::D2
+                                if !extra_dimensions.is_empty()
+                                    && extra_dimensions.len() <= 4
+                                    && extra_dimensions
+                                        .iter()
+                                        .all(|dimension| *dimension == ResourceDimension::D2) =>
+                            {
+                                true
+                            }
+                            _ => false,
+                        };
+                        if !supported_extra_layout {
+                            return Err(WgpuBackendError::UnsupportedPass {
+                                label: compute.label.clone(),
+                            });
+                        }
+                        let plan_source = plan.shader_source(&compute.shader);
+                        let pipeline = self
+                            .ensure_pipeline(
+                                &compute.shader,
+                                plan_source,
+                                input_desc.dimension,
+                                input_desc.format,
+                                output_desc.format,
+                                &extra_dimensions,
+                            )?
+                            .clone();
+                        let parameter_size = aligned_uniform_size(compute.parameters.len());
+                        let parameters = self
+                            .parameter_pool
+                            .get_mut(&parameter_size)
+                            .and_then(Vec::pop)
+                            .unwrap_or_else(|| {
+                                self.context
+                                    .device()
+                                    .create_buffer(&wgpu::BufferDescriptor {
+                                        label: Some("motionforge.plan.parameters"),
+                                        size: parameter_size as u64,
+                                        usage: wgpu::BufferUsages::UNIFORM
+                                            | wgpu::BufferUsages::COPY_DST,
+                                        mapped_at_creation: false,
+                                    })
+                            });
+                        self.context
+                            .queue()
+                            .write_buffer(&parameters, 0, &compute.parameters);
+                        self.frames
+                            .get_mut(&slot_id)
+                            .expect("frame slot validated before parameter allocation")
+                            .parameter_buffers
+                            .push((parameter_size, parameters));
+                        let parameters = self
+                            .frames
+                            .get(&slot_id)
+                            .and_then(|resources| resources.parameter_buffers.last())
+                            .map(|(_, buffer)| buffer)
+                            .expect("parameter buffer was retained for the frame");
+                        let extra_views = compute
+                            .reads
+                            .iter()
+                            .skip(1)
+                            .map(|texture| {
+                                self.frames
+                                    .get(&slot_id)
+                                    .and_then(|resources| resources.views.get(texture))
+                                    .cloned()
+                                    .expect("validated extra texture")
+                            })
+                            .collect::<Vec<_>>();
+                        let mut binding_entries = vec![
+                            wgpu::BindGroupEntry {
+                                binding: 0,
+                                resource: wgpu::BindingResource::TextureView(&input_view),
+                            },
+                            wgpu::BindGroupEntry {
+                                binding: 1,
+                                resource: wgpu::BindingResource::TextureView(&output_view),
+                            },
+                            wgpu::BindGroupEntry {
+                                binding: 2,
+                                resource: parameters.as_entire_binding(),
+                            },
+                        ];
+                        binding_entries.extend(extra_views.iter().enumerate().map(
+                            |(index, view)| wgpu::BindGroupEntry {
+                                binding: 3 + index as u32,
+                                resource: wgpu::BindingResource::TextureView(view),
+                            },
+                        ));
+                        let bindings =
+                            self.context
+                                .device()
+                                .create_bind_group(&wgpu::BindGroupDescriptor {
+                                    label: Some(&compute.label),
+                                    layout: self
+                                        .bind_group_layouts
+                                        .get(&BindGroupLayoutKey {
+                                            dimension: input_desc.dimension,
+                                            input_format: input_desc.format,
+                                            output_format: output_desc.format,
+                                            extra_dimensions: extra_dimensions.clone(),
+                                        })
+                                        .ok_or(WgpuBackendError::UnsupportedTexture {
+                                            dimension: input_desc.dimension,
+                                            format: output_desc.format,
+                                        })?,
+                                    entries: &binding_entries,
+                                });
+                        let command = encoder
+                            .command
+                            .as_mut()
+                            .ok_or(WgpuBackendError::NoActiveFrame)?;
+                        let mut compute_pass =
+                            command.begin_compute_pass(&wgpu::ComputePassDescriptor {
+                                label: Some(&compute.label),
+                                timestamp_writes: None,
+                            });
+                        compute_pass.set_pipeline(&pipeline);
+                        compute_pass.set_bind_group(0, &bindings, &[]);
+                        compute_pass.dispatch_workgroups(
+                            compute.workgroups[0],
+                            compute.workgroups[1],
+                            compute.workgroups[2],
+                        );
+                    }
+                    Pass::MixedCompute(compute) => {
+                        let source = plan
+                            .shader_source(&compute.shader)
+                            .map(str::to_owned)
+                            .or_else(|| self.shader_sources.get(compute.shader.as_str()).cloned())
+                            .ok_or_else(|| {
+                                WgpuBackendError::UnknownShader(compute.shader.as_str().to_owned())
+                            })?;
+                        let resources = self
+                            .frames
+                            .get(&slot_id)
+                            .ok_or(WgpuBackendError::NoActiveFrame)?
+                            .clone();
+                        self.encode_graph_mixed_compute(encoder, compute, &source, &resources)?;
+                    }
+                    Pass::BufferUpload { .. } => {
+                        let (buffer, data) = match pass {
+                            Pass::BufferUpload { buffer, data } => (*buffer, data),
+                            _ => unreachable!(),
+                        };
+                        let target = self
+                            .frames
+                            .get(&slot_id)
+                            .and_then(|resources| resources.buffers.get(&buffer))
+                            .ok_or(WgpuBackendError::UnknownBuffer { buffer })?;
+                        self.context.queue().write_buffer(target, 0, data);
+                    }
+                    Pass::BufferCompute(compute) => {
+                        let buffers = self
+                            .frames
+                            .get(&slot_id)
+                            .ok_or(WgpuBackendError::NoActiveFrame)?
+                            .buffers
+                            .clone();
+                        let source = plan
+                            .shader_source(&compute.shader)
+                            .map(str::to_owned)
+                            .or_else(|| self.shader_sources.get(compute.shader.as_str()).cloned());
+                        self.encode_graph_buffer_compute(
+                            encoder,
+                            compute,
+                            source.as_deref(),
+                            &buffers,
+                        )?;
+                    }
+                    Pass::ExternalInference(inference) => {
+                        return Err(WgpuBackendError::UnsupportedPass {
+                            label: format!(
+                                "external inference {} requires G1 segmented execution",
+                                inference.label
+                            ),
+                        });
+                    }
+                },
+            }
+        }
+        encoder.allocation_logical_slot_reuse = plan.allocation_plan().logical_reuse_count();
+        encoder.allocation_resource_handle_reuse += resource_handle_reuse;
+        Ok(())
+    }
+
+    fn execute_tensor_conversion(
+        &mut self,
+        conversion: &TensorConversionExecution,
+        _encoder: &mut Self::Encoder,
+    ) -> Result<(), Self::Error> {
+        Err(WgpuBackendError::UnsupportedTensorConversion {
+            label: conversion.label.clone(),
+            kind: conversion.kind,
+            reason: "host-staged readback and upload are owned by the Slice 3 bridge",
+        })
+    }
+
+    fn execute_tile_plan(
+        &mut self,
+        plan: &RenderPlan,
+        tile_plan: &TileExecutionPlan,
+        encoder: &mut Self::Encoder,
+    ) -> Result<(), Self::Error> {
+        let slot_id = encoder.slot_id;
+        if !self.frames.contains_key(&slot_id) {
+            return Err(WgpuBackendError::NoActiveFrame);
+        }
+        if !plan.history_textures().is_empty() {
+            return Err(WgpuBackendError::UnsupportedTileExecution {
+                pass_index: usize::MAX,
+                label: "tile plan".into(),
+                reason: "native tiles do not yet support persistent history bindings",
+            });
+        }
+        if plan
+            .steps()
+            .iter()
+            .any(|step| matches!(step, PlanStep::TensorConversion { .. }))
+        {
+            return Err(WgpuBackendError::UnsupportedTileExecution {
+                pass_index: usize::MAX,
+                label: "tile plan".into(),
+                reason: "native tiles do not yet support tensor conversion steps",
+            });
+        }
+
+        let mut resource_handle_reuse = 0;
+        for resource in plan.textures() {
+            if resource.desc.dimension != ResourceDimension::D2
+                || resource.desc.format != PixelFormat::Rgba8
+            {
+                let label = tile_plan
+                    .tile_passes()
+                    .first()
+                    .and_then(|tile_pass| plan.passes().get(tile_pass.pass_index))
+                    .and_then(|pass| match pass {
+                        Pass::Compute(compute) => Some(compute.label.clone()),
+                        _ => None,
+                    })
+                    .unwrap_or_else(|| "tile plan".into());
+                return Err(WgpuBackendError::UnsupportedTileExecution {
+                    pass_index: tile_plan
+                        .tile_passes()
+                        .first()
+                        .map_or(usize::MAX, |tile_pass| tile_pass.pass_index),
+                    label,
+                    reason: "native tiles currently support only D2 Rgba8 textures",
+                });
+            }
+            let (texture, reused) = self.create_texture(resource.desc)?;
+            resource_handle_reuse += usize::from(reused);
+            let resources = self
+                .frames
+                .get_mut(&slot_id)
+                .ok_or(WgpuBackendError::NoActiveFrame)?;
+            resources.textures.insert(resource.id, texture);
+            let view = resources
+                .textures
+                .get(&resource.id)
+                .expect("tile texture was inserted")
+                .create_view(&wgpu::TextureViewDescriptor::default());
+            resources.views.insert(resource.id, view);
+            resources.texture_descs.insert(resource.id, resource.desc);
+        }
+        for resource in plan.buffers() {
+            let (buffer, reused) = self.create_graph_buffer(resource.desc)?;
+            resource_handle_reuse += usize::from(reused);
+            let resources = self
+                .frames
+                .get_mut(&slot_id)
+                .ok_or(WgpuBackendError::NoActiveFrame)?;
+            resources.buffers.insert(resource.id, buffer);
+            resources.buffer_descs.insert(resource.id, resource.desc);
+        }
+
+        for step in plan.steps() {
+            let PlanStep::Pass { pass, .. } = step else {
+                continue;
+            };
             match pass {
                 Pass::Upload { texture, data } => {
                     let target = self
@@ -1437,7 +2632,6 @@ impl Backend for WgpuBackend {
                         .get(&slot_id)
                         .and_then(|resources| resources.textures.get(texture))
                         .ok_or(WgpuBackendError::UnknownTexture { texture: *texture })?;
-                    let desc = plan_texture(plan, *texture)?.desc;
                     self.context.queue().write_texture(
                         wgpu::TexelCopyTextureInfo {
                             texture: target,
@@ -1449,255 +2643,199 @@ impl Backend for WgpuBackend {
                         wgpu::TexelCopyBufferLayout {
                             offset: 0,
                             bytes_per_row: Some(
-                                desc.extent.width * desc.format.bytes_per_texel() as u32,
+                                plan_texture(plan, *texture)?.desc.extent.width * 4,
                             ),
-                            rows_per_image: Some(desc.extent.height),
+                            rows_per_image: Some(plan_texture(plan, *texture)?.desc.extent.height),
                         },
                         wgpu::Extent3d {
-                            width: desc.extent.width,
-                            height: desc.extent.height,
-                            depth_or_array_layers: desc.extent.depth,
+                            width: plan_texture(plan, *texture)?.desc.extent.width,
+                            height: plan_texture(plan, *texture)?.desc.extent.height,
+                            depth_or_array_layers: 1,
                         },
                     );
                 }
-                Pass::Compute(compute) => {
-                    if compute.reads.is_empty()
-                        || compute.reads.len() > 5
-                        || compute.writes.len() != 1
-                    {
-                        return Err(WgpuBackendError::UnsupportedPass {
-                            label: compute.label.clone(),
-                        });
-                    }
-                    let (input_view, output_view) = self
+                Pass::BufferUpload { buffer, data } => {
+                    let target = self
                         .frames
                         .get(&slot_id)
-                        .and_then(|resources| {
-                            Some((
-                                resources.views.get(&compute.reads[0])?.clone(),
-                                resources.views.get(&compute.writes[0])?.clone(),
-                            ))
-                        })
-                        .ok_or(WgpuBackendError::UnknownTexture {
-                            texture: compute.reads[0],
-                        })?;
-                    let input_desc = plan_texture(plan, compute.reads[0])?.desc;
-                    let output_desc = plan_texture(plan, compute.writes[0])?.desc;
-                    if input_desc.dimension != output_desc.dimension {
-                        return Err(WgpuBackendError::UnsupportedPass {
-                            label: compute.label.clone(),
-                        });
-                    }
-                    let extra_descriptors = compute
-                        .reads
-                        .iter()
-                        .skip(1)
-                        .map(|texture| plan_texture(plan, *texture))
-                        .collect::<Result<Vec<_>, _>>()?;
-                    let extra_dimensions = extra_descriptors
-                        .iter()
-                        .map(|resource| resource.desc.dimension)
-                        .collect::<Vec<_>>();
-                    if extra_descriptors
-                        .iter()
-                        .any(|resource| resource.desc.format != input_desc.format)
-                    {
-                        return Err(WgpuBackendError::UnsupportedPass {
-                            label: compute.label.clone(),
-                        });
-                    }
-                    let supported_extra_layout = match input_desc.dimension {
-                        ResourceDimension::D2 if extra_dimensions.is_empty() => true,
-                        ResourceDimension::D3 if extra_dimensions.is_empty() => true,
-                        ResourceDimension::D2
-                            if extra_dimensions.len() == 1
-                                && matches!(
-                                    extra_dimensions[0],
-                                    ResourceDimension::D2 | ResourceDimension::D3
-                                ) =>
-                        {
-                            true
-                        }
-                        ResourceDimension::D2
-                            if !extra_dimensions.is_empty()
-                                && extra_dimensions.len() <= 4
-                                && extra_dimensions
-                                    .iter()
-                                    .all(|dimension| *dimension == ResourceDimension::D2) =>
-                        {
-                            true
-                        }
-                        _ => false,
-                    };
-                    if !supported_extra_layout {
-                        return Err(WgpuBackendError::UnsupportedPass {
-                            label: compute.label.clone(),
-                        });
-                    }
-                    let plan_source = plan.shader_source(&compute.shader);
-                    let pipeline = self
-                        .ensure_pipeline(
-                            &compute.shader,
-                            plan_source,
-                            input_desc.dimension,
-                            input_desc.format,
-                            output_desc.format,
-                            &extra_dimensions,
-                        )?
-                        .clone();
-                    let parameter_size = aligned_uniform_size(compute.parameters.len());
-                    let parameters = self
-                        .parameter_pool
-                        .get_mut(&parameter_size)
-                        .and_then(Vec::pop)
-                        .unwrap_or_else(|| {
-                            self.context
-                                .device()
-                                .create_buffer(&wgpu::BufferDescriptor {
-                                    label: Some("motionforge.plan.parameters"),
-                                    size: parameter_size as u64,
-                                    usage: wgpu::BufferUsages::UNIFORM
-                                        | wgpu::BufferUsages::COPY_DST,
-                                    mapped_at_creation: false,
-                                })
-                        });
+                        .and_then(|resources| resources.buffers.get(buffer))
+                        .ok_or(WgpuBackendError::UnknownBuffer { buffer: *buffer })?;
+                    self.context.queue().write_buffer(target, 0, data);
+                }
+                Pass::Compute(_) => {}
+                _ => {
+                    return Err(WgpuBackendError::UnsupportedTileExecution {
+                        pass_index: usize::MAX,
+                        label: "tile plan".into(),
+                        reason: "tile plans may contain only texture uploads and compute passes",
+                    });
+                }
+            }
+        }
+
+        for dispatch in tile_plan.dispatches() {
+            let pass = plan.passes().get(dispatch.pass_index()).ok_or(
+                WgpuBackendError::UnsupportedTileExecution {
+                    pass_index: dispatch.pass_index(),
+                    label: "tile plan".into(),
+                    reason: "tile dispatch references an unknown pass",
+                },
+            )?;
+            let Pass::Compute(compute) = pass else {
+                return Err(WgpuBackendError::UnsupportedTileExecution {
+                    pass_index: dispatch.pass_index(),
+                    label: "tile plan".into(),
+                    reason: "tile dispatch must target a compute pass",
+                });
+            };
+            let input = compute.reads.first().copied().ok_or_else(|| {
+                WgpuBackendError::UnsupportedTileExecution {
+                    pass_index: dispatch.pass_index(),
+                    label: compute.label.clone(),
+                    reason: "tile compute pass has no input texture",
+                }
+            })?;
+            let output = compute.writes.first().copied().ok_or_else(|| {
+                WgpuBackendError::UnsupportedTileExecution {
+                    pass_index: dispatch.pass_index(),
+                    label: compute.label.clone(),
+                    reason: "tile compute pass has no output texture",
+                }
+            })?;
+            let input_desc = plan_texture(plan, input)?.desc;
+            let output_desc = plan_texture(plan, output)?.desc;
+            if input_desc.dimension != output_desc.dimension
+                || input_desc.format != output_desc.format
+                || input_desc.extent != output_desc.extent
+                || input_desc.dimension != ResourceDimension::D2
+            {
+                return Err(WgpuBackendError::UnsupportedTileExecution {
+                    pass_index: dispatch.pass_index(),
+                    label: compute.label.clone(),
+                    reason: "tile input and output descriptors must match as D2 textures",
+                });
+            }
+            let source = self
+                .tile_shader_source(plan, &compute.shader)
+                .ok_or_else(|| WgpuBackendError::UnsupportedTileExecution {
+                    pass_index: dispatch.pass_index(),
+                    label: compute.label.clone(),
+                    reason: "no tile-coordinate WGSL source is registered for this shader",
+                })?;
+            let pipeline = self
+                .ensure_pipeline_source(
+                    &compute.shader,
+                    &source,
+                    ResourceDimension::D2,
+                    PixelFormat::Rgba8,
+                    PixelFormat::Rgba8,
+                    &[],
+                )?
+                .clone();
+            let uniform = Self::tile_uniform(
+                dispatch.window(),
+                input_desc.extent,
+                dispatch.compatibility(),
+                dispatch.border_policy(),
+                &compute.shader,
+                &compute.parameters,
+            )
+            .map_err(|reason| WgpuBackendError::UnsupportedTileExecution {
+                pass_index: dispatch.pass_index(),
+                label: compute.label.clone(),
+                reason,
+            })?;
+            let parameter_size = aligned_uniform_size(uniform.len());
+            let parameter_buffer = self
+                .parameter_pool
+                .get_mut(&parameter_size)
+                .and_then(Vec::pop)
+                .unwrap_or_else(|| {
                     self.context
-                        .queue()
-                        .write_buffer(&parameters, 0, &compute.parameters);
-                    self.frames
-                        .get_mut(&slot_id)
-                        .expect("frame slot validated before parameter allocation")
-                        .parameter_buffers
-                        .push((parameter_size, parameters));
-                    let parameters = self
-                        .frames
-                        .get(&slot_id)
-                        .and_then(|resources| resources.parameter_buffers.last())
-                        .map(|(_, buffer)| buffer)
-                        .expect("parameter buffer was retained for the frame");
-                    let extra_views = compute
-                        .reads
-                        .iter()
-                        .skip(1)
-                        .map(|texture| {
-                            self.frames
-                                .get(&slot_id)
-                                .and_then(|resources| resources.views.get(texture))
-                                .cloned()
-                                .expect("validated extra texture")
+                        .device()
+                        .create_buffer(&wgpu::BufferDescriptor {
+                            label: Some("motionforge.tile.parameters"),
+                            size: parameter_size as u64,
+                            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+                            mapped_at_creation: false,
                         })
-                        .collect::<Vec<_>>();
-                    let mut binding_entries = vec![
+                });
+            self.context
+                .queue()
+                .write_buffer(&parameter_buffer, 0, &uniform);
+            self.frames
+                .get_mut(&slot_id)
+                .ok_or(WgpuBackendError::NoActiveFrame)?
+                .parameter_buffers
+                .push((parameter_size, parameter_buffer));
+            let resources = self
+                .frames
+                .get(&slot_id)
+                .ok_or(WgpuBackendError::NoActiveFrame)?;
+            let input_view = resources
+                .views
+                .get(&input)
+                .ok_or(WgpuBackendError::UnknownTexture { texture: input })?;
+            let output_view = resources
+                .views
+                .get(&output)
+                .ok_or(WgpuBackendError::UnknownTexture { texture: output })?;
+            let parameters = &resources
+                .parameter_buffers
+                .last()
+                .expect("tile parameter buffer was retained")
+                .1;
+            let layout = self
+                .bind_group_layouts
+                .get(&BindGroupLayoutKey {
+                    dimension: ResourceDimension::D2,
+                    input_format: PixelFormat::Rgba8,
+                    output_format: PixelFormat::Rgba8,
+                    extra_dimensions: Vec::new(),
+                })
+                .ok_or(WgpuBackendError::UnsupportedTexture {
+                    dimension: ResourceDimension::D2,
+                    format: PixelFormat::Rgba8,
+                })?;
+            let bindings = self
+                .context
+                .device()
+                .create_bind_group(&wgpu::BindGroupDescriptor {
+                    label: Some(&compute.label),
+                    layout,
+                    entries: &[
                         wgpu::BindGroupEntry {
                             binding: 0,
-                            resource: wgpu::BindingResource::TextureView(&input_view),
+                            resource: wgpu::BindingResource::TextureView(input_view),
                         },
                         wgpu::BindGroupEntry {
                             binding: 1,
-                            resource: wgpu::BindingResource::TextureView(&output_view),
+                            resource: wgpu::BindingResource::TextureView(output_view),
                         },
                         wgpu::BindGroupEntry {
                             binding: 2,
                             resource: parameters.as_entire_binding(),
                         },
-                    ];
-                    binding_entries.extend(extra_views.iter().enumerate().map(|(index, view)| {
-                        wgpu::BindGroupEntry {
-                            binding: 3 + index as u32,
-                            resource: wgpu::BindingResource::TextureView(view),
-                        }
-                    }));
-                    let bindings =
-                        self.context
-                            .device()
-                            .create_bind_group(&wgpu::BindGroupDescriptor {
-                                label: Some(&compute.label),
-                                layout: self
-                                    .bind_group_layouts
-                                    .get(&BindGroupLayoutKey {
-                                        dimension: input_desc.dimension,
-                                        input_format: input_desc.format,
-                                        output_format: output_desc.format,
-                                        extra_dimensions: extra_dimensions.clone(),
-                                    })
-                                    .ok_or(WgpuBackendError::UnsupportedTexture {
-                                        dimension: input_desc.dimension,
-                                        format: output_desc.format,
-                                    })?,
-                                entries: &binding_entries,
-                            });
-                    let command = encoder
-                        .command
-                        .as_mut()
-                        .ok_or(WgpuBackendError::NoActiveFrame)?;
-                    let mut compute_pass =
-                        command.begin_compute_pass(&wgpu::ComputePassDescriptor {
-                            label: Some(&compute.label),
-                            timestamp_writes: None,
-                        });
-                    compute_pass.set_pipeline(&pipeline);
-                    compute_pass.set_bind_group(0, &bindings, &[]);
-                    compute_pass.dispatch_workgroups(
-                        compute.workgroups[0],
-                        compute.workgroups[1],
-                        compute.workgroups[2],
-                    );
-                }
-                Pass::MixedCompute(compute) => {
-                    let source = plan
-                        .shader_source(&compute.shader)
-                        .map(str::to_owned)
-                        .or_else(|| self.shader_sources.get(compute.shader.as_str()).cloned())
-                        .ok_or_else(|| {
-                            WgpuBackendError::UnknownShader(compute.shader.as_str().to_owned())
-                        })?;
-                    let resources = self
-                        .frames
-                        .get(&slot_id)
-                        .ok_or(WgpuBackendError::NoActiveFrame)?
-                        .clone();
-                    self.encode_graph_mixed_compute(encoder, compute, &source, &resources)?;
-                }
-                Pass::BufferUpload { .. } => {
-                    let (buffer, data) = match pass {
-                        Pass::BufferUpload { buffer, data } => (*buffer, data),
-                        _ => unreachable!(),
-                    };
-                    let target = self
-                        .frames
-                        .get(&slot_id)
-                        .and_then(|resources| resources.buffers.get(&buffer))
-                        .ok_or(WgpuBackendError::UnknownBuffer { buffer })?;
-                    self.context.queue().write_buffer(target, 0, data);
-                }
-                Pass::BufferCompute(compute) => {
-                    let buffers = self
-                        .frames
-                        .get(&slot_id)
-                        .ok_or(WgpuBackendError::NoActiveFrame)?
-                        .buffers
-                        .clone();
-                    let source = plan
-                        .shader_source(&compute.shader)
-                        .map(str::to_owned)
-                        .or_else(|| self.shader_sources.get(compute.shader.as_str()).cloned());
-                    self.encode_graph_buffer_compute(
-                        encoder,
-                        compute,
-                        source.as_deref(),
-                        &buffers,
-                    )?;
-                }
-                Pass::ExternalInference(inference) => {
-                    return Err(WgpuBackendError::UnsupportedPass {
-                        label: format!(
-                            "external inference {} requires G1 segmented execution",
-                            inference.label
-                        ),
-                    });
-                }
-            }
+                    ],
+                });
+            let command = encoder
+                .command
+                .as_mut()
+                .ok_or(WgpuBackendError::NoActiveFrame)?;
+            let mut compute_pass = command.begin_compute_pass(&wgpu::ComputePassDescriptor {
+                label: Some(&compute.label),
+                timestamp_writes: None,
+            });
+            compute_pass.set_pipeline(&pipeline);
+            compute_pass.set_bind_group(0, &bindings, &[]);
+            compute_pass.dispatch_workgroups(
+                dispatch.workgroups()[0],
+                dispatch.workgroups()[1],
+                dispatch.workgroups()[2],
+            );
         }
+        encoder.allocation_logical_slot_reuse = plan.allocation_plan().logical_reuse_count();
+        encoder.allocation_resource_handle_reuse += resource_handle_reuse;
         Ok(())
     }
 
@@ -1705,14 +2843,30 @@ impl Backend for WgpuBackend {
         let WgpuEncoder {
             slot_id,
             mut command,
+            upload_buffers,
+            allocation_logical_slot_reuse,
+            allocation_resource_handle_reuse,
+            tracks_graph_allocations,
         } = encoder;
         let command = command.take().ok_or(WgpuBackendError::NoActiveFrame)?;
         self.context.queue().submit([command.finish()]);
+        if tracks_graph_allocations {
+            self.last_allocation_report = AllocationReport::observed(
+                allocation_logical_slot_reuse,
+                allocation_resource_handle_reuse,
+                ReportValue::Unavailable(ReportUnavailable::Unsupported),
+                AllocationCapabilities::resource_handles_only(),
+            );
+        }
         let (sender, receiver) = std::sync::mpsc::channel();
         self.context.queue().on_submitted_work_done(move || {
             let _ = sender.send(());
         });
-        Ok(WgpuSubmission { receiver, slot_id })
+        Ok(WgpuSubmission {
+            receiver,
+            slot_id,
+            upload_buffers,
+        })
     }
 
     fn poll_submission(
@@ -1725,6 +2879,7 @@ impl Backend for WgpuBackend {
             .map_err(|error| WgpuBackendError::Poll(error.to_string()))?;
         match submission.receiver.try_recv() {
             Ok(()) => {
+                submission.upload_buffers.clear();
                 self.mark_submission_complete(submission.slot_id);
                 Ok(SubmissionStatus::Ready)
             }

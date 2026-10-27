@@ -1,9 +1,9 @@
 use std::path::PathBuf;
 
+use motionforge::graph::ShaderNode;
 use motionforge::{
-    AlphaMode, ColorMetadata, ColorSpace, DispatchShape, EffectChain, EffectError, Executor,
-    FrameDesc, RenderGraph, Result, ShaderEffect, TextureDesc, TextureUsage, Timestamp,
-    WgpuBackend,
+    AlphaMode, ColorMetadata, ColorSpace, DispatchShape, EffectError, Executor, FrameDesc,
+    RenderGraph, Result, ShaderEffect, TextureDesc, TextureUsage, Timestamp, WgpuBackend,
 };
 
 const WIDTH: u32 = 32;
@@ -42,14 +42,13 @@ fn main() -> Result<()> {
         .map_err(|error| motionforge::Error::InvalidArgument(error.to_string()))?;
     let shape = DispatchShape::new([8, 8, 1])
         .map_err(|error| motionforge::Error::InvalidArgument(error.to_string()))?;
-    let mut effects = EffectChain::new();
-    effects.push(
-        ShaderEffect::new("examples.volume.slice-gradient", VOLUME_SHADER)
-            .with_parameters(vec![0; 16])
-            .with_dispatch_shape(shape),
-    );
-    let output = effects
-        .build(&mut graph, input)
+    let output = graph
+        .attach(ShaderNode::new(
+            input,
+            ShaderEffect::new("examples.volume.slice-gradient", VOLUME_SHADER)
+                .with_parameters(vec![0; 16])
+                .with_dispatch_shape(shape),
+        ))
         .map_err(|error: EffectError| motionforge::Error::InvalidArgument(error.to_string()))?;
     let plan = graph
         .finish()

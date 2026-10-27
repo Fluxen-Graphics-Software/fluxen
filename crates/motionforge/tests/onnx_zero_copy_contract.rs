@@ -2,8 +2,8 @@
 
 use motionforge::{
     BackendApi, DeviceIdentity, ExternalMemoryKind, ExternalProviderCapabilities,
-    InferencePlacement, IoBindingCapabilities, MemoryAccess, ProviderKind, ProviderPolicy,
-    ScalarType, SyncMechanism, TensorInteropCapabilities, ZeroCopyRequest, ZeroCopyStrictness,
+    IoBindingCapabilities, ProviderKind, ProviderPolicy, ScalarType, SyncMechanism,
+    TensorInteropCapabilities, ZeroCopyRequest, ZeroCopyStrictness,
 };
 #[test]
 fn facade_exposes_zero_copy_without_exposing_provider_handles() {
@@ -38,7 +38,12 @@ fn facade_exposes_zero_copy_without_exposing_provider_handles() {
         output_bindings: vec![],
     };
 
-    let plan = request.negotiate(&capabilities).unwrap();
-    assert_eq!(plan.actual_placement(), InferencePlacement::DeviceInterop);
-    assert_eq!(plan.memory_access(), MemoryAccess::ReadWrite);
+    let error = request.negotiate(&capabilities).unwrap_err();
+    assert_eq!(
+        error.to_string(),
+        "device interop requires at least one input binding and one output binding"
+    );
+
+    // Empty bindings are rejected deliberately: a zero-copy claim must be backed by
+    // concrete allocation, lifetime, and synchronization evidence for both directions.
 }

@@ -8,9 +8,11 @@ use std::{
 #[cfg(target_os = "macos")]
 mod native {
     use super::*;
-    use motionforge_core::{FrameDesc, PixelFormat, ResourceDimension, TextureDesc};
+    use motionforge_core::{BorderPolicy, FrameDesc, PixelFormat, ResourceDimension, TextureDesc};
     use motionforge_gpu::{
-        Backend, BackendCapabilities, Pass, RenderPlan, SubmissionStatus, TextureId,
+        Backend, BackendCapabilities, Pass, PlanStep, RenderPlan, SubmissionStatus,
+        TensorConversionExecution, TensorConversionKind, TextureId, TileExecutionPlan,
+        TilePassCompatibility,
     };
     use motionforge_metal_sys as sys;
     use naga::{back::msl, front::wgsl, valid};
@@ -62,6 +64,51 @@ mod native {
         resources: Resources,
     }
 
+    #[repr(C)]
+    #[derive(Clone, Copy)]
+    pub(crate) struct MetalTileUniforms {
+        core: [u32; 4],
+        source: [u32; 4],
+        padding: [u32; 4],
+        image_and_policy: [u32; 4],
+        halo: [u32; 4],
+        border_color: [f32; 4],
+    }
+
+    impl MetalTileUniforms {
+        fn from_dispatch(
+            dispatch: motionforge_gpu::TileDispatch,
+            extent: motionforge_core::Extent,
+        ) -> Self {
+            let window = dispatch.window();
+            let (border_policy, border_color) = match dispatch.border_policy() {
+                BorderPolicy::Clamp => (0, [0.0; 4]),
+                BorderPolicy::Mirror => (1, [0.0; 4]),
+                BorderPolicy::Wrap => (2, [0.0; 4]),
+                BorderPolicy::Constant(color) => (3, color),
+                BorderPolicy::Transparent => (4, [0.0; 4]),
+            };
+            Self {
+                core: [
+                    window.core.x,
+                    window.core.y,
+                    window.core.width,
+                    window.core.height,
+                ],
+                source: [
+                    window.source.x,
+                    window.source.y,
+                    window.source.width,
+                    window.source.height,
+                ],
+                padding: window.padding,
+                image_and_policy: [extent.width, extent.height, extent.depth, border_policy],
+                halo: [dispatch.compatibility().halo_radius(), 0, 0, 0],
+                border_color,
+            }
+        }
+    }
+
     /// Errors returned by the native Metal backend.
     #[derive(Debug)]
     pub enum MetalError {
@@ -74,6 +121,19 @@ mod native {
         },
         /// A graph pass cannot be represented by the backend.
         UnsupportedPass { label: String },
+        /// A host-staged tensor conversion is deferred to the provider bridge.
+        UnsupportedTensorConversion {
+            label: String,
+            kind: TensorConversionKind,
+        },
+        /// A tile-coordinate shader ABI cannot be executed by this native bridge.
+        UnsupportedTileExecution {
+            pass_index: usize,
+            label: String,
+            reason: &'static str,
+        },
+        /// No dedicated MSL source was registered for a tile shader.
+        MissingTileShader(String),
         /// No MSL source was registered for a shader ID.
         MissingShader(String),
         /// Metal rejected a shader or pipeline.
@@ -94,6 +154,21 @@ mod native {
                     write!(f, "unsupported Metal texture {dimension:?} {format:?}")
                 }
                 Self::UnsupportedPass { label } => write!(f, "unsupported Metal pass: {label}"),
+                Self::UnsupportedTensorConversion { label, kind } => write!(
+                    f,
+                    "unsupported Metal tensor conversion {label:?} ({kind:?})"
+                ),
+                Self::UnsupportedTileExecution {
+                    pass_index,
+                    label,
+                    reason,
+                } => write!(
+                    f,
+                    "unsupported Metal tiled execution for pass {pass_index} ({label}): {reason}"
+                ),
+                Self::MissingTileShader(shader) => {
+                    write!(f, "missing native MSL tile shader: {shader}")
+                }
                 Self::MissingShader(shader) => write!(f, "missing native MSL shader: {shader}"),
                 Self::Pipeline(error) => write!(f, "Metal pipeline failed: {error}"),
                 Self::UnknownTexture(texture) => write!(f, "unknown Metal texture {texture:?}"),
@@ -111,6 +186,7 @@ mod native {
         device: Handle,
         queue: Handle,
         shaders: HashMap<String, String>,
+        tile_shaders: HashMap<String, String>,
         pipelines: HashMap<String, Handle>,
     }
 
@@ -125,6 +201,7 @@ mod native {
                 device,
                 queue,
                 shaders: HashMap::new(),
+                tile_shaders: HashMap::new(),
                 pipelines: HashMap::new(),
             })
         }
@@ -132,6 +209,11 @@ mod native {
         /// Registers MSL source for a logical shader identifier.
         pub fn register_msl(&mut self, shader: impl Into<String>, source: impl Into<String>) {
             self.shaders.insert(shader.into(), source.into());
+        }
+
+        /// Registers dedicated MSL for the tile-coordinate ABI of a logical shader.
+        pub fn register_tile_msl(&mut self, shader: impl Into<String>, source: impl Into<String>) {
+            self.tile_shaders.insert(shader.into(), source.into());
         }
 
         /// Reads a packed output texture after its submission completes.
@@ -253,6 +335,27 @@ mod native {
             } else {
                 translate_wgsl_to_msl(source)?
             };
+            self.create_pipeline_from_source(shader, source)
+        }
+
+        fn create_tile_pipeline(&mut self, shader: &str) -> Result<Handle, MetalError> {
+            let cache_key = format!("tile::{shader}");
+            if let Some(pipeline) = self.pipelines.get(&cache_key) {
+                return Ok(pipeline.retained());
+            }
+            let source = self
+                .tile_shaders
+                .get(shader)
+                .cloned()
+                .ok_or_else(|| MetalError::MissingTileShader(shader.into()))?;
+            self.create_pipeline_from_source(&cache_key, source)
+        }
+
+        fn create_pipeline_from_source(
+            &mut self,
+            cache_key: &str,
+            source: String,
+        ) -> Result<Handle, MetalError> {
             let source = CString::new(source.as_bytes())
                 .map_err(|_| MetalError::Pipeline("MSL contains an interior NUL".into()))?;
             let mut error = vec![0_i8; 2048];
@@ -273,7 +376,7 @@ mod native {
                 )
             })?;
             let cached = pipeline.retained();
-            self.pipelines.insert(shader.into(), pipeline);
+            self.pipelines.insert(cache_key.into(), pipeline);
             Ok(cached)
         }
     }
@@ -371,6 +474,189 @@ mod native {
                     .textures
                     .insert(resource.id, self.create_texture(resource.desc)?);
             }
+            for step in plan.steps() {
+                match step {
+                    PlanStep::TensorConversion { conversion, .. } => {
+                        let operation = plan
+                            .tensor_conversion_execution(conversion)
+                            .map_err(|error| MetalError::Bridge(error.to_string()))?;
+                        self.execute_tensor_conversion(&operation, encoder)?;
+                    }
+                    PlanStep::Pass { pass, .. } => match pass {
+                        Pass::Upload { texture, data } => {
+                            let desc = encoder
+                                .resources
+                                .descriptors
+                                .get(texture)
+                                .ok_or(MetalError::UnknownTexture(*texture))?;
+                            let expected = desc
+                                .extent
+                                .element_count()
+                                .and_then(|n| n.checked_mul(desc.format.bytes_per_texel()))
+                                .ok_or(MetalError::UploadLength {
+                                    expected: 0,
+                                    actual: data.len(),
+                                })?;
+                            if data.len() != expected {
+                                return Err(MetalError::UploadLength {
+                                    expected,
+                                    actual: data.len(),
+                                });
+                            }
+                            let upload = Handle::new(unsafe {
+                                sys::mf_buffer_create(self.device.raw(), data.len(), data.as_ptr())
+                            })
+                            .ok_or_else(|| {
+                                MetalError::Bridge("upload buffer creation failed".into())
+                            })?;
+                            let destination = encoder
+                                .resources
+                                .textures
+                                .get(texture)
+                                .ok_or(MetalError::UnknownTexture(*texture))?;
+                            if !unsafe {
+                                sys::mf_blit_upload(
+                                    encoder.command.raw(),
+                                    upload.raw(),
+                                    destination.raw(),
+                                    desc.extent.width,
+                                    desc.extent.height,
+                                    desc.extent.depth,
+                                    desc.format.bytes_per_texel(),
+                                )
+                            } {
+                                return Err(MetalError::Bridge("upload encoding failed".into()));
+                            }
+                            encoder.resources.uploads.push(upload);
+                        }
+                        Pass::Compute(compute) => {
+                            if compute.reads.is_empty()
+                                || compute.reads.len() > 5
+                                || compute.writes.len() != 1
+                            {
+                                return Err(MetalError::UnsupportedPass {
+                                    label: compute.label.clone(),
+                                });
+                            }
+                            let input = encoder
+                                .resources
+                                .descriptors
+                                .get(&compute.reads[0])
+                                .ok_or(MetalError::UnknownTexture(compute.reads[0]))?;
+                            let output = encoder
+                                .resources
+                                .descriptors
+                                .get(&compute.writes[0])
+                                .ok_or(MetalError::UnknownTexture(compute.writes[0]))?;
+                            if input.dimension != output.dimension || input.extent != output.extent
+                            {
+                                return Err(MetalError::UnsupportedPass {
+                                    label: compute.label.clone(),
+                                });
+                            }
+                            let pipeline = self.create_pipeline(
+                                compute.shader.as_str(),
+                                plan.shader_source(&compute.shader),
+                            )?;
+                            let command = Handle::new(unsafe {
+                                sys::mf_compute_create(encoder.command.raw(), pipeline.raw())
+                            })
+                            .ok_or_else(|| {
+                                MetalError::Bridge("compute encoder creation failed".into())
+                            })?;
+                            let primary = encoder
+                                .resources
+                                .textures
+                                .get(&compute.reads[0])
+                                .ok_or(MetalError::UnknownTexture(compute.reads[0]))?;
+                            unsafe { sys::mf_compute_set_texture(command.raw(), 0, primary.raw()) };
+                            for (index, id) in compute.reads.iter().skip(1).enumerate() {
+                                let texture = encoder
+                                    .resources
+                                    .textures
+                                    .get(id)
+                                    .ok_or(MetalError::UnknownTexture(*id))?;
+                                unsafe {
+                                    sys::mf_compute_set_texture(
+                                        command.raw(),
+                                        3 + index,
+                                        texture.raw(),
+                                    )
+                                };
+                            }
+                            let destination = encoder
+                                .resources
+                                .textures
+                                .get(&compute.writes[0])
+                                .ok_or(MetalError::UnknownTexture(compute.writes[0]))?;
+                            unsafe {
+                                sys::mf_compute_set_texture(command.raw(), 1, destination.raw())
+                            };
+                            if !compute.parameters.is_empty() {
+                                unsafe {
+                                    sys::mf_compute_set_bytes(
+                                        command.raw(),
+                                        2,
+                                        compute.parameters.as_ptr(),
+                                        compute.parameters.len(),
+                                    )
+                                };
+                            }
+                            unsafe {
+                                sys::mf_compute_dispatch(
+                                    command.raw(),
+                                    compute.workgroups[0],
+                                    compute.workgroups[1],
+                                    compute.workgroups[2],
+                                    1,
+                                    1,
+                                    1,
+                                );
+                                sys::mf_compute_end(command.raw());
+                            }
+                        }
+                        Pass::BufferUpload { .. }
+                        | Pass::BufferCompute(_)
+                        | Pass::MixedCompute(_)
+                        | Pass::ExternalInference(_) => {
+                            return Err(MetalError::UnsupportedPass {
+                            label: "storage-buffer or external inference passes are not implemented by the Metal bridge".into(),
+                        });
+                        }
+                    },
+                }
+            }
+            Ok(())
+        }
+
+        fn execute_tensor_conversion(
+            &mut self,
+            conversion: &TensorConversionExecution,
+            _encoder: &mut Self::Encoder,
+        ) -> Result<(), Self::Error> {
+            Err(MetalError::UnsupportedTensorConversion {
+                label: conversion.label.clone(),
+                kind: conversion.kind,
+            })
+        }
+
+        fn execute_tile_plan(
+            &mut self,
+            plan: &RenderPlan,
+            tile_plan: &TileExecutionPlan,
+            encoder: &mut Self::Encoder,
+        ) -> Result<(), Self::Error> {
+            for resource in plan.textures() {
+                encoder
+                    .resources
+                    .descriptors
+                    .insert(resource.id, resource.desc);
+                encoder
+                    .resources
+                    .textures
+                    .insert(resource.id, self.create_texture(resource.desc)?);
+            }
+
             for pass in plan.passes() {
                 match pass {
                     Pass::Upload { texture, data } => {
@@ -382,7 +668,7 @@ mod native {
                         let expected = desc
                             .extent
                             .element_count()
-                            .and_then(|n| n.checked_mul(desc.format.bytes_per_texel()))
+                            .and_then(|count| count.checked_mul(desc.format.bytes_per_texel()))
                             .ok_or(MetalError::UploadLength {
                                 expected: 0,
                                 actual: data.len(),
@@ -397,7 +683,7 @@ mod native {
                             sys::mf_buffer_create(self.device.raw(), data.len(), data.as_ptr())
                         })
                         .ok_or_else(|| {
-                            MetalError::Bridge("upload buffer creation failed".into())
+                            MetalError::Bridge("tile upload buffer creation failed".into())
                         })?;
                         let destination = encoder
                             .resources
@@ -415,97 +701,109 @@ mod native {
                                 desc.format.bytes_per_texel(),
                             )
                         } {
-                            return Err(MetalError::Bridge("upload encoding failed".into()));
+                            return Err(MetalError::Bridge("tile upload encoding failed".into()));
                         }
                         encoder.resources.uploads.push(upload);
                     }
-                    Pass::Compute(compute) => {
-                        if compute.reads.is_empty()
-                            || compute.reads.len() > 5
-                            || compute.writes.len() != 1
-                        {
-                            return Err(MetalError::UnsupportedPass {
-                                label: compute.label.clone(),
-                            });
-                        }
-                        let input = encoder
-                            .resources
-                            .descriptors
-                            .get(&compute.reads[0])
-                            .ok_or(MetalError::UnknownTexture(compute.reads[0]))?;
-                        let output = encoder
-                            .resources
-                            .descriptors
-                            .get(&compute.writes[0])
-                            .ok_or(MetalError::UnknownTexture(compute.writes[0]))?;
-                        if input.dimension != output.dimension || input.extent != output.extent {
-                            return Err(MetalError::UnsupportedPass {
-                                label: compute.label.clone(),
-                            });
-                        }
-                        let pipeline = self.create_pipeline(
-                            compute.shader.as_str(),
-                            plan.shader_source(&compute.shader),
-                        )?;
-                        let command = Handle::new(unsafe {
-                            sys::mf_compute_create(encoder.command.raw(), pipeline.raw())
-                        })
-                        .ok_or_else(|| {
-                            MetalError::Bridge("compute encoder creation failed".into())
-                        })?;
-                        let primary = encoder
-                            .resources
-                            .textures
-                            .get(&compute.reads[0])
-                            .ok_or(MetalError::UnknownTexture(compute.reads[0]))?;
-                        unsafe { sys::mf_compute_set_texture(command.raw(), 0, primary.raw()) };
-                        for (index, id) in compute.reads.iter().skip(1).enumerate() {
-                            let texture = encoder
-                                .resources
-                                .textures
-                                .get(id)
-                                .ok_or(MetalError::UnknownTexture(*id))?;
-                            unsafe {
-                                sys::mf_compute_set_texture(command.raw(), 3 + index, texture.raw())
-                            };
-                        }
-                        let destination = encoder
-                            .resources
-                            .textures
-                            .get(&compute.writes[0])
-                            .ok_or(MetalError::UnknownTexture(compute.writes[0]))?;
-                        unsafe { sys::mf_compute_set_texture(command.raw(), 1, destination.raw()) };
-                        if !compute.parameters.is_empty() {
-                            unsafe {
-                                sys::mf_compute_set_bytes(
-                                    command.raw(),
-                                    2,
-                                    compute.parameters.as_ptr(),
-                                    compute.parameters.len(),
-                                )
-                            };
-                        }
-                        unsafe {
-                            sys::mf_compute_dispatch(
-                                command.raw(),
-                                compute.workgroups[0],
-                                compute.workgroups[1],
-                                compute.workgroups[2],
-                                1,
-                                1,
-                                1,
-                            );
-                            sys::mf_compute_end(command.raw());
-                        }
-                    }
+                    Pass::Compute(_) => {}
                     Pass::BufferUpload { .. }
                     | Pass::BufferCompute(_)
                     | Pass::MixedCompute(_)
                     | Pass::ExternalInference(_) => {
                         return Err(MetalError::UnsupportedPass {
-                            label: "storage-buffer or external inference passes are not implemented by the Metal bridge".into(),
+                            label: "tiled Metal execution supports texture compute passes only"
+                                .into(),
                         });
                     }
+                }
+            }
+
+            for dispatch in tile_plan.dispatches() {
+                let compute = match plan.passes().get(dispatch.pass_index()) {
+                    Some(Pass::Compute(compute)) => compute,
+                    _ => {
+                        return Err(MetalError::UnsupportedTileExecution {
+                            pass_index: dispatch.pass_index(),
+                            label: format!("pass {}", dispatch.pass_index()),
+                            reason: "tile dispatch does not reference a texture compute pass",
+                        });
+                    }
+                };
+                if compute.reads.len() != 1 || compute.writes.len() != 1 {
+                    return Err(MetalError::UnsupportedTileExecution {
+                        pass_index: dispatch.pass_index(),
+                        label: compute.label.clone(),
+                        reason: "Metal tile ABI supports exactly one input and one output texture",
+                    });
+                }
+                let input_desc = encoder
+                    .resources
+                    .descriptors
+                    .get(&compute.reads[0])
+                    .ok_or(MetalError::UnknownTexture(compute.reads[0]))?;
+                let output_desc = encoder
+                    .resources
+                    .descriptors
+                    .get(&compute.writes[0])
+                    .ok_or(MetalError::UnknownTexture(compute.writes[0]))?;
+                if input_desc.dimension != ResourceDimension::D2
+                    || output_desc.dimension != ResourceDimension::D2
+                    || input_desc.extent != output_desc.extent
+                {
+                    return Err(MetalError::UnsupportedTileExecution {
+                        pass_index: dispatch.pass_index(),
+                        label: compute.label.clone(),
+                        reason: "Metal tile ABI requires matching 2D input and output textures",
+                    });
+                }
+                let pipeline = self.create_tile_pipeline(compute.shader.as_str())?;
+                let command = Handle::new(unsafe {
+                    sys::mf_compute_create(encoder.command.raw(), pipeline.raw())
+                })
+                .ok_or_else(|| MetalError::Bridge("tile compute encoder creation failed".into()))?;
+                let input = encoder
+                    .resources
+                    .textures
+                    .get(&compute.reads[0])
+                    .ok_or(MetalError::UnknownTexture(compute.reads[0]))?;
+                let output = encoder
+                    .resources
+                    .textures
+                    .get(&compute.writes[0])
+                    .ok_or(MetalError::UnknownTexture(compute.writes[0]))?;
+                unsafe {
+                    sys::mf_compute_set_texture(command.raw(), 0, input.raw());
+                    sys::mf_compute_set_texture(command.raw(), 1, output.raw());
+                    if !compute.parameters.is_empty() {
+                        sys::mf_compute_set_bytes(
+                            command.raw(),
+                            2,
+                            compute.parameters.as_ptr(),
+                            compute.parameters.len(),
+                        );
+                    }
+                    let uniforms = MetalTileUniforms::from_dispatch(*dispatch, input_desc.extent);
+                    sys::mf_compute_set_bytes(
+                        command.raw(),
+                        3,
+                        (&uniforms as *const MetalTileUniforms).cast(),
+                        std::mem::size_of::<MetalTileUniforms>(),
+                    );
+                    let workgroup_size = match dispatch.compatibility() {
+                        TilePassCompatibility::Pointwise { workgroup_size }
+                        | TilePassCompatibility::HaloAware { workgroup_size, .. } => workgroup_size,
+                    };
+                    let workgroups = dispatch.workgroups();
+                    sys::mf_compute_dispatch(
+                        command.raw(),
+                        workgroups[0],
+                        workgroups[1],
+                        workgroups[2],
+                        workgroup_size[0],
+                        workgroup_size[1],
+                        workgroup_size[2],
+                    );
+                    sys::mf_compute_end(command.raw());
                 }
             }
             Ok(())
@@ -565,12 +863,17 @@ pub use unsupported::{MetalBackend, MetalError};
 mod tests {
     use super::*;
     use motionforge_core::{
-        AlphaMode, ColorMetadata, ColorSpace, FrameDesc, PixelFormat, ResourceDimension,
-        TextureDesc, TextureUsage, Timestamp,
+        AlphaMode, BorderPolicy, ColorMetadata, ColorSpace, Extent, FrameDesc, PixelFormat,
+        ResourceDimension, Roi, TextureDesc, TextureUsage, TileGrid, TileShape, Timestamp,
     };
     use motionforge_gpu::{
         Backend, ComputePass, Executor, RenderGraph, ShaderId, SubmissionStatus,
     };
+
+    #[test]
+    fn tile_uniforms_have_stable_native_abi_size() {
+        assert_eq!(std::mem::size_of::<crate::native::MetalTileUniforms>(), 96);
+    }
 
     #[test]
     fn objective_cxx_bridge_executes_native_copy() {
@@ -646,6 +949,302 @@ fn main(@builtin(global_invocation_id) id: vec3<u32>) {
                 .unwrap(),
             input_data
         );
+    }
+
+    #[test]
+    fn native_tile_execution_matches_cpu_copy_reference_on_partial_tiles() {
+        let mut backend = match MetalBackend::new() {
+            Ok(backend) => backend,
+            Err(error) => {
+                eprintln!("skipping native Metal tile validation: {error}");
+                return;
+            }
+        };
+        let descriptor =
+            TextureDesc::rgba8_2d(5, 3, TextureUsage::SAMPLED | TextureUsage::COPY_DST);
+        let output_descriptor = TextureDesc::rgba8_2d(
+            5,
+            3,
+            TextureUsage::SAMPLED | TextureUsage::STORAGE | TextureUsage::COPY_SRC,
+        );
+        let input_data = (0..(5 * 3 * 4))
+            .map(|value| value as u8)
+            .collect::<Vec<_>>();
+        let shader = ShaderId::new("motionforge.tileable.pointwise.copy");
+        let mut graph = RenderGraph::new();
+        let input = graph.import_texture(descriptor).unwrap();
+        graph.add_upload(input, input_data.clone()).unwrap();
+        let output = graph.create_texture(output_descriptor).unwrap();
+        graph
+            .register_wgsl(
+                shader.clone(),
+                r#"
+@group(0) @binding(0) var input_texture: texture_2d<f32>;
+@group(0) @binding(1) var output_texture: texture_storage_2d<rgba8unorm, write>;
+
+@compute @workgroup_size(16, 16, 1)
+fn main(@builtin(global_invocation_id) id: vec3<u32>) {
+    textureStore(output_texture, vec2<i32>(id.xy), textureLoad(input_texture, vec2<i32>(id.xy), 0));
+}
+"#,
+            )
+            .unwrap();
+        graph
+            .add_compute_pass(ComputePass {
+                label: "native tiled copy".into(),
+                shader: shader.clone(),
+                reads: vec![input],
+                writes: vec![output],
+                workgroups: [1, 1, 1],
+                parameters: vec![],
+            })
+            .unwrap();
+        let plan = graph.finish().unwrap();
+        let grid = TileGrid::new(Extent::new_2d(5, 3), TileShape::new(2, 2, 0).unwrap()).unwrap();
+        let tile_plan = plan
+            .lower_tiles_with_border(
+                output,
+                grid,
+                Roi::new(0, 0, 5, 3).unwrap(),
+                BorderPolicy::Clamp,
+            )
+            .unwrap();
+        backend.register_tile_msl(
+            shader.as_str(),
+            r#"
+#include <metal_stdlib>
+using namespace metal;
+
+struct MotionForgeTile {
+    uint4 core;
+    uint4 source;
+    uint4 padding;
+    uint4 image_and_policy;
+    uint4 halo;
+    float4 border_color;
+};
+
+kernel void motionforge_main(
+    texture2d<float, access::read> input_texture [[texture(0)]],
+    texture2d<float, access::write> output_texture [[texture(1)]],
+    constant MotionForgeTile& tile [[buffer(3)]],
+    uint2 id [[thread_position_in_grid]]) {
+    if (id.x >= tile.core.z || id.y >= tile.core.w) return;
+    uint2 coordinate = uint2(tile.core.x + id.x, tile.core.y + id.y);
+    output_texture.write(input_texture.read(coordinate), coordinate);
+}
+"#,
+        );
+        let frame = FrameDesc {
+            image: descriptor,
+            color: ColorMetadata {
+                color_space: ColorSpace::Srgb,
+                alpha_mode: AlphaMode::Straight,
+            },
+            timestamp: Timestamp(0.0),
+            index: 0,
+        };
+        let mut executor = Executor::new(backend);
+        let (mut submission, report) = executor
+            .execute_tiles(&frame, &plan, &tile_plan)
+            .expect("native Metal tile dispatch must execute");
+        assert_eq!(
+            report.tiling.dispatched_tiles,
+            motionforge_gpu::ReportValue::Available(6)
+        );
+        while executor.poll_submission(&mut submission).unwrap() == SubmissionStatus::Pending {
+            std::thread::yield_now();
+        }
+        assert_eq!(
+            executor
+                .backend()
+                .readback_rgba8(&submission, output, 5, 3)
+                .unwrap(),
+            input_data,
+            "tiled Metal copy must match the independent CPU copy reference"
+        );
+    }
+
+    #[test]
+    fn native_halo_tile_execution_matches_cpu_reference_on_edge_tiles() {
+        let mut backend = match MetalBackend::new() {
+            Ok(backend) => backend,
+            Err(error) => {
+                eprintln!("skipping native Metal halo validation: {error}");
+                return;
+            }
+        };
+        let descriptor =
+            TextureDesc::rgba8_2d(5, 3, TextureUsage::SAMPLED | TextureUsage::COPY_DST);
+        let output_descriptor = TextureDesc::rgba8_2d(
+            5,
+            3,
+            TextureUsage::SAMPLED | TextureUsage::STORAGE | TextureUsage::COPY_SRC,
+        );
+        let input_data = (0..(5 * 3 * 4))
+            .map(|value| value as u8)
+            .collect::<Vec<_>>();
+        let shader = ShaderId::new("motionforge.tileable.halo1.box3");
+        let mut graph = RenderGraph::new();
+        let input = graph.import_texture(descriptor).unwrap();
+        graph.add_upload(input, input_data.clone()).unwrap();
+        let output = graph.create_texture(output_descriptor).unwrap();
+        graph
+            .add_compute_pass(ComputePass {
+                label: "native halo blur".into(),
+                shader: shader.clone(),
+                reads: vec![input],
+                writes: vec![output],
+                workgroups: [1, 1, 1],
+                parameters: vec![],
+            })
+            .unwrap();
+        let plan = graph.finish().unwrap();
+        let grid = TileGrid::new(Extent::new_2d(5, 3), TileShape::new(2, 2, 1).unwrap()).unwrap();
+        let tile_plan = plan
+            .lower_tiles_with_border(
+                output,
+                grid,
+                Roi::new(0, 0, 5, 3).unwrap(),
+                BorderPolicy::Clamp,
+            )
+            .unwrap();
+        backend.register_tile_msl(
+            shader.as_str(),
+            r#"
+#include <metal_stdlib>
+using namespace metal;
+
+struct MotionForgeTile {
+    uint4 core;
+    uint4 source;
+    uint4 padding;
+    uint4 image_and_policy;
+    uint4 halo;
+    float4 border_color;
+};
+
+uint clamp_coordinate(int coordinate, uint extent) {
+    return uint(clamp(coordinate, 0, int(extent) - 1));
+}
+
+kernel void motionforge_main(
+    texture2d<float, access::read> input_texture [[texture(0)]],
+    texture2d<float, access::write> output_texture [[texture(1)]],
+    constant MotionForgeTile& tile [[buffer(3)]],
+    uint2 id [[thread_position_in_grid]]) {
+    if (id.x >= tile.core.z || id.y >= tile.core.w) return;
+    const int2 coordinate = int2(tile.core.xy + id);
+    float4 sum = float4(0.0);
+    for (int y = -1; y <= 1; ++y) {
+        for (int x = -1; x <= 1; ++x) {
+            uint2 sample_coordinate = uint2(
+                clamp_coordinate(coordinate.x + x, tile.image_and_policy.x),
+                clamp_coordinate(coordinate.y + y, tile.image_and_policy.y));
+            sum += input_texture.read(sample_coordinate);
+        }
+    }
+    output_texture.write(sum / 9.0, uint2(coordinate));
+}
+"#,
+        );
+        let frame = FrameDesc {
+            image: descriptor,
+            color: ColorMetadata {
+                color_space: ColorSpace::Srgb,
+                alpha_mode: AlphaMode::Straight,
+            },
+            timestamp: Timestamp(0.0),
+            index: 0,
+        };
+        let mut executor = Executor::new(backend);
+        let (mut submission, report) = executor
+            .execute_tiles(&frame, &plan, &tile_plan)
+            .expect("native Metal halo dispatch must execute");
+        assert_eq!(
+            report.tiling.dispatched_tiles,
+            motionforge_gpu::ReportValue::Available(6)
+        );
+        while executor.poll_submission(&mut submission).unwrap() == SubmissionStatus::Pending {
+            std::thread::yield_now();
+        }
+        let actual = executor
+            .backend()
+            .readback_rgba8(&submission, output, 5, 3)
+            .unwrap();
+        let mut expected = vec![0_u8; input_data.len()];
+        for y in 0..3_i32 {
+            for x in 0..5_i32 {
+                for channel in 0..4 {
+                    let mut sum = 0_u32;
+                    for dy in -1..=1 {
+                        for dx in -1..=1 {
+                            let sx = (x + dx).clamp(0, 4) as usize;
+                            let sy = (y + dy).clamp(0, 2) as usize;
+                            sum += u32::from(input_data[(sy * 5 + sx) * 4 + channel]);
+                        }
+                    }
+                    expected[(y as usize * 5 + x as usize) * 4 + channel] =
+                        (sum as f32 / 9.0).round() as u8;
+                }
+            }
+        }
+        assert_eq!(
+            actual, expected,
+            "tiled Metal blur must match the CPU reference"
+        );
+    }
+
+    #[test]
+    fn native_tile_execution_rejects_missing_dedicated_shader() {
+        let backend = match MetalBackend::new() {
+            Ok(backend) => backend,
+            Err(error) => {
+                eprintln!("skipping native Metal tile capability validation: {error}");
+                return;
+            }
+        };
+        let descriptor = TextureDesc::rgba8_2d(1, 1, TextureUsage::SAMPLED | TextureUsage::STORAGE);
+        let mut graph = RenderGraph::new();
+        let input = graph.import_texture(descriptor).unwrap();
+        let output = graph.create_texture(descriptor).unwrap();
+        graph
+            .add_compute_pass(ComputePass {
+                label: "missing tile shader".into(),
+                shader: ShaderId::new("motionforge.tileable.pointwise.missing"),
+                reads: vec![input],
+                writes: vec![output],
+                workgroups: [1, 1, 1],
+                parameters: vec![],
+            })
+            .unwrap();
+        let plan = graph.finish().unwrap();
+        let tile_plan = plan
+            .lower_tiles(
+                output,
+                TileGrid::new(Extent::new_2d(1, 1), TileShape::new(1, 1, 0).unwrap()).unwrap(),
+                Roi::new(0, 0, 1, 1).unwrap(),
+            )
+            .unwrap();
+        let frame = FrameDesc {
+            image: descriptor,
+            color: ColorMetadata {
+                color_space: ColorSpace::Srgb,
+                alpha_mode: AlphaMode::Straight,
+            },
+            timestamp: Timestamp(0.0),
+            index: 0,
+        };
+        let mut executor = Executor::new(backend);
+        let error = match executor.execute_tiles(&frame, &plan, &tile_plan) {
+            Ok(_) => panic!("unregistered tile shader must not fall back to full-frame MSL"),
+            Err(error) => error,
+        };
+        assert!(matches!(
+            error,
+            motionforge_gpu::TileExecutionError::Backend(MetalError::MissingTileShader(shader))
+                if shader == "motionforge.tileable.pointwise.missing"
+        ));
     }
 
     #[test]

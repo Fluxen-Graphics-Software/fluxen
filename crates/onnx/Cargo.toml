@@ -26,3 +26,4 @@ thiserror.workspace = true
 
 [dev-dependencies]
 motionforge-gpu.workspace = true
+motionforge-wgpu.workspace = true

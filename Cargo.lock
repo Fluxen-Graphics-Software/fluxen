@@ -857,6 +857,7 @@ version = "0.1.0"
 dependencies = [
  "motionforge-core",
  "motionforge-gpu",
+ "motionforge-wgpu",
  "ort",
  "sha2",
  "thiserror",

@@ -1,7 +1,595 @@
 use super::*;
+use motionforge_core::{BorderPolicy, TileShape};
 
 fn texture(usage: TextureUsage) -> TextureDesc {
     TextureDesc::rgba8_2d(8, 8, usage)
+}
+
+fn tensor_resource(label: &str) -> TensorResource {
+    tensor_resource_for_extent(label, 1, 1)
+}
+
+fn tensor_resource_for_extent(label: &str, width: usize, height: usize) -> TensorResource {
+    TensorResource::new(
+        label,
+        TensorDescriptor {
+            scalar: ScalarType::F32,
+            shape: TensorShape::Static(vec![1, height, width, 4]),
+            layout: TensorLayout::NHWC,
+            strides: vec![width * height * 16, width * 16, 16, 4],
+            alignment: 16,
+            memory: TensorMemory::Host,
+        },
+    )
+}
+
+#[test]
+fn tensor_conversion_execution_contract_rejects_shape_mismatch() {
+    let mut graph = RenderGraph::new();
+    let texture = graph
+        .import_texture(texture(TextureUsage::COPY_SRC))
+        .unwrap();
+    let tensor = graph
+        .create_tensor(TensorResource::new(
+            "mismatched",
+            TensorDescriptor {
+                scalar: ScalarType::F32,
+                shape: TensorShape::Static(vec![1, 2, 8, 4]),
+                layout: TensorLayout::NHWC,
+                strides: vec![256, 128, 16, 4],
+                alignment: 4,
+                memory: TensorMemory::BackendStaging,
+            },
+        ))
+        .unwrap();
+
+    let error = graph
+        .add_tensor_conversion_pass(TensorConversionPass {
+            label: "image-to-tensor.mismatch".into(),
+            kind: TensorConversionKind::ImageToTensor,
+            texture,
+            tensor,
+            placement: TensorConversionPlacement::HostStaging {
+                readback_copies: 1,
+                upload_copies: 0,
+            },
+        })
+        .unwrap_err();
+
+    assert!(matches!(
+        error,
+        GraphError::InvalidTensorConversion(TensorConversionExecutionError::ExtentMismatch { .. })
+    ));
+    let plan = graph.finish().unwrap();
+    assert!(
+        plan.steps().is_empty(),
+        "failed conversion must be transactional"
+    );
+}
+
+#[test]
+fn tensor_conversion_execution_contract_preserves_direction_and_descriptors() {
+    let mut graph = RenderGraph::new();
+    let texture = graph
+        .import_texture(texture(TextureUsage::COPY_SRC))
+        .unwrap();
+    let tensor = graph
+        .create_tensor(TensorResource::new(
+            "image",
+            TensorDescriptor {
+                scalar: ScalarType::F32,
+                shape: TensorShape::Static(vec![1, 8, 8, 4]),
+                layout: TensorLayout::NHWC,
+                strides: vec![1024, 128, 16, 4],
+                alignment: 4,
+                memory: TensorMemory::BackendStaging,
+            },
+        ))
+        .unwrap();
+    graph
+        .add_tensor_conversion_pass(TensorConversionPass {
+            label: "image-to-tensor".into(),
+            kind: TensorConversionKind::ImageToTensor,
+            texture,
+            tensor,
+            placement: TensorConversionPlacement::HostStaging {
+                readback_copies: 1,
+                upload_copies: 0,
+            },
+        })
+        .unwrap();
+
+    let plan = graph.finish().unwrap();
+    let PlanStep::TensorConversion { conversion, .. } = &plan.steps()[0] else {
+        panic!("expected an image-to-tensor step");
+    };
+    let execution = plan.tensor_conversion_execution(conversion).unwrap();
+    assert_eq!(execution.kind, TensorConversionKind::ImageToTensor);
+    assert_eq!(execution.texture, texture);
+    assert_eq!(execution.tensor, tensor);
+    assert_eq!(
+        execution.texture_desc.extent,
+        Extent {
+            width: 8,
+            height: 8,
+            depth: 1
+        }
+    );
+    assert_eq!(execution.tensor_desc.layout, TensorLayout::NHWC);
+}
+
+struct FailingGraphNode;
+
+impl GraphNode for FailingGraphNode {
+    type Output = TextureId;
+    type Error = GraphError;
+
+    fn attach(self, graph: &mut RenderGraph) -> Result<Self::Output, Self::Error> {
+        let output = graph.create_texture(texture(TextureUsage::STORAGE))?;
+        let shader = ShaderId::new("test.failing-attach");
+        graph.register_wgsl(shader.clone(), "@compute fn main() {}")?;
+        graph.add_compute_pass(ComputePass {
+            label: "failing attach".into(),
+            shader,
+            reads: vec![],
+            writes: vec![output],
+            workgroups: [1, 1, 1],
+            parameters: vec![1, 2, 3],
+        })?;
+        Err(GraphError::EmptyTensorLabel)
+    }
+}
+
+struct SuccessfulGraphNode;
+
+impl GraphNode for SuccessfulGraphNode {
+    type Output = TextureId;
+    type Error = GraphError;
+
+    fn attach(self, graph: &mut RenderGraph) -> Result<Self::Output, Self::Error> {
+        let output = graph.create_texture(texture(TextureUsage::STORAGE))?;
+        let shader = ShaderId::new("test.successful-attach");
+        graph.register_wgsl(shader.clone(), "@compute fn main() {}")?;
+        graph.add_compute_pass(ComputePass {
+            label: "successful attach".into(),
+            shader,
+            reads: vec![],
+            writes: vec![output],
+            workgroups: [1, 1, 1],
+            parameters: vec![4, 5, 6],
+        })?;
+        Ok(output)
+    }
+}
+
+#[test]
+fn graph_attach_rolls_back_resources_passes_and_shaders_on_failure() {
+    let mut graph = RenderGraph::new();
+    let input = graph
+        .import_texture(texture(TextureUsage::SAMPLED))
+        .unwrap();
+
+    let error = graph.attach(FailingGraphNode).unwrap_err();
+
+    assert_eq!(error, GraphError::EmptyTensorLabel);
+    let plan = graph.finish().unwrap();
+    assert_eq!(input.index(), 0);
+    assert_eq!(plan.textures().len(), 1);
+    assert_eq!(plan.passes().len(), 0);
+    assert_eq!(plan.shader_sources().count(), 0);
+}
+
+#[test]
+fn graph_attach_commits_all_changes_on_success() {
+    let mut graph = RenderGraph::new();
+
+    let output = graph.attach(SuccessfulGraphNode).unwrap();
+
+    let plan = graph.finish().unwrap();
+    assert_eq!(output.index(), 0);
+    assert_eq!(plan.textures().len(), 1);
+    assert_eq!(plan.passes().len(), 1);
+    assert_eq!(plan.shader_sources().count(), 1);
+}
+
+#[test]
+fn graph_handles_are_not_interchangeable_across_graphs() {
+    let mut first = RenderGraph::new();
+    let first_texture = first
+        .import_texture(texture(TextureUsage::SAMPLED))
+        .unwrap();
+    let first_buffer = first.import_buffer(BufferDesc::storage(64)).unwrap();
+    let first_tensor = first.import_tensor(tensor_resource("first")).unwrap();
+
+    let mut second = RenderGraph::new();
+    let second_texture = second
+        .import_texture(texture(TextureUsage::SAMPLED))
+        .unwrap();
+    let second_buffer = second.import_buffer(BufferDesc::storage(64)).unwrap();
+    let second_tensor = second.import_tensor(tensor_resource("second")).unwrap();
+
+    assert_ne!(first_texture, second_texture);
+    assert_ne!(first_buffer, second_buffer);
+    assert_ne!(first_tensor, second_tensor);
+    assert_eq!(second.texture_desc(first_texture), None);
+    assert_eq!(second.buffer_desc(first_buffer), None);
+    assert_eq!(second.tensor(first_tensor), None);
+}
+
+#[test]
+fn output_bindings_validate_names_and_resource_provenance() {
+    let mut graph = RenderGraph::new();
+    let output = graph
+        .create_texture(texture(TextureUsage::STORAGE))
+        .unwrap();
+    graph
+        .add_compute_pass(ComputePass {
+            label: "output".into(),
+            shader: ShaderId::new("test.output"),
+            reads: vec![],
+            writes: vec![output],
+            workgroups: [1, 1, 1],
+            parameters: vec![],
+        })
+        .unwrap();
+    let plan = graph.finish().unwrap();
+
+    assert_eq!(
+        plan.validate_output_bindings(&[
+            OutputBinding::new("result", OutputResource::Texture(output)),
+            OutputBinding::new("result", OutputResource::Texture(output)),
+        ]),
+        Err(OutputBindingError::DuplicateName {
+            name: "result".into(),
+        })
+    );
+    assert_eq!(
+        plan.validate_output_bindings(&[OutputBinding::new("", OutputResource::Texture(output),)]),
+        Err(OutputBindingError::EmptyName)
+    );
+
+    let mut foreign_graph = RenderGraph::new();
+    let foreign = foreign_graph
+        .create_texture(texture(TextureUsage::STORAGE))
+        .unwrap();
+    assert_eq!(
+        plan.validate_output_bindings(&[OutputBinding::new(
+            "foreign",
+            OutputResource::Texture(foreign),
+        )]),
+        Err(OutputBindingError::UnknownTexture { texture: foreign })
+    );
+}
+
+#[test]
+fn render_plan_steps_preserve_conversion_order() {
+    let mut graph = RenderGraph::new();
+    let input = graph
+        .import_texture(texture(TextureUsage::SAMPLED))
+        .unwrap();
+    let before = graph
+        .create_texture(texture(
+            TextureUsage::STORAGE | TextureUsage::SAMPLED | TextureUsage::COPY_SRC,
+        ))
+        .unwrap();
+    let tensor = graph
+        .create_tensor(tensor_resource_for_extent("image-tensor", 8, 8))
+        .unwrap();
+
+    graph
+        .add_compute_pass(ComputePass {
+            label: "before conversion".into(),
+            shader: ShaderId::new("test.before-conversion"),
+            reads: vec![input],
+            writes: vec![before],
+            workgroups: [1, 1, 1],
+            parameters: vec![],
+        })
+        .unwrap();
+
+    graph
+        .add_tensor_conversion_pass(TensorConversionPass {
+            label: "image to tensor".into(),
+            kind: TensorConversionKind::ImageToTensor,
+            texture: before,
+            tensor,
+            placement: TensorConversionPlacement::HostStaging {
+                readback_copies: 1,
+                upload_copies: 0,
+            },
+        })
+        .unwrap();
+    let output = graph
+        .create_texture(texture(TextureUsage::STORAGE))
+        .unwrap();
+    graph
+        .add_compute_pass(ComputePass {
+            label: "after conversion".into(),
+            shader: ShaderId::new("test.after-conversion"),
+            reads: vec![before],
+            writes: vec![output],
+            workgroups: [1, 1, 1],
+            parameters: vec![],
+        })
+        .unwrap();
+
+    let plan = graph.finish().unwrap();
+    assert_eq!(plan.steps().len(), 3);
+    assert!(matches!(
+        &plan.steps()[0],
+        PlanStep::Pass {
+            pass: Pass::Compute(pass),
+            ..
+        } if pass.label == "before conversion"
+    ));
+    assert!(matches!(
+        &plan.steps()[1],
+        PlanStep::TensorConversion { conversion, .. }
+            if conversion.kind == TensorConversionKind::ImageToTensor
+    ));
+    assert!(matches!(
+        &plan.steps()[2],
+        PlanStep::Pass { pass: Pass::Compute(pass), .. } if pass.label == "after conversion"
+    ));
+
+    let segments = plan.segments();
+    assert_eq!(segments.len(), 1);
+    assert_eq!(
+        segments[0],
+        ExecutionSegment::Gpu {
+            start: 0,
+            end: 3,
+            label: "before conversion".into(),
+        }
+    );
+    let subplan = plan.gpu_subplan(0, 3);
+    assert_eq!(subplan.steps(), plan.steps());
+    assert_eq!(subplan.tensor_conversions(), plan.tensor_conversions());
+}
+
+#[test]
+fn optimize_for_outputs_prunes_unused_tensor_conversions() {
+    let mut graph = RenderGraph::new();
+    let input = graph
+        .import_texture(texture(TextureUsage::SAMPLED | TextureUsage::COPY_SRC))
+        .unwrap();
+    let tensor = graph
+        .create_tensor(tensor_resource_for_extent("unused-image-tensor", 8, 8))
+        .unwrap();
+    graph
+        .add_tensor_conversion_pass(TensorConversionPass {
+            label: "unused image to tensor".into(),
+            kind: TensorConversionKind::ImageToTensor,
+            texture: input,
+            tensor,
+            placement: TensorConversionPlacement::HostStaging {
+                readback_copies: 1,
+                upload_copies: 0,
+            },
+        })
+        .unwrap();
+    let output = graph
+        .create_texture(texture(TextureUsage::STORAGE))
+        .unwrap();
+    graph
+        .add_compute_pass(ComputePass {
+            label: "live output".into(),
+            shader: ShaderId::new("test.live-output"),
+            reads: vec![input],
+            writes: vec![output],
+            workgroups: [1, 1, 1],
+            parameters: vec![],
+        })
+        .unwrap();
+
+    let plan = graph.finish().unwrap();
+    let (optimized, report) = plan
+        .optimize_for_outputs(&[OutputResource::Texture(output)])
+        .unwrap();
+
+    assert_eq!(report.retained_passes, 1);
+    assert_eq!(optimized.tensor_conversions(), &[]);
+    assert!(
+        optimized
+            .steps()
+            .iter()
+            .all(|step| !matches!(step, PlanStep::TensorConversion { .. }))
+    );
+    assert_eq!(optimized.passes().len(), 1);
+}
+
+#[test]
+fn graph_outputs_preserve_named_order_and_reject_duplicates() {
+    let mut graph = RenderGraph::new();
+    let texture_a = graph
+        .create_texture(texture(TextureUsage::STORAGE))
+        .unwrap();
+    let buffer_b = graph.create_buffer(BufferDesc::storage(64)).unwrap();
+    let outputs = GraphOutputs::try_new(vec![
+        OutputBinding::new("image", OutputResource::Texture(texture_a)),
+        OutputBinding::new("stats", OutputResource::Buffer(buffer_b)),
+    ])
+    .unwrap();
+
+    assert_eq!(
+        outputs
+            .bindings()
+            .iter()
+            .map(|binding| binding.name.as_str())
+            .collect::<Vec<_>>(),
+        vec!["image", "stats"]
+    );
+    assert_eq!(
+        GraphOutputs::try_new(vec![
+            OutputBinding::new("image", OutputResource::Texture(texture_a)),
+            OutputBinding::new("image", OutputResource::Buffer(buffer_b)),
+        ]),
+        Err(GraphBindingError::DuplicateName {
+            name: "image".into(),
+        })
+    );
+}
+
+#[test]
+fn unavailable_execution_report_is_not_a_zero_value_claim() {
+    let report = ExecutionReport::unavailable();
+
+    assert_eq!(
+        report.submissions,
+        ReportValue::Unavailable(ReportUnavailable::NotExecuted)
+    );
+    assert_eq!(
+        report.allocations.physical_memory_reuse,
+        ReportValue::Unavailable(ReportUnavailable::NotExecuted)
+    );
+}
+
+#[test]
+fn graph_zero_copy_error_is_typed_and_keeps_source_chain() {
+    let error = GraphError::ZeroCopy(ZeroCopyError::CapabilityMissing {
+        provider: ProviderKind::Cpu,
+        reason: "test".into(),
+    });
+
+    assert_eq!(
+        error.to_string(),
+        "zero-copy validation failed: provider Cpu lacks interop capability: test"
+    );
+    assert!(error.source().is_some());
+}
+
+#[test]
+fn optimize_for_outputs_retains_texture_and_buffer_dependencies() {
+    let mut graph = RenderGraph::new();
+    let input = graph
+        .import_texture(texture(TextureUsage::SAMPLED))
+        .unwrap();
+    let buffer = graph
+        .create_buffer(BufferDesc::new(
+            64,
+            BufferUsage::COPY_DST | BufferUsage::STORAGE,
+        ))
+        .unwrap();
+    graph.add_buffer_upload(buffer, vec![0; 64]).unwrap();
+    let output = graph
+        .create_texture(texture(TextureUsage::STORAGE))
+        .unwrap();
+    let dead = graph
+        .create_texture(texture(TextureUsage::STORAGE))
+        .unwrap();
+    graph
+        .add_mixed_compute_pass(MixedComputePass {
+            label: "mixed output".into(),
+            shader: ShaderId::new("test.mixed_output"),
+            reads: vec![input],
+            writes: vec![output],
+            buffer_bindings: vec![BufferBinding::storage(2, buffer, Access::Read)],
+            buffer_reads: vec![buffer],
+            buffer_writes: vec![],
+            workgroups: [1, 1, 1],
+            parameters: vec![],
+        })
+        .unwrap();
+    graph
+        .add_compute_pass(ComputePass {
+            label: "dead".into(),
+            shader: ShaderId::new("test.dead"),
+            reads: vec![input],
+            writes: vec![dead],
+            workgroups: [1, 1, 1],
+            parameters: vec![],
+        })
+        .unwrap();
+    let plan = graph.finish().unwrap();
+
+    plan.validate_output_bindings(&[
+        OutputBinding::new("image", OutputResource::Texture(output)),
+        OutputBinding::new("buffer", OutputResource::Buffer(buffer)),
+    ])
+    .unwrap();
+
+    let (optimized, report) = plan
+        .optimize_for_outputs(&[
+            OutputResource::Texture(output),
+            OutputResource::Buffer(buffer),
+        ])
+        .unwrap();
+
+    assert_eq!(report.original_passes, 3);
+    assert_eq!(report.retained_passes, 2);
+    assert!(matches!(optimized.passes()[0], Pass::BufferUpload { .. }));
+    assert!(matches!(optimized.passes()[1], Pass::MixedCompute(_)));
+}
+
+#[test]
+fn optimize_for_outputs_accepts_external_tensor_outputs() {
+    let mut graph = RenderGraph::new();
+    let input = graph.import_tensor(tensor_resource("input")).unwrap();
+    let output = graph.create_tensor(tensor_resource("output")).unwrap();
+    let pass = graph
+        .add_external_inference_pass(ExternalInferencePass {
+            label: "inference".into(),
+            operation: "test.identity".into(),
+            identity: ExternalOperationIdentity {
+                model_hash: [1; 32],
+                signature_hash: [2; 32],
+                runtime_abi: "test".into(),
+            },
+            inputs: vec![ExternalTensorBinding {
+                name: "input".into(),
+                tensor: input,
+                descriptor: graph.tensor_descriptor(input).unwrap().clone(),
+            }],
+            outputs: vec![ExternalTensorBinding {
+                name: "output".into(),
+                tensor: output,
+                descriptor: graph.tensor_descriptor(output).unwrap().clone(),
+            }],
+            provider: ProviderPolicy::Auto,
+            placement: InferencePlacement::HostStaging,
+        })
+        .unwrap();
+    let plan = graph.finish().unwrap();
+    let external = OutputResource::External(ExternalOutputId {
+        pass,
+        name: "output".into(),
+        tensor: output,
+    });
+    plan.validate_output_bindings(&[
+        OutputBinding::new("tensor", OutputResource::Tensor(output)),
+        OutputBinding::new("named", external.clone()),
+    ])
+    .unwrap();
+
+    let (optimized, report) = plan.optimize_for_outputs(&[external]).unwrap();
+
+    assert_eq!(report.retained_passes, 1);
+    assert!(matches!(optimized.passes()[0], Pass::ExternalInference(_)));
+}
+
+#[test]
+fn foreign_texture_handle_is_rejected_by_pass_validation() {
+    let mut source = RenderGraph::new();
+    let foreign = source
+        .import_texture(texture(TextureUsage::SAMPLED))
+        .unwrap();
+
+    let mut graph = RenderGraph::new();
+    let output = graph
+        .create_texture(texture(TextureUsage::STORAGE))
+        .unwrap();
+
+    assert_eq!(
+        graph.add_compute_pass(ComputePass {
+            label: "foreign input".into(),
+            shader: ShaderId::new("test.foreign_input"),
+            reads: vec![foreign],
+            writes: vec![output],
+            workgroups: [1, 1, 1],
+            parameters: Vec::new(),
+        }),
+        Err(GraphError::UnknownTexture { texture: foreign })
+    );
 }
 
 #[test]
@@ -258,6 +846,86 @@ fn optimizer_removes_passes_unrelated_to_selected_output() {
 }
 
 #[test]
+fn optimizer_retains_mixed_texture_output_and_buffer_dependencies() {
+    let mut graph = RenderGraph::new();
+    let stats = graph
+        .create_buffer(BufferDesc::new(
+            64,
+            BufferUsage::COPY_DST | BufferUsage::STORAGE,
+        ))
+        .unwrap();
+    graph.add_buffer_upload(stats, vec![0; 64]).unwrap();
+    let output = graph
+        .create_texture(texture(TextureUsage::STORAGE))
+        .unwrap();
+    graph
+        .add_mixed_compute_pass(MixedComputePass {
+            label: "mixed output".into(),
+            shader: ShaderId::new("test.mixed_output"),
+            reads: vec![],
+            writes: vec![output],
+            buffer_bindings: vec![BufferBinding::storage(1, stats, Access::Read)],
+            buffer_reads: vec![stats],
+            buffer_writes: vec![],
+            workgroups: [1, 1, 1],
+            parameters: Vec::new(),
+        })
+        .unwrap();
+
+    let plan = graph.finish().unwrap();
+    let (optimized, report) = plan.optimize_for(output).unwrap();
+
+    assert_eq!(report.retained_passes, 2);
+    assert!(matches!(optimized.passes()[0], Pass::BufferUpload { .. }));
+    assert!(matches!(optimized.passes()[1], Pass::MixedCompute(_)));
+}
+
+#[test]
+fn texture_lifetimes_cover_upload_reads_and_writes() {
+    let mut graph = RenderGraph::new();
+    let input = graph
+        .import_texture(texture(TextureUsage::SAMPLED | TextureUsage::COPY_DST))
+        .unwrap();
+    graph.add_upload(input, vec![0; 8 * 8 * 4]).unwrap();
+    let output = graph
+        .create_texture(texture(TextureUsage::STORAGE | TextureUsage::SAMPLED))
+        .unwrap();
+    graph
+        .add_compute_pass(ComputePass {
+            label: "lifetime".into(),
+            shader: ShaderId::new("test.lifetime"),
+            reads: vec![input],
+            writes: vec![output],
+            workgroups: [1, 1, 1],
+            parameters: Vec::new(),
+        })
+        .unwrap();
+
+    let plan = graph.finish().unwrap();
+    let lifetimes = plan.texture_lifetimes();
+
+    assert_eq!(
+        lifetimes,
+        vec![
+            (
+                input,
+                TextureLifetime {
+                    first_use: Some(0),
+                    last_use: Some(1),
+                },
+            ),
+            (
+                output,
+                TextureLifetime {
+                    first_use: Some(1),
+                    last_use: Some(1),
+                },
+            ),
+        ]
+    );
+}
+
+#[test]
 fn plan_cache_key_changes_with_parameters_and_capabilities() {
     let mut graph = RenderGraph::new();
     let output = graph
@@ -304,7 +972,7 @@ fn optimizer_reports_only_known_pointwise_fusion_candidates() {
             reads: vec![input],
             writes: vec![middle],
             workgroups: [1, 1, 1],
-            parameters: vec![0; 16],
+            parameters: vec![0; 32],
         })
         .unwrap();
     graph
@@ -318,13 +986,10 @@ fn optimizer_reports_only_known_pointwise_fusion_candidates() {
         })
         .unwrap();
     let plan = graph.finish().unwrap();
-    assert_eq!(
-        plan.pointwise_fusion_candidates(),
-        vec![FusionCandidate {
-            first: PassId(0),
-            second: PassId(1)
-        }]
-    );
+    let candidates = plan.pointwise_fusion_candidates();
+    assert_eq!(candidates.len(), 1);
+    assert_eq!(candidates[0].first.index(), 0);
+    assert_eq!(candidates[0].second.index(), 1);
 }
 
 #[test]
@@ -374,6 +1039,239 @@ fn optimizer_replaces_exposure_gamma_with_executable_shader() {
 }
 
 #[test]
+fn semantic_fusion_accepts_three_pure_pointwise_operations_in_order() {
+    let mut graph = RenderGraph::new();
+    let input = graph
+        .import_texture(texture(TextureUsage::SAMPLED | TextureUsage::COPY_DST))
+        .unwrap();
+    let middle_a = graph
+        .create_texture(texture(TextureUsage::SAMPLED | TextureUsage::STORAGE))
+        .unwrap();
+    let middle_b = graph
+        .create_texture(texture(TextureUsage::SAMPLED | TextureUsage::STORAGE))
+        .unwrap();
+    let output = graph
+        .create_texture(texture(TextureUsage::SAMPLED | TextureUsage::STORAGE))
+        .unwrap();
+
+    for (shader, operation) in [
+        ("motionforge.exposure", PointwiseOperation::Exposure),
+        ("motionforge.gamma", PointwiseOperation::Gamma),
+        ("motionforge.exposure.2", PointwiseOperation::Exposure),
+    ] {
+        graph
+            .register_pointwise_wgsl(
+                ShaderId::new(shader),
+                "@compute fn main() {}",
+                PointwiseSemantics::for_operation(operation),
+            )
+            .unwrap();
+    }
+    graph
+        .add_compute_pass(ComputePass {
+            label: "exposure-1".into(),
+            shader: ShaderId::new("motionforge.exposure"),
+            reads: vec![input],
+            writes: vec![middle_a],
+            workgroups: [1, 1, 1],
+            parameters: vec![0; 16],
+        })
+        .unwrap();
+    graph
+        .add_compute_pass(ComputePass {
+            label: "gamma".into(),
+            shader: ShaderId::new("motionforge.gamma"),
+            reads: vec![middle_a],
+            writes: vec![middle_b],
+            workgroups: [1, 1, 1],
+            parameters: vec![0; 16],
+        })
+        .unwrap();
+    graph
+        .add_compute_pass(ComputePass {
+            label: "exposure-2".into(),
+            shader: ShaderId::new("motionforge.exposure.2"),
+            reads: vec![middle_b],
+            writes: vec![output],
+            workgroups: [1, 1, 1],
+            parameters: vec![0; 16],
+        })
+        .unwrap();
+
+    let mut plan = graph.finish().unwrap();
+    assert_eq!(plan.pointwise_fusion_candidates().len(), 2);
+    let report = plan.fuse_pointwise();
+    assert_eq!(report.fused_passes, 1);
+    assert_eq!(report.fused_operations, 3);
+    assert_eq!(plan.passes().len(), 1);
+    assert_eq!(
+        plan.fused_operations(&plan.pass_ids()[0]),
+        Some(
+            &[
+                PointwiseOperation::Exposure,
+                PointwiseOperation::Gamma,
+                PointwiseOperation::Exposure,
+            ][..]
+        )
+    );
+}
+
+#[test]
+fn semantic_fusion_rejects_barrier_alpha_and_format_mismatches() {
+    let mut graph = RenderGraph::new();
+    let input = graph
+        .import_texture(texture(TextureUsage::SAMPLED | TextureUsage::COPY_DST))
+        .unwrap();
+    let middle = graph
+        .create_texture(texture(TextureUsage::SAMPLED | TextureUsage::STORAGE))
+        .unwrap();
+    let output = graph
+        .create_texture(texture(TextureUsage::SAMPLED | TextureUsage::STORAGE))
+        .unwrap();
+    let exposure = ShaderId::new("test.exposure");
+    let gamma = ShaderId::new("test.gamma");
+    graph
+        .register_pointwise_wgsl(
+            exposure.clone(),
+            "@compute fn main() {}",
+            PointwiseSemantics::for_operation(PointwiseOperation::Exposure),
+        )
+        .unwrap();
+    graph
+        .register_pointwise_wgsl(
+            gamma.clone(),
+            "@compute fn main() {}",
+            PointwiseSemantics::for_operation(PointwiseOperation::Gamma)
+                .with_alpha_behavior(PointwiseAlphaBehavior::Transform),
+        )
+        .unwrap();
+    graph
+        .add_compute_pass(ComputePass {
+            label: "first".into(),
+            shader: exposure,
+            reads: vec![input],
+            writes: vec![middle],
+            workgroups: [1, 1, 1],
+            parameters: vec![0; 16],
+        })
+        .unwrap();
+    graph
+        .add_compute_pass(ComputePass {
+            label: "second".into(),
+            shader: gamma,
+            reads: vec![middle],
+            writes: vec![output],
+            workgroups: [1, 1, 1],
+            parameters: vec![0; 16],
+        })
+        .unwrap();
+    let plan = graph.finish().unwrap();
+    let ids = plan.pass_ids();
+    assert!(matches!(
+        plan.validate_pointwise_fusion(ids[0], ids[1]),
+        Err(PointwiseFusionError::AlphaBehaviorMismatch { .. })
+    ));
+
+    let mut barrier_graph = RenderGraph::new();
+    let input = barrier_graph
+        .import_texture(texture(TextureUsage::SAMPLED | TextureUsage::COPY_DST))
+        .unwrap();
+    let middle = barrier_graph
+        .create_texture(texture(TextureUsage::SAMPLED | TextureUsage::STORAGE))
+        .unwrap();
+    let output = barrier_graph
+        .create_texture(texture(TextureUsage::SAMPLED | TextureUsage::STORAGE))
+        .unwrap();
+    barrier_graph
+        .register_pointwise_wgsl(
+            ShaderId::new("test.barrier"),
+            "@compute fn main() {}",
+            PointwiseSemantics::for_operation(PointwiseOperation::Exposure).with_barrier(true),
+        )
+        .unwrap();
+    barrier_graph
+        .register_pointwise_wgsl(
+            ShaderId::new("test.gamma"),
+            "@compute fn main() {}",
+            PointwiseSemantics::for_operation(PointwiseOperation::Gamma),
+        )
+        .unwrap();
+    for (shader, read, write) in [
+        (ShaderId::new("test.barrier"), input, middle),
+        (ShaderId::new("test.gamma"), middle, output),
+    ] {
+        barrier_graph
+            .add_compute_pass(ComputePass {
+                label: "barrier-chain".into(),
+                shader,
+                reads: vec![read],
+                writes: vec![write],
+                workgroups: [1, 1, 1],
+                parameters: vec![0; 16],
+            })
+            .unwrap();
+    }
+    let barrier_plan = barrier_graph.finish().unwrap();
+    let ids = barrier_plan.pass_ids();
+    assert!(matches!(
+        barrier_plan.validate_pointwise_fusion(ids[0], ids[1]),
+        Err(PointwiseFusionError::Barrier { .. })
+    ));
+}
+
+#[test]
+fn trace_reports_executable_fused_semantic_dispatch() {
+    let mut graph = RenderGraph::new();
+    let input = graph
+        .import_texture(texture(TextureUsage::SAMPLED | TextureUsage::COPY_DST))
+        .unwrap();
+    let middle = graph
+        .create_texture(texture(TextureUsage::SAMPLED | TextureUsage::STORAGE))
+        .unwrap();
+    let output = graph
+        .create_texture(texture(TextureUsage::SAMPLED | TextureUsage::STORAGE))
+        .unwrap();
+    graph
+        .add_compute_pass(ComputePass {
+            label: "exposure".into(),
+            shader: ShaderId::new("motionforge.exposure"),
+            reads: vec![input],
+            writes: vec![middle],
+            workgroups: [1, 1, 1],
+            parameters: vec![0; 16],
+        })
+        .unwrap();
+    graph
+        .add_compute_pass(ComputePass {
+            label: "gamma".into(),
+            shader: ShaderId::new("motionforge.gamma"),
+            reads: vec![middle],
+            writes: vec![output],
+            workgroups: [1, 1, 1],
+            parameters: vec![0; 16],
+        })
+        .unwrap();
+    let plan = graph.finish().unwrap();
+    let frame = FrameDesc {
+        image: TextureDesc::rgba8_2d(1, 1, TextureUsage::SAMPLED),
+        color: ColorMetadata {
+            color_space: ColorSpace::Srgb,
+            alpha_mode: AlphaMode::Opaque,
+        },
+        timestamp: Timestamp(0.0),
+        index: 0,
+    };
+    let mut executor = Executor::new(TraceBackend::new());
+    let (_submission, report) = executor.execute_optimized(&frame, &plan).unwrap();
+    assert_eq!(report.fused_passes, 1);
+    assert!(executor.backend().events().iter().any(|event| matches!(
+        event,
+        TraceEvent::EncodeFusedPointwise { operations, .. }
+            if operations == &vec![PointwiseOperation::Exposure, PointwiseOperation::Gamma]
+    )));
+}
+
+#[test]
 fn tile_lowering_preserves_halo_and_roi_selection() {
     let mut graph = RenderGraph::new();
     let output = graph
@@ -391,6 +1289,375 @@ fn tile_lowering_preserves_halo_and_roi_selection() {
     assert_eq!(lowered.windows().len(), 1);
     assert_eq!(lowered.windows()[0].core.x, 4);
     assert_eq!(lowered.windows()[0].source.x, 3);
+}
+
+#[test]
+fn tile_lowering_rejects_global_and_barrier_passes() {
+    let mut graph = RenderGraph::new();
+    let input = graph
+        .import_texture(texture(TextureUsage::SAMPLED))
+        .unwrap();
+    let output = graph
+        .create_texture(texture(TextureUsage::SAMPLED | TextureUsage::STORAGE))
+        .unwrap();
+    graph
+        .add_compute_pass(ComputePass {
+            label: "global reduction".into(),
+            shader: ShaderId::new("motionforge.global.histogram"),
+            reads: vec![input],
+            writes: vec![output],
+            workgroups: [1, 1, 1],
+            parameters: Vec::new(),
+        })
+        .unwrap();
+    let plan = graph.finish().unwrap();
+    let grid = TileGrid::new(
+        Extent::new_2d(8, 8),
+        motionforge_core::TileShape::new(4, 4, 1).unwrap(),
+    )
+    .unwrap();
+
+    assert_eq!(
+        plan.lower_tiles(output, grid, Roi::new(0, 0, 4, 4).unwrap()),
+        Err(TileLoweringError::NonTileablePass {
+            index: 0,
+            reason: TilePassRejection::Global,
+        })
+    );
+}
+
+#[test]
+fn tile_lowering_rejects_barrier_and_unknown_compute_shaders() {
+    for (shader, reason) in [
+        ("motionforge.barrier.temporal", TilePassRejection::Barrier),
+        ("application.custom", TilePassRejection::Unsupported),
+    ] {
+        let mut graph = RenderGraph::new();
+        let input = graph
+            .import_texture(texture(TextureUsage::SAMPLED))
+            .unwrap();
+        let output = graph
+            .create_texture(texture(TextureUsage::SAMPLED | TextureUsage::STORAGE))
+            .unwrap();
+        graph
+            .add_compute_pass(ComputePass {
+                label: shader.into(),
+                shader: ShaderId::new(shader),
+                reads: vec![input],
+                writes: vec![output],
+                workgroups: [1, 1, 1],
+                parameters: Vec::new(),
+            })
+            .unwrap();
+        let plan = graph.finish().unwrap();
+        let grid = TileGrid::new(
+            Extent::new_2d(8, 8),
+            motionforge_core::TileShape::new(4, 4, 1).unwrap(),
+        )
+        .unwrap();
+
+        assert_eq!(
+            plan.lower_tiles(output, grid, Roi::new(0, 0, 4, 4).unwrap()),
+            Err(TileLoweringError::NonTileablePass { index: 0, reason })
+        );
+    }
+}
+
+#[test]
+fn tile_lowering_preserves_setup_and_explicitly_tileable_scheduling() {
+    let mut graph = RenderGraph::new();
+    let input = graph
+        .import_texture(texture(TextureUsage::SAMPLED | TextureUsage::COPY_DST))
+        .unwrap();
+    graph.add_upload(input, vec![0; 8 * 8 * 4]).unwrap();
+    let output = graph
+        .create_texture(texture(TextureUsage::SAMPLED | TextureUsage::STORAGE))
+        .unwrap();
+    graph
+        .add_compute_pass(ComputePass {
+            label: "tileable pointwise".into(),
+            shader: ShaderId::new("motionforge.tileable.pointwise"),
+            reads: vec![input],
+            writes: vec![output],
+            workgroups: [1, 1, 1],
+            parameters: Vec::new(),
+        })
+        .unwrap();
+    let plan = graph.finish().unwrap();
+    let grid = TileGrid::new(
+        Extent::new_2d(8, 8),
+        motionforge_core::TileShape::new(4, 4, 1).unwrap(),
+    )
+    .unwrap();
+
+    let lowered = plan
+        .lower_tiles(output, grid, Roi::new(0, 0, 4, 4).unwrap())
+        .unwrap();
+    assert_eq!(lowered.pass_count(), 2);
+}
+
+#[test]
+fn tile_lowering_builds_executable_window_abi_in_deterministic_order() {
+    let mut graph = RenderGraph::new();
+    let input = graph
+        .import_texture(texture(TextureUsage::SAMPLED | TextureUsage::COPY_DST))
+        .unwrap();
+    graph.add_upload(input, vec![0; 8 * 8 * 4]).unwrap();
+    let output = graph
+        .create_texture(texture(TextureUsage::SAMPLED | TextureUsage::STORAGE))
+        .unwrap();
+    graph
+        .add_compute_pass(ComputePass {
+            label: "tile pointwise".into(),
+            shader: ShaderId::new("motionforge.tileable.pointwise"),
+            reads: vec![input],
+            writes: vec![output],
+            workgroups: [1, 1, 1],
+            parameters: Vec::new(),
+        })
+        .unwrap();
+    let plan = graph.finish().unwrap();
+    let grid = TileGrid::new(Extent::new_2d(8, 8), TileShape::new(4, 4, 1).unwrap()).unwrap();
+
+    let lowered = plan
+        .lower_tiles_with_border(
+            output,
+            grid,
+            Roi::new(0, 0, 8, 8).unwrap(),
+            BorderPolicy::Mirror,
+        )
+        .unwrap();
+
+    assert_eq!(lowered.tile_passes().len(), 1);
+    assert_eq!(lowered.dispatches().len(), 4);
+    assert_eq!(lowered.border_policy(), BorderPolicy::Mirror);
+    assert_eq!(lowered.dispatches()[0].pass_index(), 1);
+    assert_eq!(lowered.dispatches()[0].tile_index(), 0);
+    assert_eq!(lowered.dispatches()[1].tile_index(), 1);
+    assert_eq!(lowered.dispatches()[2].tile_index(), 2);
+    assert_eq!(lowered.dispatches()[3].tile_index(), 3);
+    assert_eq!(
+        lowered.dispatches()[0].window().core,
+        Roi::new(0, 0, 4, 4).unwrap()
+    );
+    assert_eq!(
+        lowered.dispatches()[0].window().source,
+        Roi::new(0, 0, 5, 5).unwrap()
+    );
+    assert_eq!(
+        lowered.dispatches()[0].compatibility(),
+        TilePassCompatibility::Pointwise {
+            workgroup_size: [16, 16, 1]
+        }
+    );
+}
+
+#[test]
+fn tile_lowering_declares_halo_aware_compatibility_and_requires_halo() {
+    let mut graph = RenderGraph::new();
+    let input = graph
+        .import_texture(texture(TextureUsage::SAMPLED | TextureUsage::COPY_DST))
+        .unwrap();
+    graph.add_upload(input, vec![0; 8 * 8 * 4]).unwrap();
+    let output = graph
+        .create_texture(texture(TextureUsage::SAMPLED | TextureUsage::STORAGE))
+        .unwrap();
+    graph
+        .add_compute_pass(ComputePass {
+            label: "tileable halo blur".into(),
+            shader: ShaderId::new("motionforge.tileable.halo1.box3"),
+            reads: vec![input],
+            writes: vec![output],
+            workgroups: [1, 1, 1],
+            parameters: Vec::new(),
+        })
+        .unwrap();
+    let plan = graph.finish().unwrap();
+
+    let grid = TileGrid::new(Extent::new_2d(8, 8), TileShape::new(4, 4, 1).unwrap()).unwrap();
+    let lowered = plan
+        .lower_tiles_with_border(
+            output,
+            grid,
+            Roi::new(0, 0, 8, 8).unwrap(),
+            BorderPolicy::Clamp,
+        )
+        .unwrap();
+    assert_eq!(
+        lowered.tile_passes()[0].compatibility,
+        TilePassCompatibility::HaloAware {
+            workgroup_size: [16, 16, 1],
+            halo: 1,
+        }
+    );
+
+    let insufficient_grid =
+        TileGrid::new(Extent::new_2d(8, 8), TileShape::new(4, 4, 0).unwrap()).unwrap();
+    let insufficient = plan
+        .lower_tiles_with_border(
+            output,
+            insufficient_grid,
+            Roi::new(0, 0, 8, 8).unwrap(),
+            BorderPolicy::Clamp,
+        )
+        .unwrap();
+    assert!(matches!(
+        insufficient.validate(&plan),
+        Err(TilePlanError::InsufficientHalo {
+            pass_index: 1,
+            required: 1,
+            actual: 0,
+        })
+    ));
+}
+
+#[test]
+fn trace_backend_executes_tile_dispatches_and_reports_coverage() {
+    let mut graph = RenderGraph::new();
+    let input = graph
+        .import_texture(texture(TextureUsage::SAMPLED))
+        .unwrap();
+    let output = graph
+        .create_texture(texture(TextureUsage::SAMPLED | TextureUsage::STORAGE))
+        .unwrap();
+    graph
+        .add_compute_pass(ComputePass {
+            label: "tile pointwise".into(),
+            shader: ShaderId::new("motionforge.tileable.pointwise"),
+            reads: vec![input],
+            writes: vec![output],
+            workgroups: [1, 1, 1],
+            parameters: Vec::new(),
+        })
+        .unwrap();
+    let plan = graph.finish().unwrap();
+    let grid = TileGrid::new(Extent::new_2d(8, 8), TileShape::new(4, 4, 0).unwrap()).unwrap();
+    let tiles = plan
+        .lower_tiles(output, grid, Roi::new(0, 0, 8, 8).unwrap())
+        .unwrap();
+    let frame = FrameDesc {
+        image: texture(TextureUsage::SAMPLED),
+        color: ColorMetadata {
+            color_space: ColorSpace::Srgb,
+            alpha_mode: AlphaMode::Opaque,
+        },
+        timestamp: Timestamp(0.0),
+        index: 0,
+    };
+    let mut executor = Executor::new(TraceBackend::new());
+    let (_submission, report) = executor.execute_tiles(&frame, &plan, &tiles).unwrap();
+
+    assert_eq!(report.submissions, ReportValue::Available(1));
+    assert_eq!(report.tiling.dispatched_tiles, ReportValue::Available(4));
+    assert_eq!(
+        executor
+            .backend()
+            .events()
+            .iter()
+            .filter(|event| matches!(event, TraceEvent::EncodeTileDispatch { .. }))
+            .count(),
+        4
+    );
+}
+
+#[test]
+fn allocation_inspection_reports_logical_lifetimes_without_aliasing() {
+    let mut graph = RenderGraph::new();
+    let input = graph
+        .import_texture(texture(TextureUsage::SAMPLED))
+        .unwrap();
+    let transient = graph
+        .create_texture(texture(TextureUsage::SAMPLED | TextureUsage::STORAGE))
+        .unwrap();
+    let output = graph
+        .create_texture(texture(TextureUsage::STORAGE | TextureUsage::SAMPLED))
+        .unwrap();
+    graph
+        .add_compute_pass(ComputePass {
+            label: "first".into(),
+            shader: ShaderId::new("motionforge.tileable.first"),
+            reads: vec![input],
+            writes: vec![transient],
+            workgroups: [1, 1, 1],
+            parameters: Vec::new(),
+        })
+        .unwrap();
+    graph
+        .add_compute_pass(ComputePass {
+            label: "second".into(),
+            shader: ShaderId::new("motionforge.tileable.second"),
+            reads: vec![transient],
+            writes: vec![output],
+            workgroups: [1, 1, 1],
+            parameters: Vec::new(),
+        })
+        .unwrap();
+    let plan = graph.finish().unwrap();
+
+    let inspection = plan.allocation_inspection();
+    assert_eq!(inspection.peak_live_textures(), 2);
+    assert!(inspection.texture(input).unwrap().external);
+    assert!(!inspection.texture(transient).unwrap().external);
+    assert!(!inspection.texture(transient).unwrap().history);
+    assert_eq!(
+        inspection.texture(transient).unwrap().lifetime,
+        TextureLifetime {
+            first_use: Some(0),
+            last_use: Some(1),
+        }
+    );
+    assert!(inspection.aliasing_decisions().is_empty());
+}
+
+#[test]
+fn allocation_inspection_reports_non_overlapping_transient_alias_candidates() {
+    let mut graph = RenderGraph::new();
+    let input = graph
+        .import_texture(texture(TextureUsage::SAMPLED))
+        .unwrap();
+    let first = graph
+        .create_texture(texture(TextureUsage::SAMPLED | TextureUsage::STORAGE))
+        .unwrap();
+    let second = graph
+        .create_texture(texture(TextureUsage::SAMPLED | TextureUsage::STORAGE))
+        .unwrap();
+    let output = graph
+        .create_texture(texture(TextureUsage::SAMPLED | TextureUsage::STORAGE))
+        .unwrap();
+    graph
+        .add_compute_pass(ComputePass {
+            label: "first".into(),
+            shader: ShaderId::new("motionforge.tileable.first"),
+            reads: vec![input],
+            writes: vec![first],
+            workgroups: [1, 1, 1],
+            parameters: Vec::new(),
+        })
+        .unwrap();
+    graph
+        .add_compute_pass(ComputePass {
+            label: "second".into(),
+            shader: ShaderId::new("motionforge.tileable.second"),
+            reads: vec![first],
+            writes: vec![second],
+            workgroups: [1, 1, 1],
+            parameters: Vec::new(),
+        })
+        .unwrap();
+    graph
+        .add_compute_pass(ComputePass {
+            label: "output".into(),
+            shader: ShaderId::new("motionforge.tileable.output"),
+            reads: vec![second],
+            writes: vec![output],
+            workgroups: [1, 1, 1],
+            parameters: Vec::new(),
+        })
+        .unwrap();
+
+    let inspection = graph.finish().unwrap().allocation_inspection();
+    assert_eq!(inspection.aliasing_candidates(), &[(first, output)]);
+    assert!(inspection.aliasing_decisions().is_empty());
 }
 
 #[test]
@@ -708,6 +1975,25 @@ impl Backend for RecordingBackend {
     ) -> Result<(), Self::Error> {
         self.encode_count += plan.passes().len();
         *encoder += plan.passes().len();
+        Ok(())
+    }
+
+    fn execute_tensor_conversion(
+        &mut self,
+        _conversion: &TensorConversionExecution,
+        _encoder: &mut Self::Encoder,
+    ) -> Result<(), Self::Error> {
+        Ok(())
+    }
+
+    fn execute_tile_plan(
+        &mut self,
+        _plan: &RenderPlan,
+        tile_plan: &TileExecutionPlan,
+        encoder: &mut Self::Encoder,
+    ) -> Result<(), Self::Error> {
+        self.encode_count += tile_plan.dispatches().len();
+        *encoder += tile_plan.dispatches().len();
         Ok(())
     }
 

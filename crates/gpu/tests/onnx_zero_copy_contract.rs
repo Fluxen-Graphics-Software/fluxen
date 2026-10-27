@@ -1,7 +1,4 @@
-//! RED contracts for ONNX zero-copy lowering.
-//!
-//! These tests intentionally target APIs that do not exist yet. They define the observable
-//! contract before a provider-specific implementation is added.
+//! Contract tests for ONNX zero-copy negotiation hardening.
 
 use motionforge_core::{ScalarType, TensorLayout};
 use motionforge_gpu::{
@@ -60,6 +57,205 @@ fn request(device: DeviceIdentity, strictness: ZeroCopyStrictness) -> ZeroCopyRe
         input_bindings: vec![],
         output_bindings: vec![],
     }
+}
+
+fn ready_lease(
+    allocation: ExternalAllocationId,
+    device: DeviceIdentity,
+) -> motionforge_gpu::ExternalMemoryLease {
+    motionforge_gpu::ExternalMemoryLease::new(
+        allocation,
+        MemoryOwner::MotionForge,
+        device,
+        MemoryAccess::ReadWrite,
+        SynchronizationToken::new(SyncProducer::Backend, device, 1, SyncMechanism::Timeline),
+    )
+    .expect("fixture lease must be valid")
+}
+
+fn bound_input(
+    name: &str,
+    allocation: ExternalAllocationId,
+    device: DeviceIdentity,
+) -> IoBindingPlan {
+    IoBindingPlan::new(
+        name,
+        motionforge_gpu::TensorId::from_raw(1),
+        descriptor(TensorMemory::SharedExternal),
+        allocation,
+        MemoryAccess::Read,
+    )
+    .expect("fixture binding must be valid")
+    .with_lease(ready_lease(allocation, device))
+    .expect("fixture lease must match binding")
+}
+
+fn complete_request(device: DeviceIdentity) -> ZeroCopyRequest {
+    let input = bound_input("input", ExternalAllocationId(1), device);
+    let output = IoBindingPlan::new(
+        "output",
+        motionforge_gpu::TensorId::from_raw(2),
+        descriptor(TensorMemory::SharedExternal),
+        ExternalAllocationId(2),
+        MemoryAccess::Write,
+    )
+    .expect("fixture output must be valid")
+    .with_lease(ready_lease(ExternalAllocationId(2), device))
+    .expect("fixture lease must match output");
+    ZeroCopyRequest {
+        provider: ProviderPolicy::required(ProviderKind::WebGpu),
+        device,
+        strictness: ZeroCopyStrictness::Required,
+        input_bindings: vec![input],
+        output_bindings: vec![output],
+    }
+}
+
+#[test]
+fn empty_bindings_are_invalid_even_when_host_staging_is_preferred() {
+    let request = request(device(1), ZeroCopyStrictness::Preferred);
+
+    assert!(matches!(
+        request.negotiate(&capabilities(device(1))),
+        Err(ZeroCopyError::EmptyBindings)
+    ));
+}
+
+#[test]
+fn binding_without_allocation_identity_is_rejected() {
+    let result = IoBindingPlan::new(
+        "input",
+        motionforge_gpu::TensorId::from_raw(1),
+        descriptor(TensorMemory::SharedExternal),
+        ExternalAllocationId(0),
+        MemoryAccess::Read,
+    );
+
+    assert!(matches!(
+        result,
+        Err(ZeroCopyError::MissingAllocationIdentity { .. })
+    ));
+}
+
+#[test]
+fn binding_without_lifetime_lease_cannot_negotiate_device_interop() {
+    let binding = IoBindingPlan::new(
+        "input",
+        motionforge_gpu::TensorId::from_raw(1),
+        descriptor(TensorMemory::SharedExternal),
+        ExternalAllocationId(1),
+        MemoryAccess::Read,
+    )
+    .unwrap();
+    let request = ZeroCopyRequest {
+        provider: ProviderPolicy::required(ProviderKind::WebGpu),
+        device: device(1),
+        strictness: ZeroCopyStrictness::Required,
+        input_bindings: vec![binding.clone()],
+        output_bindings: vec![binding],
+    };
+
+    assert!(matches!(
+        request.negotiate(&capabilities(device(1))),
+        Err(ZeroCopyError::MissingLease { .. })
+    ));
+}
+
+#[test]
+fn preferred_missing_lease_reports_host_staging_fallback() {
+    let binding = IoBindingPlan::new(
+        "input",
+        motionforge_gpu::TensorId::from_raw(1),
+        descriptor(TensorMemory::SharedExternal),
+        ExternalAllocationId(1),
+        MemoryAccess::Read,
+    )
+    .unwrap();
+    let request = ZeroCopyRequest {
+        provider: ProviderPolicy::required(ProviderKind::WebGpu),
+        device: device(1),
+        strictness: ZeroCopyStrictness::Preferred,
+        input_bindings: vec![binding.clone()],
+        output_bindings: vec![binding],
+    };
+
+    let plan = request
+        .negotiate(&capabilities(device(1)))
+        .expect("preferred policy must preserve host staging fallback");
+    assert_eq!(plan.actual_placement(), InferencePlacement::HostStaging);
+    assert!(plan.fell_back());
+}
+
+#[test]
+fn missing_provider_backend_synchronization_cannot_negotiate_device_interop() {
+    let request = complete_request(device(1));
+    let mut capabilities = capabilities(device(1));
+    capabilities.synchronization.clear();
+
+    assert!(matches!(
+        request.negotiate(&capabilities),
+        Err(ZeroCopyError::CapabilityMissing { .. })
+    ));
+}
+
+#[test]
+fn complete_binding_evidence_is_required_for_device_interop() {
+    let request = complete_request(device(1));
+
+    let plan = request
+        .negotiate(&capabilities(device(1)))
+        .expect("complete binding evidence should negotiate");
+    assert_eq!(plan.actual_placement(), InferencePlacement::DeviceInterop);
+}
+
+#[test]
+fn mismatched_lease_allocation_is_typed_failure() {
+    let binding = IoBindingPlan::new(
+        "input",
+        motionforge_gpu::TensorId::from_raw(1),
+        descriptor(TensorMemory::SharedExternal),
+        ExternalAllocationId(1),
+        MemoryAccess::Read,
+    )
+    .unwrap();
+
+    assert!(matches!(
+        binding.with_lease(ready_lease(ExternalAllocationId(2), device(1))),
+        Err(ZeroCopyError::AllocationMismatch { .. })
+    ));
+}
+
+#[test]
+fn unleased_bindings_cannot_claim_zero_copy_in_execution_report() {
+    let binding = IoBindingPlan::new(
+        "input",
+        motionforge_gpu::TensorId::from_raw(1),
+        descriptor(TensorMemory::SharedExternal),
+        ExternalAllocationId(1),
+        MemoryAccess::Read,
+    )
+    .unwrap();
+
+    assert!(matches!(
+        ZeroCopyExecutionReport::from_bindings(
+            ProviderKind::WebGpu,
+            InferencePlacement::DeviceInterop,
+            vec![binding],
+        ),
+        Err(ZeroCopyError::MissingLease { .. })
+    ));
+}
+
+#[test]
+fn empty_execution_report_cannot_claim_zero_copy() {
+    assert!(matches!(
+        ZeroCopyExecutionReport::from_bindings(
+            ProviderKind::WebGpu,
+            InferencePlacement::DeviceInterop,
+            vec![],
+        ),
+        Err(ZeroCopyError::EmptyBindings)
+    ));
 }
 
 #[test]
@@ -168,6 +364,8 @@ fn io_binding_preserves_allocation_identity_and_reports_zero_copies() {
         allocation,
         MemoryAccess::Read,
     )
+    .unwrap()
+    .with_lease(ready_lease(allocation, device(1)))
     .unwrap();
     let output = input.output("output").unwrap();
     let report = ZeroCopyExecutionReport::from_bindings(

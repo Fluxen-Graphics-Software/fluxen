@@ -11,10 +11,11 @@ use motionforge::{
     GrayscaleMorphologyConfig, HistogramAlphaPolicy, HistogramConfig, HistogramDomain,
     HistogramRange, ImageDocument, ImagePart, Input, MorphologyConfig, MorphologyRadius,
     MultipartImageDocument, PackedImage, RollingShutterCorrection, TemporalBlend, TemporalDenoise,
-    TileShape, TranslationWarp, blur_rgba8, blur_rgba8_tiled, brightness_histogram_rgba8,
-    crop_rgba8, grayscale_rgba8, interpolate_rgba8, morphological_gradient_rgba8, negative_rgba8,
-    rolling_shutter_rgba8, sobel_rgba8, temporal_blend_rgba8, temporal_denoise_rgba8,
-    warp_rgba8_translation,
+    TileShape, TranslationWarp, auto_contrast_rgba8, black_hat_rgba8, blur_rgba8, blur_rgba8_tiled,
+    brightness_histogram_rgba8, closing_rgba8, crop_rgba8, dilate_rgba8, erode_rgba8,
+    grayscale_rgba8, interpolate_rgba8, morphological_gradient_rgba8, negative_rgba8,
+    opening_rgba8, rolling_shutter_rgba8, sobel_rgba8, temporal_blend_rgba8,
+    temporal_denoise_rgba8, warp_rgba8_translation,
 };
 
 #[derive(Clone, Copy)]
@@ -165,13 +166,60 @@ fn main() -> Result<(), String> {
     verify_custom_processor(&root)?;
     verify_classic_processing(&root)?;
     verify_gpu_storage(&root)?;
+    verify_allocation_plan(&root)?;
     verify_gpu_watershed(&root)?;
     verify_scientific_segmentation(&root)?;
     verify_scientific_dataset(&root)?;
     verify_scientific_formats(&root)?;
     verify_scientific_workflow(&root)?;
     verify_onnx_segmentation(&root)?;
+    verify_morphology(&root)?;
     println!("verified all registered examples");
+    Ok(())
+}
+
+fn verify_morphology(root: &Path) -> Result<(), String> {
+    let input = decode_one(root, "morphology/input/frame-%03d.png")?;
+    let config = motionforge::BinaryMorphologyConfig::new(
+        128,
+        motionforge::MorphologyRadius::square(1).map_err(|error| error.to_string())?,
+    );
+    let expected = [
+        (
+            "dilate",
+            dilate_rgba8(&input.pixels, input.width, input.height, config),
+        ),
+        (
+            "erode",
+            erode_rgba8(&input.pixels, input.width, input.height, config),
+        ),
+        (
+            "opening",
+            opening_rgba8(&input.pixels, input.width, input.height, config),
+        ),
+        (
+            "closing",
+            closing_rgba8(&input.pixels, input.width, input.height, config),
+        ),
+        (
+            "gradient",
+            morphological_gradient_rgba8(&input.pixels, input.width, input.height, config),
+        ),
+        (
+            "top-hat",
+            motionforge::top_hat_rgba8(&input.pixels, input.width, input.height, config),
+        ),
+        (
+            "black-hat",
+            black_hat_rgba8(&input.pixels, input.width, input.height, config),
+        ),
+    ];
+    for (name, result) in expected {
+        let expected = result.map_err(|error| format!("morphology {name}: {error}"))?;
+        let actual = decode_one(root, &format!("morphology/output/{name}-%03d.png"))?;
+        assert_reference(&expected, &actual.pixels, &format!("morphology {name}"))?;
+    }
+    println!("verified binary morphology primitives and composite transforms");
     Ok(())
 }
 
@@ -368,14 +416,227 @@ fn verify_scientific_workflow(root: &Path) -> Result<(), String> {
 fn verify_gpu_storage(root: &Path) -> Result<(), String> {
     let metrics = fs::read_to_string(root.join("gpu_storage/output/metrics.txt"))
         .map_err(|error| format!("gpu_storage: missing metrics: {error}"))?;
-    if !metrics.contains("elements=37")
-        || !metrics.contains("last=109")
-        || !metrics.contains("histogram_samples=4")
+    if !metrics.contains("api=GraphSession::new_buffer_output")
+        || !metrics.contains("capacity=2")
+        || !metrics.contains("submissions=2")
+        || !metrics.contains("completion_order=1,2")
     {
-        return Err("gpu_storage: typed readback contract failed".into());
+        return Err("gpu_storage: GraphSession buffer-output contract failed".into());
     }
-    println!("verified gpu_storage bounded dispatch and typed readback");
+    for (index, base) in [(1_u64, 42_u32), (2, 7)] {
+        let values = metric_values(&metrics, &format!("frame_{index}_values"))?;
+        let expected: Vec<u32> = (0..37).map(|offset| base + offset * 3 + 1).collect();
+        if values != expected {
+            return Err(format!(
+                "gpu_storage: frame {index} differs from independent CPU reference"
+            ));
+        }
+        let descriptor_index = metric_value::<u64>(&metrics, &format!("frame_{index}_index"))?;
+        if descriptor_index != index {
+            return Err(format!(
+                "gpu_storage: frame {index} metadata was not preserved"
+            ));
+        }
+    }
+    println!("verified GraphSession buffer output, ordered completion, and CPU reference values");
     Ok(())
+}
+
+fn verify_allocation_plan(root: &Path) -> Result<(), String> {
+    let metrics = fs::read_to_string(root.join("allocation_plan/output/metrics.txt"))
+        .map_err(|error| format!("allocation_plan: missing metrics: {error}"))?;
+    if metric_value::<usize>(&metrics, "resource_records")? != 8
+        || metric_value::<usize>(&metrics, "transient_resources")? != 5
+        || metric_value::<usize>(&metrics, "excluded_external")? != 2
+        || metric_value::<usize>(&metrics, "excluded_history")? != 1
+        || metric_value::<usize>(&metrics, "slot_count")? != 4
+        || metric_value::<usize>(&metrics, "peak_live_resources")? != 3
+        || !metric_value::<bool>(&metrics, "slot_reuse")?
+    {
+        return Err("allocation_plan: observable planner totals changed".into());
+    }
+
+    let records = metrics
+        .lines()
+        .filter(|line| line.starts_with("resource "))
+        .map(parse_allocation_record)
+        .collect::<Result<Vec<_>, _>>()?;
+    if records.len() != 8 {
+        return Err(format!(
+            "allocation_plan: expected 8 resource records, got {}",
+            records.len()
+        ));
+    }
+    let external = records
+        .iter()
+        .filter(|record| record.external && !record.history)
+        .count();
+    let history = records.iter().filter(|record| record.history).count();
+    let assigned = records
+        .iter()
+        .filter(|record| record.slot.is_some())
+        .count();
+    if external != 2 || history != 1 || assigned != 5 {
+        return Err("allocation_plan: external/history resources were assigned incorrectly".into());
+    }
+    let mut assigned_slots = records
+        .iter()
+        .filter_map(|record| record.slot)
+        .collect::<Vec<_>>();
+    assigned_slots.sort_unstable();
+    assigned_slots.dedup();
+    if assigned_slots.len() != 4 {
+        return Err("allocation_plan: transient slot reuse is not observable".into());
+    }
+    for (left_index, left) in records.iter().enumerate() {
+        for right in records.iter().skip(left_index + 1) {
+            if left.slot.is_some()
+                && left.slot == right.slot
+                && lifetimes_overlap(
+                    left.first_use,
+                    left.last_use,
+                    right.first_use,
+                    right.last_use,
+                )
+            {
+                return Err("allocation_plan: a reused slot has overlapping lifetimes".into());
+            }
+        }
+    }
+    if !records
+        .iter()
+        .any(|record| record.kind == "texture" && record.slot.is_some() && record.slot_count > 1)
+    {
+        return Err("allocation_plan: resource records do not expose slot reuse evidence".into());
+    }
+    println!("verified deterministic allocation slots, lifetimes, and exclusions");
+    Ok(())
+}
+
+#[derive(Debug)]
+struct AllocationRecord {
+    kind: String,
+    slot: Option<u32>,
+    external: bool,
+    history: bool,
+    slot_count: usize,
+    first_use: Option<usize>,
+    last_use: Option<usize>,
+}
+
+fn parse_allocation_record(line: &str) -> Result<AllocationRecord, String> {
+    let mut values = std::collections::BTreeMap::new();
+    for field in line.split_whitespace().skip(1) {
+        let (key, value) = field
+            .split_once('=')
+            .ok_or_else(|| format!("allocation_plan: malformed resource field {field:?}"))?;
+        values.insert(key, value);
+    }
+    let kind = values
+        .remove("kind")
+        .ok_or_else(|| "allocation_plan: resource kind is missing".to_string())?
+        .to_string();
+    let slot = match values
+        .remove("slot")
+        .ok_or_else(|| "allocation_plan: resource slot is missing".to_string())?
+    {
+        "none" => None,
+        value => Some(
+            value
+                .parse()
+                .map_err(|error| format!("allocation_plan: invalid slot {value:?}: {error}"))?,
+        ),
+    };
+    let external = parse_bool_field(&mut values, "external")?;
+    let history = parse_bool_field(&mut values, "history")?;
+    let slot_count = values
+        .remove("slot_count")
+        .ok_or_else(|| "allocation_plan: resource slot_count is missing".to_string())?
+        .parse()
+        .map_err(|error| format!("allocation_plan: invalid slot_count: {error}"))?;
+    let first_use = parse_optional_index(&mut values, "first")?;
+    let last_use = parse_optional_index(&mut values, "last")?;
+    Ok(AllocationRecord {
+        kind,
+        slot,
+        external,
+        history,
+        slot_count,
+        first_use,
+        last_use,
+    })
+}
+
+fn parse_optional_index(
+    values: &mut std::collections::BTreeMap<&str, &str>,
+    key: &str,
+) -> Result<Option<usize>, String> {
+    let value = values
+        .remove(key)
+        .ok_or_else(|| format!("allocation_plan: resource {key} is missing"))?;
+    if value == "None" {
+        return Ok(None);
+    }
+    let value = value
+        .strip_prefix("Some(")
+        .and_then(|value| value.strip_suffix(')'))
+        .ok_or_else(|| format!("allocation_plan: invalid {key}: {value:?}"))?;
+    value
+        .parse()
+        .map(Some)
+        .map_err(|error| format!("allocation_plan: invalid {key}: {error}"))
+}
+
+fn lifetimes_overlap(
+    left_first: Option<usize>,
+    left_last: Option<usize>,
+    right_first: Option<usize>,
+    right_last: Option<usize>,
+) -> bool {
+    match (left_first, left_last, right_first, right_last) {
+        (Some(left_first), Some(left_last), Some(right_first), Some(right_last)) => {
+            left_first <= right_last && right_first <= left_last
+        }
+        _ => false,
+    }
+}
+
+fn parse_bool_field(
+    values: &mut std::collections::BTreeMap<&str, &str>,
+    key: &str,
+) -> Result<bool, String> {
+    values
+        .remove(key)
+        .ok_or_else(|| format!("allocation_plan: resource {key} is missing"))?
+        .parse()
+        .map_err(|error| format!("allocation_plan: invalid {key}: {error}"))
+}
+
+fn metric_value<T>(metrics: &str, key: &str) -> Result<T, String>
+where
+    T: std::str::FromStr,
+    T::Err: std::fmt::Display,
+{
+    metrics
+        .lines()
+        .find_map(|line| line.strip_prefix(&format!("{key}=")))
+        .ok_or_else(|| format!("missing metric {key}"))?
+        .parse()
+        .map_err(|error| format!("invalid metric {key}: {error}"))
+}
+
+fn metric_values(metrics: &str, key: &str) -> Result<Vec<u32>, String> {
+    let value = metrics
+        .lines()
+        .find_map(|line| line.strip_prefix(&format!("{key}=")))
+        .ok_or_else(|| format!("missing metric {key}"))?;
+    value
+        .split(',')
+        .map(|item| {
+            item.parse()
+                .map_err(|error| format!("invalid metric {key} value {item:?}: {error}"))
+        })
+        .collect()
 }
 
 fn verify_gpu_watershed(root: &Path) -> Result<(), String> {
@@ -461,6 +722,26 @@ fn verify_classic_processing(root: &Path) -> Result<(), String> {
     {
         return Err("classic_processing: GPU equalization changed alpha".into());
     }
+    let gpu_auto_levels = decode_one(root, "classic_processing/output/gpu-auto-levels-%03d.png")?;
+    let levels = motionforge::AutoLevelsConfig {
+        percentiles: motionforge::PercentileRange::new(0.05, 0.95)
+            .map_err(|error| error.to_string())?,
+        alpha: HistogramAlphaPolicy::IncludeAll,
+    };
+    let expected_gpu_levels = auto_contrast_rgba8(
+        &input.pixels,
+        input.width,
+        input.height,
+        levels.percentiles,
+        levels.alpha,
+    )
+    .map_err(|error| error.to_string())?;
+    assert_reference_with_tolerance(
+        &expected_gpu_levels,
+        &gpu_auto_levels.pixels,
+        "classic_processing GPU auto-levels",
+        2,
+    )?;
     let watershed = fs::read_to_string(root.join("classic_processing/output/watershed.txt"))
         .map_err(|error| error.to_string())?;
     if !watershed.contains("converged=true") {
@@ -495,6 +776,21 @@ fn assert_reference(expected: &[u8], actual: &[u8], name: &str) -> Result<(), St
     if max_error != 0 || bad_pixels != 0 {
         return Err(format!(
             "{name}: reference mismatch, max error {max_error}, bad pixels {bad_pixels}, total error {total_error}"
+        ));
+    }
+    Ok(())
+}
+
+fn assert_reference_with_tolerance(
+    expected: &[u8],
+    actual: &[u8],
+    name: &str,
+    tolerance: u8,
+) -> Result<(), String> {
+    let (max_error, bad_pixels, total_error) = compare_to_reference(expected, actual);
+    if max_error > tolerance || bad_pixels != 0 {
+        return Err(format!(
+            "{name}: reference mismatch, max error {max_error}, bad pixels {bad_pixels}, total error {total_error}, tolerance {tolerance}"
         ));
     }
     Ok(())
@@ -572,7 +868,7 @@ fn verify_custom_processor(root: &Path) -> Result<(), String> {
     if output.len() != 1 || output[0].pixels != expected {
         return Err("custom_processor: output does not match the user processor contract".into());
     }
-    println!("verified custom_processor public FrameProcessor extension");
+    println!("verified custom_processor public GraphNode extension");
     Ok(())
 }
 

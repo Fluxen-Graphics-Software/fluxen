@@ -3,14 +3,13 @@
 #[path = "../support.rs"]
 mod support;
 
+use motionforge::graph::OpticalFlareNode;
 use motionforge::{
     FlareAnimation, FlareColor, FlareElement, FlareElementId, FlareElementSpec, FlareSource,
-    FlareSourceSet, LensFlare, LensFlareEffect, Pipeline, Result,
+    FlareSourceSet, LensFlare, Result,
 };
 
 fn main() -> Result<()> {
-    let mut pipeline =
-        Pipeline::wgpu().map_err(|error| motionforge::Error::InvalidArgument(error.to_string()))?;
     let flare = LensFlare::new_with_ids(
         FlareSource::new(0.72, 0.38).expect("example flare source is valid"),
         vec![
@@ -92,6 +91,8 @@ fn main() -> Result<()> {
     let animation = FlareAnimation::new(0x4D4F_5449_4F4E)
         .with_shimmer(0.08, 0.75)
         .expect("example animation is valid");
-    pipeline.push(LensFlareEffect::new(flare).with_animation(animation));
-    support::run_sequence("optical_flare", pipeline)
+    let effect = motionforge::LensFlareEffect::new(flare).with_animation(animation);
+    support::run_sequence("optical_flare", move |graph, input| {
+        support::attach(graph, OpticalFlareNode::from_effect(input, effect))
+    })
 }

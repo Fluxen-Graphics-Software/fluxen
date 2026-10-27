@@ -43,6 +43,10 @@ name = "temporal-blend"
 path = "temporal_blend/main.rs"
 
 [[bin]]
+name = "temporal-graph"
+path = "temporal_graph/main.rs"
+
+[[bin]]
 name = "blend"
 path = "blend/main.rs"
 
@@ -99,8 +103,16 @@ name = "classic-processing"
 path = "classic_processing/main.rs"
 
 [[bin]]
+name = "morphology"
+path = "morphology/main.rs"
+
+[[bin]]
 name = "gpu-storage"
 path = "gpu_storage/main.rs"
+
+[[bin]]
+name = "allocation-plan"
+path = "allocation_plan/main.rs"
 
 [[bin]]
 name = "gpu-watershed"

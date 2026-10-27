@@ -15,8 +15,8 @@ fn main(
         return;
     }
     let pixel = textureLoad(input_image, vec2<i32>(id.xy), 0);
-    let brightness = clamp(dot(pixel.rgb, vec3<f32>(0.299, 0.587, 0.114)), 0.0, 1.0);
-    let bin = min(u32(round(brightness * 255.0)), 255u);
+    let brightness = clamp(dot(pixel.rgb, vec3<f32>(0.2126, 0.7152, 0.0722)), 0.0, 1.0);
+    let bin = min(u32(floor(brightness * 256.0)), 255u);
     let groups_x = (dimensions.x + 15u) / 16u;
     let partial_offset = (group.y * groups_x + group.x) * 256u;
     atomicAdd(&partials.bins[partial_offset + bin], 1u);

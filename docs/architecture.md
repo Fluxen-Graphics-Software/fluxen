@@ -18,11 +18,11 @@ produce a materially cleaner contract. Such changes require an audit, updated fa
 an explicit migration note.
 
 The facade's canonical public paths are grouped by responsibility: `prelude` for small common
-pipeline imports, `pipeline` for the canonical high-level frame composition API, `algorithms` for
-reusable algorithm contracts and shader assets, `effects` for typed unary effects, `graph` for
-neutral graph/executor contracts, `color` for color-management controls, and feature-gated `io`,
-`wgpu`, and `metal` modules for media and concrete backends. `gpu` is retained only as a
-transitional alias for older advanced integrations.
+graph imports, `algorithms` for reusable algorithm contracts and shader assets, `effects` for typed
+unary effects, `graph` for neutral graph/executor contracts, `color` for color-management controls,
+and feature-gated `io`, `wgpu`, and `metal` modules for media and concrete backends. `gpu` is
+retained only as a transitional alias for older advanced integrations. `RenderGraph` is the sole
+composition API and `GraphSession` is the high-level execution/session API.
 The historical flat re-exports remain as a pre-1.0 compatibility layer; they are not the preferred
 shape for new examples or applications.
 
@@ -39,7 +39,7 @@ shape for new examples or applications.
 8. Every GPU algorithm has a small deterministic reference path or fixture for validation.
 9. Temporal state is explicit, bounded, owned by the effect or processing session, and resettable.
 10. 2D video is the first domain, not a special case that constrains the whole resource model.
-11. High-level processors may select and cache an optimized execution plan automatically, but must
+11. `GraphSession` may select and cache an optimized execution plan automatically, but must
     invalidate it when effect configuration changes and must not reuse stateless plans for temporal
     chains. Batch APIs may keep stateless submissions in flight while preserving ordered results;
     synchronous single-frame APIs remain latency-oriented.
@@ -55,7 +55,7 @@ motionforge-backend    Backend trait, Executor contract, capabilities, tickets, 
 motionforge-wgpu       stock wgpu backend, pools, shader/pipeline cache, async transfers
 motionforge-metal      native macOS Metal backend and MSL escape hatch
 motionforge-algorithms reusable GPU algorithms and WGSL, independent of the wgpu implementation
-motionforge-effects    temporal effects and effect-chain composition
+motionforge-effects    temporal effect nodes and advanced unary adapters
 motionforge-io         FFmpeg and image/video transport adapters
 motionforge-cli        CLI, configuration, backend selection, input/output orchestration
 ```
@@ -190,7 +190,10 @@ the in-bounds `source` ROI needed by a halo operation. Missing edge pixels are r
 padding; the operation chooses a `BorderPolicy` rather than the scheduler silently inventing one.
 The deterministic `blur_rgba8_tiled` reference validates the contract by requiring a halo at least
 as large as the blur radius and comparing tiled output with the full-frame clamp implementation.
-This is a host correctness oracle, not a claim that production GPU tiling is already complete.
+The neutral `TilePassCompatibility` contract now distinguishes pointwise and declared halo-aware
+passes. Native Metal consumes that contract through dedicated registered MSL tile kernels and
+executes the core ROI with explicit tile uniforms. The wgpu backend remains an explicit typed
+unsupported boundary; this Metal implementation does not imply cross-backend support.
 
 Color boundaries are explicit through `ColorConversion`. The conversion contract separates RGB
 transfer functions from alpha interpretation: premultiplied input is unpremultiplied before
@@ -323,19 +326,18 @@ when semantics permit.
 
 Effects never call `submit`, wait for a GPU fence, or directly allocate a backend resource.
 
-The high-level `pipeline::Pipeline<P>` owns effect composition but delegates execution to a
-`FrameProcessor`. `WgpuProcessor` is the first implementation and performs one-frame
-upload/execute/readback; the bounded `WgpuProcessingSession` remains the streaming API. This
-layer is intentionally above the neutral `Backend` trait so custom processors can use different
-transport and synchronization policies without forcing backend-specific methods into core
-contracts.
+The graph-first public API owns composition in `RenderGraph`. `GraphNode` is the general
+extension contract, while `EffectNode` remains the stateful unary-effect contract adapted by
+graph helpers such as `EffectChainNode`. `RenderGraph::attach` records a configured node into the
+neutral graph; it never dispatches or submits work. The immutable `RenderPlan` is the only input to
+backend execution, so fusion, lifetime analysis, tile lowering, and external barriers can inspect
+the complete graph before execution.
 
-`WgpuProcessingSession` may cache a validated `RenderPlan` topology when the composed chain
-declares identity `TemporalRequirements` and the input physical descriptor is unchanged. The
-cached plan replaces only its upload payload between submissions, while the backend allocates
-per-submission resources and retains independent readback tickets. Chains with temporal
-requirements are rebuilt for each frame so graph construction remains an explicit extension point
-for stateful scheduling rather than an unsafe global cache.
+`RenderGraph` is the sole public composition model. `GraphSession` owns graph upload,
+execution, readback, bounded submission ordering, streaming, batching, and temporal state for a
+compiled graph. Backend-specific `Executor` APIs remain available under the advanced facade for
+custom runtimes. No compatibility composition layer is retained: a linear effect chain is simply
+a graph segment, and multi-input operations are explicit graph nodes.
 
 Portable effect authors normally use the public `EffectNode` and `EffectContext` APIs. The
 context exposes validated unary shader dispatch, typed-bytes parameters, and graph-local output
