@@ -15,9 +15,19 @@ default = ["wgpu", "ffmpeg"]
 wgpu = ["dep:motionforge-wgpu"]
 ffmpeg = ["dep:motionforge-io"]
 metal = ["dep:motionforge-metal"]
+scientific = ["dep:motionforge-science"]
+onnx = ["dep:motionforge-onnx"]
+onnx-coreml = ["onnx", "motionforge-onnx/coreml"]
+onnx-cuda = ["onnx", "motionforge-onnx/cuda"]
+onnx-tensorrt = ["onnx", "motionforge-onnx/tensorrt"]
+onnx-webgpu = ["onnx", "motionforge-onnx/webgpu"]
+ome-tiff = ["scientific", "dep:motionforge-io", "motionforge-io/ome-tiff"]
+ome-zarr = ["scientific", "dep:motionforge-io", "motionforge-io/ome-zarr"]
 
 [dependencies]
 motionforge-core.workspace = true
+motionforge-science = { workspace = true, optional = true }
+motionforge-onnx = { workspace = true, optional = true }
 motionforge-algorithms.workspace = true
 motionforge-fx.workspace = true
 motionforge-gpu.workspace = true

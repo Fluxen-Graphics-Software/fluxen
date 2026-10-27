@@ -1,12 +1,20 @@
-use std::{collections::VecDeque, error::Error, fmt};
+use std::{error::Error, fmt};
 
-use motionforge_core::{
-    BufferError, ColorMetadata, ImageBuffer, PixelFormat, TemporalRequirements, TextureDesc,
-};
+#[cfg(feature = "wgpu")]
+use std::collections::VecDeque;
+
+use motionforge_core::{BufferError, Frame, FrameError, ImageBuffer};
 use motionforge_fx::{EffectChain, EffectError};
-use motionforge_gpu::{Executor, GraphError, RenderGraph, RenderPlan, SubmissionStatus, TextureId};
+use motionforge_gpu::GraphError;
+
+#[cfg(feature = "wgpu")]
+use motionforge_core::{ColorMetadata, PixelFormat, TemporalRequirements, TextureDesc};
+#[cfg(feature = "wgpu")]
+use motionforge_gpu::{Executor, RenderGraph, RenderPlan, SubmissionStatus, TextureId};
+#[cfg(feature = "wgpu")]
 use motionforge_wgpu::{ReadbackTicket, WgpuBackend, WgpuBackendError, WgpuSubmission};
 
+#[cfg(feature = "wgpu")]
 const HIGH_LEVEL_IN_FLIGHT: usize = 3;
 
 /// Errors returned by the high-level frame pipeline.
@@ -15,25 +23,32 @@ pub enum PipelineError {
     /// The input buffer is not a valid packed image.
     Input(BufferError),
     /// The first wgpu processor currently accepts RGBA8 host buffers only.
+    #[cfg(feature = "wgpu")]
     UnsupportedInputFormat(PixelFormat),
     /// An effect could not build its graph passes.
     Effect(EffectError),
     /// The graph could not be validated.
     Graph(GraphError),
     /// The selected processor failed during GPU execution or readback.
+    #[cfg(feature = "wgpu")]
     Backend(WgpuBackendError),
+    /// Processed frame metadata could not be validated.
+    Frame(FrameError),
 }
 
 impl fmt::Display for PipelineError {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::Input(error) => write!(formatter, "invalid pipeline input: {error}"),
+            #[cfg(feature = "wgpu")]
             Self::UnsupportedInputFormat(format) => {
                 write!(formatter, "unsupported high-level input format: {format:?}")
             }
             Self::Effect(error) => write!(formatter, "pipeline effect failed: {error}"),
             Self::Graph(error) => write!(formatter, "pipeline graph failed: {error}"),
+            #[cfg(feature = "wgpu")]
             Self::Backend(error) => write!(formatter, "pipeline backend failed: {error}"),
+            Self::Frame(error) => write!(formatter, "pipeline frame failed: {error}"),
         }
     }
 }
@@ -58,9 +73,16 @@ impl From<GraphError> for PipelineError {
     }
 }
 
+#[cfg(feature = "wgpu")]
 impl From<WgpuBackendError> for PipelineError {
     fn from(error: WgpuBackendError) -> Self {
         Self::Backend(error)
+    }
+}
+
+impl From<FrameError> for PipelineError {
+    fn from(error: FrameError) -> Self {
+        Self::Frame(error)
     }
 }
 
@@ -78,8 +100,26 @@ pub trait FrameProcessor {
     fn process(
         &mut self,
         input: ImageBuffer,
-        effects: &mut EffectChain,
+        effects: &mut crate::effects::EffectChain,
     ) -> Result<ImageBuffer, Self::Error>;
+
+    /// Processes a finite image batch in input order.
+    ///
+    /// Custom processors may override this method to provide bounded in-flight execution. The
+    /// default keeps the contract backend-neutral by processing one image at a time.
+    fn process_frames<I>(
+        &mut self,
+        frames: I,
+        effects: &mut crate::effects::EffectChain,
+    ) -> Result<Vec<ImageBuffer>, Self::Error>
+    where
+        I: IntoIterator<Item = ImageBuffer>,
+    {
+        frames
+            .into_iter()
+            .map(|frame| self.process(frame, effects))
+            .collect()
+    }
 
     /// Invalidates processor-owned compiled state after pipeline configuration changes.
     ///
@@ -109,14 +149,14 @@ impl<P: FrameProcessor> Pipeline<P> {
     }
 
     /// Replaces the effect chain while retaining the processor and its resources.
-    pub fn with_effects(mut self, effects: EffectChain) -> Self {
+    pub fn with_effects(mut self, effects: crate::effects::EffectChain) -> Self {
         self.effects = effects;
         self.processor.invalidate_cache();
         self
     }
 
     /// Appends an effect to the pipeline.
-    pub fn push<E: motionforge_fx::EffectNode + 'static>(&mut self, effect: E) -> &mut Self {
+    pub fn push<E: crate::effects::EffectNode + 'static>(&mut self, effect: E) -> &mut Self {
         self.effects.push(effect);
         self.processor.invalidate_cache();
         self
@@ -150,6 +190,41 @@ impl<P: FrameProcessor> Pipeline<P> {
         self.processor.process(input, &mut self.effects)
     }
 
+    /// Processes one frame while preserving its index and presentation timestamp.
+    pub fn process_frame(&mut self, frame: Frame) -> Result<Frame, P::Error>
+    where
+        P: FrameProcessor,
+        P::Error: From<FrameError>,
+    {
+        let index = frame.index;
+        let timestamp = frame.timestamp;
+        let image = self.process(frame.image)?;
+        Frame::new(image, index, timestamp).map_err(Into::into)
+    }
+
+    /// Processes a frame stream incrementally and forwards completed frames to the caller.
+    pub fn process_stream<I, F>(&mut self, frames: I, mut sink: F) -> Result<(), P::Error>
+    where
+        I: IntoIterator<Item = Frame>,
+        F: FnMut(Frame) -> Result<(), P::Error>,
+        P: FrameProcessor,
+        P::Error: From<FrameError>,
+    {
+        for frame in frames {
+            sink(self.process_frame(frame)?)?;
+        }
+        Ok(())
+    }
+
+    /// Processes a finite image batch while preserving input order.
+    pub fn process_frames<I>(&mut self, frames: I) -> Result<Vec<ImageBuffer>, P::Error>
+    where
+        I: IntoIterator<Item = ImageBuffer>,
+        P: FrameProcessor,
+    {
+        self.processor.process_frames(frames, &mut self.effects)
+    }
+
     /// Borrows the processor for backend-specific configuration and diagnostics.
     pub const fn processor(&self) -> &P {
         &self.processor
@@ -162,28 +237,19 @@ impl<P: FrameProcessor> Pipeline<P> {
 }
 
 /// A high-level pipeline backed by the stock wgpu processor.
+#[cfg(feature = "wgpu")]
 pub type WgpuPipeline = Pipeline<WgpuProcessor>;
 
+#[cfg(feature = "wgpu")]
 impl Pipeline<WgpuProcessor> {
     /// Creates an empty high-level pipeline with a headless wgpu backend.
     pub fn wgpu() -> Result<Self, PipelineError> {
         Ok(Self::new(WgpuProcessor::new()?))
     }
-
-    /// Processes a batch of frames through an automatically pipelined high-level path.
-    ///
-    /// Stateless chains use several GPU submissions in flight and preserve input order in the
-    /// returned vector. Temporal chains fall back to ordered synchronous processing because
-    /// their state must advance one frame at a time.
-    pub fn process_frames<I>(&mut self, frames: I) -> Result<Vec<ImageBuffer>, PipelineError>
-    where
-        I: IntoIterator<Item = ImageBuffer>,
-    {
-        self.processor.process_frames(frames, &mut self.effects)
-    }
 }
 
 /// Wgpu implementation of the high-level frame processor.
+#[cfg(feature = "wgpu")]
 pub struct WgpuProcessor {
     executor: Executor<WgpuBackend>,
     compiled_plan: Option<CompiledPipelinePlan>,
@@ -191,6 +257,7 @@ pub struct WgpuProcessor {
     batch_capacity: usize,
 }
 
+#[cfg(feature = "wgpu")]
 struct CompiledPipelinePlan {
     plan: RenderPlan,
     input: TextureId,
@@ -198,6 +265,7 @@ struct CompiledPipelinePlan {
     output_desc: TextureDesc,
 }
 
+#[cfg(feature = "wgpu")]
 struct PendingHighLevelFrame {
     width: u32,
     height: u32,
@@ -206,6 +274,7 @@ struct PendingHighLevelFrame {
     readback: ReadbackTicket,
 }
 
+#[cfg(feature = "wgpu")]
 impl WgpuProcessor {
     /// Creates a processor with a new headless wgpu backend.
     pub fn new() -> Result<Self, WgpuBackendError> {
@@ -372,15 +441,27 @@ impl WgpuProcessor {
     }
 }
 
+#[cfg(feature = "wgpu")]
 impl FrameProcessor for WgpuProcessor {
     type Error = PipelineError;
 
     fn process(
         &mut self,
         input: ImageBuffer,
-        effects: &mut EffectChain,
+        effects: &mut crate::effects::EffectChain,
     ) -> Result<ImageBuffer, Self::Error> {
         self.process_one(input, effects)
+    }
+
+    fn process_frames<I>(
+        &mut self,
+        frames: I,
+        effects: &mut crate::effects::EffectChain,
+    ) -> Result<Vec<ImageBuffer>, Self::Error>
+    where
+        I: IntoIterator<Item = ImageBuffer>,
+    {
+        self.process_frames(frames, effects)
     }
 
     fn invalidate_cache(&mut self) {
@@ -389,6 +470,57 @@ impl FrameProcessor for WgpuProcessor {
 }
 
 #[cfg(test)]
+mod generic_tests {
+    use std::convert::Infallible;
+
+    use motionforge_core::{AlphaMode, ColorMetadata, ColorSpace};
+    use motionforge_fx::EffectChain;
+
+    use super::*;
+
+    struct PassthroughProcessor;
+
+    impl FrameProcessor for PassthroughProcessor {
+        type Error = Infallible;
+
+        fn process(
+            &mut self,
+            input: ImageBuffer,
+            _effects: &mut crate::effects::EffectChain,
+        ) -> Result<ImageBuffer, Self::Error> {
+            Ok(input)
+        }
+    }
+
+    fn fixture(value: u8) -> ImageBuffer {
+        ImageBuffer::rgba8(
+            1,
+            1,
+            vec![value, value, value, 255],
+            ColorMetadata {
+                color_space: ColorSpace::Srgb,
+                alpha_mode: AlphaMode::Opaque,
+            },
+        )
+        .unwrap()
+    }
+
+    #[test]
+    fn custom_processors_use_the_backend_neutral_pipeline_contract() {
+        let mut pipeline = Pipeline::new(PassthroughProcessor);
+        pipeline = pipeline.with_effects(EffectChain::new());
+
+        let outputs = pipeline
+            .process_frames([fixture(1), fixture(2), fixture(3)])
+            .unwrap();
+
+        assert_eq!(outputs.len(), 3);
+        assert_eq!(outputs[0].pixels[0], 1);
+        assert_eq!(outputs[2].pixels[0], 3);
+    }
+}
+
+#[cfg(all(test, feature = "wgpu"))]
 mod tests {
     use std::convert::Infallible;
 

@@ -18,6 +18,39 @@ fn validates_2d_frame_descriptor() {
 }
 
 #[test]
+fn owned_frame_preserves_temporal_metadata() {
+    let image = ImageBuffer::rgba8(
+        2,
+        2,
+        vec![0; 16],
+        ColorMetadata {
+            color_space: ColorSpace::Srgb,
+            alpha_mode: AlphaMode::Straight,
+        },
+    )
+    .unwrap();
+    let frame = Frame::new(image, 7, Timestamp(1.25)).unwrap();
+    assert_eq!(frame.descriptor().index, 7);
+    assert_eq!(frame.descriptor().timestamp, Timestamp(1.25));
+}
+
+#[test]
+fn raw_image_constructor_supports_non_rgba8_formats() {
+    let image = ImageBuffer::from_raw(
+        2,
+        1,
+        PixelFormat::Rgba16,
+        vec![0; 16],
+        ColorMetadata {
+            color_space: ColorSpace::Linear,
+            alpha_mode: AlphaMode::Opaque,
+        },
+    )
+    .unwrap();
+    assert_eq!(image.pixel_format, PixelFormat::Rgba16);
+}
+
+#[test]
 fn buffer_descriptor_preserves_storage_usage_and_stride() {
     let descriptor = BufferDesc::storage(256);
     assert_eq!(descriptor.size, 256);

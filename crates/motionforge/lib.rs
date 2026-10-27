@@ -41,15 +41,20 @@ pub use motionforge_algorithms::{
     vibrance_rgba8, warp_rgba8_affine, warp_rgba8_bilinear_translation, warp_rgba8_projective,
     warp_rgba8_translation, white_balance_rgba8,
 };
+pub use motionforge_core::scientific::{
+    AffineTransform, Axis, AxisSet, AxisType, CoordinateTransform, PhysicalCalibration, ScalarType,
+    ScientificDescriptorError, ScientificImageDesc, TensorDesc, TensorLayout, Unit,
+};
 pub use motionforge_core::{
     AllocationError, AlphaMode, BorderPolicy, BufferDesc, BufferError, BufferRange,
     BufferRangeError, BufferUsage, CancellationToken, ChannelRole, ColorMetadata, ColorSpace,
-    ConfidenceFieldDesc, DescriptorError, DiscontinuityPolicy, Extent, FrameContinuity, FrameDesc,
-    FrameHistory, FrameTimeline, HistoryError, ImageBuffer, ImageDesc, ImageKind, MemoryBudget,
-    MotionFieldDesc, MotionVectorConvention, MotionVectorUnits, PixelFormat, Progress,
-    ProgressReporter, ResourceDimension, Roi, RoiError, TemporalFrameAction, TemporalRequirements,
-    TemporalScheduleError, TemporalScheduler, TextureDesc, TextureUsage, TileCoord, TileError,
-    TileGrid, TileGridError, TileIter, TileShape, TileWindow, TimelineError, Timestamp,
+    ConfidenceFieldDesc, DescriptorError, DiscontinuityPolicy, Extent, Frame, FrameContinuity,
+    FrameDesc, FrameError, FrameHistory, FrameTimeline, HistoryError, ImageBuffer, ImageDesc,
+    ImageKind, MemoryBudget, MotionFieldDesc, MotionVectorConvention, MotionVectorUnits,
+    PixelFormat, Progress, ProgressReporter, ResourceDimension, Roi, RoiError, TemporalFrameAction,
+    TemporalRequirements, TemporalScheduleError, TemporalScheduler, TextureDesc, TextureUsage,
+    TileCoord, TileError, TileGrid, TileGridError, TileIter, TileShape, TileWindow, TimelineError,
+    Timestamp,
 };
 pub use motionforge_fx::{
     AffineWarpEffect, BilinearTranslationWarpEffect, BlendEffect, BrightnessContrastEffect,
@@ -61,10 +66,19 @@ pub use motionforge_fx::{
     TemporalBlendEffect, TemporalDenoiseEffect, TranslationWarpEffect, VibranceEffect,
 };
 pub use motionforge_gpu::{
-    Access, Backend, BackendCapabilities, BufferBinding, BufferComputePass, BufferId,
-    BufferResource, ComputePass, Executor, FusionCandidate, FusionReport, GraphError,
-    MixedComputePass, OptimizationReport, Pass, PassId, RenderGraph, RenderPlan, ShaderId,
-    SubmissionStatus, TextureId, TextureResource, TileExecutionPlan, TileLoweringError,
+    Access, Backend, BackendApi, BackendCapabilities, BufferBinding, BufferComputePass, BufferId,
+    BufferResource, ComputePass, DeviceIdentity, ExecutionSegment, Executor, ExternalAllocationId,
+    ExternalExecutionState, ExternalInferencePass, ExternalMemoryKind, ExternalOperationIdentity,
+    ExternalPassExecutor, ExternalProviderCapabilities, ExternalResourceLease,
+    ExternalTensorBinding, FusionCandidate, FusionReport, GraphError, InferencePlacement,
+    IoBindingCapabilities, IoBindingPlan, MemoryAccess, MemoryOwner, MixedComputePass,
+    OptimizationReport, Pass, PassId, ProviderKind, ProviderPolicy, RenderGraph, RenderPlan,
+    ResolvedIoBinding, SegmentedEvent, SegmentedExecution, SegmentedExecutionError,
+    SegmentedExecutionReport, SegmentedExecutor, ShaderId, SubmissionStatus, SyncMechanism,
+    SyncProducer, SynchronizationToken, TensorDescriptor, TensorDimension, TensorId,
+    TensorInteropCapabilities, TensorMemory, TensorResource, TensorShape, TextureId,
+    TextureResource, TileExecutionPlan, TileLoweringError, ZeroCopyError, ZeroCopyExecutionReport,
+    ZeroCopyPlan, ZeroCopyRequest, ZeroCopyStrictness,
 };
 #[cfg(feature = "ffmpeg")]
 pub use motionforge_io::{
@@ -79,8 +93,28 @@ pub use motionforge_io::{
     ExrPartSpec, ExrSampleType, ImageChannel, ImageDocument, ImageLayer, ImageMetadata, ImagePart,
     ImagePlane, MultipartImageDocument, PlaneSelection,
 };
+#[cfg(any(feature = "ome-tiff", feature = "ome-zarr"))]
+pub use motionforge_io::{ScientificDatasetFile, ScientificFormatError, ScientificFormatSupport};
+#[cfg(feature = "ome-tiff")]
+pub use motionforge_io::{read_ome_tiff, write_ome_tiff};
+#[cfg(feature = "ome-zarr")]
+pub use motionforge_io::{read_ome_zarr, write_ome_zarr};
 #[cfg(all(feature = "metal", target_os = "macos"))]
 pub use motionforge_metal::{MetalBackend, MetalEncoder, MetalError, MetalSubmission};
+#[cfg(feature = "onnx")]
+pub use motionforge_onnx::{
+    InferenceBuildError, InferenceError, InferenceOpBuilder, InferenceOutputs, InferenceReport,
+    OnnxModel, OutputLookupError, ProviderCapabilities, RuntimeConfig, Tensor, TensorError,
+    TransferMetrics,
+};
+#[cfg(feature = "scientific")]
+pub use motionforge_science::{
+    BinaryMask, BoundingBox, Centroid, ComponentConfig, Connectivity, DistanceMetric,
+    DistanceTransformConfig, LabelId, LabelImage, MaskStorage, MeasurementUnit, MeasurementValue,
+    ProbabilityMap, RegionColumn, RegionId, RegionRecord, RegionTable, RegionTableSchema,
+    ScienceError, connected_components, connected_components_with_config, distance_transform,
+    distance_transform_with_config,
+};
 #[cfg(feature = "wgpu")]
 pub use motionforge_wgpu::{
     BufferReadback, BufferReadbackTicket, GpuHistory, GpuTemporalSession, ReadbackTicket,
@@ -89,8 +123,9 @@ pub use motionforge_wgpu::{
     WgpuEncoder, WgpuStorageCapabilities, WgpuSubmission,
 };
 
+pub use pipeline::{FrameProcessor, Pipeline, PipelineError};
 #[cfg(feature = "wgpu")]
-pub use pipeline::{FrameProcessor, Pipeline, PipelineError, WgpuPipeline, WgpuProcessor};
+pub use pipeline::{WgpuPipeline, WgpuProcessor};
 
 /// The small set of types commonly needed to construct and execute a pipeline.
 ///
@@ -99,15 +134,15 @@ pub use pipeline::{FrameProcessor, Pipeline, PipelineError, WgpuPipeline, WgpuPr
 /// every wildcard prelude import.
 pub mod prelude {
     pub use crate::{
-        Access, AlphaMode, Backend, BufferDesc, BufferRange, BufferUsage, ColorMetadata,
-        ColorSpace, EffectChain, EffectContext, EffectError, EffectNode, Executor, Extent,
-        FrameDesc, GraphError, ImageBuffer, ImageDesc, ImageKind, Pass, PixelFormat, RenderGraph,
-        RenderPlan, ResourceDimension, ShaderEffect, ShaderId, SubmissionStatus, TextureDesc,
-        TextureId, TextureResource, TextureUsage, Timestamp,
+        AlphaMode, BufferDesc, BufferRange, BufferUsage, ColorMetadata, ColorSpace, Extent, Frame,
+        FrameDesc, FrameError, GraphError, ImageBuffer, ImageDesc, ImageKind, PixelFormat,
+        ResourceDimension, ShaderEffect, TextureDesc, TextureUsage, Timestamp,
     };
 
+    pub use crate::{Pipeline, PipelineError};
+
     #[cfg(feature = "wgpu")]
-    pub use crate::{Pipeline, PipelineError, WgpuPipeline, WgpuProcessor};
+    pub use crate::{WgpuPipeline, WgpuProcessor};
 
     #[cfg(feature = "ffmpeg")]
     pub use crate::{FrameEnvelope, FramePayload, FrameStream, PackedImage, Result};
@@ -115,11 +150,10 @@ pub mod prelude {
 
 /// Backend-neutral CPU image buffers for callers that supply frames themselves.
 pub mod frame {
-    pub use motionforge_core::{BufferError, ImageBuffer};
+    pub use motionforge_core::{BufferError, Frame, FrameError, ImageBuffer};
 }
 
 /// High-level effect composition and frame processing.
-#[cfg(feature = "wgpu")]
 pub mod pipeline;
 
 /// Backend-independent image algorithms and their deterministic reference contracts.
@@ -156,7 +190,14 @@ pub mod effects {
     pub use motionforge_fx::*;
 }
 
-/// Backend-neutral graph, plan, executor, and capability contracts.
+/// Backend-neutral graph, plan, executor, capability, and external-operation contracts.
+///
+/// This namespace includes typed tensor and external-inference declarations. They describe graph
+/// dependencies only in the current G0 slice; constructing an [`ExternalInferencePass`] neither
+/// loads an inference runtime nor submits GPU work.
+///
+/// This is a transitional alias for advanced graph and backend contracts. New code should import
+/// logical graph types from [`crate::graph`] and backend extension types from [`crate::advanced`].
 pub mod gpu {
     pub use motionforge_gpu::*;
 }
@@ -178,8 +219,81 @@ pub mod color {
     };
 }
 
-/// Optional FFmpeg-backed media transport and OpenEXR document contracts.
-#[cfg(feature = "ffmpeg")]
+/// Backend-neutral scientific imaging, segmentation, and measurement contracts.
+#[cfg(feature = "scientific")]
+pub mod scientific {
+    pub use motionforge_core::scientific::{
+        AffineTransform, Axis, AxisSet, AxisType, CoordinateTransform, PhysicalCalibration,
+        ScalarType, ScientificDescriptorError, ScientificImageDesc, TensorDesc, TensorLayout, Unit,
+    };
+    pub use motionforge_science::{
+        BinaryMask, BoundingBox, Centroid, ComponentConfig, Connectivity, DistanceMetric,
+        DistanceTransformConfig, LabelId, LabelImage, MaskStorage, MeasurementUnit,
+        MeasurementValue, ProbabilityMap, RegionColumn, RegionId, RegionRecord, RegionTable,
+        RegionTableSchema, ScienceError, connected_components, connected_components_with_config,
+        distance_transform, distance_transform_with_config,
+    };
+
+    /// Deterministic foreground-mask validation metrics in physical coordinates.
+    pub mod metrics {
+        pub use motionforge_science::metrics::{
+            HausdorffDistance, MetricConfig, MetricError, SegmentationMetrics, boundary_f1, dice,
+            evaluate, hausdorff, iou,
+        };
+    }
+
+    /// Bounded calibrated translation-registration contracts.
+    pub mod registration {
+        pub use motionforge_science::registration::{
+            RegistrationConfig, RegistrationError, RegistrationSpace, ScalarImage2d,
+            TranslationRegistration, register_translation,
+        };
+    }
+
+    /// Deterministic label/region object tracking contracts.
+    pub mod tracking {
+        pub use motionforge_science::tracking::{
+            AssociationPolicy, TrackBirth, TrackDeath, TrackId, TrackLink, TrackObservation,
+            TrackTable, TrackingConfig, TrackingError, track_frames,
+        };
+    }
+
+    /// Three-dimensional binary volumes, components, and physical measurements.
+    pub mod volume {
+        pub use motionforge_science::volume::{
+            VolumeConnectivity, VolumeError, VolumeLabelImage, VolumeMask, VolumeRegionRecord,
+            VolumeRegionTable, connected_components_3d,
+        };
+    }
+}
+
+/// Backend-neutral multidimensional dataset, chunk scheduling, and label stitching contracts.
+#[cfg(feature = "scientific")]
+pub mod dataset {
+    pub use motionforge_core::scientific::{
+        Axis, AxisSet, AxisType, PhysicalCalibration, ScalarType, ScientificDescriptorError, Unit,
+    };
+    pub use motionforge_science::{
+        Chunk, ChunkBounds, ChunkCoord, ChunkReader, ChunkRequest, ChunkScheduler, ChunkShape,
+        ChunkWriter, DatasetDesc, DatasetError, InMemoryDataset, LabelStitchMetrics, LabelTile,
+        SchedulerConfig, SchedulerMetrics, SpatialBounds, TileOverlap, canonicalize_label_tiles,
+        canonicalize_label_tiles_with_metrics,
+    };
+}
+
+/// Optional ONNX inference contracts and the CPU/staging runtime adapter.
+#[cfg(feature = "onnx")]
+pub mod inference {
+    pub use motionforge_onnx::{
+        InferenceBuildError, InferenceError, InferenceOpBuilder, InferenceOutputs,
+        InferencePlacement, InferenceReport, OnnxModel, OutputLookupError, ProviderCapabilities,
+        ProviderKind, ProviderPolicy, RuntimeConfig, Tensor, TensorError, TensorLayout,
+        TransferMetrics,
+    };
+}
+
+/// Optional media transport, OpenEXR document, and scientific dataset contracts.
+#[cfg(any(feature = "ffmpeg", feature = "ome-tiff", feature = "ome-zarr"))]
 pub mod io {
     pub use motionforge_io::*;
 }
@@ -196,24 +310,46 @@ pub mod metal {
     pub use motionforge_metal::*;
 }
 
+mod compositing;
 #[cfg(feature = "wgpu")]
 mod session;
 #[cfg(feature = "wgpu")]
 pub use session::{ProcessedFrame, ProcessingSessionError, WgpuProcessingSession};
 
 /// Advanced graph types that remain available without exposing implementation crate names.
+///
+/// This is the canonical low-level API for multi-input and custom GPU computation.
 pub mod graph {
+    pub use crate::compositing::{BlendNode, UnaryNode};
     pub use motionforge_gpu::{
-        Access, Backend, ComputePass, Executor, GraphError, MixedComputePass, OptimizationReport,
-        Pass, PassId, RenderGraph, RenderPlan, ShaderId, SubmissionStatus, TextureId,
-        TextureResource,
+        Access, Backend, ComputePass, ExecutionSegment, Executor, ExternalExecutionState,
+        ExternalInferencePass, ExternalOperationIdentity, ExternalPassExecutor,
+        ExternalResourceLease, ExternalTensorBinding, GraphError, GraphNode, HostStagedExecution,
+        HostTensorPayload, HostTensorPayloadError, InferencePlacement, MixedComputePass,
+        OptimizationReport, Pass, PassId, ProviderKind, ProviderPolicy, RenderGraph, RenderPlan,
+        SegmentedEvent, SegmentedExecution, SegmentedExecutionError, SegmentedExecutionReport,
+        SegmentedExecutor, ShaderId, SubmissionStatus, TensorDescriptor, TensorDimension, TensorId,
+        TensorMemory, TensorResource, TensorShape, TextureId, TextureResource,
     };
+}
+
+/// Advanced extension contracts used to implement custom processors and backend integrations.
+///
+/// Most applications should use [`Pipeline`] or [`graph`] instead. These types remain public so
+/// custom runtimes can integrate without depending on workspace implementation crates.
+pub mod advanced {
+    pub use crate::{EffectChain, EffectContext, EffectError, EffectNode, Executor};
+
+    pub use crate::{FrameProcessor, PipelineError};
+
+    #[cfg(feature = "wgpu")]
+    pub use crate::{ProcessingSessionError, WgpuProcessingSession, WgpuProcessor};
 }
 
 /// Deterministic backend utilities for testing custom effects and graph contracts.
 pub mod testing {
     pub use motionforge_gpu::{
-        TraceBackend, TraceEncoder, TraceError, TraceEvent, TraceSubmission,
+        TraceBackend, TraceEncoder, TraceError, TraceEvent, TraceExternalExecutor, TraceSubmission,
     };
 }
 

@@ -1,5 +1,242 @@
 # MotionForge Status
 
+## 2026-10-26 temporal pipeline and graph adapter slice
+
+The core facade now has a media-independent `Frame` containing an `ImageBuffer`, decode index,
+and presentation timestamp. `Pipeline::process_frame` preserves that metadata, while
+`Pipeline::process_stream` forwards completed frames incrementally to a caller-owned sink.
+`ImageBuffer::from_raw` accepts every declared packed pixel format for transport and descriptor
+construction; the stock wgpu processor still reports unsupported formats instead of silently
+converting them.
+
+`motionforge::graph::UnaryNode` adapts standard unary effects to the shared `GraphNode` protocol.
+Graph hosts can now compose a normal effect without calling `EffectChain::build` directly, while
+ordinary sequential applications continue to use `Pipeline`.
+
+## 2026-10-26 second API consolidation audit
+
+The high-level pipeline now uses the canonical `motionforge::effects` namespace in its public
+generic bounds, while the old flat re-exports remain source-compatible for pre-0.1 callers.
+`Pipeline::process_frames` is defined on the backend-neutral `FrameProcessor` contract, with the
+stock wgpu processor overriding it to retain bounded in-flight submission and readback. A
+feature-off test proves that a caller-owned processor can use the same pipeline without compiling
+the wgpu backend.
+
+The audit found no concrete workspace-crate paths in the facade's public signatures. Remaining
+`add_to_graph`, `apply_rgba8`, and specialized `build_*` methods are deliberate lower-level
+algorithm contracts re-exported under `motionforge::algorithms`; they are not additional normal
+composition models. Unary graph composition is covered by `motionforge::graph::UnaryNode`, layer
+composition by `BlendNode`, and multi-resource operations remain direct graph nodes. A future
+pre-1.0 cleanup may reduce individual algorithm builder aliases, but removing them now would
+discard useful backend-neutral construction hooks without reducing the two normal entry points.
+
+## 2026-10-26 global API routing audit
+
+The application-facing examples now follow the two-surface rule. Unary effects use `Pipeline`,
+including color grading, LUT, custom WGSL, optical flare, warp, Sobel, and stabilization. Graph
+examples use `motionforge::graph::RenderGraph` for blending, ONNX, descriptors, FFT, volumes,
+temporal history, and explicit low-level execution. The sequence helper converts decoded packed
+frames into `ImageBuffer` values and routes them through `WgpuPipeline`, so ordinary examples no
+longer assemble an executor and graph by hand.
+
+`EffectChain` remains only where it is an implementation detail of `Pipeline`, a deliberate
+advanced transport/custom-processor contract, or a graph-construction helper for specialized
+multi-pass and temporal examples. It is not presented as a third normal application model.
+
+## 2026-10-26 canonical public API consolidation
+
+The public usage model is now intentionally reduced to two normal entry points: `Pipeline` for
+unary image/video processing and `motionforge::graph::RenderGraph` for multi-input, multi-output,
+external, and custom GPU operations. `EffectChain`, `WgpuProcessingSession`, and `FrameProcessor`
+remain available under `motionforge::advanced` for backend and transport integrations, but are not
+the recommended application surface. `motionforge::gpu` is a transitional alias; new examples and
+documentation use `motionforge::graph`.
+
+`BlendNode` is the canonical graph-level compositing helper. Color-grade effects remain ordinary
+`Pipeline` effects. ONNX remains a graph node and no `InferenceEffect` abstraction is planned.
+
+## 2026-10-26 ONNX first-class graph and provider planning slice
+
+`InferenceNode::add_to_graph` now creates ordinary public-facade tensor resources and an
+`ExternalInferencePass`, so ONNX graph construction no longer requires manually assembling the
+neutral pass. The optional ONNX adapter exposes a shape-specialized `CompiledInferencePlan` and
+reusable `InferencePlanCache`; executor reports now state whether the plan was reused. The
+`motionforge-onnx` crate supports opt-in `cuda`, `tensorrt`, and `webgpu` feature-gated provider
+registration in addition to the existing CPU/CoreML paths. Provider registration failures remain
+typed and no provider feature is enabled by default. `examples/onnx_segmentation` now builds and
+validates an ONNX graph using only `motionforge` imports, and the full examples quality gate
+verifies it. S5/S6 and provider-registration S7 are complete. Physical S8 zero-copy is not claimed:
+the current implementation still has no proven shared allocator/device/synchronization bridge
+between native `wgpu` and ONNX Runtime. S8 remains gated on a real provider integration test that
+records zero host payload copies.
+
+The graph builder now rejects an ONNX binding/layout mismatch before recording the external pass;
+the public example uses a matching NCHW descriptor. Strict workspace tests, workspace clippy,
+feature-off compilation, and `make examples-quality` pass after this validation tightening. S9 is
+complete as a validation and feature-boundary slice, while provider-specific production readiness
+and physical S8 interop remain explicitly open.
+
+## 2026-10-26 ONNX facade cleanup
+
+The normal facade no longer exposes `InferenceNode`, `InferenceGraphNode`, runtime executors,
+plan/cache keys, or the adapter ABI label. `OnnxModel::inference()` is now the model-bound graph
+builder: it accepts graph tensor IDs, declares named output descriptors, returns
+`InferenceOutputs`, and implements the shared `motionforge::graph::GraphNode` attachment protocol.
+Typed `InferenceBuildError` and output lookup errors preserve failure categories. The legacy
+adapter types remain internal to the optional ONNX crate while direct execution and the constrained
+image `InferenceEffect` adapter are migrated in the next slice.
+
+## 2026-10-26 ONNX Runtime CoreML provider
+
+The optional `coreml` feature in `motionforge-onnx` enables only `ort/coreml`; the facade exposes
+it through the opt-in `onnx-coreml` feature. CPU remains the default and CoreML is registered only
+when an explicit CoreML policy requests it and the supplied ONNX Runtime advertises
+`CoreMLExecutionProvider`. Required requests produce typed feature, availability, or registration
+errors; preferred policies may fall back to CPU and expose that decision. Successful CoreML
+sessions remain explicitly `HostStaging` with one input and one output copy. This is hardware-
+accelerated provider selection, not device interop or zero-copy. Evidence is recorded in
+`docs/audits/2026-10-26/onnx-zero-copy/g3-coreml-implementation.md`.
+
+## 2026-10-26 ONNX CPU host-staging negotiation integration
+
+The real CPU `OnnxExternalExecutor` now consumes the neutral zero-copy negotiation contract. It
+advertises only host and backend-staging memory, with no native device allocation, provider I/O
+binding, or cross-API synchronization capability. Strict graph `DeviceInterop` requests fail with
+a typed interop error before input packing or `Session::run`; preferred requests return an
+explicit `HostStaging` decision with one input and one output copy. `InferenceReport` exposes the
+requested/actual provider and placement, fallback state, and copy counts. The existing real CPU
+ONNX Runtime session and runtime environment behavior are unchanged. Evidence is recorded in
+`docs/audits/2026-10-26/onnx-zero-copy/g1-g2-implementation.md`.
+
+## 2026-10-26 ONNX RenderGraph zero-copy G0 contract
+
+The neutral `motionforge::gpu` surface now exposes typed interop negotiation without claiming a
+physical zero-copy implementation. `DeviceIdentity`, provider capabilities, memory/allocation
+identities, synchronization tokens, leases, I/O binding plans, and execution reports are value
+types with no `ort`, wgpu, Dawn, Metal, or native-handle dependency. Required requests reject a
+capability gap; preferred requests report an explicit `HostStaging` fallback. Graph tensor
+metadata accepts shared-external declarations for validation, but `RenderGraph::validate_zero_copy`
+still rejects execution until a concrete adapter supplies and proves provider capabilities.
+
+The contract covers exact device identity, contiguous aligned F32/NHWC binding validation,
+allocation lifetime, backend/provider completion ordering, allocation identity, copy counts, and
+interop cache identity. This is G0 only: no CPU adapter changes, physical import, I/O binding,
+GPU provider, or zero-copy claim was added. Evidence is recorded in
+`docs/audits/2026-10-26/onnx-zero-copy/`.
+
+## 2026-10-26 ONNX RenderGraph G2 CPU provider
+
+G2 completes the first real executable external provider. `motionforge-onnx` now implements the
+neutral host-staged executor contract with an optional ONNX Runtime CPU adapter. The adapter owns
+`ort` privately, loads a user-supplied runtime through `MOTIONFORGE_ONNX_RUNTIME` or normal runtime
+discovery, performs real `Session::run`, and returns typed `HostTensorPayload` values through
+`SegmentedExecutor::execute_host_staged`. `RuntimeConfig::from_env` parses
+`MOTIONFORGE_ONNX_PROVIDER` and `MOTIONFORGE_REQUIRE_ONNX`; missing or incompatible runtime
+libraries are typed failures, while non-strict integration tests report an explicit skip.
+
+The checked-in test fixture generator creates a valid deterministic `Add(bias=1) -> Relu` ONNX
+model. With ONNX Runtime 1.27.1 and `api-27`, the provider test executes both direct inference and
+the full neutral RenderGraph segmented path, verifying `[-2, 2] -> [0, 3]`. The graph contract
+still accepts only static contiguous F32 host/staging tensors. Device interop, provider-specific
+I/O binding, GPU execution providers, and physical zero-copy remain deferred; no `ort` dependency
+crosses neutral crates.
+Evidence is recorded in `docs/audits/2026-10-26/onnx-render-graph/g2-implementation.md`.
+
+## 2026-10-26 ONNX RenderGraph G0 neutral contract
+
+`motionforge::gpu` exposes typed graph-owned tensor resources and `Pass::ExternalInference` without
+importing `ort` or any concrete provider SDK. The contract accepts only static, contiguous `F32`
+tensors in `Host` or `BackendStaging` memory; symbolic shapes, provider-owned/shared memory,
+non-contiguous strides, and other scalar types are visible in the API and rejected with typed
+errors until a lowering supports them. External passes carry model/signature identity, named
+bindings, provider policy, and placement policy. Tensor resources participate in dependency
+ordering, output liveness, and render-plan cache identity.
+
+G1 adds `RenderPlan::segments` and the neutral `SegmentedExecutor`/`ExternalPassExecutor` contract.
+It explicitly orders GPU submission, staging readback, external invocation, staging upload, lease
+retirement, and the GPU suffix. `TraceExternalExecutor` proves this order and failure behavior
+without a runtime or GPU. Plans without external passes retain the existing one-submit
+`Executor` fast path. This is still an orchestration contract: it does not claim real staging
+copies or ONNX Runtime execution; those remain G2. Evidence is in
+`docs/audits/2026-10-26/onnx-render-graph/g0-implementation.md` and `g1-implementation.md`.
+
+## 2026-10-26 scientific track S4 workflow references
+
+The optional `scientific` facade now has four explicit namespaces below
+`motionforge::scientific`: `metrics`, `registration`, `tracking`, and `volume`. The backend-neutral
+CPU reference layer defines the hard semantics needed to validate scientific workflows: Dice/IoU
+score two empty masks as one and a single empty mask as zero; boundary F1 uses a physical inclusive
+tolerance; Hausdorff is zero for two empty sets and infinity for exactly one empty set. Bounded
+integer translation registration maps moving coordinates into a calibrated reference space with
+deterministic score ties. One-to-one tracking reports stable IDs, links, observed births, and
+observed adjacent-frame deaths. The volume foundation includes owned binary volumes, 6/18/26
+components, and spacing/origin-aware 3D region measurements.
+
+`examples/scientific_workflow` is a public-facade-only fixture that writes semantic JSON and CSV
+artifacts for probability thresholding, components, metrics, tracking, registration, and volume
+measurements. It explicitly records `InferenceNode` as the executable external staging adapter:
+G1 adds a neutral segmented graph orchestration contract and deterministic trace executor, while
+G2 now provides a real CPU host-staged provider. No GPU scientific kernel, direct ONNX
+interop, 3D watershed/morphology/distance transform/deconvolution, affine/deformable registration,
+surface extraction, Arrow/Parquet, or Python bindings is claimed. Evidence is recorded in
+`docs/audits/2026-10-26/scientific-track/s4-implementation.md`.
+
+## 2026-10-26 scientific track S3 dataset and format adapters
+
+The optional `scientific` facade exposes backend-neutral `motionforge::dataset` contracts for
+canonical `T,C,Z,Y,X` metadata, physical calibration, bounded chunk geometry, deterministic
+scheduling, and cross-tile label reconciliation. The optional `ome-tiff` and `ome-zarr` facade
+features now add real file adapters through `motionforge::io`, without making either adapter a
+default dependency.
+
+`ome-tiff` writes/reads a valid multi-IFD OME-TIFF subset: uncompressed `uint16` grayscale planes,
+`XYZCT` OME-XML, physical spacing, and origin plane positions. `ome-zarr` writes/reads a valid
+Zarr v2 directory with `.zgroup`, `.zattrs` OME-NGFF 0.4 multiscales metadata, `0/.zarray`, and
+uncompressed little-endian C-order chunk files. Both adapters reject unsupported scalar types and
+storage modes with typed errors. OME-TIFF cannot preserve a logical `ChunkShape`; its read model
+uses one `Y,X` plane per chunk, while OME-Zarr preserves the declared chunk shape.
+
+`examples/scientific_formats` creates deterministic U16 OME-TIFF and OME-Zarr artifacts and the
+example verifier reads both back through the public facade to compare pixels, dimensions, scalar
+type, and physical calibration. S4 workflows remain unstarted. Evidence is in
+`docs/audits/2026-10-26/scientific-track/s3-adapter-implementation.md`.
+
+## 2026-10-26 scientific track S2 ONNX inference foundation
+
+The optional `onnx` facade feature now isolates a new `motionforge-onnx` adapter from the default
+build. It owns MotionForge `Tensor` values, explicit `NCHW`/`NHWC`/`CHW`/`HWC` conversions, model
+SHA-256 descriptors, typed provider policies, host-staging placement, transfer/inference metrics,
+and typed runtime failures. The first executable runtime path uses the current `ort 2.0.0-rc.15`
+API with `default-features = false`, `load-dynamic`, and `api-27`; it loads a user-provided ONNX
+Runtime shared library and never downloads binaries during a normal Cargo build. Required providers
+fail explicitly, while preferred fallback is visible in the report. `OnnxExternalExecutor` connects
+the adapter to the neutral segmented graph through typed host payloads. No `ort` type or error
+crosses the facade or neutral crates, and direct device interop is explicitly unsupported until
+ownership and synchronization contracts exist.
+
+`examples/onnx_segmentation` is a deterministic policy/staging example with no model weights. It
+records an explicit runtime skip rather than claiming inference coverage. Actual model execution is
+covered by the generated Add/Relu fixture in provider integration tests and is available through
+`OnnxModel::load`/`OnnxExternalExecutor` when a compatible runtime and separately licensed model
+are supplied. S3 now has its adapter-independent dataset/chunk foundation; S4 is unchanged.
+Evidence is in
+`docs/audits/2026-10-26/scientific-track/s2-implementation.md`.
+
+## 2026-10-26 scientific track S1 segmentation foundations
+
+The first scientific slice is implemented behind the optional `scientific` facade feature. The
+backend-neutral core now validates scalar types, named axes, tensor layouts/strides, physical
+calibration, and affine coordinate metadata. The new `motionforge-science` crate owns typed
+`BinaryMask`, normalized `ProbabilityMap`, canonical `LabelImage`, deterministic 2D 4/8-connected
+components, spacing-aware Euclidean distance transforms, boundary sidecars, and calibration-aware
+`RegionTable` measurements with stable CSV output. No ONNX, OME-TIFF/Zarr, tracking, 3D, or
+backend-specific type was added. `examples/scientific_segmentation` produces owned input/output
+fixtures and structured labels, distances, boundaries, CSV, and metrics; the public verifier
+checks their semantics.
+
+Focused S1 evidence is recorded in
+`docs/audits/2026-10-26/scientific-track/s1-implementation.md`.
+
 ## 2026-10-26 GPU storage, reduction, and async execution slice
 
 The neutral graph now supports validated byte-addressable storage resources, uploads, storage

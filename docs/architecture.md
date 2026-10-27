@@ -18,10 +18,11 @@ produce a materially cleaner contract. Such changes require an audit, updated fa
 an explicit migration note.
 
 The facade's canonical public paths are grouped by responsibility: `prelude` for small common
-pipeline imports, `pipeline` for high-level frame composition and processor extension contracts,
-`algorithms` for reusable algorithm contracts and shader assets, `effects` for
-typed graph effects, `gpu` for neutral graph/executor contracts, `color` for color-management
-controls, and feature-gated `io`, `wgpu`, and `metal` modules for media and concrete backends.
+pipeline imports, `pipeline` for the canonical high-level frame composition API, `algorithms` for
+reusable algorithm contracts and shader assets, `effects` for typed unary effects, `graph` for
+neutral graph/executor contracts, `color` for color-management controls, and feature-gated `io`,
+`wgpu`, and `metal` modules for media and concrete backends. `gpu` is retained only as a
+transitional alias for older advanced integrations.
 The historical flat re-exports remain as a pre-1.0 compatibility layer; they are not the preferred
 shape for new examples or applications.
 
@@ -220,6 +221,76 @@ not expose allocation or synchronization details.
 
 ## Graph and plan
 
+## Scientific dataset boundary
+
+The scientific data track uses `motionforge-science` for adapter-independent dataset metadata and
+chunk scheduling. `DatasetDesc` is a logical descriptor over canonical `T,C,Z,Y,X` axes and owns
+neither a full-frame buffer nor a backend handle. `ChunkShape`, `ChunkCoord`, and `ChunkBounds`
+describe clipped requests; `ChunkReader` and `ChunkWriter` are the only payload transport
+contracts in this slice. The in-memory implementation exists for deterministic tests and does
+not imply that production adapters are available.
+
+`ChunkScheduler` is a bounded host policy. It emits row-major requests and records demand,
+prefetch, cache, eviction, and peak-residency metrics. It may be replaced by an asynchronous
+adapter later without changing dataset metadata or label semantics. The scheduler's residency
+budget is a contract and must not be implemented by allocating a full dataset on the GPU.
+
+Spatial overlap is represented separately from multidimensional chunk coordinates. Label tiles use
+global 2D bounds and deterministic union-find reconciliation; canonical IDs are assigned by the
+first global pixel coordinate, so tile arrival order cannot change object identity. Optional
+`motionforge-io` OME adapters translate file metadata into these contracts rather than leaking
+parser or storage types into the facade. The initial OME-TIFF subset is multi-IFD uncompressed
+`uint16` grayscale with `XYZCT` OME-XML; its logical read chunk is one `Y,X` plane because TIFF
+does not preserve `ChunkShape`. The initial OME-Zarr subset is one-scale, uncompressed C-order
+little-endian `uint16` Zarr v2 with OME-NGFF 0.4 multiscales metadata and preserves its declared
+chunk shape. Compression, pyramids, labels, remote stores, and broad third-party metadata support
+remain outside this contract.
+
+## Scientific workflow boundary
+
+`motionforge-science` also owns the deterministic host-reference workflow contracts layered over
+the S1 values. Segmentation metrics operate on same-extent binary masks: Dice and IoU score two
+empty masks as `1.0` and exactly one empty mask as `0.0`; boundary F1 uses four-neighbour
+foreground boundaries and an inclusive tolerance in physical units; Hausdorff is zero for two
+empty sets and infinite when only one set is empty. These rules are public semantics, not an
+implementation accident.
+
+The first registration primitive is a bounded integer moving-to-reference translation search over
+finite scalar images. It requires matching extents, units, and spacing, returns a physical
+translation that includes both image origins, and resolves equal scores by shortest displacement
+then row-major shift. It does not resample or claim affine/deformable registration.
+
+Object tracking consumes matching `LabelImage`/`RegionTable` pairs and performs deterministic
+one-to-one greedy association. Maximum-overlap association orders candidates by IoU, physical
+centroid distance, stable track ID, and canonical labels. Births and deaths describe observed
+adjacent-frame appearances/disappearances; tracks present in the final input frame remain open,
+because the finite input provides no later frame from which to infer a death.
+
+The first 3D contract is an owned binary volume with 6/18/26-connected components and calibrated
+voxel-volume/centroid measurements. It deliberately does not imply 3D watershed, morphology,
+distance transforms, deconvolution, surface extraction, or GPU volume execution. Those operators
+need their own convergence, halo, and resource-residency contracts.
+
+The neutral graph represents external inference through typed tensor resources and
+`Pass::ExternalInference`. This vocabulary has no dependency on `ort`, CoreML, `wgpu`, or another
+provider SDK. Host-staged lowering accepts only contiguous static `F32` tensors in host or
+backend-staging memory. The separate G0 interop contract adds opaque device/allocation identity,
+capability negotiation, synchronization tokens, leases, and binding reports; it may describe
+shared-external tensor metadata but cannot execute it. A required request fails on any missing
+proof, while a preferred request reports an explicit host-staging fallback. Symbolic shapes,
+provider-owned memory, native handles, and physical zero-copy remain provider-specific lowerings.
+`RenderPlan::segments` splits ordinary passes at external barriers, and
+`SegmentedExecutor<B, E>` composes statically selected backend and external executor types. Its
+explicit boundary order is GPU submission, staging readback, external invocation, staging upload,
+lease retirement, then the GPU suffix. `ExternalResourceLease` keeps all bound tensor IDs active
+until the external call and upload boundary have completed. `Executor<B>` remains the one-submit
+fast path when no external pass exists. G2 adds `HostTensorPayload` and the optional
+`SegmentedExecutor::execute_host_staged` boundary. The CPU ONNX adapter implements this contract,
+keeps `ort` private, performs real `Session::run`, and returns typed output payloads. This is
+explicitly host staging: it does not claim physical wgpu readback/upload, zero-copy, device
+interop, or shared GPU ownership. Those remain provider-specific lowerings with their own
+synchronization decisions.
+
 Effects build a graph in two stages:
 
 ```text
@@ -237,6 +308,7 @@ The initial neutral pass vocabulary is intentionally small:
 - clear/fill;
 - composite or raster pass when a real use case requires it;
 - explicitly marked backend-native custom pass.
+- typed external inference boundary with tensor inputs and outputs.
 
 The resource model already permits D3 textures and the stock wgpu backend executes RGBA8,
 RGBA16, RGBA16Float, and RGBA32Float D2/D3 compute resources with independent input/output
@@ -457,9 +529,10 @@ lazy. Shader source replacement invalidates dependent pipeline entries.
 
 ## IO and CLI boundary
 
-`motionforge-io` converts video/image sources into canonical host frames and writes outputs. It
-does not know how a GPU pass works. Upload is represented as an explicit graph operation so the
-runtime can batch and overlap transfers.
+`motionforge-io` converts video/image sources into canonical host frames and writes outputs. Its
+optional scientific adapters convert OME metadata and scalar payloads into `ScientificDatasetFile`
+without introducing a GPU handle. It does not know how a GPU pass works. Upload is represented as
+an explicit graph operation so the runtime can batch and overlap transfers.
 
 Professional EXR IO shares the temporal envelope with `FrameStream` but not the packed payload.
 The public shape is a single `FrameEnvelope` abstraction with specialized payloads:

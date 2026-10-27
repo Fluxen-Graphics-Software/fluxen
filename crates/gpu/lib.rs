@@ -10,14 +10,32 @@ use std::{
     hash::{Hash, Hasher},
 };
 
+mod interop;
 pub mod trace;
 
+pub use interop::*;
+pub use trace::TraceExternalExecutor;
 pub use trace::{TraceBackend, TraceEncoder, TraceError, TraceEvent, TraceSubmission};
+
+/// A configured operation that can validate and attach itself to a render graph.
+///
+/// This protocol is intentionally separate from the stateful unary [`EffectNode`] contract. It
+/// is suitable for graph operations with named inputs and multiple outputs, including external
+/// inference. A failed attachment must leave the graph observably unchanged.
+pub trait GraphNode {
+    /// Graph-local result returned by a successful attachment.
+    type Output;
+    /// Typed failure returned by validation or graph construction.
+    type Error: Error + Send + Sync + 'static;
+
+    /// Validates and attaches the configured operation to `graph`.
+    fn attach(self, graph: &mut RenderGraph) -> Result<Self::Output, Self::Error>;
+}
 
 pub use motionforge_core::{
     AlphaMode, BufferDesc, BufferRange, BufferRangeError, BufferUsage, ColorMetadata, ColorSpace,
-    DescriptorError, Extent, FrameDesc, ImageDesc, PixelFormat, ResourceDimension, Roi,
-    TextureDesc, TextureUsage, TileGrid, TileGridError, TileWindow, Timestamp,
+    DescriptorError, Extent, FrameDesc, ImageDesc, PixelFormat, ResourceDimension, Roi, ScalarType,
+    TensorLayout, TextureDesc, TextureUsage, TileGrid, TileGridError, TileWindow, Timestamp,
 };
 
 /// Static capabilities advertised by a concrete execution backend.
@@ -66,6 +84,340 @@ impl BufferId {
         self.0
     }
 }
+
+/// A graph-local identifier for a logical tensor used by an external operation.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct TensorId(u32);
+
+impl TensorId {
+    /// Returns the stable numeric value of this graph-local identifier.
+    pub const fn index(self) -> u32 {
+        self.0
+    }
+
+    /// Creates a graph-local identifier for contract tests and adapter registries.
+    pub const fn from_raw(value: u32) -> Self {
+        Self(value)
+    }
+}
+
+/// Owned bytes returned by a host-staged external operation.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct HostTensorPayload {
+    tensor: TensorId,
+    descriptor: TensorDescriptor,
+    bytes: Vec<u8>,
+}
+
+impl HostTensorPayload {
+    /// Creates a validated payload for a graph-owned tensor.
+    pub fn new(
+        tensor: TensorId,
+        descriptor: TensorDescriptor,
+        bytes: Vec<u8>,
+    ) -> Result<Self, HostTensorPayloadError> {
+        let expected = descriptor
+            .byte_len()
+            .map_err(HostTensorPayloadError::InvalidDescriptor)?;
+        if !matches!(
+            descriptor.memory,
+            TensorMemory::Host | TensorMemory::BackendStaging
+        ) {
+            return Err(HostTensorPayloadError::UnsupportedMemory {
+                memory: descriptor.memory,
+            });
+        }
+        if bytes.len() != expected {
+            return Err(HostTensorPayloadError::ByteLengthMismatch {
+                expected,
+                actual: bytes.len(),
+            });
+        }
+        Ok(Self {
+            tensor,
+            descriptor,
+            bytes,
+        })
+    }
+
+    /// Creates a payload using a validated external binding declaration.
+    pub fn from_binding(
+        binding: &ExternalTensorBinding,
+        bytes: Vec<u8>,
+    ) -> Result<Self, HostTensorPayloadError> {
+        Self::new(binding.tensor, binding.descriptor.clone(), bytes)
+    }
+
+    /// Returns the graph-local tensor identifier.
+    pub const fn tensor(&self) -> TensorId {
+        self.tensor
+    }
+
+    /// Returns the declared tensor descriptor.
+    pub const fn descriptor(&self) -> &TensorDescriptor {
+        &self.descriptor
+    }
+
+    /// Returns the packed host bytes.
+    pub fn bytes(&self) -> &[u8] {
+        &self.bytes
+    }
+}
+
+/// Typed validation failures for host-staged tensor payloads.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum HostTensorPayloadError {
+    /// The descriptor is not supported by the current graph lowering.
+    InvalidDescriptor(TensorDescriptorError),
+    /// The payload requested a provider-owned or shared allocation.
+    UnsupportedMemory { memory: TensorMemory },
+    /// The byte payload does not match the descriptor.
+    ByteLengthMismatch { expected: usize, actual: usize },
+}
+
+impl fmt::Display for HostTensorPayloadError {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::InvalidDescriptor(error) => {
+                write!(formatter, "invalid host tensor descriptor: {error}")
+            }
+            Self::UnsupportedMemory { memory } => {
+                write!(formatter, "tensor memory {memory:?} is not host-staged")
+            }
+            Self::ByteLengthMismatch { expected, actual } => {
+                write!(
+                    formatter,
+                    "host tensor payload has {actual} bytes, expected {expected}"
+                )
+            }
+        }
+    }
+}
+
+impl Error for HostTensorPayloadError {}
+
+/// One dimension of a tensor shape that may be fixed or resolved by a later graph phase.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub enum TensorDimension {
+    /// A fixed, non-zero dimension.
+    Known(usize),
+    /// A named dimension resolved by a future dynamic-shape lowering.
+    Symbol(String),
+}
+
+/// Tensor shape declared to the graph.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub enum TensorShape {
+    /// A fully static shape supported by the G0 contract.
+    Static(Vec<usize>),
+    /// A symbolic shape reserved for a later dynamic-shape lowering.
+    Symbolic(Vec<TensorDimension>),
+}
+
+/// Ownership domain requested for a tensor allocation.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum TensorMemory {
+    /// Caller-owned host memory passed to an external operation.
+    Host,
+    /// Backend-owned host-visible staging memory.
+    BackendStaging,
+    /// Provider-owned device memory reserved for a later interop lowering.
+    ProviderDevice,
+    /// A backend/provider shared allocation reserved for a later interop lowering.
+    SharedExternal,
+}
+
+/// A statically shaped tensor declaration for an external graph operation.
+///
+/// G0 accepts only contiguous `F32` tensors in [`TensorMemory::Host`] or
+/// [`TensorMemory::BackendStaging`]. Symbolic shapes and device-memory domains are represented
+/// here so later lowerings can extend the contract without changing the resource vocabulary, but
+/// they are rejected by [`Self::validate`] until that lowering exists.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub struct TensorDescriptor {
+    /// Scalar storage type.
+    pub scalar: ScalarType,
+    /// Tensor dimensions in storage order.
+    pub shape: TensorShape,
+    /// Semantic tensor layout.
+    pub layout: TensorLayout,
+    /// Byte strides in storage order.
+    pub strides: Vec<usize>,
+    /// Required byte alignment of the first tensor element.
+    pub alignment: usize,
+    /// Requested allocation domain.
+    pub memory: TensorMemory,
+}
+
+impl TensorDescriptor {
+    /// Validates the subset of tensor descriptors implemented by the G0 graph contract.
+    pub fn validate(&self) -> Result<(), TensorDescriptorError> {
+        if self.scalar != ScalarType::F32 {
+            return Err(TensorDescriptorError::UnsupportedScalar {
+                scalar: self.scalar,
+            });
+        }
+        let TensorShape::Static(shape) = &self.shape else {
+            return Err(TensorDescriptorError::SymbolicShapeUnsupported);
+        };
+        if shape.is_empty() {
+            return Err(TensorDescriptorError::EmptyShape);
+        }
+        if shape.contains(&0) {
+            return Err(TensorDescriptorError::ZeroDimension);
+        }
+        let expected_rank = match self.layout {
+            TensorLayout::C => 1,
+            TensorLayout::CHW | TensorLayout::HWC => 3,
+            TensorLayout::NCHW | TensorLayout::NHWC => 4,
+            TensorLayout::Strided(_) => {
+                return Err(TensorDescriptorError::UnsupportedLayout {
+                    layout: self.layout.clone(),
+                });
+            }
+        };
+        if shape.len() != expected_rank {
+            return Err(TensorDescriptorError::LayoutRankMismatch {
+                layout: self.layout.clone(),
+                expected: expected_rank,
+                actual: shape.len(),
+            });
+        }
+        if self.alignment < self.scalar.byte_size() || !self.alignment.is_power_of_two() {
+            return Err(TensorDescriptorError::InvalidAlignment {
+                alignment: self.alignment,
+            });
+        }
+        if !matches!(
+            self.memory,
+            TensorMemory::Host | TensorMemory::BackendStaging
+        ) {
+            return Err(TensorDescriptorError::UnsupportedMemory {
+                memory: self.memory,
+            });
+        }
+        let expected = contiguous_tensor_strides(shape, self.scalar.byte_size())?;
+        if self.strides != expected {
+            return Err(TensorDescriptorError::NonContiguousStrides {
+                expected,
+                actual: self.strides.clone(),
+            });
+        }
+        Ok(())
+    }
+
+    /// Returns the packed byte length after validating the static G0 descriptor contract.
+    pub fn byte_len(&self) -> Result<usize, TensorDescriptorError> {
+        self.validate()?;
+        let TensorShape::Static(shape) = &self.shape else {
+            return Err(TensorDescriptorError::SymbolicShapeUnsupported);
+        };
+        shape
+            .iter()
+            .try_fold(self.scalar.byte_size(), |bytes, dimension| {
+                bytes
+                    .checked_mul(*dimension)
+                    .ok_or(TensorDescriptorError::SizeOverflow)
+            })
+    }
+}
+
+fn contiguous_tensor_strides(
+    shape: &[usize],
+    scalar_size: usize,
+) -> Result<Vec<usize>, TensorDescriptorError> {
+    let mut strides = vec![0; shape.len()];
+    let mut stride = scalar_size;
+    for (index, dimension) in shape.iter().enumerate().rev() {
+        strides[index] = stride;
+        stride = stride
+            .checked_mul(*dimension)
+            .ok_or(TensorDescriptorError::SizeOverflow)?;
+    }
+    Ok(strides)
+}
+
+/// Errors returned while validating a neutral tensor descriptor.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum TensorDescriptorError {
+    /// A G0 tensor must contain at least one dimension.
+    EmptyShape,
+    /// A G0 tensor dimension must be non-zero.
+    ZeroDimension,
+    /// G0 supports only `F32` tensors.
+    UnsupportedScalar { scalar: ScalarType },
+    /// G0 does not lower the selected layout.
+    UnsupportedLayout { layout: TensorLayout },
+    /// The semantic layout and number of dimensions disagree.
+    LayoutRankMismatch {
+        /// Layout declared by the tensor.
+        layout: TensorLayout,
+        /// Required number of dimensions.
+        expected: usize,
+        /// Declared number of dimensions.
+        actual: usize,
+    },
+    /// The descriptor has no supported static shape yet.
+    SymbolicShapeUnsupported,
+    /// The declared first-element alignment is invalid.
+    InvalidAlignment { alignment: usize },
+    /// The requested memory domain has no G0 lowering.
+    UnsupportedMemory { memory: TensorMemory },
+    /// Tensor strides are not packed and contiguous.
+    NonContiguousStrides {
+        /// Required packed byte strides.
+        expected: Vec<usize>,
+        /// Declared byte strides.
+        actual: Vec<usize>,
+    },
+    /// Tensor byte-size arithmetic overflowed the host address space.
+    SizeOverflow,
+}
+
+impl fmt::Display for TensorDescriptorError {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::EmptyShape => formatter.write_str("tensor shape must not be empty"),
+            Self::ZeroDimension => formatter.write_str("tensor dimensions must be non-zero"),
+            Self::UnsupportedScalar { scalar } => {
+                write!(formatter, "tensor scalar {scalar:?} is not supported by G0")
+            }
+            Self::UnsupportedLayout { layout } => {
+                write!(formatter, "tensor layout {layout:?} is not supported by G0")
+            }
+            Self::LayoutRankMismatch {
+                layout,
+                expected,
+                actual,
+            } => write!(
+                formatter,
+                "tensor layout {layout:?} requires rank {expected}, received rank {actual}"
+            ),
+            Self::SymbolicShapeUnsupported => {
+                formatter.write_str("symbolic tensor shapes are not supported by G0")
+            }
+            Self::InvalidAlignment { alignment } => {
+                write!(
+                    formatter,
+                    "tensor alignment {alignment} is not a supported power of two"
+                )
+            }
+            Self::UnsupportedMemory { memory } => {
+                write!(
+                    formatter,
+                    "tensor memory domain {memory:?} is not supported by G0"
+                )
+            }
+            Self::NonContiguousStrides { expected, actual } => write!(
+                formatter,
+                "tensor strides {actual:?} are not contiguous; expected {expected:?}"
+            ),
+            Self::SizeOverflow => formatter.write_str("tensor byte length overflows usize"),
+        }
+    }
+}
+
+impl Error for TensorDescriptorError {}
 
 /// A graph-local identifier for a logical pass.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -223,6 +575,8 @@ pub enum Pass {
     MixedCompute(MixedComputePass),
     /// A storage-buffer compute dispatch.
     BufferCompute(BufferComputePass),
+    /// A validated external inference boundary lowered by a future segmented executor.
+    ExternalInference(ExternalInferencePass),
 }
 
 /// A graph-local logical texture declaration.
@@ -249,14 +603,185 @@ pub struct BufferResource {
     pub external: bool,
 }
 
+/// A graph-local tensor declaration used by an external operation.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct TensorResource {
+    /// Graph-local resource identifier assigned by [`RenderGraph`].
+    pub id: TensorId,
+    /// Human-readable resource name for diagnostics and graph inspection.
+    pub label: String,
+    /// Tensor contract declared to the graph.
+    pub descriptor: TensorDescriptor,
+    /// Whether the tensor is supplied by the caller rather than allocated by the graph.
+    pub external: bool,
+}
+
+impl TensorResource {
+    /// Creates an unassigned declaration for [`RenderGraph::create_tensor`] or
+    /// [`RenderGraph::import_tensor`].
+    pub fn new(label: impl Into<String>, descriptor: TensorDescriptor) -> Self {
+        Self {
+            id: TensorId(u32::MAX),
+            label: label.into(),
+            descriptor,
+            external: false,
+        }
+    }
+}
+
+/// Stable identity of an external operation implementation.
+///
+/// The graph treats the hashes as opaque bytes. They are expected to change when a model or its
+/// validated input/output signature changes, and therefore participate in the render-plan cache
+/// identity.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub struct ExternalOperationIdentity {
+    /// Hash of the external operation or model bytes.
+    pub model_hash: [u8; 32],
+    /// Hash of the validated external input/output signature.
+    pub signature_hash: [u8; 32],
+    /// Stable ABI label understood by the external operation adapter.
+    pub runtime_abi: String,
+}
+
+/// A named tensor binding declared by an external operation.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub struct ExternalTensorBinding {
+    /// External operation input or output name.
+    pub name: String,
+    /// Logical tensor resource bound under `name`.
+    pub tensor: TensorId,
+    /// Descriptor expected by the external operation.
+    pub descriptor: TensorDescriptor,
+}
+
+/// Provider kinds that an external inference adapter may select.
+///
+/// This is graph vocabulary only. Its presence does not claim that any provider is linked,
+/// registered, or executable.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum ProviderKind {
+    /// ONNX Runtime CPU execution provider.
+    Cpu,
+    /// CUDA execution provider.
+    Cuda,
+    /// TensorRT execution provider.
+    TensorRt,
+    /// DirectML execution provider.
+    DirectMl,
+    /// CoreML execution provider.
+    CoreMl,
+    /// OpenVINO execution provider.
+    OpenVino,
+    /// WebGPU execution provider.
+    WebGpu,
+}
+
+/// Explicit selection policy for an external inference provider.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Hash)]
+pub enum ProviderPolicy {
+    /// Require exactly one provider and reject execution if it is unavailable.
+    Required(ProviderKind),
+    /// Require one provider and one explicit synchronization mechanism.
+    RequiredWithSync {
+        provider: ProviderKind,
+        sync: SyncMechanism,
+    },
+    /// Try providers in order and report any fallback at execution time.
+    Preferred(Vec<ProviderKind>),
+    /// Defer provider choice to the external adapter's documented default policy.
+    #[default]
+    Auto,
+}
+
+impl ProviderPolicy {
+    /// Creates a policy that requires one provider.
+    pub const fn required(provider: ProviderKind) -> Self {
+        Self::Required(provider)
+    }
+
+    /// Creates an ordered preferred-provider policy.
+    pub fn preferred(providers: Vec<ProviderKind>) -> Self {
+        Self::Preferred(providers)
+    }
+}
+
+/// Requested placement of tensors at an external inference boundary.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum InferencePlacement {
+    /// Use explicit host-side staging around the external operation.
+    HostStaging,
+    /// Reserve a provider-specific device interop lowering for a later phase.
+    DeviceInterop,
+}
+
+/// A backend-neutral external inference operation in a render plan.
+///
+/// G0 stores and validates this declaration but does not execute it. G1 introduces segmented
+/// lowering and an external executor boundary.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub struct ExternalInferencePass {
+    /// Human-readable label for diagnostics.
+    pub label: String,
+    /// Stable operation kind such as `onnx.inference`.
+    pub operation: String,
+    /// Model and signature identity used for cache invalidation.
+    pub identity: ExternalOperationIdentity,
+    /// Named input tensor bindings.
+    pub inputs: Vec<ExternalTensorBinding>,
+    /// Named output tensor bindings.
+    pub outputs: Vec<ExternalTensorBinding>,
+    /// Requested provider selection policy.
+    pub provider: ProviderPolicy,
+    /// Requested resource placement policy.
+    pub placement: InferencePlacement,
+}
+
 /// An immutable validated execution plan.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct RenderPlan {
     textures: Vec<TextureResource>,
     buffers: Vec<BufferResource>,
+    tensors: Vec<TensorResource>,
     passes: Vec<Pass>,
     shader_sources: Vec<(ShaderId, String)>,
     history_textures: Vec<TextureId>,
+}
+
+/// One contiguous part of a validated render plan.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ExecutionSegment {
+    /// Ordinary backend work represented by the half-open pass range.
+    Gpu {
+        /// First pass included in the segment.
+        start: usize,
+        /// One past the last pass included in the segment.
+        end: usize,
+        /// Label of the first pass, used for diagnostics.
+        label: String,
+    },
+    /// A scheduling barrier handled by an external executor.
+    External(ExternalInferencePass),
+}
+
+impl ExecutionSegment {
+    /// Returns whether this segment is ordinary backend work.
+    pub const fn is_gpu(&self) -> bool {
+        matches!(self, Self::Gpu { .. })
+    }
+
+    /// Returns whether this segment is an external operation.
+    pub const fn is_external(&self) -> bool {
+        matches!(self, Self::External(_))
+    }
+
+    /// Returns the diagnostic label of the segment.
+    pub fn label(&self) -> &str {
+        match self {
+            Self::Gpu { label, .. } => label,
+            Self::External(pass) => &pass.label,
+        }
+    }
 }
 
 impl RenderPlan {
@@ -270,9 +795,68 @@ impl RenderPlan {
         &self.buffers
     }
 
+    /// Returns all logical tensors in declaration order.
+    pub fn tensors(&self) -> &[TensorResource] {
+        &self.tensors
+    }
+
+    /// Returns one logical tensor by graph-local identifier.
+    pub fn tensor(&self, tensor: TensorId) -> Option<&TensorResource> {
+        self.tensors
+            .get(tensor.0 as usize)
+            .filter(|resource| resource.id == tensor)
+    }
+
     /// Returns all passes in execution order.
     pub fn passes(&self) -> &[Pass] {
         &self.passes
+    }
+
+    /// Splits the plan at external inference barriers without submitting or mapping anything.
+    pub fn segments(&self) -> Vec<ExecutionSegment> {
+        let mut segments = Vec::new();
+        let mut gpu_start = None;
+
+        for (index, pass) in self.passes.iter().enumerate() {
+            if let Pass::ExternalInference(external) = pass {
+                if let Some(start) = gpu_start.take() {
+                    segments.push(ExecutionSegment::Gpu {
+                        start,
+                        end: index,
+                        label: self.pass_label(start),
+                    });
+                }
+                segments.push(ExecutionSegment::External(external.clone()));
+            } else if gpu_start.is_none() {
+                gpu_start = Some(index);
+            }
+        }
+
+        if let Some(start) = gpu_start {
+            segments.push(ExecutionSegment::Gpu {
+                start,
+                end: self.passes.len(),
+                label: self.pass_label(start),
+            });
+        }
+        segments
+    }
+
+    fn pass_label(&self, index: usize) -> String {
+        match &self.passes[index] {
+            Pass::Upload { texture, .. } => format!("upload.texture.{}", texture.index()),
+            Pass::BufferUpload { buffer, .. } => format!("upload.buffer.{}", buffer.index()),
+            Pass::Compute(pass) => pass.label.clone(),
+            Pass::MixedCompute(pass) => pass.label.clone(),
+            Pass::BufferCompute(pass) => pass.label.clone(),
+            Pass::ExternalInference(pass) => pass.label.clone(),
+        }
+    }
+
+    fn gpu_subplan(&self, start: usize, end: usize) -> Self {
+        let mut plan = self.clone();
+        plan.passes = self.passes[start..end].to_vec();
+        plan
     }
 
     /// Returns storage-buffer compute passes in plan order.
@@ -282,7 +866,7 @@ impl RenderPlan {
             .filter_map(|pass| match pass {
                 Pass::BufferCompute(pass) => Some(pass),
                 Pass::Upload { .. } | Pass::BufferUpload { .. } | Pass::Compute(_) => None,
-                Pass::MixedCompute(_) => None,
+                Pass::MixedCompute(_) | Pass::ExternalInference(_) => None,
             })
             .collect()
     }
@@ -317,7 +901,10 @@ impl RenderPlan {
             .filter_map(|pass| match pass {
                 Pass::Upload { data, .. } if !data.is_empty() => Some(std::mem::take(data)),
                 Pass::BufferUpload { data, .. } if !data.is_empty() => Some(std::mem::take(data)),
-                Pass::Compute(_) | Pass::MixedCompute(_) | Pass::BufferCompute(_) => None,
+                Pass::Compute(_)
+                | Pass::MixedCompute(_)
+                | Pass::BufferCompute(_)
+                | Pass::ExternalInference(_) => None,
                 Pass::Upload { .. } => None,
                 Pass::BufferUpload { .. } => None,
             })
@@ -503,7 +1090,10 @@ impl RenderPlan {
             && !self.passes.iter().any(|pass| match pass {
                 Pass::Upload { texture, .. } => *texture == output,
                 Pass::Compute(compute) => compute.writes.contains(&output),
-                Pass::BufferUpload { .. } | Pass::MixedCompute(_) | Pass::BufferCompute(_) => false,
+                Pass::BufferUpload { .. }
+                | Pass::MixedCompute(_)
+                | Pass::BufferCompute(_)
+                | Pass::ExternalInference(_) => false,
             })
         {
             return Err(GraphError::OutputNotProduced { texture: output });
@@ -527,7 +1117,10 @@ impl RenderPlan {
                         live.extend(compute.reads.iter().copied());
                     }
                 }
-                Pass::BufferUpload { .. } | Pass::MixedCompute(_) | Pass::BufferCompute(_) => {}
+                Pass::BufferUpload { .. }
+                | Pass::MixedCompute(_)
+                | Pass::BufferCompute(_)
+                | Pass::ExternalInference(_) => {}
             }
         }
 
@@ -543,6 +1136,61 @@ impl RenderPlan {
             OptimizationReport {
                 original_passes,
                 retained_passes: original_passes - (keep.iter().filter(|value| !**value).count()),
+            },
+        ))
+    }
+
+    /// Removes external inference passes that cannot contribute to the requested tensor output.
+    ///
+    /// G0 tensor plans contain only external inference boundaries, so this method retains their
+    /// complete transitive input chain while preserving the validated order established by
+    /// [`RenderGraph::finish`].
+    pub fn optimize_for_tensor(
+        mut self,
+        output: TensorId,
+    ) -> Result<(Self, OptimizationReport), GraphError> {
+        let output_resource = self
+            .tensor(output)
+            .ok_or(GraphError::UnknownTensor { tensor: output })?;
+        if !output_resource.external
+            && !self.passes.iter().any(|pass| {
+                matches!(pass, Pass::ExternalInference(inference) if inference.outputs.iter().any(|binding| binding.tensor == output))
+            })
+        {
+            return Err(GraphError::TensorOutputNotProduced { tensor: output });
+        }
+
+        let mut live = HashSet::from([output]);
+        let mut keep = vec![false; self.passes.len()];
+        for (index, pass) in self.passes.iter().enumerate().rev() {
+            let Pass::ExternalInference(inference) = pass else {
+                continue;
+            };
+            if inference
+                .outputs
+                .iter()
+                .any(|binding| live.contains(&binding.tensor))
+            {
+                keep[index] = true;
+                for binding in &inference.outputs {
+                    live.remove(&binding.tensor);
+                }
+                live.extend(inference.inputs.iter().map(|binding| binding.tensor));
+            }
+        }
+
+        let original_passes = self.passes.len();
+        self.passes = self
+            .passes
+            .into_iter()
+            .enumerate()
+            .filter_map(|(index, pass)| keep[index].then_some(pass))
+            .collect();
+        Ok((
+            self,
+            OptimizationReport {
+                original_passes,
+                retained_passes: original_passes - keep.iter().filter(|value| !**value).count(),
             },
         ))
     }
@@ -571,6 +1219,12 @@ impl RenderPlan {
         for resource in &self.buffers {
             resource.id.hash(&mut hasher);
             resource.desc.hash(&mut hasher);
+            resource.external.hash(&mut hasher);
+        }
+        for resource in &self.tensors {
+            resource.id.hash(&mut hasher);
+            resource.label.hash(&mut hasher);
+            resource.descriptor.hash(&mut hasher);
             resource.external.hash(&mut hasher);
         }
         for pass in &self.passes {
@@ -615,6 +1269,10 @@ impl RenderPlan {
                     compute.bindings.hash(&mut hasher);
                     compute.workgroups.hash(&mut hasher);
                     compute.parameters.hash(&mut hasher);
+                }
+                Pass::ExternalInference(inference) => {
+                    5_u8.hash(&mut hasher);
+                    inference.hash(&mut hasher);
                 }
             }
         }
@@ -759,6 +1417,7 @@ fn hash_image<H: Hasher>(image: Option<&ImageDesc>, hasher: &mut H) {
 pub struct RenderGraph {
     textures: Vec<TextureResource>,
     buffers: Vec<BufferResource>,
+    tensors: Vec<TensorResource>,
     passes: Vec<Pass>,
     shader_sources: Vec<(ShaderId, String)>,
     history_textures: Vec<TextureId>,
@@ -770,6 +1429,7 @@ impl RenderGraph {
         Self {
             textures: Vec::new(),
             buffers: Vec::new(),
+            tensors: Vec::new(),
             passes: Vec::new(),
             shader_sources: Vec::new(),
             history_textures: Vec::new(),
@@ -869,6 +1529,133 @@ impl RenderGraph {
             desc,
             external: true,
         });
+        Ok(id)
+    }
+
+    /// Declares a transient tensor for a future external operation.
+    pub fn create_tensor(&mut self, mut resource: TensorResource) -> Result<TensorId, GraphError> {
+        validate_graph_tensor_descriptor(&resource.descriptor)?;
+        if resource.label.is_empty() {
+            return Err(GraphError::EmptyTensorLabel);
+        }
+        let id = TensorId(self.tensors.len() as u32);
+        resource.id = id;
+        resource.external = false;
+        self.tensors.push(resource);
+        Ok(id)
+    }
+
+    /// Imports a caller-owned host or backend-staging tensor for a future external operation.
+    pub fn import_tensor(&mut self, mut resource: TensorResource) -> Result<TensorId, GraphError> {
+        validate_graph_tensor_descriptor(&resource.descriptor)?;
+        if resource.label.is_empty() {
+            return Err(GraphError::EmptyTensorLabel);
+        }
+        let id = TensorId(self.tensors.len() as u32);
+        resource.id = id;
+        resource.external = true;
+        self.tensors.push(resource);
+        Ok(id)
+    }
+
+    /// Returns the descriptor of a declared logical tensor.
+    pub fn tensor_descriptor(&self, tensor: TensorId) -> Option<&TensorDescriptor> {
+        self.tensor_resource(tensor)
+            .map(|resource| &resource.descriptor)
+    }
+
+    /// Returns one graph-owned tensor resource by identifier.
+    pub fn tensor(&self, tensor: TensorId) -> Option<&TensorResource> {
+        self.tensor_resource(tensor)
+    }
+
+    /// Validates that graph tensors carry enough metadata for a future physical interop plan.
+    ///
+    /// This method performs no provider discovery and never claims that a native allocation is
+    /// importable. A concrete adapter must still negotiate capabilities before execution.
+    pub fn validate_zero_copy(&self, request: ZeroCopyRequest) -> Result<ZeroCopyPlan, GraphError> {
+        if !self
+            .tensors
+            .iter()
+            .any(|resource| resource.descriptor.memory == TensorMemory::SharedExternal)
+        {
+            return Err(GraphError::ZeroCopy(Box::new(
+                ZeroCopyError::CapabilityMissing {
+                    provider: requested_zero_copy_provider(&request),
+                    reason: "the graph has no shared external tensor resource".into(),
+                },
+            )));
+        }
+        Err(GraphError::ZeroCopy(Box::new(
+            ZeroCopyError::CapabilityMissing {
+                provider: requested_zero_copy_provider(&request),
+                reason: "physical provider capabilities were not supplied to the neutral graph"
+                    .into(),
+            },
+        )))
+    }
+
+    /// Adds a validated external inference boundary to the graph.
+    ///
+    /// This G0 method only records graph structure. It neither creates an external runtime nor
+    /// submits backend work; segmented execution begins in G1.
+    pub fn add_external_inference_pass(
+        &mut self,
+        pass: ExternalInferencePass,
+    ) -> Result<PassId, GraphError> {
+        if pass.label.is_empty() {
+            return Err(GraphError::EmptyExternalPassLabel);
+        }
+        if pass.operation.is_empty() || pass.identity.runtime_abi.is_empty() {
+            return Err(GraphError::InvalidExternalOperation { label: pass.label });
+        }
+        if pass.inputs.is_empty() {
+            return Err(GraphError::MissingExternalInputs { label: pass.label });
+        }
+        if pass.outputs.is_empty() {
+            return Err(GraphError::MissingExternalOutputs { label: pass.label });
+        }
+        if matches!(&pass.provider, ProviderPolicy::Preferred(providers) if providers.is_empty()) {
+            return Err(GraphError::EmptyPreferredProviders { label: pass.label });
+        }
+
+        let mut names = HashSet::new();
+        let mut tensors = HashSet::new();
+        for binding in pass.inputs.iter().chain(pass.outputs.iter()) {
+            if binding.name.is_empty() {
+                return Err(GraphError::EmptyExternalBindingName { label: pass.label });
+            }
+            if !names.insert(binding.name.as_str()) {
+                return Err(GraphError::DuplicateExternalBindingName {
+                    label: pass.label,
+                    name: binding.name.clone(),
+                });
+            }
+            let resource =
+                self.tensor_resource(binding.tensor)
+                    .ok_or(GraphError::UnknownTensor {
+                        tensor: binding.tensor,
+                    })?;
+            binding
+                .descriptor
+                .validate()
+                .map_err(GraphError::InvalidTensorDescriptor)?;
+            if resource.descriptor != binding.descriptor {
+                return Err(GraphError::ExternalTensorDescriptorMismatch {
+                    label: pass.label,
+                    tensor: binding.tensor,
+                });
+            }
+            if !tensors.insert(binding.tensor) {
+                return Err(GraphError::ExternalTensorAlias {
+                    label: pass.label,
+                    tensor: binding.tensor,
+                });
+            }
+        }
+
+        let id = PassId(self.passes.len() as u32);
+        self.passes.push(Pass::ExternalInference(pass));
         Ok(id)
     }
 
@@ -1192,6 +1979,7 @@ impl RenderGraph {
     pub fn finish(self) -> Result<RenderPlan, GraphError> {
         let mut writers = HashMap::<TextureId, Vec<usize>>::new();
         let mut buffer_writers = HashMap::<BufferId, Vec<usize>>::new();
+        let mut tensor_writers = HashMap::<TensorId, Vec<usize>>::new();
         for (index, pass) in self.passes.iter().enumerate() {
             match pass {
                 Pass::Upload { texture, .. } => {
@@ -1216,6 +2004,14 @@ impl RenderGraph {
                 Pass::BufferCompute(compute) => {
                     for buffer in &compute.writes {
                         buffer_writers.entry(*buffer).or_default().push(index);
+                    }
+                }
+                Pass::ExternalInference(inference) => {
+                    for binding in &inference.outputs {
+                        tensor_writers
+                            .entry(binding.tensor)
+                            .or_default()
+                            .push(index);
                     }
                 }
             }
@@ -1277,6 +2073,31 @@ impl RenderGraph {
                 }
             }
         }
+        for (tensor, tensor_writers) in &tensor_writers {
+            for pair in tensor_writers.windows(2) {
+                add_edge(pair[0], pair[1]);
+            }
+            for (index, pass) in self.passes.iter().enumerate() {
+                if !pass_reads_tensor(pass, *tensor) {
+                    continue;
+                }
+                let writer = tensor_writers
+                    .iter()
+                    .rev()
+                    .find(|writer| **writer < index)
+                    .or_else(|| tensor_writers.first())
+                    .copied();
+                if let Some(writer) = writer {
+                    add_edge(writer, index);
+                } else if !self
+                    .tensors
+                    .get(tensor.0 as usize)
+                    .is_some_and(|resource| resource.external)
+                {
+                    return Err(GraphError::ReadBeforeWriteTensor { tensor: *tensor });
+                }
+            }
+        }
         for pass in &self.passes {
             match pass {
                 Pass::Compute(compute) => {
@@ -1321,6 +2142,19 @@ impl RenderGraph {
                         }
                     }
                 }
+                Pass::ExternalInference(inference) => {
+                    for binding in &inference.inputs {
+                        let imported = self
+                            .tensors
+                            .get(binding.tensor.0 as usize)
+                            .is_some_and(|resource| resource.external);
+                        if !imported && !tensor_writers.contains_key(&binding.tensor) {
+                            return Err(GraphError::ReadBeforeWriteTensor {
+                                tensor: binding.tensor,
+                            });
+                        }
+                    }
+                }
                 Pass::Upload { .. } | Pass::BufferUpload { .. } => {}
             }
         }
@@ -1355,6 +2189,7 @@ impl RenderGraph {
         Ok(RenderPlan {
             textures: self.textures,
             buffers: self.buffers,
+            tensors: self.tensors,
             passes,
             shader_sources: self.shader_sources,
             history_textures: self.history_textures,
@@ -1384,11 +2219,20 @@ impl RenderGraph {
             .get(id.0 as usize)
             .filter(|resource| resource.id == id)
     }
+
+    fn tensor_resource(&self, id: TensorId) -> Option<&TensorResource> {
+        self.tensors
+            .get(id.0 as usize)
+            .filter(|resource| resource.id == id)
+    }
 }
 
 fn pass_reads(pass: &Pass, texture: TextureId) -> bool {
     match pass {
-        Pass::Upload { .. } | Pass::BufferUpload { .. } | Pass::BufferCompute(_) => false,
+        Pass::Upload { .. }
+        | Pass::BufferUpload { .. }
+        | Pass::BufferCompute(_)
+        | Pass::ExternalInference(_) => false,
         Pass::Compute(compute) => compute.reads.contains(&texture),
         Pass::MixedCompute(compute) => compute.reads.contains(&texture),
     }
@@ -1398,7 +2242,56 @@ fn pass_reads_buffer(pass: &Pass, buffer: BufferId) -> bool {
     match pass {
         Pass::BufferCompute(compute) => compute.reads.contains(&buffer),
         Pass::MixedCompute(compute) => compute.buffer_reads.contains(&buffer),
-        Pass::Upload { .. } | Pass::BufferUpload { .. } | Pass::Compute(_) => false,
+        Pass::Upload { .. }
+        | Pass::BufferUpload { .. }
+        | Pass::Compute(_)
+        | Pass::ExternalInference(_) => false,
+    }
+}
+
+fn pass_reads_tensor(pass: &Pass, tensor: TensorId) -> bool {
+    matches!(pass, Pass::ExternalInference(inference) if inference.inputs.iter().any(|binding| binding.tensor == tensor))
+}
+
+fn validate_graph_tensor_descriptor(descriptor: &TensorDescriptor) -> Result<(), GraphError> {
+    match descriptor.memory {
+        TensorMemory::Host | TensorMemory::BackendStaging => descriptor
+            .validate()
+            .map_err(GraphError::InvalidTensorDescriptor),
+        TensorMemory::ProviderDevice | TensorMemory::SharedExternal => {
+            let TensorShape::Static(shape) = &descriptor.shape else {
+                return Err(GraphError::InvalidTensorDescriptor(
+                    TensorDescriptorError::SymbolicShapeUnsupported,
+                ));
+            };
+            if shape.is_empty() || shape.contains(&0) {
+                return Err(GraphError::InvalidTensorDescriptor(if shape.is_empty() {
+                    TensorDescriptorError::EmptyShape
+                } else {
+                    TensorDescriptorError::ZeroDimension
+                }));
+            }
+            if descriptor.scalar != ScalarType::F32 || descriptor.layout != TensorLayout::NHWC {
+                return Err(GraphError::InvalidTensorDescriptor(
+                    TensorDescriptorError::UnsupportedMemory {
+                        memory: descriptor.memory,
+                    },
+                ));
+            }
+            Ok(())
+        }
+    }
+}
+
+fn requested_zero_copy_provider(request: &ZeroCopyRequest) -> ProviderKind {
+    match &request.provider {
+        ProviderPolicy::Required(provider) | ProviderPolicy::RequiredWithSync { provider, .. } => {
+            *provider
+        }
+        ProviderPolicy::Preferred(providers) => {
+            providers.first().copied().unwrap_or(ProviderKind::Cpu)
+        }
+        ProviderPolicy::Auto => ProviderKind::Cpu,
     }
 }
 
@@ -1407,10 +2300,36 @@ fn pass_reads_buffer(pass: &Pass, buffer: BufferId) -> bool {
 pub enum GraphError {
     /// A resource descriptor is invalid.
     InvalidDescriptor(DescriptorError),
+    /// A tensor descriptor is outside the implemented neutral graph contract.
+    InvalidTensorDescriptor(TensorDescriptorError),
+    /// The graph cannot prove a physical external-memory contract without a provider adapter.
+    ZeroCopy(Box<ZeroCopyError>),
     /// A pass references a resource that is not declared in this graph.
     UnknownTexture { texture: TextureId },
     /// A pass references a buffer that is not declared in this graph.
     UnknownBuffer { buffer: BufferId },
+    /// A pass references a tensor that is not declared in this graph.
+    UnknownTensor { tensor: TensorId },
+    /// A tensor resource needs a non-empty diagnostic label.
+    EmptyTensorLabel,
+    /// An external inference pass needs a non-empty diagnostic label.
+    EmptyExternalPassLabel,
+    /// An external inference pass has no stable operation or runtime ABI identity.
+    InvalidExternalOperation { label: String },
+    /// An external inference pass must bind at least one input tensor.
+    MissingExternalInputs { label: String },
+    /// An external inference pass must bind at least one output tensor.
+    MissingExternalOutputs { label: String },
+    /// A preferred provider policy has no candidates.
+    EmptyPreferredProviders { label: String },
+    /// An external inference binding name is empty.
+    EmptyExternalBindingName { label: String },
+    /// Two external input/output bindings use the same name.
+    DuplicateExternalBindingName { label: String, name: String },
+    /// An external operation binding does not match its graph tensor descriptor.
+    ExternalTensorDescriptorMismatch { label: String, tensor: TensorId },
+    /// A tensor is bound more than once by an external pass.
+    ExternalTensorAlias { label: String, tensor: TensorId },
     /// A compute pass has a zero workgroup dimension.
     ZeroDispatch { label: String },
     /// A mixed pass supports at most one input and one output texture.
@@ -1423,6 +2342,8 @@ pub enum GraphError {
     ReadBeforeWrite { texture: TextureId },
     /// A pass reads a buffer before any pass writes it.
     ReadBeforeWriteBuffer { buffer: BufferId },
+    /// An external operation reads a tensor before any operation writes it.
+    ReadBeforeWriteTensor { tensor: TensorId },
     /// A buffer pass declares the same buffer as read and write.
     ReadWriteBufferAlias { label: String },
     /// A storage buffer does not declare the required usage.
@@ -1476,6 +2397,8 @@ pub enum GraphError {
     MissingUpload { texture: TextureId },
     /// A transient output has no upload or compute pass producing its contents.
     OutputNotProduced { texture: TextureId },
+    /// A transient tensor output has no external operation producing its contents.
+    TensorOutputNotProduced { tensor: TensorId },
     /// Pass dependencies form a cycle and cannot be scheduled.
     DependencyCycle,
 }
@@ -1486,8 +2409,49 @@ impl fmt::Display for GraphError {
             Self::InvalidDescriptor(error) => {
                 write!(formatter, "invalid graph descriptor: {error}")
             }
+            Self::InvalidTensorDescriptor(error) => {
+                write!(formatter, "invalid graph tensor descriptor: {error}")
+            }
+            Self::ZeroCopy(error) => write!(formatter, "zero-copy validation failed: {error}"),
             Self::UnknownTexture { texture } => write!(formatter, "unknown texture {texture:?}"),
             Self::UnknownBuffer { buffer } => write!(formatter, "unknown buffer {buffer:?}"),
+            Self::UnknownTensor { tensor } => write!(formatter, "unknown tensor {tensor:?}"),
+            Self::EmptyTensorLabel => formatter.write_str("tensor label must not be empty"),
+            Self::EmptyExternalPassLabel => {
+                formatter.write_str("external inference pass label must not be empty")
+            }
+            Self::InvalidExternalOperation { label } => write!(
+                formatter,
+                "external inference pass {label:?} has no operation or runtime ABI identity"
+            ),
+            Self::MissingExternalInputs { label } => write!(
+                formatter,
+                "external inference pass {label:?} has no input bindings"
+            ),
+            Self::MissingExternalOutputs { label } => write!(
+                formatter,
+                "external inference pass {label:?} has no output bindings"
+            ),
+            Self::EmptyPreferredProviders { label } => write!(
+                formatter,
+                "external inference pass {label:?} has an empty preferred provider policy"
+            ),
+            Self::EmptyExternalBindingName { label } => write!(
+                formatter,
+                "external inference pass {label:?} has an empty tensor binding name"
+            ),
+            Self::DuplicateExternalBindingName { label, name } => write!(
+                formatter,
+                "external inference pass {label:?} binds name {name:?} more than once"
+            ),
+            Self::ExternalTensorDescriptorMismatch { label, tensor } => write!(
+                formatter,
+                "external inference pass {label:?} descriptor does not match tensor {tensor:?}"
+            ),
+            Self::ExternalTensorAlias { label, tensor } => write!(
+                formatter,
+                "external inference pass {label:?} binds tensor {tensor:?} more than once"
+            ),
             Self::ZeroDispatch { label } => {
                 write!(formatter, "pass {label:?} has a zero dispatch dimension")
             }
@@ -1513,6 +2477,9 @@ impl fmt::Display for GraphError {
             ),
             Self::ReadBeforeWriteBuffer { buffer } => {
                 write!(formatter, "buffer {buffer:?} is read before it is written")
+            }
+            Self::ReadBeforeWriteTensor { tensor } => {
+                write!(formatter, "tensor {tensor:?} is read before it is written")
             }
             Self::DuplicateBindingSlot { label, slot } => write!(
                 formatter,
@@ -1585,6 +2552,12 @@ impl fmt::Display for GraphError {
             Self::OutputNotProduced { texture } => {
                 write!(formatter, "transient output {texture:?} is never produced")
             }
+            Self::TensorOutputNotProduced { tensor } => {
+                write!(
+                    formatter,
+                    "transient tensor output {tensor:?} is never produced"
+                )
+            }
             Self::DependencyCycle => {
                 formatter.write_str("render graph contains a dependency cycle")
             }
@@ -1593,6 +2566,386 @@ impl fmt::Display for GraphError {
 }
 
 impl Error for GraphError {}
+
+/// Tensor resources kept alive while an external operation owns a staged invocation.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ExternalResourceLease {
+    tensors: Vec<TensorId>,
+    active: bool,
+}
+
+impl ExternalResourceLease {
+    fn for_pass(pass: &ExternalInferencePass) -> Self {
+        let mut tensors = pass
+            .inputs
+            .iter()
+            .chain(pass.outputs.iter())
+            .map(|binding| binding.tensor)
+            .collect::<Vec<_>>();
+        tensors.sort_unstable_by_key(|tensor| tensor.index());
+        tensors.dedup();
+        Self {
+            tensors,
+            active: true,
+        }
+    }
+
+    /// Returns the tensor resources retained by this lease.
+    pub fn tensors(&self) -> &[TensorId] {
+        &self.tensors
+    }
+
+    /// Returns whether the external invocation may still access the staged resources.
+    pub const fn is_active(&self) -> bool {
+        self.active
+    }
+
+    fn release(&mut self) {
+        self.active = false;
+    }
+}
+
+/// A statically selected executor for one external graph operation.
+pub trait ExternalPassExecutor {
+    /// Typed error returned by the external runtime adapter.
+    type Error: Error + Send + Sync + 'static;
+
+    /// Executes one external pass while the supplied resource lease remains active.
+    fn execute(
+        &mut self,
+        pass: &ExternalInferencePass,
+        lease: &ExternalResourceLease,
+    ) -> Result<(), Self::Error>;
+
+    /// Executes a host-staged operation with typed input payloads and returns output payloads.
+    ///
+    /// The default keeps existing trace and custom executors source-compatible: executors that
+    /// do not consume host bytes may continue implementing [`Self::execute`]. Runtime adapters
+    /// override this method when they perform real inference.
+    fn execute_host_staged(
+        &mut self,
+        pass: &ExternalInferencePass,
+        lease: &ExternalResourceLease,
+        _inputs: &[HostTensorPayload],
+    ) -> Result<Vec<HostTensorPayload>, Self::Error> {
+        self.execute(pass, lease).map(|()| Vec::new())
+    }
+}
+
+/// Lifecycle state of a segmented external execution.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ExternalExecutionState {
+    /// The GPU prefix has been submitted and is being observed.
+    GpuPrefixSubmitted,
+    /// Readback data is available to the external executor.
+    AwaitingStaging,
+    /// The external executor is running.
+    InferenceRunning,
+    /// The GPU suffix has been submitted.
+    GpuSuffixSubmitted,
+    /// All segments and leases have completed.
+    Completed,
+    /// Execution stopped after a typed failure.
+    Failed,
+}
+
+/// Observable events emitted by the segmented orchestration contract.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum SegmentedEvent {
+    /// A contiguous GPU segment completed submission.
+    GpuSubmitted { segment: usize },
+    /// A boundary readback became available.
+    StagingReadback { label: String },
+    /// The external executor was invoked.
+    ExternalInvoked { label: String },
+    /// External outputs were made available to the next GPU segment.
+    StagingUpload { label: String },
+    /// All resources retained for an external pass were released.
+    ResourcesRetired { label: String },
+}
+
+/// Report returned by a completed or failed segmented execution.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SegmentedExecutionReport {
+    events: Vec<SegmentedEvent>,
+    state: ExternalExecutionState,
+    gpu_submissions: usize,
+    external_invocations: usize,
+    retired_leases: usize,
+    used_single_submit_fast_path: bool,
+}
+
+impl SegmentedExecutionReport {
+    /// Returns the ordered orchestration events.
+    pub fn events(&self) -> &[SegmentedEvent] {
+        &self.events
+    }
+
+    /// Returns the final lifecycle state.
+    pub const fn state(&self) -> ExternalExecutionState {
+        self.state
+    }
+
+    /// Returns the number of submitted GPU segments.
+    pub const fn gpu_submissions(&self) -> usize {
+        self.gpu_submissions
+    }
+
+    /// Returns the number of external invocations.
+    pub const fn external_invocations(&self) -> usize {
+        self.external_invocations
+    }
+
+    /// Returns the number of external resource leases retired after completion.
+    pub const fn retired_leases(&self) -> usize {
+        self.retired_leases
+    }
+
+    /// Returns whether a plan without external passes used the existing one-submit path.
+    pub const fn used_single_submit_fast_path(&self) -> bool {
+        self.used_single_submit_fast_path
+    }
+}
+
+/// Successful segmented execution report.
+pub type SegmentedExecution = SegmentedExecutionReport;
+
+/// Result returned by a segmented host-staged execution.
+pub type HostStagedExecution<BackendError, ExternalError> = Result<
+    (SegmentedExecution, Vec<HostTensorPayload>),
+    SegmentedExecutionError<BackendError, ExternalError>,
+>;
+
+/// Typed failure from either the selected backend or external executor.
+#[derive(Debug)]
+pub enum SegmentedExecutionError<BackendError, ExternalError> {
+    /// Backend segment submission or completion failed.
+    Backend {
+        /// Backend error.
+        source: BackendError,
+        /// Events observed before the failure.
+        report: SegmentedExecutionReport,
+    },
+    /// External inference failed after staging began.
+    External {
+        /// External executor error.
+        source: ExternalError,
+        /// Events observed before the failure.
+        report: SegmentedExecutionReport,
+    },
+}
+
+impl<BackendError: fmt::Display, ExternalError: fmt::Display> fmt::Display
+    for SegmentedExecutionError<BackendError, ExternalError>
+{
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Backend { source, .. } => {
+                write!(formatter, "segmented backend execution failed: {source}")
+            }
+            Self::External { source, .. } => {
+                write!(formatter, "external execution failed: {source}")
+            }
+        }
+    }
+}
+
+impl<BackendError, ExternalError> Error for SegmentedExecutionError<BackendError, ExternalError>
+where
+    BackendError: Error + 'static,
+    ExternalError: Error + 'static,
+{
+}
+
+impl<BackendError, ExternalError> SegmentedExecutionError<BackendError, ExternalError> {
+    /// Returns the final lifecycle state at the point of failure.
+    pub const fn state(&self) -> ExternalExecutionState {
+        match self {
+            Self::Backend { report, .. } | Self::External { report, .. } => report.state,
+        }
+    }
+
+    /// Returns the partial execution report.
+    pub const fn report(&self) -> &SegmentedExecutionReport {
+        match self {
+            Self::Backend { report, .. } | Self::External { report, .. } => report,
+        }
+    }
+
+    /// Returns whether the failure originated in the external executor.
+    pub const fn is_external_failure(&self) -> bool {
+        matches!(self, Self::External { .. })
+    }
+}
+
+/// Executes plans containing external barriers with one statically selected backend and runtime.
+pub struct SegmentedExecutor<B, E> {
+    backend: B,
+    external: E,
+}
+
+impl<B, E> SegmentedExecutor<B, E> {
+    /// Creates a segmented executor without dynamic dispatch.
+    pub const fn new(backend: B, external: E) -> Self {
+        Self { backend, external }
+    }
+
+    /// Borrows the backend.
+    pub const fn backend(&self) -> &B {
+        &self.backend
+    }
+
+    /// Borrows the external executor.
+    pub const fn external(&self) -> &E {
+        &self.external
+    }
+
+    /// Mutably borrows the backend.
+    pub const fn backend_mut(&mut self) -> &mut B {
+        &mut self.backend
+    }
+
+    /// Mutably borrows the external executor.
+    pub const fn external_mut(&mut self) -> &mut E {
+        &mut self.external
+    }
+}
+
+impl<B, E> SegmentedExecutor<B, E>
+where
+    B: Backend,
+    E: ExternalPassExecutor,
+{
+    /// Executes every segment in order and retains boundary resources until external completion.
+    ///
+    /// This synchronous orchestration helper polls backend submissions before crossing a
+    /// boundary. It is deliberately separate from [`Executor::execute`], which remains the
+    /// single-submit fast path for plans that contain no external passes.
+    pub fn execute(
+        &mut self,
+        frame: &FrameDesc,
+        plan: &RenderPlan,
+    ) -> Result<SegmentedExecution, SegmentedExecutionError<B::Error, E::Error>> {
+        self.execute_internal(frame, plan, None)
+            .map(|(report, _)| report)
+    }
+
+    /// Executes a plan with explicitly supplied host-staged tensor payloads.
+    ///
+    /// The backend still owns GPU submission and synchronization. This method only adds the
+    /// typed host boundary needed by a real external provider; it does not expose backend handles
+    /// or claim device interop. Returned payloads are the external outputs produced for the graph.
+    pub fn execute_host_staged(
+        &mut self,
+        frame: &FrameDesc,
+        plan: &RenderPlan,
+        inputs: &[HostTensorPayload],
+    ) -> HostStagedExecution<B::Error, E::Error> {
+        self.execute_internal(frame, plan, Some(inputs))
+    }
+
+    fn execute_internal(
+        &mut self,
+        frame: &FrameDesc,
+        plan: &RenderPlan,
+        host_inputs: Option<&[HostTensorPayload]>,
+    ) -> HostStagedExecution<B::Error, E::Error> {
+        let segments = plan.segments();
+        let mut report = SegmentedExecutionReport {
+            events: Vec::new(),
+            state: ExternalExecutionState::GpuPrefixSubmitted,
+            gpu_submissions: 0,
+            external_invocations: 0,
+            retired_leases: 0,
+            used_single_submit_fast_path: false,
+        };
+        let mut host_outputs = Vec::new();
+
+        if !segments.iter().any(ExecutionSegment::is_external) {
+            if let Err(source) = self.submit_gpu_segment(frame, plan, &mut report) {
+                report.state = ExternalExecutionState::Failed;
+                return Err(SegmentedExecutionError::Backend { source, report });
+            }
+            report.used_single_submit_fast_path = true;
+            report.state = ExternalExecutionState::Completed;
+            return Ok((report, host_outputs));
+        }
+
+        for (segment_index, segment) in segments.iter().enumerate() {
+            match segment {
+                ExecutionSegment::Gpu { start, end, .. } => {
+                    if segment_index > 0 {
+                        report.state = ExternalExecutionState::GpuSuffixSubmitted;
+                    }
+                    let subplan = plan.gpu_subplan(*start, *end);
+                    if let Err(source) = self.submit_gpu_segment(frame, &subplan, &mut report) {
+                        report.state = ExternalExecutionState::Failed;
+                        return Err(SegmentedExecutionError::Backend { source, report });
+                    }
+                    report.events.push(SegmentedEvent::GpuSubmitted {
+                        segment: segment_index,
+                    });
+                }
+                ExecutionSegment::External(pass) => {
+                    report.state = ExternalExecutionState::AwaitingStaging;
+                    report.events.push(SegmentedEvent::StagingReadback {
+                        label: pass.label.clone(),
+                    });
+                    let mut lease = ExternalResourceLease::for_pass(pass);
+                    report.state = ExternalExecutionState::InferenceRunning;
+                    report.external_invocations += 1;
+                    report.events.push(SegmentedEvent::ExternalInvoked {
+                        label: pass.label.clone(),
+                    });
+                    let invocation = match host_inputs {
+                        Some(inputs) => self.external.execute_host_staged(pass, &lease, inputs),
+                        None => self.external.execute(pass, &lease).map(|()| Vec::new()),
+                    };
+                    let outputs = match invocation {
+                        Ok(outputs) => outputs,
+                        Err(source) => {
+                            lease.release();
+                            report.retired_leases += 1;
+                            report.events.push(SegmentedEvent::ResourcesRetired {
+                                label: pass.label.clone(),
+                            });
+                            report.state = ExternalExecutionState::Failed;
+                            return Err(SegmentedExecutionError::External { source, report });
+                        }
+                    };
+                    host_outputs.extend(outputs);
+                    report.events.push(SegmentedEvent::StagingUpload {
+                        label: pass.label.clone(),
+                    });
+                    lease.release();
+                    report.retired_leases += 1;
+                    report.events.push(SegmentedEvent::ResourcesRetired {
+                        label: pass.label.clone(),
+                    });
+                }
+            }
+        }
+        report.state = ExternalExecutionState::Completed;
+        Ok((report, host_outputs))
+    }
+
+    fn submit_gpu_segment(
+        &mut self,
+        frame: &FrameDesc,
+        plan: &RenderPlan,
+        report: &mut SegmentedExecutionReport,
+    ) -> Result<(), B::Error> {
+        let mut encoder = self.backend.begin_frame(frame)?;
+        if let Err(source) = self.backend.execute_plan(plan, &mut encoder) {
+            self.backend.abort(encoder);
+            return Err(source);
+        }
+        let mut submission = self.backend.submit(encoder)?;
+        while self.backend.poll_submission(&mut submission)? == SubmissionStatus::Pending {}
+        report.gpu_submissions += 1;
+        Ok(())
+    }
+}
 
 /// A backend that can execute a validated neutral plan.
 pub trait Backend {

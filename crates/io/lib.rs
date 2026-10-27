@@ -10,6 +10,8 @@ mod frame;
 mod input;
 mod output;
 mod packet_writer;
+#[cfg(any(feature = "ome-tiff", feature = "ome-zarr"))]
+mod scientific;
 mod stream;
 mod writer;
 
@@ -25,5 +27,11 @@ pub use frame::{CorePixelFormat as PixelFormat, FrameEnvelope, FramePayload, Pac
 pub use input::{FrameRate, FrameRateSpec, Input};
 pub use output::{Output, SequenceFormat, TimeBase, VideoCodec};
 pub use packet_writer::VideoPacketWriter;
+#[cfg(any(feature = "ome-tiff", feature = "ome-zarr"))]
+pub use scientific::{ScientificDatasetFile, ScientificFormatError, ScientificFormatSupport};
+#[cfg(feature = "ome-tiff")]
+pub use scientific::{read_ome_tiff, write_ome_tiff};
+#[cfg(feature = "ome-zarr")]
+pub use scientific::{read_ome_zarr, write_ome_zarr};
 pub use stream::{FrameStream, TimelineStream};
 pub use writer::{FrameSink, FrameWriter};

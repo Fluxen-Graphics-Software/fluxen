@@ -8,7 +8,7 @@
 
 <p>
   <a href="https://codeberg.org/sacrilegewastaken/motionforge"><img src="https://img.shields.io/badge/source-Codeberg-2185d0?style=for-the-badge&logo=codeberg&logoColor=white" alt="Source on Codeberg"></a>
-  <a href="LICENSE"><img src="https://img.shields.io/badge/license-GPL--3.0-2f80ed?style=for-the-badge" alt="GPL-3.0 license"></a>
+  <a href="LICENSE"><img src="https://img.shields.io/badge/license-GPL--3.0--or--later-2f80ed?style=for-the-badge" alt="GPL-3.0-or-later license"></a>
   <a href="https://www.rust-lang.org/"><img src="https://img.shields.io/badge/Rust-2024-ed5a29?style=for-the-badge&logo=rust&logoColor=white" alt="Rust 2024"></a>
   <a href="https://wgpu.rs"><img src="https://img.shields.io/badge/GPU-wgpu-40b4c4?style=for-the-badge" alt="wgpu backend"></a>
 </p>
@@ -103,33 +103,13 @@ The high-level engine automatically caches compiled graph plans, selects executa
 fusion where it is safe, reuses backend allocations, and invalidates cached state when the effect
 chain changes. Applications do not need to choose these optimizations manually.
 
-### Mid-level: own scheduling
+### Advanced: RenderGraph and backend contracts
 
-Use `WgpuProcessingSession` when the host needs explicit frame descriptors, bounded polling,
-decoder integration, or direct control over submission order.
-
-```rust,no_run
-use motionforge::{EffectChain, GaussianBlur, GaussianBlurEffect, WgpuProcessingSession};
-
-let mut effects = EffectChain::new();
-effects.push(GaussianBlurEffect::new(
-    GaussianBlur::new(3, 1.2).expect("literal blur configuration is valid"),
-));
-
-let mut session = WgpuProcessingSession::new(effects, 3)?;
-session.submit(frame_descriptor, rgba8_pixels)?;
-let completed_frames = session.finish()?;
-# Ok::<(), motionforge::ProcessingSessionError>(())
-```
-
-### Low-level: graph and backend contracts
-
-Use `motionforge::gpu` when implementing custom multi-pass effects, importing external resources,
+Use `motionforge::graph` when implementing custom multi-pass effects, importing external resources,
 inspecting plans, controlling optimization, or integrating an application-owned backend.
 
 ```rust,no_run
-use motionforge::{gpu::RenderGraph, Executor, WgpuBackend};
-
+use motionforge::{graph::RenderGraph, Executor, WgpuBackend};
 let mut graph = RenderGraph::new();
 let input = graph
     .import_texture(frame_descriptor.image)
@@ -144,9 +124,10 @@ executor.execute(&frame_descriptor, &plan)?;
 # Ok::<(), motionforge::WgpuBackendError>(())
 ```
 
-The levels are additive: high-level code can move down to the graph API for a specialized pass,
-while the public `FrameProcessor` contract allows an application-owned runtime without changing
-effect composition.
+The two levels are additive: high-level code can move down to the graph API for a specialized
+pass. `WgpuProcessingSession`, `EffectChain`, and `FrameProcessor` remain available under
+`motionforge::advanced` for backend and decoder integrations, but are not required for normal
+application code.
 
 ## Built-in capabilities
 
@@ -277,7 +258,9 @@ existing API is intentionally allowed to evolve before 1.0.
 
 ## License
 
-MotionForge is available under the [GNU General Public License v3.0](LICENSE).
+MotionForge is available worldwide under the [GNU General Public License version 3 or any later version](LICENSE).
+The English text in `LICENSE` is the controlling license text; translations and summaries are
+informational only.
 
 The copyright holder also offers a separate commercial license for proprietary products and
 closed-source distribution. See [LICENSE-COMMERCIAL.md](LICENSE-COMMERCIAL.md) for the terms and

@@ -2,10 +2,11 @@
 
 use std::path::PathBuf;
 
+use motionforge::graph::{BlendNode, GraphNode};
 use motionforge::{
-    Blend, BlendEffect, BlendMode, CachePaths, EffectContext, Error, Executor, FrameRate,
-    FrameSequence, FrameSink, FrameStream, FrameWriter, Input, Output, RenderGraph, Result,
-    SequenceFormat, TextureDesc, TextureUsage, WgpuBackend,
+    Blend, BlendMode, CachePaths, Error, Executor, FrameRate, FrameSequence, FrameSink,
+    FrameStream, FrameWriter, Input, Output, RenderGraph, Result, SequenceFormat, TextureDesc,
+    TextureUsage, WgpuBackend,
 };
 
 fn main() -> Result<()> {
@@ -29,10 +30,8 @@ fn main() -> Result<()> {
         WgpuBackend::new().map_err(|error| Error::InvalidArgument(error.to_string()))?,
     );
     let mut writer = None;
-    let mut effect = BlendEffect::new(
-        Blend::new(BlendMode::Screen, 0.8)
-            .map_err(|error| Error::InvalidArgument(error.to_string()))?,
-    );
+    let blend = Blend::new(BlendMode::Screen, 0.8)
+        .map_err(|error| Error::InvalidArgument(error.to_string()))?;
     let mut count = 0;
 
     while let Some(background_frame) = background.next_envelope()? {
@@ -76,13 +75,9 @@ fn main() -> Result<()> {
                 alpha_gradient_mask(background.width, background.height),
             )
             .map_err(|error| Error::InvalidArgument(error.to_string()))?;
-        let output = effect
-            .build_layers_with_mask(
-                &mut EffectContext::new(&mut graph),
-                background_id,
-                foreground_id,
-                mask_id,
-            )
+        let output = BlendNode::new(background_id, foreground_id, blend)
+            .with_mask(mask_id)
+            .attach(&mut graph)
             .map_err(|error| Error::InvalidArgument(error.to_string()))?;
         let plan = graph
             .finish()

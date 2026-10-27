@@ -3,7 +3,7 @@ mod support;
 
 use std::fs;
 
-use motionforge::{EffectChain, Error, Lut3d, Lut3dEffect, Result, TransferFunction};
+use motionforge::{Error, Lut3d, Lut3dEffect, Pipeline, Result, TransferFunction};
 
 fn main() -> Result<()> {
     let root = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"));
@@ -11,10 +11,11 @@ fn main() -> Result<()> {
         .map_err(|error| Error::InvalidArgument(error.to_string()))?;
     let lut =
         Lut3d::from_cube_str(&source).map_err(|error| Error::InvalidArgument(error.to_string()))?;
-    let mut effects = EffectChain::new();
-    effects.push(
+    let mut pipeline =
+        Pipeline::wgpu().map_err(|error| Error::InvalidArgument(error.to_string()))?;
+    pipeline.push(
         Lut3dEffect::new(lut)
             .with_transfer_functions(TransferFunction::Srgb, TransferFunction::Srgb),
     );
-    support::run_sequence("lut", effects)
+    support::run_sequence("lut", pipeline)
 }

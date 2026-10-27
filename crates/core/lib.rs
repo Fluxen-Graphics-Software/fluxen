@@ -68,6 +68,25 @@ pub mod frame {
     }
 
     impl ImageBuffer {
+        /// Creates a validated packed image from any supported pixel format.
+        pub fn from_raw(
+            width: u32,
+            height: u32,
+            pixel_format: PixelFormat,
+            pixels: Vec<u8>,
+            color: ColorMetadata,
+        ) -> Result<Self, BufferError> {
+            let image = Self {
+                width,
+                height,
+                pixel_format,
+                color,
+                pixels,
+            };
+            image.validate()?;
+            Ok(image)
+        }
+
         /// Creates a validated RGBA8 buffer from caller-owned bytes.
         pub fn rgba8(
             width: u32,
@@ -75,15 +94,7 @@ pub mod frame {
             pixels: Vec<u8>,
             color: ColorMetadata,
         ) -> Result<Self, BufferError> {
-            let image = Self {
-                width,
-                height,
-                pixel_format: PixelFormat::Rgba8,
-                color,
-                pixels,
-            };
-            image.validate()?;
-            Ok(image)
+            Self::from_raw(width, height, PixelFormat::Rgba8, pixels, color)
         }
 
         /// Validates dimensions and the packed byte length.
@@ -124,9 +135,74 @@ pub mod frame {
             }
         }
     }
+
+    /// A media-independent frame carrying pixels and temporal metadata.
+    #[derive(Clone, Debug, PartialEq)]
+    pub struct Frame {
+        /// Owned image payload.
+        pub image: ImageBuffer,
+        /// Decode-order index supplied by the host.
+        pub index: u64,
+        /// Presentation timestamp in seconds.
+        pub timestamp: Timestamp,
+    }
+
+    /// Errors returned when constructing a [`Frame`].
+    #[derive(Clone, Copy, Debug, PartialEq)]
+    pub enum FrameError {
+        /// The image payload is malformed.
+        Image(BufferError),
+        /// The timestamp is not finite.
+        InvalidTimestamp,
+    }
+
+    impl std::fmt::Display for FrameError {
+        fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            match self {
+                Self::Image(error) => write!(formatter, "invalid frame image: {error}"),
+                Self::InvalidTimestamp => formatter.write_str("frame timestamp must be finite"),
+            }
+        }
+    }
+
+    impl std::error::Error for FrameError {}
+
+    impl Frame {
+        /// Creates a validated frame with explicit temporal metadata.
+        pub fn new(
+            image: ImageBuffer,
+            index: u64,
+            timestamp: Timestamp,
+        ) -> Result<Self, FrameError> {
+            image.validate().map_err(FrameError::Image)?;
+            if !timestamp.0.is_finite() {
+                return Err(FrameError::InvalidTimestamp);
+            }
+            Ok(Self {
+                image,
+                index,
+                timestamp,
+            })
+        }
+
+        /// Returns the semantic frame descriptor used by graph execution.
+        pub fn descriptor(&self) -> FrameDesc {
+            let mut descriptor = self.image.as_frame_desc();
+            descriptor.index = self.index;
+            descriptor.timestamp = self.timestamp;
+            descriptor
+        }
+    }
 }
 
-pub use frame::{BufferError, ImageBuffer};
+pub use frame::{BufferError, Frame, FrameError, ImageBuffer};
+
+/// Backend-neutral scientific tensor and physical-coordinate descriptors.
+pub mod scientific;
+pub use scientific::{
+    AffineTransform, Axis, AxisSet, AxisType, CoordinateTransform, PhysicalCalibration, ScalarType,
+    ScientificDescriptorError, ScientificImageDesc, TensorDesc, TensorLayout, Unit,
+};
 
 /// Usage flags for a backend-neutral byte-addressable buffer resource.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]

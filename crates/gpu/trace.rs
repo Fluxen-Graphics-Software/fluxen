@@ -2,7 +2,10 @@ use std::{error::Error, fmt};
 
 use motionforge_core::{PixelFormat, ResourceDimension};
 
-use crate::{Backend, BackendCapabilities, FrameDesc, Pass, RenderPlan, SubmissionStatus};
+use crate::{
+    Backend, BackendCapabilities, ExternalInferencePass, ExternalPassExecutor,
+    ExternalResourceLease, FrameDesc, Pass, RenderPlan, SubmissionStatus,
+};
 
 const TRACE_DIMENSIONS: &[ResourceDimension] = &[
     ResourceDimension::D1,
@@ -56,6 +59,41 @@ impl fmt::Display for TraceError {
 
 impl Error for TraceError {}
 
+/// A deterministic external executor used by segmented graph tests.
+#[derive(Default)]
+pub struct TraceExternalExecutor {
+    fail_next: bool,
+}
+
+impl TraceExternalExecutor {
+    /// Creates a fake external executor that completes every invocation.
+    pub const fn new() -> Self {
+        Self { fail_next: false }
+    }
+
+    /// Makes the next external invocation fail with [`TraceError`].
+    pub fn fail_next(&mut self) {
+        self.fail_next = true;
+    }
+}
+
+impl ExternalPassExecutor for TraceExternalExecutor {
+    type Error = TraceError;
+
+    fn execute(
+        &mut self,
+        _pass: &ExternalInferencePass,
+        _lease: &ExternalResourceLease,
+    ) -> Result<(), Self::Error> {
+        if self.fail_next {
+            self.fail_next = false;
+            Err(TraceError)
+        } else {
+            Ok(())
+        }
+    }
+}
+
 impl TraceBackend {
     /// Creates an empty deterministic trace backend.
     pub const fn new() -> Self {
@@ -74,6 +112,16 @@ impl TraceBackend {
     pub fn clear_events(&mut self) {
         self.events.clear();
     }
+
+    /// Returns the fixed capability set advertised by this deterministic backend.
+    pub const fn capabilities(&self) -> BackendCapabilities {
+        BackendCapabilities {
+            dimensions: TRACE_DIMENSIONS,
+            formats: TRACE_FORMATS,
+            max_additional_sampled_resources: usize::MAX,
+            supports_native_shaders: true,
+        }
+    }
 }
 
 impl Backend for TraceBackend {
@@ -82,12 +130,7 @@ impl Backend for TraceBackend {
     type Submission = TraceSubmission;
 
     fn capabilities(&self) -> BackendCapabilities {
-        BackendCapabilities {
-            dimensions: TRACE_DIMENSIONS,
-            formats: TRACE_FORMATS,
-            max_additional_sampled_resources: usize::MAX,
-            supports_native_shaders: true,
-        }
+        TraceBackend::capabilities(self)
     }
 
     fn begin_frame(&mut self, _frame: &FrameDesc) -> Result<Self::Encoder, Self::Error> {
@@ -111,6 +154,9 @@ impl Backend for TraceBackend {
                 Pass::Compute(compute) => ("compute", compute.label.clone()),
                 Pass::MixedCompute(compute) => ("mixed-compute", compute.label.clone()),
                 Pass::BufferCompute(compute) => ("buffer-compute", compute.label.clone()),
+                Pass::ExternalInference(inference) => {
+                    ("external-inference", inference.label.clone())
+                }
             };
             self.events.push(TraceEvent::EncodePass { kind, label });
         }

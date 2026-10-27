@@ -4,7 +4,7 @@
 mod support;
 
 use motionforge::{
-    EffectChain, Fft2d, RenderGraph, Result, StabilizationConfig, StabilizationCrop,
+    Fft2d, Pipeline, RenderGraph, Result, StabilizationConfig, StabilizationCrop,
     StabilizationEffect, StabilizationTransform, TextureDesc, TextureUsage, cross_correlate_rgba8,
     dense_optical_flow_rgba8, stabilization_corrections, trajectory_from_dense_motion,
 };
@@ -56,12 +56,13 @@ fn main() -> Result<()> {
         fft_plan.passes().len()
     );
 
-    let mut effects = EffectChain::new();
     let correction = corrections[0];
     let transform = StabilizationTransform::new(correction, StabilizationCrop::Zoom(1.04))
         .expect("valid stabilization transform");
-    effects.push(StabilizationEffect::new(transform));
-    support::run_sequence("motion", effects)?;
+    let mut pipeline =
+        Pipeline::wgpu().map_err(|error| motionforge::Error::InvalidArgument(error.to_string()))?;
+    pipeline.push(StabilizationEffect::new(transform));
+    support::run_sequence("motion", pipeline)?;
     Ok(())
 }
 

@@ -4,7 +4,7 @@
 mod support;
 
 use motionforge::{
-    AffineWarp, BilinearTranslationWarp, EffectChain, ProjectiveWarp, Result, TranslationWarp,
+    AffineWarp, BilinearTranslationWarp, Pipeline, ProjectiveWarp, Result, TranslationWarp,
     TranslationWarpEffect, warp_rgba8_affine, warp_rgba8_bilinear_translation,
     warp_rgba8_projective, warp_rgba8_translation,
 };
@@ -50,9 +50,10 @@ fn main() -> Result<()> {
         projective.len()
     );
 
-    let mut effects = EffectChain::new();
-    effects.push(TranslationWarpEffect::new(TranslationWarp { dx: 1, dy: 0 }));
-    support::run_sequence("warp", effects)?;
+    let mut pipeline =
+        Pipeline::wgpu().map_err(|error| motionforge::Error::InvalidArgument(error.to_string()))?;
+    pipeline.push(TranslationWarpEffect::new(TranslationWarp { dx: 1, dy: 0 }));
+    support::run_sequence("warp", pipeline)?;
     Ok(())
 }
 

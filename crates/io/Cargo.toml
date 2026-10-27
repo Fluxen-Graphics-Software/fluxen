@@ -1,6 +1,6 @@
 [package]
 name = "motionforge-io"
-description = "Video demuxing, decoding and encoding for MotionForge, backed by FFmpeg."
+description = "Optional video, image-document, and scientific dataset transport for MotionForge."
 version.workspace = true
 edition.workspace = true
 license.workspace = true
@@ -10,9 +10,16 @@ repository.workspace = true
 name = "motionforge_io"
 path = "lib.rs"
 
+[features]
+default = []
+ome-tiff = ["dep:motionforge-science", "dep:tiff"]
+ome-zarr = ["dep:motionforge-science"]
+
 [dependencies]
 motionforge-core.workspace = true
 motionforge-exr-sys.workspace = true
+motionforge-science = { workspace = true, optional = true }
 ffmpeg-next.workspace = true
 exr.workspace = true
+tiff = { workspace = true, optional = true }
 thiserror.workspace = true

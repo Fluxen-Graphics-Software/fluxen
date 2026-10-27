@@ -2,6 +2,8 @@
 resolver = "3"
 members = [
     "crates/core",
+    "crates/science",
+    "crates/onnx",
     "crates/motionforge",
     "crates/gpu",
     "crates/wgpu",
@@ -19,12 +21,14 @@ members = [
 [workspace.package]
 version = "0.1.0"
 edition = "2024"
-license = "GPL-3.0-only"
+license = "GPL-3.0-or-later"
 repository = "https://codeberg.org/sacrilegewastaken/motionforge"
 
 [workspace.dependencies]
 motionforge = { path = "crates/motionforge", version = "0.1.0" }
 motionforge-core = { path = "crates/core", version = "0.1.0" }
+motionforge-science = { path = "crates/science", version = "0.1.0" }
+motionforge-onnx = { path = "crates/onnx", version = "0.1.0" }
 motionforge-gpu = { path = "crates/gpu", version = "0.1.0" }
 motionforge-wgpu = { path = "crates/wgpu", version = "0.1.0" }
 motionforge-metal = { path = "crates/metal", version = "0.1.0" }
@@ -40,5 +44,6 @@ exr = "1.74"
 clap = { version = "4.5", features = ["derive"] }
 thiserror = "2"
 naga = { version = "30.0.1", features = ["wgsl-in", "msl-out"] }
+tiff = { version = "0.11.3", default-features = false }
 cc = "1.2"
 pkg-config = "0.3"

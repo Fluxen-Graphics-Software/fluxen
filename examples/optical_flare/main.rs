@@ -4,12 +4,13 @@
 mod support;
 
 use motionforge::{
-    EffectChain, FlareAnimation, FlareColor, FlareElement, FlareElementId, FlareElementSpec,
-    FlareSource, FlareSourceSet, LensFlare, LensFlareEffect, Result,
+    FlareAnimation, FlareColor, FlareElement, FlareElementId, FlareElementSpec, FlareSource,
+    FlareSourceSet, LensFlare, LensFlareEffect, Pipeline, Result,
 };
 
 fn main() -> Result<()> {
-    let mut effects = EffectChain::new();
+    let mut pipeline =
+        Pipeline::wgpu().map_err(|error| motionforge::Error::InvalidArgument(error.to_string()))?;
     let flare = LensFlare::new_with_ids(
         FlareSource::new(0.72, 0.38).expect("example flare source is valid"),
         vec![
@@ -91,6 +92,6 @@ fn main() -> Result<()> {
     let animation = FlareAnimation::new(0x4D4F_5449_4F4E)
         .with_shimmer(0.08, 0.75)
         .expect("example animation is valid");
-    effects.push(LensFlareEffect::new(flare).with_animation(animation));
-    support::run_sequence("optical_flare", effects)
+    pipeline.push(LensFlareEffect::new(flare).with_animation(animation));
+    support::run_sequence("optical_flare", pipeline)
 }

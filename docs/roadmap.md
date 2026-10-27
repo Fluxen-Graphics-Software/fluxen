@@ -30,7 +30,9 @@ MotionForge does not own in the initial product:
 
 - windows, widgets, node editors, or application state management;
 - cameras, meshes, materials, G-buffers, or a game-engine renderer;
-- a general computer-vision framework;
+- a general-purpose computer-vision framework or model zoo; scientific imaging support is
+  intentionally limited to graph-integrated preprocessing, inference, segmentation, and
+  measurement workflows;
 - a proprietary plugin ABI before the graph and resource contracts stabilize.
 
 The eventual professional application can be built above MotionForge:
@@ -256,6 +258,249 @@ Exit criteria:
 - ROI processing does not recompute unrelated tiles;
 - halo size is part of the effect contract, not a backend guess;
 - global effects declare when they require a full-image reduction.
+
+## Near-term track — Scientific imaging and graph-integrated ML
+
+This is a parallel product track built on Phases 4–6, not a replacement for the temporal video
+roadmap. Its purpose is to make MotionForge useful for microscopy, industrial inspection, and
+scientific image analysis without turning the project into a general computer-vision framework.
+The differentiator is one typed graph spanning GPU preprocessing, optional neural inference, GPU
+postprocessing, and object measurements instead of separate OpenCV/scikit-image/inference/CPU
+pipelines connected by ad-hoc copies.
+
+### S1 — Segmentation foundations (P0)
+
+Goal: make segmentation masks and object measurements first-class MotionForge data.
+
+Deliverables:
+
+- semantic `BinaryMask`, `ProbabilityMap`, and `LabelImage` types with explicit bit depth,
+  connectivity, background label, and physical calibration;
+- connected-components labeling with deterministic 2D connectivity and a 3D extension point;
+- distance transform with pixel/voxel spacing-aware metrics;
+- the existing morphology and bounded watershed contracts extended for mask/label workflows,
+  reconstruction, configurable tie policy, and convergence reporting;
+- a neutral `RegionTable`/measurement model with typed columns and stable object IDs;
+- area, centroid, bounding box, perimeter, circularity, eccentricity, Feret diameter, and
+  per-channel mean/min/max/std intensity measurements;
+- CPU reference implementations and GPU plans where reductions and storage resources provide a
+  measurable benefit;
+- CSV export first, with Arrow/Parquet as a format milestone after the table schema stabilizes;
+- an end-to-end public example: mask -> distance transform -> watershed -> components ->
+  measurements -> CSV.
+
+Exit criteria:
+
+- tiled and untiled labeling produce equivalent canonical labels after deterministic relabeling;
+- physical units are preserved in measurements and never inferred from pixel counts alone;
+- region-table output is reproducible across CPU reference and GPU execution;
+- the example verifier checks labels, object counts, measurements, and output schema rather than
+  only checking that a file exists.
+
+### S2 — ONNX inference node (P0)
+
+Status: G0 neutral graph contracts and G1 segmented execution are complete. G2 now provides the
+first real executable provider: optional ONNX Runtime CPU through explicit HostStaging. The adapter
+loads a user-supplied runtime, performs `Session::run`, and returns typed host payloads through
+`SegmentedExecutor::execute_host_staged`. A generated deterministic Add/Relu fixture proves both
+direct inference and the full RenderGraph boundary. Runtime absence is a typed skip unless
+`MOTIONFORGE_REQUIRE_ONNX=1` is set, in which case it is a failure. No device interop, I/O binding,
+or zero-copy is claimed. Tensor ownership, explicit layout conversion, model hashing, provider
+policy, runtime loading, typed errors, and transfer metrics are available through the
+`motionforge::inference` facade namespace. S3 has the backend-neutral dataset/chunk contract
+slice; S4 remains unchanged.
+
+Goal: execute external ONNX models as optional nodes in the existing graph pipeline.
+
+Design constraints:
+
+- ONNX support is an optional feature and crate; the default library remains usable without an
+  ONNX Runtime installation or provider-specific SDK;
+- start with a correctness-first CPU/staging path using `ort`, explicit tensor conversion, and
+  typed layouts (`NCHW`, `NHWC`, `CHW`, and `HWC` where applicable);
+- model loading, input/output names, dynamic shapes, scalar types, normalization, channel order,
+  and output selection are represented in a validated model-bound `OnnxModel::inference` contract;
+- the inference node declares device placement and transfer boundaries in the graph instead of
+  pretending that a `wgpu::Texture` can be passed directly to an arbitrary execution provider;
+- provider-specific I/O binding is an optimization layer, not part of the neutral graph contract.
+
+Implementation order:
+
+1. CPU reference inference fixture and deterministic tensor-layout conversions; **complete**;
+2. typed host-staging transfer from MotionForge resources to ONNX Runtime and back, with transfer
+   metrics; **complete for the neutral segmented boundary and CPU provider**;
+3. provider selection/capability reporting for CPU, CUDA, TensorRT, DirectML, CoreML, OpenVINO,
+   and WebGPU where the installed `ort` build exposes them; **CPU and opt-in CoreML host staging
+   are complete**;
+4. provider-specific I/O binding for the first supported deployment target;
+5. direct interop only after explicit ownership, synchronization, allocator, and failure contracts
+   exist for a concrete backend pair.
+
+Exit criteria:
+
+- a U-Net-like segmentation fixture runs through preprocessing -> inference -> mask postprocessing;
+- CPU/staging output is numerically checked against an independent ONNX reference;
+- provider and transfer metrics are visible to callers;
+- disabling the feature removes ONNX dependencies and leaves the rest of the workspace buildable;
+- no public API exposes `ort` session or execution-provider types from the neutral facade.
+
+CoreML is available only through `motionforge-onnx/coreml` and `motionforge/onnx-coreml`. It is
+registered only for an explicit CoreML request after runtime capability discovery. Its input and
+output boundary remains host-staged; CoreML acceleration must not be described as zero-copy.
+
+### S3 — Scientific data engine (P1)
+
+Status: the adapter-independent foundation and a deliberately narrow pair of real adapters are
+implemented. `motionforge::dataset` exposes canonical `T,C,Z,Y,X` metadata, physical calibration,
+bounded chunk geometry, deterministic row-major scheduling, residency/prefetch metrics, and an
+in-memory reader/writer contract. `ome-tiff` and `ome-zarr` are opt-in facade features: the first
+supports multi-IFD `uint16` grayscale OME-TIFF with `XYZCT` metadata, and the second supports a
+single-scale uncompressed `uint16` OME-NGFF 0.4/Zarr v2 directory. `examples/scientific_formats`
+round-trips a physical-calibrated U16 stack through both. Multi-scale, compressed, and broad
+third-party interoperability remain explicit follow-ups.
+
+Goal: process multidimensional datasets that do not fit in VRAM or host memory.
+
+Remaining deliverables:
+
+- OME-TIFF support beyond the current uncompressed U16 grayscale `XYZCT` subset, including
+  BigTIFF, tiles, compression, and foreign metadata variants;
+- OME-Zarr multiscale pyramids, labels, compressors/filters, broader NGFF metadata variants, and
+  asynchronous remote/chunk-store access;
+- `Volume` execution over chunked storage with bounded GPU residency and asynchronous prefetch;
+- automatic tiling and stitching with overlap/halo policies;
+- cross-tile label reconciliation and deterministic union-find/ID remapping for connected
+  components and watershed;
+- explicit voxel spacing, origin, affine calibration, and channel/time metadata;
+- examples using a 16-bit microscopy fixture and an OME-Zarr pyramid, with output data kept small
+  and reproducible.
+
+Exit criteria:
+
+- a dataset larger than the configured GPU budget is processed without allocating a full-frame
+  GPU resource;
+- tiled inference and postprocessing match a reference run within documented tolerances;
+- labels crossing tile boundaries are merged without duplicate or disappearing objects;
+- physical coordinates survive read -> process -> write round trips.
+
+### S4 — Scientific workflows and validation (P1/P2)
+
+Status: the first deterministic host-reference workflow layer is implemented under
+`motionforge::scientific`. It provides calibrated 2D translation registration, one-to-one object
+tracking, Dice/IoU/boundary-F1/Hausdorff metrics with explicit empty and spacing semantics, and
+real 3D 6/18/26 connected components with calibrated volume measurements. The
+`scientific-workflow` example verifies thresholding, segmentation metrics, tracking, registration,
+and 3D measurements through JSON/CSV artifacts. It explicitly labels ONNX as an external staging
+boundary rather than a graph node. GPU lowering, affine/deformable registration, 3D morphology,
+watershed, distance transforms, deconvolution, surface extraction, Arrow/Parquet, and Python
+bindings remain follow-up work.
+
+Goal: turn the primitives into useful, benchmarked workflows rather than a list of algorithms.
+
+Implementation order:
+
+1. image registration for multichannel and time-lapse data;
+2. object tracking over `LabelImage`/`RegionTable`, reusing temporal history and motion fields;
+3. segmentation metrics: Dice, IoU, boundary F1, and Hausdorff variants;
+4. 3D morphology, volumetric connected components, 3D watershed, spacing-aware distance
+   transforms, and volume/surface measurements;
+5. deconvolution and feature detection/matching as P2 extensions;
+6. spatial measurements, Arrow/Parquet export, and Python/napari integration after the Rust API
+   and schema are stable.
+
+Reference and quality gates:
+
+- every scientific operator has a deterministic fixture, boundary-condition tests, and a CPU
+  reference before GPU optimization;
+- representative outputs are checked against scikit-image, ITK, or an independent numerical
+  implementation where semantics overlap;
+- precision tolerance, connectivity, tie policy, physical spacing, and label canonicalization are
+  part of each operator's contract;
+- a benchmark measures end-to-end throughput, peak memory, transfer time, and numerical agreement
+  for `16-bit microscopy -> preprocessing -> ONNX segmentation -> components -> measurements`;
+- model weights and third-party datasets are never bundled unless their licenses explicitly permit
+  redistribution.
+
+The scientific track does not make any particular model architecture part of MotionForge. U-Net,
+YOLO, Cellpose, and similar models are integration fixtures or user-supplied ONNX artifacts; model
+licenses and training-data restrictions remain the responsibility of the distributor.
+
+### S5–S9 — ONNX full-citizen execution slice
+
+This slice makes ONNX a first-class graph operation while preserving the neutral-core boundary.
+It is intentionally separate from the scientific algorithm roadmap: the same graph node can serve
+microscopy, industrial inspection, and temporal video workflows.
+
+#### S5 — First-class graph construction
+
+Status: in progress. `OnnxModel::inference` now provides a model-bound builder that creates named
+graph outputs and an `ExternalInferencePass` through the public `motionforge` facade. Applications
+do not assemble the internal pass vocabulary or import `motionforge-gpu`/`motionforge-onnx` to
+describe a model. The old `InferenceNode` path remains adapter-internal while the remaining direct
+execution and image-effect integration are migrated.
+
+Exit criteria:
+
+- a facade-only integration test builds and validates an ONNX node;
+- imported inputs and produced outputs have explicit ownership and descriptor contracts;
+- no runtime or provider handle appears in the neutral graph API.
+
+#### S6 — Reusable plans and session boundaries
+
+Status: complete for static F32 tensors internally. The optional adapter keeps the
+model/provider/placement/shape/ABI-keyed plan cache private to its runtime boundary and reports
+plan reuse without exposing the cache container in the facade.
+Shape validation and byte-size overflow are typed failures before the inference hot path.
+
+Exit criteria:
+
+- the same model and shape reuse a plan;
+- changing model, provider, placement, shape, or adapter ABI changes the cache identity;
+- runtime absence remains a typed, explicit skip unless strict mode is enabled.
+
+#### S7 — Provider capability and feature boundary
+
+Status: provider registration is implemented behind opt-in `coreml`, `cuda`, `tensorrt`, and
+`webgpu` features. CPU remains the default. CoreML is executable as a host-staged provider when
+the runtime advertises it; CUDA/TensorRT/WebGPU registration is compile-time available but still
+requires provider-specific runtime validation on matching hardware.
+
+Exit criteria:
+
+- provider selection is reported per invocation;
+- unavailable or disabled providers produce typed errors;
+- enabling ONNX remains optional and does not add runtime/provider dependencies to the default
+  build.
+
+#### S8 — Physical zero-copy provider adapter
+
+Status: intentionally open. The neutral `DeviceInterop` contract and preferred host-staging
+fallback are complete, but MotionForge does not claim physical zero-copy. Completion requires one
+real provider adapter with a shared allocation/allocator contract, exact device identity,
+completion synchronization, lifetime leases, provider I/O binding, and an integration test that
+counts zero host payload copies for both input and output. `wgpu` resource visibility or a provider
+enum alone is not evidence of zero-copy.
+
+Implementation order:
+
+1. choose one concrete deployment pair and document its allocator and synchronization ABI;
+2. implement provider-owned device bindings in a dedicated adapter crate;
+3. add a matching backend interop bridge and asynchronous completion lease;
+4. run the same model through staged and interop paths and compare outputs, copies, and lifetime
+   behavior on real hardware;
+5. keep host staging as the explicit fallback for unsupported adapters.
+
+#### S9 — Production validation and provider expansion
+
+Status: foundation complete; physical-provider validation remains open. The public example builds
+the graph and records the selected policy without bundling model weights. The workspace quality
+gate validates facade-only examples, typed error paths, feature-off builds, strict CPU ONNX
+execution when a runtime is supplied, and the explicit no-zero-copy claim.
+
+Remaining work is provider-specific, not more neutral abstraction: a real CUDA/TensorRT/WebGPU
+provider benchmark, a physical zero-copy example, and end-to-end scientific segmentation with a
+user-supplied model. No provider is marked production-ready until it has a matching hardware test,
+copy-count evidence, numerical comparison, and a memory-lifetime stress test.
 
 ## Phase 6 — Graph optimization and cache
 

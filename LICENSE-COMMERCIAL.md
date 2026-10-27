@@ -4,7 +4,7 @@ Copyright (c) 2026 Levchishin Leonid. All rights reserved.
 
 Commercial licensing contact: <leonidwastaken@gmail.com>
 
-This agreement is an alternative to the GNU General Public License v3.0-only for the MotionForge
+This agreement is an alternative to the GNU General Public License version 3 or any later version for the MotionForge
 software. It is intended to be used together with a private order form or invoice that identifies
 the licensee and the licensed release. The order form is exchanged directly with the customer and
 is not part of the public repository.
@@ -30,7 +30,7 @@ commit supplied to the Licensee. Third-party components remain subject to their 
 ## 3. License grant
 
 During the paid subscription term, the Licensor grants the Licensee a non-exclusive,
-non-transferable, worldwide license to:
+non-transferable, worldwide license, valid in all countries and territories, to:
 
 - use and run the Covered Software;
 - reproduce and modify the Covered Software for the Licensee's internal development and
@@ -46,6 +46,9 @@ Software to its contractors solely as necessary to exercise
 these rights, provided that the contractors are bound by written confidentiality and use
 restrictions at least as protective as this agreement. The Licensee remains responsible for those
 contractors.
+
+The territory of this license is the entire world. The license term is the paid subscription term
+specified in Section 5 and the applicable order record.
 
 ## 4. Restrictions
 
@@ -134,9 +137,9 @@ accepted by the Licensor and the Licensee.
 If a provision is held unenforceable, it will be limited to the minimum extent necessary and the
 remaining provisions will remain effective.
 
-This commercial agreement does not limit or revoke the separate GPLv3-only license available to
-other recipients of the Covered Software. A recipient that obtains a copy under GPLv3 retains the
-rights granted by GPLv3 for that copy.
+This commercial agreement does not limit or revoke the separate GPLv3-or-later license available to
+other recipients of the Covered Software. A recipient that obtains a copy under GPLv3-or-later
+retains the rights granted by the applicable GPL version for that copy.
 
 ## Order form checklist
 

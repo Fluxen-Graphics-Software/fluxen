@@ -3,10 +3,10 @@ use std::{
     path::{Path, PathBuf},
 };
 
+use motionforge::advanced::{EffectChain, WgpuProcessingSession};
 use motionforge::{
-    EffectChain, Error, FrameEnvelope, FrameRate, FrameSink, FrameStream, FrameWriter,
-    GaussianBlur, GaussianBlurEffect, Input, Output, PackedImage, Result, VideoCodec,
-    WgpuProcessingSession,
+    Error, FrameEnvelope, FrameRate, FrameSink, FrameStream, FrameWriter, GaussianBlur,
+    GaussianBlurEffect, Input, Output, PackedImage, Result, VideoCodec,
 };
 
 fn main() -> Result<()> {

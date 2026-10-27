@@ -166,7 +166,202 @@ fn main() -> Result<(), String> {
     verify_classic_processing(&root)?;
     verify_gpu_storage(&root)?;
     verify_gpu_watershed(&root)?;
+    verify_scientific_segmentation(&root)?;
+    verify_scientific_dataset(&root)?;
+    verify_scientific_formats(&root)?;
+    verify_scientific_workflow(&root)?;
+    verify_onnx_segmentation(&root)?;
     println!("verified all registered examples");
+    Ok(())
+}
+
+fn verify_scientific_segmentation(root: &Path) -> Result<(), String> {
+    let metrics = fs::read_to_string(root.join("scientific_segmentation/output/metrics.txt"))
+        .map_err(|error| format!("scientific_segmentation: missing metrics: {error}"))?;
+    if !metrics.contains("width=17")
+        || !metrics.contains("height=13")
+        || !metrics.contains("components=2")
+        || !metrics.contains("physical_unit=Micrometer")
+    {
+        return Err("scientific_segmentation: structured metrics failed".into());
+    }
+    let labels = fs::read_to_string(root.join("scientific_segmentation/output/labels.txt"))
+        .map_err(|error| format!("scientific_segmentation: missing labels: {error}"))?;
+    let label_values: Vec<u32> = labels
+        .lines()
+        .map(|value| {
+            value
+                .parse()
+                .map_err(|error| format!("invalid label: {error}"))
+        })
+        .collect::<Result<_, _>>()?;
+    if label_values.len() != 17 * 13 || label_values.iter().copied().max() != Some(2) {
+        return Err("scientific_segmentation: canonical labels failed".into());
+    }
+    let csv = fs::read_to_string(root.join("scientific_segmentation/output/regions.csv"))
+        .map_err(|error| format!("scientific_segmentation: missing region table: {error}"))?;
+    if !csv.starts_with("region_id,pixel_area,physical_area") || csv.lines().count() != 3 {
+        return Err("scientific_segmentation: deterministic region CSV failed".into());
+    }
+    let boundary_count =
+        fs::read_to_string(root.join("scientific_segmentation/output/boundaries.txt"))
+            .map_err(|error| format!("scientific_segmentation: missing boundaries: {error}"))?
+            .lines()
+            .filter(|value| *value == "1")
+            .count();
+    if boundary_count == 0 {
+        return Err("scientific_segmentation: boundary sidecar is empty".into());
+    }
+    println!("verified scientific segmentation labels, distances, boundaries, and CSV");
+    Ok(())
+}
+
+fn verify_onnx_segmentation(root: &Path) -> Result<(), String> {
+    let metrics = fs::read_to_string(root.join("onnx_segmentation/output/metrics.txt"))
+        .map_err(|error| format!("onnx_segmentation: missing metrics: {error}"))?;
+    for required in [
+        "input_shape=[1, 4, 4, 1]",
+        "runtime_shape=[1, 1, 4, 4]",
+        "input_layout=NHWC",
+        "runtime_layout=NCHW",
+        "provider_policy=Preferred(Cuda,Cpu)",
+        "graph_output=not-attached",
+        "graph_tensors=0",
+        "execution=skipped",
+        "No model weights bundled",
+    ] {
+        if !metrics.contains(required) {
+            return Err(format!(
+                "onnx_segmentation: missing contract assertion {required}"
+            ));
+        }
+    }
+    println!("verified model-bound ONNX graph contract and explicit runtime skip");
+    Ok(())
+}
+
+fn verify_scientific_dataset(root: &Path) -> Result<(), String> {
+    let metrics = fs::read_to_string(root.join("scientific_dataset/output/metrics.txt"))
+        .map_err(|error| format!("scientific_dataset: missing metrics: {error}"))?;
+    for required in [
+        "axis_order=T,C,Z,Y,X",
+        "scalar=U16",
+        "shape=[2, 1, 2, 5, 7]",
+        "chunk_shape=[1, 1, 1, 3, 4]",
+        "chunk_count=16",
+        "round_trip_bytes=24",
+        "requested=16",
+        "peak_resident=2",
+        "stitched_components=1",
+        "overlap_pixels=2",
+    ] {
+        if !metrics.contains(required) {
+            return Err(format!(
+                "scientific_dataset: missing contract assertion {required}"
+            ));
+        }
+    }
+    let labels = fs::read_to_string(root.join("scientific_dataset/output/labels.txt"))
+        .map_err(|error| format!("scientific_dataset: missing labels: {error}"))?;
+    let values: Vec<u32> = labels
+        .lines()
+        .map(|value| {
+            value
+                .parse()
+                .map_err(|error| format!("invalid label: {error}"))
+        })
+        .collect::<Result<_, _>>()?;
+    if values.len() != 12 || values.iter().any(|value| *value != 0 && *value != 1) {
+        return Err("scientific_dataset: canonical stitched labels failed".into());
+    }
+    println!("verified bounded scientific dataset metadata, chunks, and label stitching");
+    Ok(())
+}
+
+fn verify_scientific_formats(root: &Path) -> Result<(), String> {
+    use motionforge::io::{read_ome_tiff, read_ome_zarr};
+
+    let fixture = fs::read_to_string(root.join("scientific_formats/input/u16-values.txt"))
+        .map_err(|error| format!("scientific_formats: missing input fixture: {error}"))?
+        .lines()
+        .map(|value| {
+            value.parse::<u16>().map_err(|error| {
+                format!("scientific_formats: invalid input U16 value {value:?}: {error}")
+            })
+        })
+        .collect::<Result<Vec<_>, _>>()?;
+    let expected_bytes = fixture
+        .iter()
+        .copied()
+        .flat_map(u16::to_le_bytes)
+        .collect::<Vec<_>>();
+    let tiff = read_ome_tiff(root.join("scientific_formats/output/fixture.ome.tiff"))
+        .map_err(|error| format!("scientific_formats: OME-TIFF readback failed: {error}"))?;
+    let zarr = read_ome_zarr(root.join("scientific_formats/output/fixture.ome.zarr"))
+        .map_err(|error| format!("scientific_formats: OME-Zarr readback failed: {error}"))?;
+    for (format, dataset) in [("OME-TIFF", tiff), ("OME-Zarr", zarr)] {
+        if dataset.descriptor.shape() != [1, 1, 2, 3, 4]
+            || dataset.descriptor.scalar() != motionforge::ScalarType::U16
+            || dataset.bytes != expected_bytes
+            || dataset.descriptor.calibration().spacing != [0.25, 0.5, 1.5]
+            || dataset.descriptor.calibration().origin != [10.0, 20.0, 30.0]
+        {
+            return Err(format!(
+                "scientific_formats: {format} changed U16 payload or physical metadata"
+            ));
+        }
+    }
+    let metrics = fs::read_to_string(root.join("scientific_formats/output/metrics.txt"))
+        .map_err(|error| format!("scientific_formats: missing metrics: {error}"))?;
+    for expected in [
+        "scalar=U16",
+        "shape=[1, 1, 2, 3, 4]",
+        "ome_tiff=valid_multi_ifd",
+        "ome_zarr=valid_v2_uncompressed",
+    ] {
+        if !metrics.contains(expected) {
+            return Err(format!(
+                "scientific_formats: missing metrics contract {expected}"
+            ));
+        }
+    }
+    println!("verified OME-TIFF and OME-Zarr metadata plus U16 pixels");
+    Ok(())
+}
+
+fn verify_scientific_workflow(root: &Path) -> Result<(), String> {
+    let metrics = fs::read_to_string(root.join("scientific_workflow/output/metrics.json"))
+        .map_err(|error| format!("scientific_workflow: missing metrics.json: {error}"))?;
+    for expected in [
+        "\"inference_boundary\": \"external_staging_not_render_graph\"",
+        "\"dice\": 0.333333",
+        "\"iou\": 0.200000",
+        "\"tracking_links\": 1",
+        "\"tracking_births\": 3",
+        "\"tracking_deaths\": 1",
+        "\"registration_pixel_shift\": [-1, 0]",
+        "\"volume_components_six\": 2",
+        "\"physical_volume_first\": 3.000000",
+    ] {
+        if !metrics.contains(expected) {
+            return Err(format!(
+                "scientific_workflow: missing semantic metrics assertion {expected}"
+            ));
+        }
+    }
+    let tracks = fs::read_to_string(root.join("scientific_workflow/output/tracks.csv"))
+        .map_err(|error| format!("scientific_workflow: missing tracks.csv: {error}"))?;
+    if !tracks.starts_with("track_id,frame_index,region_id,pixel_area")
+        || tracks.lines().count() != 5
+    {
+        return Err("scientific_workflow: deterministic tracking table failed".into());
+    }
+    let volume = fs::read_to_string(root.join("scientific_workflow/output/volume.csv"))
+        .map_err(|error| format!("scientific_workflow: missing volume.csv: {error}"))?;
+    if !volume.starts_with("region_id,voxel_count,physical_volume") || volume.lines().count() != 3 {
+        return Err("scientific_workflow: calibrated 3D measurement table failed".into());
+    }
+    println!("verified scientific workflow metrics, tracking, registration, and 3D measurements");
     Ok(())
 }
 

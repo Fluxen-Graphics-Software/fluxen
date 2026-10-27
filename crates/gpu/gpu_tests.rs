@@ -240,7 +240,8 @@ fn optimizer_removes_passes_unrelated_to_selected_output() {
         Pass::Upload { .. }
         | Pass::BufferUpload { .. }
         | Pass::MixedCompute(_)
-        | Pass::BufferCompute(_) => {
+        | Pass::BufferCompute(_)
+        | Pass::ExternalInference(_) => {
             panic!("expected compute pass")
         }
     }
@@ -249,7 +250,8 @@ fn optimizer_removes_passes_unrelated_to_selected_output() {
         Pass::Upload { .. }
         | Pass::BufferUpload { .. }
         | Pass::MixedCompute(_)
-        | Pass::BufferCompute(_) => {
+        | Pass::BufferCompute(_)
+        | Pass::ExternalInference(_) => {
             panic!("expected compute pass")
         }
     }
@@ -565,6 +567,7 @@ fn schedules_a_reader_after_a_writer_added_later() {
             Pass::Upload { .. } | Pass::BufferUpload { .. } => "upload",
             Pass::BufferCompute(compute) => compute.label.as_str(),
             Pass::MixedCompute(compute) => compute.label.as_str(),
+            Pass::ExternalInference(inference) => inference.label.as_str(),
         })
         .collect::<Vec<_>>();
     assert_eq!(labels, ["writer declared second", "reader declared first"]);

@@ -1,20 +1,23 @@
 # MotionForge Library Examples
 
 This directory contains source-only examples for the public `motionforge` crate. Each example
-owns its source code and its input/output directories:
+owns its source code and its input/output directories. The canonical application surfaces are
+`Pipeline` for ordinary processing and `graph::RenderGraph` for multi-input or custom graph work.
+Transport examples may exercise `advanced` APIs because they need explicit packet and submission
+ownership; those are integration contracts, not a third recommended processing model.
 
-- `blur/main.rs` — decode frames, process a bounded stream through `WgpuProcessingSession`,
+- `blur/main.rs` — decode frames, process a bounded stream through the advanced session adapter,
   and encode PNG frames while the engine reuses the compiled graph automatically;
-- `sobel/main.rs` — decode frames, build a GPU Sobel graph, read back, and encode PNG frames;
+- `sobel/main.rs` — decode frames, run the unary Sobel effect through `Pipeline`, and encode PNG frames;
 - `color/main.rs` — build one fused professional color grade from Levels, Exposure,
   BrightnessContrast, Gamma, WhiteBalance, LiftGammaGain, Saturation, Vibrance, and HueRotate;
 - `color_management/main.rs` — convert an explicit Rec. 2020/PQ profile to an sRGB display profile;
 - `post_correction/main.rs` — compose a large high-level color-correction pipeline with Levels,
   Exposure, BrightnessContrast, Gamma, WhiteBalance, LiftGammaGain, Saturation, Vibrance, Curves,
   Blur, and Sharpen;
-- `custom_shader/main.rs` — define and run a custom WGSL invert effect;
+- `custom_shader/main.rs` — define and run a custom WGSL unary effect through `Pipeline`;
 - `volume/main.rs` — create a procedural 3D volume and run a custom `texture_3d` shader;
-- `lut/main.rs` — load a `.cube` file and apply a 3D LUT through `Lut3dEffect`;
+- `lut/main.rs` — load a `.cube` file and apply a 3D LUT through `Pipeline`;
 - `temporal_blend/main.rs` — bind persistent history and build a temporal blend graph;
 - `blend/main.rs` — decode two owned image sequences and compose them with a Photoshop-style blend mode and a generated alpha mask;
 - `exr/main.rs` — write and round-trip flat, tiled, multipart, deep-scanline, and deep-tiled EXR;
@@ -23,8 +26,8 @@ owns its source code and its input/output directories:
 - `vfr/main.rs` — write exact irregular packet timestamps through the public VFR writer;
 - `runtime/main.rs` — open an image sequence with `FrameRateSpec::Auto`, report progress, and
   stop cooperatively through `CancellationToken`;
-- `video_pipeline/main.rs` — decode a real video file, process its frames on wgpu, and encode a
-  new video file through the public media API;
+- `video_pipeline/main.rs` — decode a real video file, process its frames through the advanced
+  bounded session adapter, and encode a new video file through the public media API;
 - `low_level_graph/main.rs` — explicitly build upload, effect, execution, and readback stages
   through the public low-level graph facade;
 - `custom_processor/main.rs` — implement the public `FrameProcessor` extension point with a

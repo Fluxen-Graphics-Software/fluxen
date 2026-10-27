@@ -1,3 +1,5 @@
+#![cfg(all(feature = "wgpu", feature = "ffmpeg"))]
+
 use motionforge::{
     AffineWarp, AffineWarpEffect, AlphaMode, BilinearTranslationWarp,
     BilinearTranslationWarpEffect, Blend, BlendEffect, BlendMode, ColorMetadata, ColorSpace,
@@ -226,7 +228,10 @@ fn facade_exposes_stabilization_as_a_graph_effect() {
         motionforge::Pass::Upload { .. }
         | motionforge::Pass::BufferUpload { .. }
         | motionforge::Pass::BufferCompute(_)
-        | motionforge::Pass::MixedCompute(_) => panic!("stabilization must emit a compute pass"),
+        | motionforge::Pass::MixedCompute(_)
+        | motionforge::Pass::ExternalInference(_) => {
+            panic!("stabilization must emit a compute pass")
+        }
     }
 }
 

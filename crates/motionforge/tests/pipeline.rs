@@ -1,8 +1,8 @@
 #![cfg(feature = "wgpu")]
 
 use motionforge::{
-    ColorMetadata, EffectChain, GaussianBlur, GaussianBlurEffect, ImageBuffer, Pipeline,
-    PipelineError, WgpuPipeline,
+    ColorMetadata, EffectChain, Frame, GaussianBlur, GaussianBlurEffect, ImageBuffer, Pipeline,
+    PipelineError, Timestamp, WgpuPipeline,
 };
 
 fn rgba8_fixture() -> ImageBuffer {
@@ -74,4 +74,20 @@ fn high_level_pipeline_batches_frames_without_changing_order() {
             .iter()
             .all(|output| output.width == 2 && output.height == 2)
     );
+}
+
+#[test]
+fn high_level_pipeline_preserves_frame_metadata() {
+    let backend = match Pipeline::wgpu() {
+        Ok(pipeline) => pipeline,
+        Err(PipelineError::Backend(_)) => return,
+        Err(error) => panic!("unexpected pipeline construction error: {error}"),
+    };
+    let mut pipeline: WgpuPipeline = backend;
+    let frame = Frame::new(rgba8_fixture(), 42, Timestamp(3.5)).unwrap();
+
+    let output = pipeline.process_frame(frame).unwrap();
+
+    assert_eq!(output.index, 42);
+    assert_eq!(output.timestamp, Timestamp(3.5));
 }

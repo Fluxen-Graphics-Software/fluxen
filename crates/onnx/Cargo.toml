@@ -1,0 +1,28 @@
+[package]
+name = "motionforge-onnx"
+description = "Optional ONNX inference adapter for MotionForge-owned tensors."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[lib]
+name = "motionforge_onnx"
+path = "lib.rs"
+
+[features]
+default = []
+coreml = ["ort/coreml"]
+cuda = ["ort/cuda"]
+tensorrt = ["ort/tensorrt"]
+webgpu = ["ort/webgpu"]
+
+[dependencies]
+motionforge-core.workspace = true
+motionforge-gpu.workspace = true
+ort = { version = "2.0.0-rc.15", default-features = false, features = ["std", "ndarray", "load-dynamic", "api-27"] }
+sha2 = "0.10"
+thiserror.workspace = true
+
+[dev-dependencies]
+motionforge-gpu.workspace = true

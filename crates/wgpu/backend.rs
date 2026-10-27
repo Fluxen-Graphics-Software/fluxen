@@ -1688,6 +1688,14 @@ impl Backend for WgpuBackend {
                         &buffers,
                     )?;
                 }
+                Pass::ExternalInference(inference) => {
+                    return Err(WgpuBackendError::UnsupportedPass {
+                        label: format!(
+                            "external inference {} requires G1 segmented execution",
+                            inference.label
+                        ),
+                    });
+                }
             }
         }
         Ok(())

@@ -107,8 +107,28 @@ name = "gpu-watershed"
 path = "gpu_watershed/main.rs"
 
 [[bin]]
+name = "scientific-segmentation"
+path = "scientific_segmentation/main.rs"
+
+[[bin]]
+name = "onnx-segmentation"
+path = "onnx_segmentation/main.rs"
+
+[[bin]]
+name = "scientific-dataset"
+path = "scientific_dataset/main.rs"
+
+[[bin]]
+name = "scientific-formats"
+path = "scientific_formats/main.rs"
+
+[[bin]]
+name = "scientific-workflow"
+path = "scientific_workflow/main.rs"
+
+[[bin]]
 name = "verify-examples"
 path = "verify.rs"
 
 [dependencies]
-motionforge.workspace = true
+motionforge = { workspace = true, features = ["scientific", "onnx", "ome-tiff", "ome-zarr"] }

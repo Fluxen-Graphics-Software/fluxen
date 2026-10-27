@@ -1,7 +1,8 @@
 #[path = "../support.rs"]
 mod support;
 
-use motionforge::effects::{EffectChain, ShaderEffect};
+use motionforge::Pipeline;
+use motionforge::effects::ShaderEffect;
 use motionforge::io::Result;
 
 const INVERT_WGSL: &str = r#"
@@ -19,11 +20,12 @@ fn main(@builtin(global_invocation_id) id: vec3<u32>) {
 "#;
 
 fn main() -> Result<()> {
-    let mut effects = EffectChain::new();
-    effects.push(
+    let mut pipeline =
+        Pipeline::wgpu().map_err(|error| motionforge::Error::InvalidArgument(error.to_string()))?;
+    pipeline.push(
         ShaderEffect::new("examples.custom.invert", INVERT_WGSL)
             .with_parameters(vec![0; 16])
             .with_workgroup_size([16, 16, 1]),
     );
-    support::run_sequence("custom_shader", effects)
+    support::run_sequence("custom_shader", pipeline)
 }

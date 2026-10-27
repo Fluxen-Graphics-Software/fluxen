@@ -498,10 +498,12 @@ mod native {
                             sys::mf_compute_end(command.raw());
                         }
                     }
-                    Pass::BufferUpload { .. } | Pass::BufferCompute(_) | Pass::MixedCompute(_) => {
+                    Pass::BufferUpload { .. }
+                    | Pass::BufferCompute(_)
+                    | Pass::MixedCompute(_)
+                    | Pass::ExternalInference(_) => {
                         return Err(MetalError::UnsupportedPass {
-                            label: "storage-buffer passes are not implemented by the Metal bridge"
-                                .into(),
+                            label: "storage-buffer or external inference passes are not implemented by the Metal bridge".into(),
                         });
                     }
                 }
