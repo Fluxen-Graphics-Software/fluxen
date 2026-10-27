@@ -201,8 +201,9 @@ metadata propagation and a deterministic `TileGrid` window scheduler are impleme
 The `blur_rgba8_tiled` CPU correctness oracle now compares partial-grid output against the full
 frame reference and makes halo requirements explicit. `ColorConversion` now provides a tested
 RGBA8 reference and graph conversion node for explicit sRGB/linear and alpha-mode transitions,
-including semantic metadata updates. GPU tiled execution, ROI propagation, global reductions,
-broader format conversion, and serialized metadata remain open.
+including semantic metadata updates. Native GPU tiled execution is implemented for the bounded
+wgpu/Metal contracts recorded in `docs/status.md`; ROI propagation, global reductions, broader
+format conversion, and serialized metadata remain open.
 
 ### Near-term track — Professional EXR IO
 
@@ -350,14 +351,15 @@ output boundary remains host-staged; CoreML acceleration must not be described a
 
 ### S3 — Scientific data engine (P1)
 
-Status: the adapter-independent foundation and a deliberately narrow pair of real adapters are
-implemented. `motionforge::dataset` exposes canonical `T,C,Z,Y,X` metadata, physical calibration,
-bounded chunk geometry, deterministic row-major scheduling, residency/prefetch metrics, and an
-in-memory reader/writer contract. `ome-tiff` and `ome-zarr` are opt-in facade features: the first
-supports multi-IFD `uint16` grayscale OME-TIFF with `XYZCT` metadata, and the second supports a
-single-scale uncompressed `uint16` OME-NGFF 0.4/Zarr v2 directory. `examples/scientific_formats`
-round-trips a physical-calibrated U16 stack through both. Multi-scale, compressed, and broad
-third-party interoperability remain explicit follow-ups.
+Status: the adapter-independent foundation and deliberately narrow real adapters are implemented.
+`motionforge::dataset` exposes canonical `T,C,Z,Y,X` metadata, physical calibration, bounded chunk
+geometry, deterministic row-major scheduling, residency/prefetch metrics, and an in-memory
+reader/writer contract. `ome-tiff` and `ome-zarr` are opt-in facade features: the first supports
+multi-IFD `uint16` grayscale OME-TIFF with `XYZCT` metadata, and the second supports a local
+single-scale uncompressed `uint16` OME-NGFF 0.4/Zarr v2 directory. `OmeZarrDataset` adds metadata-only
+open, one-chunk read/write, and bounded row-major processing with calibration preservation;
+`examples/scientific_chunked` verifies the contract. Multi-scale, compressed, remote, label-aware,
+and broad third-party interoperability remain explicit follow-ups.
 
 Goal: process multidimensional datasets that do not fit in VRAM or host memory.
 
@@ -527,8 +529,9 @@ Current progress: `RenderPlan::optimize_for` performs deterministic backward liv
 and removes passes unrelated to a selected output. `RenderPlan::cache_key` includes resource
 descriptors and semantic metadata, pass parameters, shader identities and sources, and backend
 capabilities. The optimizer reports retained versus original passes and leaves execution order
-unchanged. Fusion, alias analysis, explain output, and numerical equivalence fixtures remain
-open.
+unchanged. Bounded semantic fusion, logical/resource-handle reuse, explainable allocation
+reports, and numerical equivalence fixtures are implemented. Driver-level physical aliasing,
+broader fusion coverage, and provider-native zero-copy remain open.
 
 ## Phase 7 — Temporal foundation
 

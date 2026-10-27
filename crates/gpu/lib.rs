@@ -36,9 +36,10 @@ pub trait GraphNode {
 }
 
 pub use motionforge_core::{
-    AlphaMode, BufferDesc, BufferRange, BufferRangeError, BufferUsage, ColorMetadata, ColorSpace,
-    DescriptorError, Extent, FrameDesc, ImageDesc, PixelFormat, ResourceDimension, Roi, ScalarType,
-    TensorLayout, TextureDesc, TextureUsage, TileGrid, TileGridError, TileWindow, Timestamp,
+    AlphaMode, BorderPolicy, BufferDesc, BufferRange, BufferRangeError, BufferUsage, ColorMetadata,
+    ColorSpace, DescriptorError, Extent, FrameDesc, ImageDesc, PixelFormat, ResourceDimension, Roi,
+    ScalarType, TensorLayout, TextureDesc, TextureUsage, TileGrid, TileGridError, TileShape,
+    TileWindow, Timestamp,
 };
 
 /// Static capabilities advertised by a concrete execution backend.
@@ -2395,6 +2396,32 @@ impl RenderPlan {
             .or_else(|| default_pointwise_semantics(shader))
     }
 
+    /// Explains every adjacent pair considered by the bounded pointwise fusion optimizer.
+    ///
+    /// A barrier is retained for each rejected pair so hosts can distinguish an intentional
+    /// synchronization or semantic boundary from an optimizer that simply failed to inspect it.
+    pub fn explain_pointwise_fusion(&self) -> FusionExplanation {
+        let mut explanation = FusionExplanation {
+            adjacent_pairs: self.pass_ids.len().saturating_sub(1),
+            candidates: Vec::new(),
+            barriers: Vec::new(),
+        };
+        for pair in self.pass_ids.windows(2) {
+            match self.validate_pointwise_fusion(pair[0], pair[1]) {
+                Ok(()) => explanation.candidates.push(FusionCandidate {
+                    first: pair[0],
+                    second: pair[1],
+                }),
+                Err(reason) => explanation.barriers.push(FusionBarrier {
+                    first: pair[0],
+                    second: pair[1],
+                    reason,
+                }),
+            }
+        }
+        explanation
+    }
+
     /// Validates whether two adjacent passes can be represented by one semantic dispatch.
     pub fn validate_pointwise_fusion(
         &self,
@@ -2799,6 +2826,8 @@ impl RenderPlan {
     /// one dispatch instead of two, and no dependency on the intermediate texture contents.
     /// Unknown shaders and custom WGSL remain barriers by design.
     pub fn fuse_pointwise(&mut self) -> FusionReport {
+        let explanation = self.explain_pointwise_fusion();
+        let passes_before = self.passes.len();
         let mut fused_passes = 0;
         let mut fused_operations = 0;
         let mut index = 0;
@@ -2869,8 +2898,13 @@ impl RenderPlan {
         }
         self.refresh_pass_steps();
         FusionReport {
+            adjacent_pairs: explanation.adjacent_pairs,
+            candidate_pairs: explanation.candidates.len(),
+            barrier_pairs: explanation.barriers.len(),
             fused_passes,
             fused_operations,
+            passes_before,
+            passes_after: self.passes.len(),
         }
     }
 
@@ -2972,6 +3006,37 @@ impl RenderPlan {
             tile_passes,
             dispatches,
         })
+    }
+
+    /// Selects a full-frame or tiled execution schedule from a caller-owned memory budget.
+    ///
+    /// The policy compares the packed output allocation estimate with the budget. A full-frame
+    /// plan remains the default when it fits; otherwise the existing validated tile lowering is
+    /// used. This method only selects an executable schedule and never claims that a backend can
+    /// execute a tile ABI it does not advertise.
+    pub fn select_execution(
+        &self,
+        output: TextureId,
+        policy: AutoTilePolicy,
+    ) -> Result<ExecutionSelection, ExecutionSelectionError> {
+        let resource = self
+            .textures
+            .iter()
+            .find(|resource| resource.id == output)
+            .ok_or(ExecutionSelectionError::UnknownTexture { texture: output })?;
+        let bytes = resource
+            .desc
+            .byte_size()
+            .ok_or(ExecutionSelectionError::UnknownTextureSize { texture: output })?;
+        if bytes <= policy.memory_budget_bytes {
+            return Ok(ExecutionSelection::FullFrame);
+        }
+        let grid = TileGrid::new(resource.desc.extent, policy.tile_shape).map_err(|error| {
+            ExecutionSelectionError::TileLowering(TileLoweringError::Grid(error))
+        })?;
+        self.lower_tiles_with_border(output, grid, policy.roi, policy.border_policy)
+            .map(ExecutionSelection::Tiled)
+            .map_err(ExecutionSelectionError::TileLowering)
     }
 
     /// Removes passes that cannot contribute to the requested logical output.
@@ -3661,6 +3726,42 @@ pub struct FusionCandidate {
     pub second: PassId,
 }
 
+/// A rejected adjacent pair and the typed reason it remains a fusion barrier.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct FusionBarrier {
+    /// Earlier pass in the immutable plan.
+    pub first: PassId,
+    /// Later pass consuming the earlier pass output.
+    pub second: PassId,
+    /// Exact semantic or topology reason fusion was rejected.
+    pub reason: PointwiseFusionError,
+}
+
+/// Explainable result of inspecting a render plan for bounded semantic fusion.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct FusionExplanation {
+    adjacent_pairs: usize,
+    candidates: Vec<FusionCandidate>,
+    barriers: Vec<FusionBarrier>,
+}
+
+impl FusionExplanation {
+    /// Returns the number of adjacent pass pairs inspected.
+    pub const fn adjacent_pairs(&self) -> usize {
+        self.adjacent_pairs
+    }
+
+    /// Returns pairs that satisfy the executable semantic fusion contract.
+    pub fn candidates(&self) -> &[FusionCandidate] {
+        &self.candidates
+    }
+
+    /// Returns every pair rejected by the contract with its typed reason.
+    pub fn barriers(&self) -> &[FusionBarrier] {
+        &self.barriers
+    }
+}
+
 /// Typed reason why two render-plan passes cannot be fused as one semantic pointwise dispatch.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum PointwiseFusionError {
@@ -3788,10 +3889,20 @@ impl Error for PointwiseFusionError {}
 /// Summary of executable pointwise fusion performed on a render plan.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct FusionReport {
+    /// Number of adjacent pass pairs inspected before mutation.
+    pub adjacent_pairs: usize,
+    /// Number of pairs that satisfied the bounded fusion contract.
+    pub candidate_pairs: usize,
+    /// Number of pairs retained as barriers.
+    pub barrier_pairs: usize,
     /// Number of adjacent pass groups replaced by fused dispatches.
     pub fused_passes: usize,
     /// Number of semantic operations represented by the fused dispatches.
     pub fused_operations: usize,
+    /// Number of passes before fusion.
+    pub passes_before: usize,
+    /// Number of passes after fusion.
+    pub passes_after: usize,
 }
 
 /// Why a runtime metric is not available in an execution report.
@@ -3986,6 +4097,104 @@ impl ExecutionReport {
                 provider: ReportValue::Unavailable(ReportUnavailable::NotExecuted),
                 invocations: ReportValue::Unavailable(ReportUnavailable::NotExecuted),
             },
+        }
+    }
+}
+
+/// Policy used by [`RenderPlan::select_execution`] to choose a schedule automatically.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct AutoTilePolicy {
+    /// Maximum packed output allocation that may use the full-frame path.
+    pub memory_budget_bytes: usize,
+    /// Core tile dimensions and halo used when the budget requires tiling.
+    pub tile_shape: TileShape,
+    /// Region that must be produced by a tiled execution.
+    pub roi: Roi,
+    /// Border behavior carried into every tile dispatch.
+    pub border_policy: BorderPolicy,
+}
+
+impl AutoTilePolicy {
+    /// Creates a policy with a positive full-frame memory budget.
+    pub fn new(
+        memory_budget_bytes: usize,
+        tile_shape: TileShape,
+        roi: Roi,
+        border_policy: BorderPolicy,
+    ) -> Result<Self, AutoTilePolicyError> {
+        if memory_budget_bytes == 0 {
+            return Err(AutoTilePolicyError::ZeroMemoryBudget);
+        }
+        Ok(Self {
+            memory_budget_bytes,
+            tile_shape,
+            roi,
+            border_policy,
+        })
+    }
+}
+
+/// Invalid automatic tile policy configuration.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum AutoTilePolicyError {
+    /// A zero budget would make the selection ambiguous and is rejected explicitly.
+    ZeroMemoryBudget,
+}
+
+impl fmt::Display for AutoTilePolicyError {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::ZeroMemoryBudget => formatter.write_str("automatic tile memory budget is zero"),
+        }
+    }
+}
+
+impl Error for AutoTilePolicyError {}
+
+/// Schedule selected by the automatic full-frame/tiled policy.
+#[derive(Clone, Debug, PartialEq)]
+pub enum ExecutionSelection {
+    /// The output fits the configured budget and can use ordinary plan execution.
+    FullFrame,
+    /// The output exceeds the budget and has a validated tile ABI schedule.
+    Tiled(TileExecutionPlan),
+}
+
+/// Typed failure while selecting an automatic execution schedule.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ExecutionSelectionError {
+    /// The selected output is not part of the render plan.
+    UnknownTexture { texture: TextureId },
+    /// The descriptor cannot provide a checked packed-size estimate.
+    UnknownTextureSize { texture: TextureId },
+    /// The plan cannot be lowered into the requested tile ABI.
+    TileLowering(TileLoweringError),
+}
+
+impl fmt::Display for ExecutionSelectionError {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::UnknownTexture { texture } => {
+                write!(formatter, "unknown execution output {texture:?}")
+            }
+            Self::UnknownTextureSize { texture } => {
+                write!(
+                    formatter,
+                    "execution output {texture:?} has no checked byte size"
+                )
+            }
+            Self::TileLowering(error) => {
+                write!(formatter, "automatic tile lowering failed: {error}")
+            }
+        }
+    }
+}
+
+impl Error for ExecutionSelectionError {
+    fn source(&self) -> Option<&(dyn Error + 'static)> {
+        match self {
+            Self::TileLowering(error) => Some(error),
+            Self::UnknownTexture { .. } | Self::UnknownTextureSize { .. } => None,
         }
     }
 }
@@ -6301,6 +6510,30 @@ pub trait ExternalPassExecutor {
     }
 }
 
+impl<E> ExternalPassExecutor for &mut E
+where
+    E: ExternalPassExecutor + ?Sized,
+{
+    type Error = E::Error;
+
+    fn execute(
+        &mut self,
+        pass: &ExternalInferencePass,
+        lease: &ExternalResourceLease,
+    ) -> Result<(), Self::Error> {
+        (**self).execute(pass, lease)
+    }
+
+    fn execute_host_staged(
+        &mut self,
+        pass: &ExternalInferencePass,
+        lease: &ExternalResourceLease,
+        inputs: &[HostTensorPayload],
+    ) -> Result<Vec<HostTensorPayload>, Self::Error> {
+        (**self).execute_host_staged(pass, lease, inputs)
+    }
+}
+
 /// Owns the backend-specific readback and upload operations at a host-staged tensor boundary.
 ///
 /// The segmented executor calls this trait only after a GPU segment has completed and before the
@@ -6351,6 +6584,49 @@ pub trait HostTensorBridge<B: Backend> {
         payload: &HostTensorPayload,
         encoder: &mut B::Encoder,
     ) -> Result<(), Self::Error>;
+}
+
+impl<B, H> HostTensorBridge<B> for &mut H
+where
+    B: Backend,
+    H: HostTensorBridge<B> + ?Sized,
+{
+    type Error = H::Error;
+
+    fn prepare_read_tensor(
+        &mut self,
+        backend: &mut B,
+        conversion: &TensorConversionExecution,
+        encoder: &mut B::Encoder,
+    ) -> Result<(), Self::Error> {
+        (**self).prepare_read_tensor(backend, conversion, encoder)
+    }
+
+    fn read_tensor(
+        &mut self,
+        backend: &mut B,
+        conversion: &TensorConversionExecution,
+    ) -> Result<HostTensorPayload, Self::Error> {
+        (**self).read_tensor(backend, conversion)
+    }
+
+    fn poll_read_tensor(
+        &mut self,
+        backend: &mut B,
+        conversion: &TensorConversionExecution,
+    ) -> Result<Option<HostTensorPayload>, Self::Error> {
+        (**self).poll_read_tensor(backend, conversion)
+    }
+
+    fn write_tensor(
+        &mut self,
+        backend: &mut B,
+        conversion: &TensorConversionExecution,
+        payload: &HostTensorPayload,
+        encoder: &mut B::Encoder,
+    ) -> Result<(), Self::Error> {
+        (**self).write_tensor(backend, conversion, payload, encoder)
+    }
 }
 
 /// Lifecycle state of a segmented external execution.
@@ -7108,6 +7384,71 @@ pub trait Backend {
         &mut self,
         submission: &mut Self::Submission,
     ) -> Result<SubmissionStatus, Self::Error>;
+}
+
+impl<B> Backend for &mut B
+where
+    B: Backend + ?Sized,
+{
+    type Error = B::Error;
+    type Encoder = B::Encoder;
+    type Submission = B::Submission;
+
+    fn capabilities(&self) -> BackendCapabilities {
+        (**self).capabilities()
+    }
+
+    fn allocation_capabilities(&self) -> AllocationCapabilities {
+        (**self).allocation_capabilities()
+    }
+
+    fn allocation_report(&self) -> AllocationReport {
+        (**self).allocation_report()
+    }
+
+    fn begin_frame(&mut self, frame: &FrameDesc) -> Result<Self::Encoder, Self::Error> {
+        (**self).begin_frame(frame)
+    }
+
+    fn execute_plan(
+        &mut self,
+        plan: &RenderPlan,
+        encoder: &mut Self::Encoder,
+    ) -> Result<(), Self::Error> {
+        (**self).execute_plan(plan, encoder)
+    }
+
+    fn execute_tensor_conversion(
+        &mut self,
+        conversion: &TensorConversionExecution,
+        encoder: &mut Self::Encoder,
+    ) -> Result<(), Self::Error> {
+        (**self).execute_tensor_conversion(conversion, encoder)
+    }
+
+    fn execute_tile_plan(
+        &mut self,
+        plan: &RenderPlan,
+        tile_plan: &TileExecutionPlan,
+        encoder: &mut Self::Encoder,
+    ) -> Result<(), Self::Error> {
+        (**self).execute_tile_plan(plan, tile_plan, encoder)
+    }
+
+    fn submit(&mut self, encoder: Self::Encoder) -> Result<Self::Submission, Self::Error> {
+        (**self).submit(encoder)
+    }
+
+    fn abort(&mut self, encoder: Self::Encoder) {
+        (**self).abort(encoder)
+    }
+
+    fn poll_submission(
+        &mut self,
+        submission: &mut Self::Submission,
+    ) -> Result<SubmissionStatus, Self::Error> {
+        (**self).poll_submission(submission)
+    }
 }
 
 /// Completion state returned by a non-blocking backend poll.

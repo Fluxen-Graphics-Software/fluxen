@@ -135,6 +135,10 @@ name = "scientific-formats"
 path = "scientific_formats/main.rs"
 
 [[bin]]
+name = "scientific-chunked"
+path = "scientific_chunked/main.rs"
+
+[[bin]]
 name = "scientific-workflow"
 path = "scientific_workflow/main.rs"
 

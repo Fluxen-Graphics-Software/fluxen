@@ -1,10 +1,11 @@
 # Graph Runtime Completion Plan
 
-Status: planned implementation sequence. No item in this document is complete until its
-runtime evidence and quality gates pass. Metadata, synthetic provider capabilities, trace-only
-events, and CPU-only tile references are not implementation evidence.
+Status: slices 0–6 are complete within their explicitly bounded contracts; slice 7 remains open
+for a provider-specific zero-copy proof. No item in this document is complete beyond the runtime
+evidence and quality gates recorded for its bounded scope. Metadata, synthetic provider
+capabilities, trace-only events, and CPU-only tile references are not implementation evidence.
 
-This plan closes the seven remaining graph-runtime gaps:
+This plan records the seven graph-runtime gaps and the boundaries of their current closures:
 
 1. unified typed multi-output execution;
 2. executable tensor-conversion ordering;
@@ -248,9 +249,10 @@ Start with one neighborhood shader family: blur. Add a validated tile ABI carryi
 core ROI, source ROI, halo, image extent, and border policy. The shader reads the source window and
 writes only the core region.
 
-The backend must choose full-frame or tiled execution automatically under an explicit policy and
-must emit real tile dispatch telemetry. Global statistics, FFT, temporal, external, and reduction
-passes remain full-frame barriers in this slice.
+The neutral plan now chooses full-frame or tiled execution automatically under an explicit
+`AutoTilePolicy` budget and emits a validated `ExecutionSelection`. Backend execution still must
+consume the tile ABI and emit real dispatch telemetry. Global statistics, FFT, temporal, external,
+and reduction passes remain full-frame barriers in this slice.
 
 Gates use 13x9 and 17x11 fixtures, partial workgroups, all supported border policies, and compare
 full-frame GPU, tiled GPU, and CPU reference outputs. They specifically check seams, missing
@@ -270,7 +272,8 @@ Custom WGSL without explicit fusion metadata remains a barrier.
 Gates compare CPU reference, unfused GPU, and fused GPU for RGBA8/RGBA16F/RGBA32F, alpha, color
 metadata, 1x1, non-aligned extents, parameter changes, source changes, and cache invalidation.
 Blend, external, temporal, reduction, readback, custom, unknown, and incompatible operations
-must remain barriers.
+must remain barriers. `RenderPlan::explain_pointwise_fusion` and `FusionReport` provide the
+barrier and pass-count evidence for this bounded optimizer; arbitrary WGSL remains unsupported.
 
 ## Slice 7 — One provider-specific zero-copy adapter
 

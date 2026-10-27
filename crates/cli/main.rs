@@ -7,11 +7,12 @@ mod args;
 use args::{Cli, Command, EffectArgs};
 use clap::Parser;
 use motionforge::CachePaths;
+use motionforge::advanced::EffectChain;
 use motionforge::{
-    AlphaMode, ColorMetadata, ColorSpace, EffectChain, Error, Executor, FrameDesc, FrameRate,
-    FrameRateSpec, FrameSequence, FrameSink, FrameStream, GaussianBlur, GaussianBlurEffect, Input,
-    IoPixelFormat, Output, ReadbackTicket, RenderGraph, Result, SequenceFormat, SobelEffect,
-    VideoCodec, WgpuBackend, WgpuSubmission,
+    AlphaMode, ColorMetadata, ColorSpace, Error, Executor, FrameDesc, FrameRate, FrameRateSpec,
+    FrameSequence, FrameSink, FrameStream, GaussianBlur, GaussianBlurEffect, Input, IoPixelFormat,
+    Output, ReadbackTicket, RenderGraph, Result, SequenceFormat, SobelEffect, VideoCodec,
+    WgpuBackend, WgpuSubmission,
 };
 
 fn main() -> Result<()> {

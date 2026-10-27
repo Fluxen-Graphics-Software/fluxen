@@ -6,6 +6,261 @@ use motionforge::{
     GraphSessionOutput, MixedComputePass, OutputBinding, OutputResource, PixelFormat,
     ProcessingSessionError, RenderGraph, ShaderId, TemporalRequirements, TextureDesc, TextureUsage,
 };
+use std::error::Error;
+use std::fmt;
+
+#[test]
+fn graph_session_preflight_accepts_bounded_host_staged_external_graphs() {
+    let image = TextureDesc::rgba32_float_2d(
+        1,
+        1,
+        TextureUsage::SAMPLED
+            | TextureUsage::STORAGE
+            | TextureUsage::COPY_DST
+            | TextureUsage::COPY_SRC,
+    );
+    let tensor = motionforge::TensorDescriptor {
+        scalar: motionforge::ScalarType::F32,
+        shape: motionforge::TensorShape::Static(vec![1, 1, 1, 4]),
+        layout: motionforge::TensorLayout::NHWC,
+        strides: vec![16, 16, 16, 4],
+        alignment: 4,
+        memory: motionforge::TensorMemory::Host,
+    };
+    let mut graph = RenderGraph::new();
+    let input = graph.import_texture(image).unwrap();
+    let output = graph.create_texture(image).unwrap();
+    let input_tensor = graph
+        .import_tensor(motionforge::TensorResource::new("input", tensor.clone()))
+        .unwrap();
+    let output_tensor = graph
+        .create_tensor(motionforge::TensorResource::new("output", tensor.clone()))
+        .unwrap();
+    let final_tensor = graph
+        .create_tensor(motionforge::TensorResource::new("final", tensor.clone()))
+        .unwrap();
+    graph.add_upload(input, vec![0; 16]).unwrap();
+    graph
+        .add_tensor_conversion_pass(motionforge::TensorConversionPass {
+            label: "image-to-tensor".into(),
+            kind: motionforge::TensorConversionKind::ImageToTensor,
+            texture: input,
+            tensor: input_tensor,
+            placement: motionforge::TensorConversionPlacement::HostStaging {
+                readback_copies: 1,
+                upload_copies: 0,
+            },
+        })
+        .unwrap();
+    graph
+        .add_external_inference_pass(motionforge::ExternalInferencePass {
+            label: "external".into(),
+            operation: "test.identity".into(),
+            identity: motionforge::ExternalOperationIdentity {
+                model_hash: [1; 32],
+                signature_hash: [2; 32],
+                runtime_abi: "test".into(),
+            },
+            inputs: vec![motionforge::ExternalTensorBinding {
+                name: "input".into(),
+                tensor: input_tensor,
+                descriptor: tensor.clone(),
+            }],
+            outputs: vec![motionforge::ExternalTensorBinding {
+                name: "output".into(),
+                tensor: output_tensor,
+                descriptor: tensor.clone(),
+            }],
+            provider: motionforge::ProviderPolicy::required(motionforge::ProviderKind::Cpu),
+            placement: motionforge::InferencePlacement::HostStaging,
+        })
+        .unwrap();
+    graph
+        .add_tensor_conversion_pass(motionforge::TensorConversionPass {
+            label: "tensor-to-image".into(),
+            kind: motionforge::TensorConversionKind::TensorToImage,
+            texture: output,
+            tensor: output_tensor,
+            placement: motionforge::TensorConversionPlacement::HostStaging {
+                readback_copies: 0,
+                upload_copies: 1,
+            },
+        })
+        .unwrap();
+    graph
+        .add_tensor_conversion_pass(motionforge::TensorConversionPass {
+            label: "final-readback".into(),
+            kind: motionforge::TensorConversionKind::ImageToTensor,
+            texture: output,
+            tensor: final_tensor,
+            placement: motionforge::TensorConversionPlacement::HostStaging {
+                readback_copies: 1,
+                upload_copies: 0,
+            },
+        })
+        .unwrap();
+
+    let selected = GraphSession::preflight_host_staged(graph, input, output).unwrap();
+
+    assert_eq!(selected.texture, output);
+    assert_eq!(selected.descriptor, image);
+}
+
+#[derive(Debug)]
+struct IdentityProviderError;
+
+impl fmt::Display for IdentityProviderError {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str("identity provider failed")
+    }
+}
+
+impl Error for IdentityProviderError {}
+
+struct IdentityProvider;
+
+impl motionforge::graph::ExternalPassExecutor for IdentityProvider {
+    type Error = IdentityProviderError;
+
+    fn execute(
+        &mut self,
+        _pass: &motionforge::graph::ExternalInferencePass,
+        _lease: &motionforge::graph::ExternalResourceLease,
+    ) -> Result<(), Self::Error> {
+        Ok(())
+    }
+
+    fn execute_host_staged(
+        &mut self,
+        pass: &motionforge::graph::ExternalInferencePass,
+        _lease: &motionforge::graph::ExternalResourceLease,
+        inputs: &[motionforge::graph::HostTensorPayload],
+    ) -> Result<Vec<motionforge::graph::HostTensorPayload>, Self::Error> {
+        let input = inputs.first().ok_or(IdentityProviderError)?;
+        let output = pass.outputs.first().ok_or(IdentityProviderError)?;
+        motionforge::graph::HostTensorPayload::from_binding(output, input.bytes().to_vec())
+            .map(|payload| vec![payload])
+            .map_err(|_| IdentityProviderError)
+    }
+}
+
+#[test]
+fn graph_session_executes_host_staged_external_graph_through_facade() {
+    let image = TextureDesc::rgba32_float_2d(
+        1,
+        1,
+        TextureUsage::SAMPLED
+            | TextureUsage::STORAGE
+            | TextureUsage::COPY_DST
+            | TextureUsage::COPY_SRC,
+    );
+    let tensor = motionforge::TensorDescriptor {
+        scalar: motionforge::ScalarType::F32,
+        shape: motionforge::TensorShape::Static(vec![1, 1, 1, 4]),
+        layout: motionforge::TensorLayout::NHWC,
+        strides: vec![16, 16, 16, 4],
+        alignment: 4,
+        memory: motionforge::TensorMemory::Host,
+    };
+    let mut graph = RenderGraph::new();
+    let input = graph.import_texture(image).unwrap();
+    let output = graph.create_texture(image).unwrap();
+    let input_tensor = graph
+        .import_tensor(motionforge::TensorResource::new("input", tensor.clone()))
+        .unwrap();
+    let output_tensor = graph
+        .create_tensor(motionforge::TensorResource::new("output", tensor.clone()))
+        .unwrap();
+    let final_tensor = graph
+        .create_tensor(motionforge::TensorResource::new("final", tensor.clone()))
+        .unwrap();
+    graph.add_upload(input, vec![0; 16]).unwrap();
+    graph
+        .add_tensor_conversion_pass(motionforge::TensorConversionPass {
+            label: "image-to-tensor".into(),
+            kind: motionforge::TensorConversionKind::ImageToTensor,
+            texture: input,
+            tensor: input_tensor,
+            placement: motionforge::TensorConversionPlacement::HostStaging {
+                readback_copies: 1,
+                upload_copies: 0,
+            },
+        })
+        .unwrap();
+    graph
+        .add_external_inference_pass(motionforge::ExternalInferencePass {
+            label: "identity".into(),
+            operation: "test.identity".into(),
+            identity: motionforge::ExternalOperationIdentity {
+                model_hash: [3; 32],
+                signature_hash: [4; 32],
+                runtime_abi: "test".into(),
+            },
+            inputs: vec![motionforge::ExternalTensorBinding {
+                name: "input".into(),
+                tensor: input_tensor,
+                descriptor: tensor.clone(),
+            }],
+            outputs: vec![motionforge::ExternalTensorBinding {
+                name: "output".into(),
+                tensor: output_tensor,
+                descriptor: tensor.clone(),
+            }],
+            provider: motionforge::ProviderPolicy::required(motionforge::ProviderKind::Cpu),
+            placement: motionforge::InferencePlacement::HostStaging,
+        })
+        .unwrap();
+    graph
+        .add_tensor_conversion_pass(motionforge::TensorConversionPass {
+            label: "tensor-to-image".into(),
+            kind: motionforge::TensorConversionKind::TensorToImage,
+            texture: output,
+            tensor: output_tensor,
+            placement: motionforge::TensorConversionPlacement::HostStaging {
+                readback_copies: 0,
+                upload_copies: 1,
+            },
+        })
+        .unwrap();
+    graph
+        .add_tensor_conversion_pass(motionforge::TensorConversionPass {
+            label: "final-readback".into(),
+            kind: motionforge::TensorConversionKind::ImageToTensor,
+            texture: output,
+            tensor: final_tensor,
+            placement: motionforge::TensorConversionPlacement::HostStaging {
+                readback_copies: 1,
+                upload_copies: 0,
+            },
+        })
+        .unwrap();
+
+    let mut session = match GraphSession::new_host_staged(graph, input, output, 1) {
+        Ok(session) => session,
+        Err(error) if std::env::var_os("MOTIONFORGE_REQUIRE_GPU").is_none() => {
+            eprintln!("SKIP: GraphSession host-staged GPU prerequisite unavailable: {error}");
+            return;
+        }
+        Err(error) => {
+            panic!("MOTIONFORGE_REQUIRE_GPU=1 requires host-staged GraphSession: {error}")
+        }
+    };
+    let descriptor = frame(0, image);
+    let input_pixels = [1.0_f32, 2.0, 3.0, 4.0]
+        .into_iter()
+        .flat_map(f32::to_ne_bytes)
+        .collect::<Vec<_>>();
+    let (processed, report) = session
+        .process_host_staged(descriptor, input_pixels.clone(), &mut IdentityProvider)
+        .unwrap();
+
+    assert_eq!(processed.pixels, input_pixels);
+    assert_eq!(processed.descriptor.index, 0);
+    assert_eq!(processed.descriptor.timestamp, motionforge::Timestamp(0.0));
+    assert_eq!(report.external_invocations(), 1);
+    assert_eq!(report.gpu_submissions(), 2);
+    assert_eq!(report.host_copy_count(), 3);
+}
 
 fn descriptor() -> TextureDesc {
     TextureDesc {

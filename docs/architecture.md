@@ -246,8 +246,11 @@ parser or storage types into the facade. The initial OME-TIFF subset is multi-IF
 `uint16` grayscale with `XYZCT` OME-XML; its logical read chunk is one `Y,X` plane because TIFF
 does not preserve `ChunkShape`. The initial OME-Zarr subset is one-scale, uncompressed C-order
 little-endian `uint16` Zarr v2 with OME-NGFF 0.4 multiscales metadata and preserves its declared
-chunk shape. Compression, pyramids, labels, remote stores, and broad third-party metadata support
-remain outside this contract.
+chunk shape. `OmeZarrDataset` opens metadata without reading payloads, reads and writes one padded
+chunk at a time, and offers deterministic row-major processing with a bounded one-payload
+residency contract. The legacy full-frame convenience adapter remains separate. Compression,
+pyramids, labels, remote stores, and broad third-party metadata support remain outside this
+contract.
 
 ## Scientific workflow boundary
 

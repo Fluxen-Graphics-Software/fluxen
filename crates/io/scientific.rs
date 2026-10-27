@@ -1,6 +1,6 @@
 //! Narrow OME-TIFF and OME-Zarr scalar dataset adapters.
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 #[cfg(feature = "ome-zarr")]
 use std::fs;
@@ -85,6 +85,163 @@ pub struct ScientificFormatSupport {
     pub uncompressed_scalar: bool,
 }
 
+/// Configuration for deterministic, bounded OME-Zarr chunk processing.
+#[cfg(feature = "ome-zarr")]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ZarrExecutionConfig {
+    /// Maximum number of decoded payloads allowed to remain resident.
+    pub max_resident_chunks: usize,
+}
+
+#[cfg(feature = "ome-zarr")]
+impl ZarrExecutionConfig {
+    /// Creates a bounded execution configuration.
+    pub const fn new(max_resident_chunks: usize) -> Self {
+        Self {
+            max_resident_chunks,
+        }
+    }
+}
+
+/// Observable counters from a row-major OME-Zarr chunk execution.
+#[cfg(feature = "ome-zarr")]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct ZarrExecutionReport {
+    /// Number of chunks read and written.
+    pub chunks_processed: u64,
+    /// Total encoded bytes read from chunk files.
+    pub bytes_read: u64,
+    /// Total encoded bytes written to chunk files.
+    pub bytes_written: u64,
+    /// Maximum number of decoded payloads resident at once.
+    pub peak_resident_chunks: usize,
+}
+
+/// Metadata handle for a local, one-scale, uncompressed OME-Zarr v2 U16 dataset.
+#[cfg(feature = "ome-zarr")]
+#[derive(Clone, Debug)]
+pub struct OmeZarrDataset {
+    root: PathBuf,
+    descriptor: DatasetDesc,
+    chunk_shape: ChunkShape,
+}
+
+#[cfg(feature = "ome-zarr")]
+impl OmeZarrDataset {
+    /// Opens only `.zgroup`, `.zarray`, and `.zattrs`; pixel chunks are not read.
+    pub fn open(root: impl AsRef<Path>) -> Result<Self, ScientificFormatError> {
+        let root = root.as_ref().to_owned();
+        let (descriptor, chunk_shape) = read_zarr_metadata(&root)?;
+        Ok(Self {
+            root,
+            descriptor,
+            chunk_shape,
+        })
+    }
+
+    /// Creates an empty metadata-only dataset directory for chunk-at-a-time writes.
+    pub fn create(
+        root: impl AsRef<Path>,
+        descriptor: DatasetDesc,
+        chunk_shape: ChunkShape,
+    ) -> Result<Self, ScientificFormatError> {
+        validate_zarr_descriptor(&descriptor, chunk_shape)?;
+        let root = root.as_ref().to_owned();
+        if root.exists() {
+            let mut entries = fs::read_dir(&root)?;
+            if entries.next().transpose()?.is_some() {
+                return Err(ScientificFormatError::Unsupported {
+                    format: "OME-Zarr",
+                    detail: "overwriting a non-empty dataset directory",
+                });
+            }
+        } else {
+            fs::create_dir_all(&root)?;
+        }
+        fs::create_dir_all(root.join("0"))?;
+        write_zarr_metadata(&root, &descriptor, chunk_shape)?;
+        Ok(Self {
+            root,
+            descriptor,
+            chunk_shape,
+        })
+    }
+
+    /// Returns the logical descriptor without loading pixel data.
+    pub const fn descriptor(&self) -> &DatasetDesc {
+        &self.descriptor
+    }
+
+    /// Returns the stored canonical `T,C,Z,Y,X` chunk shape.
+    pub const fn chunk_shape(&self) -> ChunkShape {
+        self.chunk_shape
+    }
+
+    /// Reads one full encoded Zarr chunk and validates its fixed padded size.
+    pub fn read_chunk(
+        &self,
+        coord: motionforge_science::ChunkCoord,
+    ) -> Result<motionforge_science::Chunk, ScientificFormatError> {
+        let request = self.descriptor.chunk_request(self.chunk_shape, coord)?;
+        let bytes = fs::read(self.root.join("0").join(chunk_file_name(coord.as_array())))?;
+        validate_chunk_bytes(self.chunk_shape, coord, bytes.len())?;
+        Ok(motionforge_science::Chunk::from_bytes(request, bytes))
+    }
+
+    /// Writes one full encoded Zarr chunk after validating its coordinate and size.
+    pub fn write_chunk(
+        &mut self,
+        coord: motionforge_science::ChunkCoord,
+        bytes: &[u8],
+    ) -> Result<(), ScientificFormatError> {
+        self.descriptor.chunk_request(self.chunk_shape, coord)?;
+        validate_chunk_bytes(self.chunk_shape, coord, bytes.len())?;
+        fs::write(
+            self.root.join("0").join(chunk_file_name(coord.as_array())),
+            bytes,
+        )?;
+        Ok(())
+    }
+
+    /// Processes chunks in deterministic row-major order with one payload lifetime at a time.
+    pub fn process_chunks<F>(
+        &self,
+        output: &mut Self,
+        config: ZarrExecutionConfig,
+        mut process: F,
+    ) -> Result<ZarrExecutionReport, ScientificFormatError>
+    where
+        F: FnMut(
+            motionforge_science::ChunkRequest,
+            &[u8],
+            &mut Vec<u8>,
+        ) -> Result<(), ScientificFormatError>,
+    {
+        if config.max_resident_chunks == 0 {
+            return Err(ScientificFormatError::InvalidExecutionConfig);
+        }
+        if self.descriptor != output.descriptor || self.chunk_shape != output.chunk_shape {
+            return Err(ScientificFormatError::DatasetMismatch);
+        }
+        let mut report = ZarrExecutionReport {
+            peak_resident_chunks: 1,
+            ..ZarrExecutionReport::default()
+        };
+        for request in self.descriptor.chunks(self.chunk_shape)? {
+            let request = request?;
+            let chunk = self.read_chunk(request.coord())?;
+            let input_bytes = chunk.bytes();
+            report.bytes_read += input_bytes.len() as u64;
+            let mut processed = Vec::with_capacity(input_bytes.len());
+            process(request, input_bytes, &mut processed)?;
+            output.write_chunk(request.coord(), &processed)?;
+            report.bytes_written += processed.len() as u64;
+            report.chunks_processed += 1;
+        }
+        Ok(report)
+    }
+}
+
 /// Typed failures for scientific file adapter validation and transport.
 #[derive(Debug, thiserror::Error)]
 pub enum ScientificFormatError {
@@ -111,6 +268,16 @@ pub enum ScientificFormatError {
     },
     #[error("TIFF transport error: {0}")]
     Tiff(String),
+    #[error("OME-Zarr chunk {coord:?} contains {actual} bytes, expected {expected}")]
+    ChunkPayload {
+        coord: motionforge_science::ChunkCoord,
+        expected: usize,
+        actual: usize,
+    },
+    #[error("OME-Zarr execution requires a non-zero residency limit")]
+    InvalidExecutionConfig,
+    #[error("OME-Zarr input and output descriptors must match")]
+    DatasetMismatch,
 }
 
 impl ScientificFormatSupport {
@@ -354,6 +521,102 @@ pub fn write_ome_zarr(
         )?;
     }
     Ok(())
+}
+
+#[cfg(feature = "ome-zarr")]
+fn validate_zarr_descriptor(
+    descriptor: &DatasetDesc,
+    chunk_shape: ChunkShape,
+) -> Result<(), ScientificFormatError> {
+    if descriptor.scalar() != ScalarType::U16 {
+        return Err(ScientificFormatError::UnsupportedScalar {
+            actual: descriptor.scalar(),
+        });
+    }
+    if chunk_shape
+        .as_array()
+        .into_iter()
+        .zip(descriptor.shape())
+        .any(|(chunk, dimension)| chunk > dimension)
+    {
+        return Err(ScientificFormatError::Unsupported {
+            format: "OME-Zarr",
+            detail: "chunk dimensions larger than the dataset extent",
+        });
+    }
+    Ok(())
+}
+
+#[cfg(feature = "ome-zarr")]
+fn validate_chunk_bytes(
+    chunk_shape: ChunkShape,
+    coord: motionforge_science::ChunkCoord,
+    actual: usize,
+) -> Result<(), ScientificFormatError> {
+    let expected = elements(chunk_shape.as_array())?
+        .checked_mul(2)
+        .ok_or_else(|| {
+            ScientificFormatError::InvalidMetadata("chunk byte length overflow".into())
+        })?;
+    if actual != expected {
+        return Err(ScientificFormatError::ChunkPayload {
+            coord,
+            expected,
+            actual,
+        });
+    }
+    Ok(())
+}
+
+#[cfg(feature = "ome-zarr")]
+fn write_zarr_metadata(
+    root: &Path,
+    descriptor: &DatasetDesc,
+    chunk_shape: ChunkShape,
+) -> Result<(), ScientificFormatError> {
+    fs::write(root.join(".zgroup"), "{\"zarr_format\":2}\n")?;
+    fs::write(
+        root.join(".zattrs"),
+        ome_zarr_attributes(descriptor.calibration()),
+    )?;
+    fs::write(
+        root.join("0/.zarray"),
+        zarr_array_metadata(descriptor.shape(), chunk_shape),
+    )?;
+    Ok(())
+}
+
+#[cfg(feature = "ome-zarr")]
+fn read_zarr_metadata(root: &Path) -> Result<(DatasetDesc, ChunkShape), ScientificFormatError> {
+    let group = fs::read_to_string(root.join(".zgroup"))?;
+    if json_u64(&group, "zarr_format")? != 2 {
+        return Err(ScientificFormatError::Unsupported {
+            format: "OME-Zarr",
+            detail: "Zarr format versions other than v2",
+        });
+    }
+    let array = fs::read_to_string(root.join("0/.zarray"))?;
+    if json_string(&array, "dtype")? != "<u2" {
+        return Err(ScientificFormatError::Unsupported {
+            format: "OME-Zarr",
+            detail: "scalar dtypes other than little-endian U16",
+        });
+    }
+    if json_string(&array, "order")? != "C"
+        || !json_is_null(&array, "compressor")?
+        || !json_is_null(&array, "filters")?
+    {
+        return Err(ScientificFormatError::Unsupported {
+            format: "OME-Zarr",
+            detail: "non-C-order, compressed, or filtered arrays",
+        });
+    }
+    let shape = json_u64_array(&array, "shape", 5)?;
+    let chunk_shape = ChunkShape::new(json_u64_array(&array, "chunks", 5)?)?;
+    let calibration = parse_ome_zarr_attributes(&fs::read_to_string(root.join(".zattrs"))?)?;
+    let descriptor = dataset_desc(shape, calibration)?;
+    validate_zarr_descriptor(&descriptor, chunk_shape)?;
+    Ok((descriptor, chunk_shape))
 }
 
 #[cfg(feature = "ome-zarr")]

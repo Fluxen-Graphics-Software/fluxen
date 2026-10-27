@@ -24,6 +24,7 @@ ownership; those are integration contracts, not a third recommended processing m
   ordered history commit, and discontinuity reset;
 - `blend/main.rs` — decode two owned image sequences and compose them with a Photoshop-style blend mode and a generated alpha mask;
 - `exr/main.rs` — write and round-trip flat, tiled, multipart, deep-scanline, and deep-tiled EXR;
+- `scientific_chunked/main.rs` — open OME-Zarr metadata without loading pixels, threshold one chunk at a time, and preserve calibration under a bounded row-major executor;
 - `temporal_effects/main.rs` — write temporal blend, denoise, interpolation, and rolling-shutter outputs;
 - `descriptors/main.rs` — validate semantic image metadata, memory budgets, ROI selection, and tile lowering;
 - `vfr/main.rs` — write exact irregular packet timestamps through the public VFR writer;

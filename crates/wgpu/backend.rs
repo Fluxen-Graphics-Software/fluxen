@@ -527,6 +527,56 @@ impl HostTensorBridge<WgpuBackend> for WgpuHostTensorBridge {
     }
 }
 
+impl HostTensorBridge<&mut WgpuBackend> for WgpuHostTensorBridge {
+    type Error = WgpuBackendError;
+
+    fn prepare_read_tensor(
+        &mut self,
+        backend: &mut &mut WgpuBackend,
+        conversion: &TensorConversionExecution,
+        encoder: &mut WgpuEncoder,
+    ) -> Result<(), Self::Error> {
+        <Self as HostTensorBridge<WgpuBackend>>::prepare_read_tensor(
+            self,
+            &mut **backend,
+            conversion,
+            encoder,
+        )
+    }
+
+    fn read_tensor(
+        &mut self,
+        backend: &mut &mut WgpuBackend,
+        conversion: &TensorConversionExecution,
+    ) -> Result<HostTensorPayload, Self::Error> {
+        <Self as HostTensorBridge<WgpuBackend>>::read_tensor(self, &mut **backend, conversion)
+    }
+
+    fn poll_read_tensor(
+        &mut self,
+        backend: &mut &mut WgpuBackend,
+        conversion: &TensorConversionExecution,
+    ) -> Result<Option<HostTensorPayload>, Self::Error> {
+        <Self as HostTensorBridge<WgpuBackend>>::poll_read_tensor(self, &mut **backend, conversion)
+    }
+
+    fn write_tensor(
+        &mut self,
+        backend: &mut &mut WgpuBackend,
+        conversion: &TensorConversionExecution,
+        payload: &HostTensorPayload,
+        encoder: &mut WgpuEncoder,
+    ) -> Result<(), Self::Error> {
+        <Self as HostTensorBridge<WgpuBackend>>::write_tensor(
+            self,
+            &mut **backend,
+            conversion,
+            payload,
+            encoder,
+        )
+    }
+}
+
 fn validate_rgba32f_host_conversion(
     conversion: &TensorConversionExecution,
 ) -> Result<(), WgpuBackendError> {

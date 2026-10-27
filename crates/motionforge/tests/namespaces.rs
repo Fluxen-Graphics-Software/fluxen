@@ -2,9 +2,10 @@ use motionforge::advanced::EffectChain;
 use motionforge::algorithms::{Blend, BlendMode, GaussianBlur};
 use motionforge::effects::GaussianBlurEffect;
 use motionforge::graph::{
-    BlendNode, EffectChainNode, ExecutionReport, Executor, GraphNode, GraphOutputs, OutputBinding,
-    OutputResource, PlanStep, RenderGraph, ReportUnavailable, ReportValue, SubmissionStatus,
-    TilePassCompatibility, UnaryNode,
+    AutoTilePolicy, BlendNode, EffectChainNode, ExecutionReport, ExecutionSelection, Executor,
+    GraphNode, GraphOutputs, OutputBinding, OutputResource, PlanStep, PointwiseOperation,
+    PointwiseSemantics, RenderGraph, ReportUnavailable, ReportValue, SubmissionStatus,
+    TilePassCompatibility, TileShape, UnaryNode,
 };
 use motionforge::prelude::{
     AlphaMode, ColorMetadata, ColorSpace, FrameDesc, TextureDesc, TextureUsage, Timestamp,
@@ -53,6 +54,59 @@ fn canonical_namespaces_build_and_execute_a_pipeline() {
 #[test]
 fn shader_sources_have_a_dedicated_advanced_path() {
     assert!(motionforge::algorithms::shaders::CURVES_WGSL.contains("@compute"));
+}
+
+#[test]
+fn graph_namespace_exposes_custom_pointwise_semantics() {
+    let semantics = PointwiseSemantics::for_operation(PointwiseOperation::Exposure);
+    assert_eq!(semantics.operation, PointwiseOperation::Exposure);
+    assert!(!semantics.side_effects);
+
+    let mut graph = RenderGraph::new();
+    graph
+        .register_pointwise_wgsl(
+            motionforge::graph::ShaderId::new("test.exposure"),
+            "@compute @workgroup_size(1) fn main() {}",
+            semantics,
+        )
+        .unwrap();
+}
+
+#[test]
+fn graph_namespace_exposes_automatic_execution_selection() {
+    let descriptor = TextureDesc::rgba8_2d(8, 8, TextureUsage::SAMPLED | TextureUsage::STORAGE);
+    let mut graph = RenderGraph::new();
+    let input = graph.import_texture(descriptor).unwrap();
+    let output = graph
+        .create_texture(TextureDesc::rgba8_2d(
+            8,
+            8,
+            TextureUsage::SAMPLED | TextureUsage::STORAGE,
+        ))
+        .unwrap();
+    graph
+        .add_compute_pass(motionforge::graph::ComputePass {
+            label: "tileable facade copy".into(),
+            shader: motionforge::graph::ShaderId::new("motionforge.tileable.copy"),
+            reads: vec![input],
+            writes: vec![output],
+            workgroups: [1, 1, 1],
+            parameters: Vec::new(),
+        })
+        .unwrap();
+    let plan = graph.finish().unwrap();
+    let policy = AutoTilePolicy::new(
+        1,
+        TileShape::new(4, 4, 0).unwrap(),
+        motionforge::Roi::new(0, 0, 8, 8).unwrap(),
+        motionforge::BorderPolicy::Clamp,
+    )
+    .unwrap();
+
+    assert!(matches!(
+        plan.select_execution(output, policy).unwrap(),
+        ExecutionSelection::Tiled(_)
+    ));
 }
 
 #[test]

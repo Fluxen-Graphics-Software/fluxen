@@ -993,6 +993,99 @@ fn optimizer_reports_only_known_pointwise_fusion_candidates() {
 }
 
 #[test]
+fn fusion_explanation_reports_candidates_and_barriers() {
+    let mut graph = RenderGraph::new();
+    let input = graph
+        .import_texture(texture(TextureUsage::SAMPLED | TextureUsage::COPY_DST))
+        .unwrap();
+    let middle = graph
+        .create_texture(texture(TextureUsage::SAMPLED | TextureUsage::STORAGE))
+        .unwrap();
+    let output = graph
+        .create_texture(texture(TextureUsage::SAMPLED | TextureUsage::STORAGE))
+        .unwrap();
+    graph
+        .add_compute_pass(ComputePass {
+            label: "exposure".into(),
+            shader: ShaderId::new("motionforge.exposure"),
+            reads: vec![input],
+            writes: vec![middle],
+            workgroups: [1, 1, 1],
+            parameters: vec![0; 16],
+        })
+        .unwrap();
+    graph
+        .add_compute_pass(ComputePass {
+            label: "custom barrier".into(),
+            shader: ShaderId::new("custom.unknown"),
+            reads: vec![middle],
+            writes: vec![output],
+            workgroups: [1, 1, 1],
+            parameters: vec![0; 16],
+        })
+        .unwrap();
+
+    let plan = graph.finish().unwrap();
+    let explanation = plan.explain_pointwise_fusion();
+
+    assert_eq!(explanation.adjacent_pairs(), 1);
+    assert!(explanation.candidates().is_empty());
+    assert_eq!(explanation.barriers().len(), 1);
+    assert!(matches!(
+        explanation.barriers()[0].reason,
+        PointwiseFusionError::MissingSemantics { .. }
+    ));
+}
+
+#[test]
+fn automatic_tile_policy_selects_full_frame_or_tiled_schedule() {
+    let mut graph = RenderGraph::new();
+    let input = graph
+        .import_texture(texture(TextureUsage::SAMPLED | TextureUsage::COPY_DST))
+        .unwrap();
+    let output = graph
+        .create_texture(texture(TextureUsage::SAMPLED | TextureUsage::STORAGE))
+        .unwrap();
+    graph
+        .add_compute_pass(ComputePass {
+            label: "tileable copy".into(),
+            shader: ShaderId::new("motionforge.tileable.copy"),
+            reads: vec![input],
+            writes: vec![output],
+            workgroups: [1, 1, 1],
+            parameters: Vec::new(),
+        })
+        .unwrap();
+    let plan = graph.finish().unwrap();
+    let roi = Roi::new(0, 0, 8, 8).unwrap();
+    let shape = TileShape::new(4, 4, 0).unwrap();
+    assert_eq!(
+        AutoTilePolicy::new(0, shape, roi, BorderPolicy::Clamp),
+        Err(AutoTilePolicyError::ZeroMemoryBudget)
+    );
+
+    let full_frame = plan
+        .select_execution(
+            output,
+            AutoTilePolicy::new(8 * 8 * 4, shape, roi, BorderPolicy::Clamp).unwrap(),
+        )
+        .unwrap();
+    assert!(matches!(full_frame, ExecutionSelection::FullFrame));
+
+    let tiled = plan
+        .select_execution(
+            output,
+            AutoTilePolicy::new(1, shape, roi, BorderPolicy::Clamp).unwrap(),
+        )
+        .unwrap();
+    let ExecutionSelection::Tiled(tile_plan) = tiled else {
+        panic!("the budget must select tiled execution")
+    };
+    assert_eq!(tile_plan.windows().len(), 4);
+    assert_eq!(tile_plan.dispatches().len(), 4);
+}
+
+#[test]
 fn optimizer_replaces_exposure_gamma_with_executable_shader() {
     let mut graph = RenderGraph::new();
     let input = graph
@@ -1026,7 +1119,12 @@ fn optimizer_replaces_exposure_gamma_with_executable_shader() {
         .unwrap();
     let mut plan = graph.finish().unwrap();
     let report = plan.fuse_pointwise();
+    assert_eq!(report.adjacent_pairs, 1);
+    assert_eq!(report.candidate_pairs, 1);
+    assert_eq!(report.barrier_pairs, 0);
     assert_eq!(report.fused_passes, 1);
+    assert_eq!(report.passes_before, 2);
+    assert_eq!(report.passes_after, 1);
     assert_eq!(plan.passes().len(), 1);
     let Pass::Compute(pass) = &plan.passes()[0] else {
         panic!("fusion must retain a compute pass")

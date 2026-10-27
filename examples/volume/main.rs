@@ -1,9 +1,10 @@
 use std::path::PathBuf;
 
+use motionforge::effects::{EffectError, ShaderEffect};
 use motionforge::graph::ShaderNode;
 use motionforge::{
-    AlphaMode, ColorMetadata, ColorSpace, DispatchShape, EffectError, Executor, FrameDesc,
-    RenderGraph, Result, ShaderEffect, TextureDesc, TextureUsage, Timestamp, WgpuBackend,
+    AlphaMode, ColorMetadata, ColorSpace, DispatchShape, Executor, FrameDesc, RenderGraph, Result,
+    TextureDesc, TextureUsage, Timestamp, WgpuBackend,
 };
 
 const WIDTH: u32 = 32;

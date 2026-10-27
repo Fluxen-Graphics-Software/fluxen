@@ -6,12 +6,13 @@ use motionforge_core::{
 };
 use motionforge_gpu::{
     BufferId, ExecutionReport, Executor, GraphError, GraphOutputs, OutputBinding,
-    OutputBindingError, OutputResource, Pass, RenderGraph, ReportValue, SubmissionStatus,
+    OutputBindingError, OutputResource, Pass, RenderGraph, ReportValue, SegmentedExecutionError,
+    SegmentedExecutionReport, SegmentedExecutor, SubmissionStatus,
 };
 use motionforge_wgpu::{
     BufferReadback, GpuTemporalSession, OutputReadback, OutputReadbackRequest,
     OutputReadbackTicket, ReadbackTicket, TemporalExecution, WgpuBackend, WgpuBackendError,
-    WgpuSubmission,
+    WgpuHostTensorBridge, WgpuSubmission,
 };
 
 /// A completed frame returned by [`GraphSession`].
@@ -173,6 +174,8 @@ pub enum ProcessingSessionError {
     Backend(WgpuBackendError),
     /// The graph contract was invalid.
     Graph(GraphError),
+    /// A tensor conversion could not be resolved into an executable boundary.
+    TensorConversion(motionforge_gpu::TensorConversionExecutionError),
     /// An effect could not build its graph pass.
     Effect(motionforge_fx::EffectError),
     /// The input byte length did not match the frame descriptor.
@@ -209,11 +212,59 @@ pub enum ProcessingSessionError {
     OutputBinding(OutputBindingError),
 }
 
+/// Errors returned by the bounded host-staged graph runtime.
+#[derive(Debug)]
+pub enum HostStagedProcessingError<E>
+where
+    E: Error + Send + Sync + 'static,
+{
+    /// The session or its graph violates the bounded host-staged contract.
+    Session(ProcessingSessionError),
+    /// The backend, tensor bridge, or external executor failed during segmentation.
+    Segmented(Box<SegmentedExecutionError<WgpuBackendError, E, WgpuBackendError>>),
+}
+
+impl<E> fmt::Display for HostStagedProcessingError<E>
+where
+    E: Error + Send + Sync + 'static,
+{
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Session(error) => error.fmt(formatter),
+            Self::Segmented(error) => error.fmt(formatter),
+        }
+    }
+}
+
+impl<E> Error for HostStagedProcessingError<E>
+where
+    E: Error + Send + Sync + 'static,
+{
+    fn source(&self) -> Option<&(dyn Error + 'static)> {
+        match self {
+            Self::Session(error) => Some(error),
+            Self::Segmented(error) => Some(error),
+        }
+    }
+}
+
+impl<E> From<ProcessingSessionError> for HostStagedProcessingError<E>
+where
+    E: Error + Send + Sync + 'static,
+{
+    fn from(error: ProcessingSessionError) -> Self {
+        Self::Session(error)
+    }
+}
+
 impl fmt::Display for ProcessingSessionError {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::Backend(error) => write!(formatter, "processing backend failed: {error}"),
             Self::Graph(error) => write!(formatter, "processing graph failed: {error}"),
+            Self::TensorConversion(error) => {
+                write!(formatter, "tensor conversion failed: {error}")
+            }
             Self::Effect(error) => write!(formatter, "processing effect failed: {error}"),
             Self::InputLength { expected, actual } => {
                 write!(formatter, "input has {actual} bytes, expected {expected}")
@@ -271,6 +322,12 @@ impl From<GraphError> for ProcessingSessionError {
     }
 }
 
+impl From<motionforge_gpu::TensorConversionExecutionError> for ProcessingSessionError {
+    fn from(error: motionforge_gpu::TensorConversionExecutionError) -> Self {
+        Self::TensorConversion(error)
+    }
+}
+
 impl From<FrameError> for ProcessingSessionError {
     fn from(error: FrameError) -> Self {
         Self::Frame(error)
@@ -317,6 +374,7 @@ pub struct GraphSession {
     buffer_output: Option<BufferOutputSelection>,
     output_bindings: GraphOutputs,
     output_ranges: Vec<Option<BufferRange>>,
+    host_staged: bool,
 }
 
 struct TemporalRuntime {
@@ -752,6 +810,137 @@ impl GraphSession {
         ))
     }
 
+    fn compile_host_staged_plan(
+        graph: RenderGraph,
+        input: motionforge_gpu::TextureId,
+        output: motionforge_gpu::TextureId,
+    ) -> Result<(CompiledPlan, GraphSessionOutput), ProcessingSessionError> {
+        let mut plan = graph.finish()?;
+        Self::preflight_host_staged_plan(&plan, input, output)?;
+        if !plan.passes().iter().any(|pass| {
+            matches!(
+                pass,
+                motionforge_gpu::Pass::Upload { texture, .. } if *texture == input
+            )
+        }) {
+            return Err(GraphError::MissingUpload { texture: input }.into());
+        }
+        plan.fuse_pointwise();
+        let output_desc = plan
+            .textures()
+            .iter()
+            .find(|resource| resource.id == output)
+            .expect("validated host-staged output")
+            .desc;
+        Ok((
+            CompiledPlan {
+                plan,
+                input,
+                output,
+                output_desc,
+            },
+            GraphSessionOutput {
+                texture: output,
+                descriptor: output_desc,
+            },
+        ))
+    }
+
+    fn preflight_host_staged_plan(
+        plan: &motionforge_gpu::RenderPlan,
+        input: motionforge_gpu::TextureId,
+        output: motionforge_gpu::TextureId,
+    ) -> Result<(), ProcessingSessionError> {
+        let input_desc = plan
+            .textures()
+            .iter()
+            .find(|resource| resource.id == input)
+            .ok_or(GraphError::UnknownTexture { texture: input })?
+            .desc;
+        let output_desc = plan
+            .textures()
+            .iter()
+            .find(|resource| resource.id == output)
+            .ok_or(GraphError::UnknownTexture { texture: output })?
+            .desc;
+        if input_desc.dimension != ResourceDimension::D2 {
+            return Err(ProcessingSessionError::UnsupportedCapability {
+                capability: SessionCapability::InputDimension,
+            });
+        }
+        if output_desc.dimension != ResourceDimension::D2 {
+            return Err(ProcessingSessionError::UnsupportedCapability {
+                capability: SessionCapability::OutputDimension,
+            });
+        }
+        if input_desc.format != motionforge_core::PixelFormat::Rgba32Float {
+            return Err(ProcessingSessionError::UnsupportedCapability {
+                capability: SessionCapability::InputFormat,
+            });
+        }
+        if output_desc.format != motionforge_core::PixelFormat::Rgba32Float {
+            return Err(ProcessingSessionError::UnsupportedCapability {
+                capability: SessionCapability::OutputFormat,
+            });
+        }
+        if !plan.buffers().is_empty() {
+            return Err(ProcessingSessionError::UnsupportedCapability {
+                capability: SessionCapability::Buffers,
+            });
+        }
+        if !plan.history_textures().is_empty() {
+            return Err(ProcessingSessionError::UnsupportedCapability {
+                capability: SessionCapability::TemporalHistory,
+            });
+        }
+        if plan.tensors().is_empty() || plan.tensor_conversions().is_empty() {
+            return Err(ProcessingSessionError::UnsupportedCapability {
+                capability: SessionCapability::TensorConversions,
+            });
+        }
+        if !plan
+            .passes()
+            .iter()
+            .any(|pass| matches!(pass, Pass::ExternalInference(_)))
+        {
+            return Err(ProcessingSessionError::UnsupportedCapability {
+                capability: SessionCapability::ExternalExecution,
+            });
+        }
+        if plan.passes().iter().any(|pass| match pass {
+            Pass::Compute(compute) => compute.writes.len() > 1,
+            Pass::MixedCompute(compute) => compute.writes.len() > 1,
+            Pass::Upload { .. }
+            | Pass::BufferUpload { .. }
+            | Pass::BufferCompute(_)
+            | Pass::ExternalInference(_) => false,
+        }) {
+            return Err(ProcessingSessionError::UnsupportedCapability {
+                capability: SessionCapability::MultiOutput,
+            });
+        }
+        for conversion in plan.tensor_conversions() {
+            let execution = plan.tensor_conversion_execution(conversion)?;
+            if execution.texture_desc.format != motionforge_core::PixelFormat::Rgba32Float
+                || execution.tensor_desc.layout != motionforge_core::TensorLayout::NHWC
+                || execution.tensor_desc.memory != motionforge_gpu::TensorMemory::Host
+            {
+                return Err(ProcessingSessionError::UnsupportedCapability {
+                    capability: SessionCapability::TensorConversions,
+                });
+            }
+        }
+        if !plan.tensor_conversions().iter().any(|conversion| {
+            conversion.kind == motionforge_gpu::TensorConversionKind::ImageToTensor
+                && conversion.texture == output
+        }) {
+            return Err(ProcessingSessionError::UnsupportedCapability {
+                capability: SessionCapability::TensorConversions,
+            });
+        }
+        Ok(())
+    }
+
     fn validate_temporal_options(
         capacity: usize,
         requirements: TemporalRequirements,
@@ -815,6 +1004,18 @@ impl GraphSession {
         Ok(selected)
     }
 
+    /// Validates the bounded RGBA32F host-staged external graph contract without creating a GPU
+    /// backend. The graph must contain image/tensor conversions and one external pass; provider
+    /// execution remains supplied by [`Self::process_host_staged`].
+    pub fn preflight_host_staged(
+        graph: RenderGraph,
+        input: motionforge_gpu::TextureId,
+        output: motionforge_gpu::TextureId,
+    ) -> Result<GraphSessionOutput, ProcessingSessionError> {
+        let (_, selected) = Self::compile_host_staged_plan(graph, input, output)?;
+        Ok(selected)
+    }
+
     /// Validates the one-history, one-in-flight temporal graph contract.
     pub fn preflight_temporal(
         graph: RenderGraph,
@@ -869,6 +1070,43 @@ impl GraphSession {
             buffer_output: None,
             output_bindings: outputs,
             output_ranges,
+            host_staged: false,
+        })
+    }
+
+    /// Creates a bounded session for a graph containing one host-staged external operation.
+    ///
+    /// This mode uses the existing wgpu backend and segmented executor. It performs explicit
+    /// image/tensor readback and upload copies around the external provider and does not claim
+    /// provider-native or zero-copy execution.
+    pub fn new_host_staged(
+        graph: RenderGraph,
+        input: motionforge_gpu::TextureId,
+        output: motionforge_gpu::TextureId,
+        capacity: usize,
+    ) -> Result<Self, ProcessingSessionError> {
+        if capacity == 0 {
+            return Err(ProcessingSessionError::QueueFull { capacity });
+        }
+        let (compiled_plan, _) = Self::compile_host_staged_plan(graph, input, output)?;
+        let backend = WgpuBackend::new()?.with_max_in_flight(capacity)?;
+        let outputs = GraphOutputs::try_new(vec![OutputBinding::new(
+            "output",
+            OutputResource::Texture(output),
+        )])
+        .expect("single output binding has a valid name");
+        Ok(Self {
+            executor: Executor::new(backend),
+            compiled_plan,
+            pending: VecDeque::new(),
+            pending_output_batches: VecDeque::new(),
+            input_pool: Vec::new(),
+            capacity,
+            temporal: None,
+            buffer_output: None,
+            output_bindings: outputs,
+            output_ranges: vec![None],
+            host_staged: true,
         })
     }
 
@@ -983,6 +1221,7 @@ impl GraphSession {
             )])
             .expect("single output binding has a valid name"),
             output_ranges: vec![None],
+            host_staged: false,
         })
     }
 
@@ -1018,6 +1257,11 @@ impl GraphSession {
         descriptor: FrameDesc,
         pixels: Vec<u8>,
     ) -> Result<(), ProcessingSessionError> {
+        if self.host_staged {
+            return Err(ProcessingSessionError::UnsupportedCapability {
+                capability: SessionCapability::ExternalExecution,
+            });
+        }
         if self.temporal.is_some() {
             return Err(ProcessingSessionError::UnsupportedCapability {
                 capability: SessionCapability::TemporalHistory,
@@ -1037,7 +1281,8 @@ impl GraphSession {
             .map(|resource| resource.desc)
             .ok_or(GraphError::UnknownTexture {
                 texture: self.compiled_plan.input,
-            })?;
+            })
+            .map_err(ProcessingSessionError::from)?;
         Self::validate_frame(&descriptor, pixels.len(), input_desc)?;
         let previous_pixels = self
             .compiled_plan
@@ -1358,6 +1603,11 @@ impl GraphSession {
         descriptor: FrameDesc,
         pixels: Vec<u8>,
     ) -> Result<(), ProcessingSessionError> {
+        if self.host_staged {
+            return Err(ProcessingSessionError::UnsupportedCapability {
+                capability: SessionCapability::ExternalExecution,
+            });
+        }
         if self.temporal.is_none() {
             if self.buffer_output.is_some() {
                 return Err(ProcessingSessionError::UnsupportedCapability {
@@ -1390,7 +1640,8 @@ impl GraphSession {
         let previous_pixels = self
             .compiled_plan
             .plan
-            .replace_upload(self.compiled_plan.input, pixels)?;
+            .replace_upload(self.compiled_plan.input, pixels)
+            .map_err(ProcessingSessionError::from)?;
         self.input_pool.push(previous_pixels);
         let (submission, readback, history_slot, temporal) = if let Some(runtime) =
             self.temporal.as_mut()
@@ -1538,6 +1789,115 @@ impl GraphSession {
             }
             std::thread::yield_now();
         }
+    }
+
+    /// Processes one frame through the bounded host-staged external graph runtime.
+    ///
+    /// The caller owns the statically selected external executor. GraphSession owns the wgpu
+    /// backend and uses the same backend for the GPU prefix, tensor readback, tensor upload, and
+    /// GPU suffix. The final image is read back synchronously after the suffix completes. This is
+    /// deliberately a separate method because host staging is a synchronization boundary and
+    /// cannot preserve the ordinary asynchronous texture-only queue semantics.
+    pub fn process_host_staged<E>(
+        &mut self,
+        descriptor: FrameDesc,
+        pixels: Vec<u8>,
+        external: &mut E,
+    ) -> Result<(ProcessedFrame, SegmentedExecutionReport), HostStagedProcessingError<E::Error>>
+    where
+        E: motionforge_gpu::ExternalPassExecutor,
+    {
+        if !self.host_staged {
+            return Err(ProcessingSessionError::UnsupportedCapability {
+                capability: SessionCapability::ExternalExecution,
+            }
+            .into());
+        }
+        if self.pending_len() != 0 {
+            return Err(ProcessingSessionError::QueueFull {
+                capacity: self.capacity,
+            }
+            .into());
+        }
+        let input_desc = self
+            .compiled_plan
+            .plan
+            .textures()
+            .iter()
+            .find(|resource| resource.id == self.compiled_plan.input)
+            .map(|resource| resource.desc)
+            .ok_or(GraphError::UnknownTexture {
+                texture: self.compiled_plan.input,
+            })
+            .map_err(ProcessingSessionError::from)?;
+        Self::validate_frame(&descriptor, pixels.len(), input_desc)?;
+        let previous_pixels = self
+            .compiled_plan
+            .plan
+            .replace_upload(self.compiled_plan.input, pixels)
+            .map_err(ProcessingSessionError::from)?;
+        self.input_pool.push(previous_pixels);
+
+        let output_tensor = self
+            .compiled_plan
+            .plan
+            .tensor_conversions()
+            .iter()
+            .find(|conversion| {
+                conversion.kind == motionforge_gpu::TensorConversionKind::ImageToTensor
+                    && conversion.texture == self.compiled_plan.output
+            })
+            .map(|conversion| conversion.tensor)
+            .expect("host-staged preflight requires a final image-to-tensor conversion");
+        let mut bridge = WgpuHostTensorBridge::new();
+        let (report, host_outputs) = {
+            let backend = self.executor.backend_mut();
+            let mut segmented = SegmentedExecutor::new(backend, external);
+            segmented
+                .execute_host_staged_with_bridge(&descriptor, &self.compiled_plan.plan, &mut bridge)
+                .map_err(|error| HostStagedProcessingError::Segmented(Box::new(error)))?
+        };
+        let Some(output_payload) = host_outputs
+            .into_iter()
+            .find(|payload| payload.tensor() == output_tensor)
+        else {
+            return Err(HostStagedProcessingError::Segmented(Box::new(
+                SegmentedExecutionError::MissingHostTensor {
+                    tensor: output_tensor,
+                    report,
+                },
+            )));
+        };
+        let pixels = output_payload.bytes().to_vec();
+        let output_descriptor = FrameDesc {
+            image: self.compiled_plan.output_desc,
+            color: descriptor.color,
+            timestamp: descriptor.timestamp,
+            index: descriptor.index,
+        };
+        let expected =
+            output_descriptor
+                .image
+                .byte_size()
+                .ok_or(ProcessingSessionError::OutputLength {
+                    expected: usize::MAX,
+                    actual: pixels.len(),
+                })?;
+        if pixels.len() != expected {
+            return Err(ProcessingSessionError::OutputLength {
+                expected,
+                actual: pixels.len(),
+            }
+            .into());
+        }
+        Ok((
+            ProcessedFrame {
+                descriptor: output_descriptor,
+                pixels,
+                temporal: None,
+            },
+            report,
+        ))
     }
 
     /// Processes an owned frame while preserving its index and presentation timestamp.

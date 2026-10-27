@@ -1,17 +1,17 @@
 #![cfg(all(feature = "wgpu", feature = "ffmpeg"))]
 
+use motionforge::advanced::{EffectChain, EffectContext, EffectNode};
 use motionforge::{
     AffineWarp, AffineWarpEffect, AlphaMode, BilinearTranslationWarp,
     BilinearTranslationWarpEffect, Blend, BlendEffect, BlendMode, ColorMetadata, ColorSpace,
-    EffectChain, EffectContext, EffectNode, Executor, Exposure, ExposureEffect, FlareAnimation,
-    FlareColor, FlareElement, FlareElementId, FlareElementSpec, FlareFrame, FlareOcclusion,
-    FlareOcclusionChannel, FlareSource, FlareSourceSet, FrameDesc, Gamma, GammaEffect,
-    GaussianBlur, GaussianBlurEffect, ImageDesc, ImageKind, LensFlare, LensFlareEffect,
-    LuminanceTracking, ProjectiveWarp, ProjectiveWarpEffect, RenderGraph, Roi, ShaderEffect,
-    ShaderId, SobelEffect, SourceConfidenceReduction, StabilizationCrop, StabilizationEffect,
-    StabilizationTransform, TemporalBlend, TemporalBlendEffect, TemporalDenoise,
-    TemporalDenoiseEffect, TextureDesc, TextureUsage, Timestamp, TrajectoryPoint, TranslationWarp,
-    TranslationWarpEffect,
+    Executor, Exposure, ExposureEffect, FlareAnimation, FlareColor, FlareElement, FlareElementId,
+    FlareElementSpec, FlareFrame, FlareOcclusion, FlareOcclusionChannel, FlareSource,
+    FlareSourceSet, FrameDesc, Gamma, GammaEffect, GaussianBlur, GaussianBlurEffect, ImageDesc,
+    ImageKind, LensFlare, LensFlareEffect, LuminanceTracking, ProjectiveWarp, ProjectiveWarpEffect,
+    RenderGraph, Roi, ShaderEffect, ShaderId, SobelEffect, SourceConfidenceReduction,
+    StabilizationCrop, StabilizationEffect, StabilizationTransform, TemporalBlend,
+    TemporalBlendEffect, TemporalDenoise, TemporalDenoiseEffect, TextureDesc, TextureUsage,
+    Timestamp, TrajectoryPoint, TranslationWarp, TranslationWarpEffect,
 };
 use motionforge::{
     ExrSampleType, FrameEnvelope, FramePayload, ImageChannel, ImageDocument, ImageLayer,
@@ -842,11 +842,7 @@ fn blend_effect_is_available_through_the_public_facade() {
         .unwrap();
     let mut effect = BlendEffect::new(Blend::new(BlendMode::Screen, 0.8).unwrap());
     let output = effect
-        .build_layers(
-            &mut motionforge::EffectContext::new(&mut graph),
-            background,
-            foreground,
-        )
+        .build_layers(&mut EffectContext::new(&mut graph), background, foreground)
         .unwrap();
     let plan = graph.finish().unwrap();
 

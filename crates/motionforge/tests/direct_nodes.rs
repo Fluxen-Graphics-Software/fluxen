@@ -6,16 +6,17 @@
 
 use std::fmt;
 
+use motionforge::advanced::EffectError;
 use motionforge::graph::{
     BlendNode, GraphNode, ImageToTensorNode, TemporalNode, TensorConversionKind,
     TensorConversionPlacement, TensorToImageNode,
 };
 use motionforge::{
-    BinaryMorphologyConfig, Blend, BlendMode, ColorGrade, ComputePass, EffectError,
-    FrameInterpolation, GaussianBlur, GraphError, Levels, MorphologyConfig, MorphologyOperation,
-    MorphologyRadius, MorphologyTransform, RenderGraph, ScalarType, ShaderEffect, ShaderId,
-    Sharpen, TemporalDenoise, TensorDescriptor, TensorLayout, TensorMemory, TensorShape,
-    TextureDesc, TextureId, TextureUsage, TranslationWarp,
+    BinaryMorphologyConfig, Blend, BlendMode, ColorGrade, ComputePass, FrameInterpolation,
+    GaussianBlur, GraphError, Levels, MorphologyConfig, MorphologyOperation, MorphologyRadius,
+    MorphologyTransform, RenderGraph, ScalarType, ShaderEffect, ShaderId, Sharpen, TemporalDenoise,
+    TensorDescriptor, TensorLayout, TensorMemory, TensorShape, TextureDesc, TextureId,
+    TextureUsage, TranslationWarp,
 };
 
 const COPY_SHADER: &str = r#"

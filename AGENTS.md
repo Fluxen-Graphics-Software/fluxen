@@ -290,6 +290,34 @@ Do not commit or push unless the user explicitly asks. A clean handoff means the
 visual oracle have passed, or every blocker is explicitly documented with its reproduction and
 the exact decision required to continue.
 
+### 8. Autonomous completion discipline
+
+Autonomous mode means closing the selected slice completely, not stopping after a plausible
+implementation or a green compile. Every delegated task must end in one of two states:
+
+- `complete`: the bounded contract is implemented, exercised by focused and integration tests,
+  documented, and verified through the applicable example and oracle gates;
+- `blocked`: the same externally reproducible blocker remains after at least three independent
+  attempts, with the exact command, prerequisite, and typed runtime boundary recorded.
+
+An agent must never hand off a stub, placeholder, silent fallback, unbounded `TODO`, ignored test,
+or capability flag without executable proof or an explicit typed unsupported result. “Compiles”,
+synthetic certificates, metadata, and “ready for later” API shapes are not completion evidence.
+If the requested scope is too broad, reduce it to a smaller complete slice and update the plan;
+do not leave a half-integrated feature.
+
+Every handoff must name changed files, tests added before implementation, commands and results,
+artifact/example evidence, performance or copy evidence when relevant, and the exact unresolved
+boundary. The coordinator reviews the diff and reruns the gates; agent prose is not evidence by
+itself. Parallel agents must have disjoint write scopes, followed by a fresh integrated workspace
+verification pass.
+
+For hardware-dependent work, implement the strongest executable backend-neutral contract first,
+then add a real provider/backend proof when the required device and runtime exist. Never replace
+missing proof with a fake provider, synthetic allocation identity, or a renamed host copy. A
+hardware blocker is acceptable only when fallback behavior is typed, observable, tested, and
+documented with a reproducible capability probe.
+
 ### Model-cost policy
 
 Use the least expensive model that can produce reliable evidence for the stage:

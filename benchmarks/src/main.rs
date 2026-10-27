@@ -1,12 +1,13 @@
 use std::{collections::VecDeque, time::Instant};
 
+use motionforge::advanced::EffectChain;
 use motionforge::{
-    AlphaMode, BrightnessContrast, BrightnessContrastEffect, ColorMetadata, ColorSpace,
-    EffectChain, Executor, Exposure, ExposureEffect, Frame, FrameDesc, Gamma, GammaEffect,
-    GaussianBlur, GaussianBlurEffect, GraphSession, ImageBuffer, Levels, LevelsEffect,
-    LiftGammaGain, LiftGammaGainEffect, ProcessingSessionError, RenderGraph, Saturation,
-    SaturationEffect, Sharpen, SharpenEffect, SubmissionStatus, TextureDesc, TextureId,
-    TextureUsage, Timestamp, Vibrance, VibranceEffect, WgpuBackend, WgpuSubmission,
+    AlphaMode, BrightnessContrast, BrightnessContrastEffect, ColorMetadata, ColorSpace, Executor,
+    Exposure, ExposureEffect, Frame, FrameDesc, Gamma, GammaEffect, GaussianBlur,
+    GaussianBlurEffect, GraphSession, ImageBuffer, Levels, LevelsEffect, LiftGammaGain,
+    LiftGammaGainEffect, ProcessingSessionError, RenderGraph, Saturation, SaturationEffect,
+    Sharpen, SharpenEffect, SubmissionStatus, TextureDesc, TextureId, TextureUsage, Timestamp,
+    Vibrance, VibranceEffect, WgpuBackend, WgpuSubmission,
 };
 
 const WIDTH: u32 = 1920;

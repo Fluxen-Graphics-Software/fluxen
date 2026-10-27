@@ -78,3 +78,20 @@ always runs after integration, never against an uncommitted claim from a single 
 - No new dependency on a concrete backend leaks into neutral crates.
 - `cargo fmt --check` and `cargo test --workspace` pass, or the failure is recorded.
 - A benchmark or profiling note exists for any claimed performance improvement.
+
+## Autonomous completion contract
+
+An autonomous implementer may close only a bounded slice with executable evidence. A compile
+success, a capability record, a synthetic provider certificate, or a placeholder fallback is not
+completion. The handoff must identify the contract test written before implementation, the exact
+commands and results, affected artifacts/examples, and the remaining boundary.
+
+If the requested feature spans unavailable hardware or provider APIs, the implementer must finish
+the typed fallback and capability probe in the current slice and record the external proof needed
+for the next slice. It must not rename host staging as zero-copy, logical slot reuse as physical
+aliasing, or a fixed iteration budget as convergence. A task that cannot be completed as requested
+must be reduced to a smaller complete slice or returned as explicitly blocked with a reproducible
+failure; it must never be handed off as “mostly done”.
+
+The coordinator integrates parallel changes only after checking disjoint scopes, reviewing the
+diff, rerunning focused tests, and repeating the workspace, examples, and visual-oracle gates.

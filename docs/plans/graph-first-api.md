@@ -13,8 +13,8 @@ The detailed sequence for closing the remaining seven runtime gaps is maintained
 | Phase | Current state | Evidence | Remaining boundary |
 | --- | --- | --- | --- |
 | 1. Graph-node convergence | Complete for the current public node families | `RenderGraph::attach`, provenance/rollback tests, direct-node examples | New algorithms still need their own node adapters as they are added |
-| 2. GraphSession parity | Complete for 2D packed RGBA8/RGBA16F/RGBA32F texture graphs, bounded temporal execution, and the first texture-input/storage-buffer-output path | async session tests, temporal tests, buffer readback/order tests, `low_level_graph`, examples quality gate | general typed multi-output, tensor conversion execution, and external-provider execution still need a unified output/session contract |
-| 3. Production graph execution | Complete for neutral pruning, typed pointwise fusion, unified logical texture+buffer lifetime planning, pooling hooks, and validated tile schedules | optimizer/wgpu tests, fused-vs-unfused gate, allocation-planning tests, tile regression fixtures, alias-candidate tests | physical backend aliasing, executable tile ABI, generalized fusion, and provider-native zero-copy require concrete backend/provider implementations |
+| 2. GraphSession parity | Complete for the supported 2D texture/buffer graph contract, bounded temporal execution, unified ordered multi-output readback, executable tensor conversion ordering, and bounded host-staged external execution | async session tests, temporal tests, multi-output/buffer readback tests, GraphSession host-staged tests, ONNX acceptance, examples quality gate | provider-native device tensor execution and broader tensor layouts/providers remain capability work |
+| 3. Production graph execution | Complete for neutral pruning, typed pointwise fusion with explain/metrics, unified logical texture+buffer lifetime planning, pooling hooks, automatic full-frame/tiled selection, and bounded native tile dispatch | optimizer/wgpu/Metal tests, fusion explanation tests, fused-vs-unfused gate, allocation-planning tests, native tile regression fixtures, alias-candidate tests | broader tile formats/borders, arbitrary WGSL fusion, driver-level physical aliasing, and provider-native zero-copy require concrete backend/provider proof |
 
 The last column is intentional: these are not safe to “close” by claiming that a logical plan
 inspection or a host staging path is physical GPU aliasing or zero-copy.
@@ -293,8 +293,8 @@ let result = session.process_frame(frame)?;
 
 - `Pipeline`, `WgpuPipeline`, `PipelineError`, `FrameProcessor`, and `WgpuProcessingSession` are
   removed from the facade and implementation crate.
-- `EffectChainNode` and `UnaryNode` remain only as internal graph-building adapters; they are not
-  a second public composition model.
+- `EffectChainNode` and `UnaryNode` are public graph-building adapters for existing unary effect
+  implementations; they are not a second public composition model.
 - Effect-chain-specific execution is gone; neutral graph optimization owns fusion and scheduling.
 - `legacy_api_removed` proves the old names are absent from the facade.
 - The graph/session benchmark and examples quality gate cover the migration without a benchmark

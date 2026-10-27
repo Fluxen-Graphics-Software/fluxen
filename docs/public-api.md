@@ -122,12 +122,10 @@ graph.register_pointwise_wgsl(
 )?;
 ```
 
-This registration example describes the neutral graph contract and is not currently a facade
-snippet: `PointwiseOperation` and `PointwiseSemantics` are not yet re-exported from
-`motionforge::graph`. Through the public facade, built-in MotionForge pointwise shader identities
-can use their conservative default semantics and the compiled `RenderPlan` can be optimized. A
-public custom-semantic registration surface requires a separate facade/API slice and is not
-claimed here.
+The registration contract is available through `motionforge::graph`, so custom semantic
+registration does not require an implementation-crate dependency. The source remains the
+ordinary execution source; fusion uses the typed semantic contract and never parses or
+concatenates arbitrary WGSL.
 
 The contract describes the operation, channel masks, alpha behavior, numeric domain, precision,
 parameter-block size, auxiliary resources, side effects, and explicit barrier status. The source
@@ -303,7 +301,7 @@ budget as convergence. These nodes declare and validate neutral GPU work; execut
 on an executor that supports the corresponding storage/mixed passes. CPU statistics and scientific
 analysis remain separate reference contracts, not disguised GPU nodes.
 
-`EffectChainNode` is the graph-level equivalent of a linear effect chain; it avoids exposing
+`EffectChainNode` is a public graph-level adapter for a linear effect chain; it avoids exposing
 `EffectChain::build` as the required application composition mechanism.
 
 For a graph that should be executed repeatedly, include an upload pass and use `GraphSession`:
@@ -315,10 +313,15 @@ let processed = session.finish()?.remove(0);
 # Ok::<(), motionforge::ProcessingSessionError>(())
 ```
 
-The session compiles and applies safe plan optimization automatically. It does not imply that
-external-provider passes are silently staged; provider segments require their explicit segmented
-execution contract and report placement/copy decisions. `process_frames` keeps bounded overlap and
-ordered results, while `process_stream` forwards completed frames incrementally to the sink.
+The session compiles and applies safe plan optimization automatically. The ordinary constructors
+are texture-only and reject external-provider passes rather than staging them implicitly. For the
+bounded host-staged contract, use `GraphSession::new_host_staged` and
+`GraphSession::process_host_staged`: it accepts one 2D RGBA32Float graph with static contiguous
+F32/NHWC host tensors, requires an explicit final `ImageToTensor` conversion, and returns the
+processed frame together with `SegmentedExecutionReport`. The method uses the same backend for
+the GPU prefix and suffix and reports the required host copies; it does not claim zero-copy.
+`process_frames` keeps bounded overlap and ordered results for the texture-only path, while
+`process_stream` forwards completed frames incrementally to the sink.
 
 Temporal graphs use the bounded session constructor. The first runtime slice intentionally allows
 one in-flight frame and one history frame so GPU history publication cannot race a later frame:
@@ -344,7 +347,8 @@ assert!(result.temporal.is_some());
 
 The first or reset frame uses a GPU `SeedFromInput` copy. The output-to-history copy is submitted
 with the frame, but its slot is not published until submission completion. Lookahead, latency,
-multi-frame history, and tensor/ONNX execution are not part of this constructor yet.
+and multi-frame history are not part of this constructor; host-staged tensor/ONNX execution has
+the separate bounded constructor described above.
 
 The old flat `motionforge::{Type, ...}` paths remain available while the project is pre-1.0.
 New code should use `graph`, `effects`, and `prelude`; `gpu` is a transitional alias for older

@@ -156,6 +156,15 @@ impl DatasetDesc {
     ) -> Result<ChunkScheduler, DatasetError> {
         ChunkScheduler::new(self.clone(), shape, config)
     }
+
+    /// Resolves one chunk coordinate into its clipped dataset bounds.
+    pub fn chunk_request(
+        &self,
+        shape: ChunkShape,
+        coord: ChunkCoord,
+    ) -> Result<ChunkRequest, DatasetError> {
+        make_request(self, shape, coord)
+    }
 }
 
 /// Number of scalar elements in one logical chunk along `T,C,Z,Y,X`.
@@ -402,6 +411,11 @@ pub struct Chunk {
 }
 
 impl Chunk {
+    /// Creates an owned chunk payload for an already validated request.
+    pub fn from_bytes(request: ChunkRequest, bytes: Vec<u8>) -> Self {
+        Self { request, bytes }
+    }
+
     /// Returns the logical request associated with this payload.
     pub const fn request(&self) -> ChunkRequest {
         self.request

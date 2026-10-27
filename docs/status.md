@@ -1,5 +1,72 @@
 # MotionForge Status
 
+## 2026-10-28 bounded GraphSession host-staged external execution
+
+`GraphSession::new_host_staged` and `GraphSession::process_host_staged` now execute the existing
+host-staged external graph contract through the ordinary high-level session. The session keeps
+the same wgpu backend for the GPU prefix, `ImageToTensor` readback, external invocation,
+`TensorToImage` upload, and GPU suffix. A final `ImageToTensor` conversion is required so the
+completed output payload has an explicit validated host boundary before the frame slot is retired.
+The public facade returns a typed `HostStagedProcessingError<E>` and a
+`SegmentedExecutionReport`; provider and ONNX Runtime handles remain private to their adapters.
+
+The bounded mode currently accepts one 2D `Rgba32Float` input/output, static contiguous F32 NHWC
+host tensors, no buffers or temporal history, and synchronous one-frame processing. It is an
+explicit host-staged path and reports its copies; it does not claim provider-native execution,
+physical memory aliasing, or zero-copy. The ordinary asynchronous texture-only constructors keep
+their existing capability errors for external/tensor plans.
+
+## 2026-10-28 S3.1 chunk-native OME-Zarr execution
+
+The optional `ome-zarr` facade now exposes `motionforge::io::OmeZarrDataset`. `open` reads only
+`.zgroup`, `.zarray`, and `.zattrs`; it does not materialize pixel payloads. The handle validates
+the supported local one-scale, uncompressed, little-endian U16 Zarr v2 contract and provides typed
+single-chunk read/write operations with exact padded chunk-size checks.
+
+`ZarrExecutionConfig` and `OmeZarrDataset::process_chunks` process chunks in deterministic
+`T,C,Z,Y,X` row-major order. The current bounded operator keeps one decoded payload alive at a
+time, reports processed chunks and encoded bytes, and preserves the descriptor, axis order, and
+physical calibration in the output dataset. Short payloads, zero residency, metadata mismatch,
+missing chunk files, and filesystem failures remain typed `ScientificFormatError` values.
+
+`examples/scientific_chunked` and its verifier exercise metadata-only open, threshold processing,
+output readback, calibration preservation, chunk counts, byte counters, and peak residency. The
+older `read_ome_zarr` convenience function intentionally remains a full-frame materializing API;
+it is not used as evidence for the bounded executor.
+
+## 2026-10-28 facade and runtime-boundary audit
+
+The facade now exposes the typed pointwise fusion contract through `motionforge::graph`, including
+operation, alpha, numeric-domain, precision, evaluation, and fusion error types. `EffectChain`,
+`EffectContext`, `EffectError`, and `EffectNode` are no longer flat root exports; they remain
+available under `motionforge::advanced` as the explicit unary-effect compatibility adapter.
+`RenderGraph` remains the sole composition API.
+
+The remaining large runtime items are deliberately not marked complete: GraphSession's new
+host-staged mode is bounded to the contract above; native tiled lowering is bounded to its documented
+backend contracts, physical driver-memory aliasing is not proven by wgpu, and provider-native
+ONNX zero-copy is not implemented. Scientific formats remain limited to the documented local
+one-scale U16 chunk executor; compression, pyramids, remote stores, and GPU operators are not
+implemented. These boundaries are implementation debt or hardware/provider
+feasibility work, not claims hidden behind capability metadata.
+
+## 2026-10-28 bounded GPU runtime hardening
+
+`RenderPlan::select_execution` now chooses an ordinary full-frame schedule when the checked output
+byte estimate fits an explicit `AutoTilePolicy` budget, and otherwise returns a validated
+`TileExecutionPlan`. The selection is backend-neutral; a backend still decides whether its tile
+ABI is executable and returns a typed error when it is not.
+
+`RenderPlan::explain_pointwise_fusion` exposes every inspected adjacent pair, including typed
+barrier reasons for unknown shaders, resource mismatches, and semantic incompatibilities.
+`FusionReport` now records inspected pairs, candidates, barriers, and pass counts around the
+executable bounded fusion rewrite. This remains semantic fusion for registered pointwise
+operations, not arbitrary WGSL fusion.
+
+Allocation reporting remains deliberately honest: logical slot reuse and pooled resource-handle
+reuse are observable, while driver-level physical-memory aliasing remains an explicit unsupported
+capability on wgpu. No new API changes that boundary.
+
 ## 2026-10-27 graph-first composition migration
 
 The pre-0.1 composition cleanup is complete. `RenderGraph` is the sole public composition API and
@@ -106,10 +173,10 @@ alpha/domain/precision contracts, invalid parameter lengths, auxiliary-resource 
 effects, and explicit barriers remain fusion barriers. This is a conservative correctness
 boundary, not a promise to fuse arbitrary custom shaders.
 
-The semantic registration types are currently an implementation-level neutral graph surface and
-are not yet re-exported from `motionforge::graph`; therefore this status entry does not claim a
-facade-level custom semantic registration API. Built-in default semantics and compiled-plan
-optimization are the currently verified application-facing path.
+The semantic registration types are re-exported through `motionforge::graph`, and the facade test
+registers a custom semantic contract without naming an implementation crate. Built-in default
+semantics and compiled-plan optimization remain the currently verified execution paths; this does
+not claim arbitrary WGSL fusion.
 
 The neutral contract is covered by three focused tests: a known-candidate test, a three-operation
 semantic chain test, and rejection tests for barriers, alpha mismatches, and format mismatches.

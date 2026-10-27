@@ -171,6 +171,7 @@ fn main() -> Result<(), String> {
     verify_scientific_segmentation(&root)?;
     verify_scientific_dataset(&root)?;
     verify_scientific_formats(&root)?;
+    verify_scientific_chunked(&root)?;
     verify_scientific_workflow(&root)?;
     verify_onnx_segmentation(&root)?;
     verify_morphology(&root)?;
@@ -374,6 +375,47 @@ fn verify_scientific_formats(root: &Path) -> Result<(), String> {
         }
     }
     println!("verified OME-TIFF and OME-Zarr metadata plus U16 pixels");
+    Ok(())
+}
+
+fn verify_scientific_chunked(root: &Path) -> Result<(), String> {
+    let metrics = fs::read_to_string(root.join("scientific_chunked/output/metrics.txt"))
+        .map_err(|error| format!("scientific_chunked: missing metrics: {error}"))?;
+    for expected in [
+        "operation=threshold_u16",
+        "shape=[1, 1, 2, 5, 7]",
+        "chunk_shape=[1, 1, 1, 3, 4]",
+        "chunks_processed=8",
+        "bytes_read=192",
+        "bytes_written=192",
+        "peak_resident_chunks=1",
+        "spacing=[0.25, 0.5, 1.0]",
+        "origin=[3.0, 4.0, 5.0]",
+        "unit=Micrometer",
+    ] {
+        if !metrics.contains(expected) {
+            return Err(format!(
+                "scientific_chunked: missing execution contract {expected}"
+            ));
+        }
+    }
+    let dataset =
+        motionforge::io::read_ome_zarr(root.join("scientific_chunked/output/processed.ome.zarr"))
+            .map_err(|error| format!("scientific_chunked: output readback failed: {error}"))?;
+    let values = dataset
+        .bytes
+        .as_chunks::<2>()
+        .0
+        .iter()
+        .map(|sample| u16::from_le_bytes(*sample))
+        .collect::<Vec<_>>();
+    let expected = (0_u16..70)
+        .map(|value| if value > 35 { 1_u16 } else { 0_u16 })
+        .collect::<Vec<_>>();
+    if values != expected || dataset.descriptor.calibration().spacing != [0.25, 0.5, 1.0] {
+        return Err("scientific_chunked: threshold output or calibration changed".into());
+    }
+    println!("verified metadata-only OME-Zarr open and bounded row-major execution");
     Ok(())
 }
 

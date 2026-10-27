@@ -60,36 +60,38 @@ pub use motionforge_core::{
 };
 pub use motionforge_fx::{
     AffineWarpEffect, BilinearTranslationWarpEffect, BlendEffect, BrightnessContrastEffect,
-    ColorGradeEffect, CurvesEffect, DeflickerEffect, DispatchShape, EffectChain, EffectContext,
-    EffectError, EffectNode, ExposureEffect, FlareOcclusionBinding, FlareSourceConfidenceBinding,
-    FrameInterpolationEffect, GammaEffect, GaussianBlurEffect, HueRotateEffect, LensFlareEffect,
-    LevelsEffect, LiftGammaGainEffect, Lut3dEffect, MorphologyEffect, ProjectiveWarpEffect,
-    RollingShutterEffect, SaturationEffect, ShaderEffect, ShaderPass, SharpenEffect, SobelEffect,
-    StabilizationEffect, TemporalBlendEffect, TemporalDenoiseEffect, TranslationWarpEffect,
-    VibranceEffect,
+    ColorGradeEffect, CurvesEffect, DeflickerEffect, DispatchShape, ExposureEffect,
+    FlareOcclusionBinding, FlareSourceConfidenceBinding, FrameInterpolationEffect, GammaEffect,
+    GaussianBlurEffect, HueRotateEffect, LensFlareEffect, LevelsEffect, LiftGammaGainEffect,
+    Lut3dEffect, MorphologyEffect, ProjectiveWarpEffect, RollingShutterEffect, SaturationEffect,
+    ShaderEffect, ShaderPass, SharpenEffect, SobelEffect, StabilizationEffect, TemporalBlendEffect,
+    TemporalDenoiseEffect, TranslationWarpEffect, VibranceEffect,
 };
 pub use motionforge_gpu::{
     Access, AllocationClass, AllocationInspection, AllocationPlan, AllocationReport,
-    AllocationResource, AllocationSlot, AllocationSlotId, Backend, BackendApi, BackendCapabilities,
-    BufferBinding, BufferComputePass, BufferId, BufferResource, ComputePass, DeviceIdentity,
-    ExecutionReport, ExecutionSegment, Executor, ExternalAllocationId, ExternalExecutionState,
-    ExternalInferencePass, ExternalMemoryKind, ExternalOperationIdentity, ExternalPassExecutor,
-    ExternalProviderCapabilities, ExternalResourceLease, ExternalTensorBinding, FusionCandidate,
-    FusionExecutionReport, FusionReport, GraphBindingError, GraphError, GraphInputs, GraphOutputs,
+    AllocationResource, AllocationReuseLevel, AllocationSlot, AllocationSlotId, AutoTilePolicy,
+    AutoTilePolicyError, Backend, BackendApi, BackendCapabilities, BufferBinding,
+    BufferComputePass, BufferId, BufferResource, ComputePass, DeviceIdentity, ExecutionReport,
+    ExecutionSegment, ExecutionSelection, ExecutionSelectionError, Executor, ExternalAllocationId,
+    ExternalExecutionState, ExternalInferencePass, ExternalMemoryKind, ExternalOperationIdentity,
+    ExternalPassExecutor, ExternalProviderCapabilities, ExternalResourceLease,
+    ExternalTensorBinding, FusionBarrier, FusionCandidate, FusionExecutionReport,
+    FusionExplanation, FusionReport, GraphBindingError, GraphError, GraphInputs, GraphOutputs,
     InferencePlacement, InputBinding, InputResource, IoBindingCapabilities, IoBindingPlan,
     MemoryAccess, MemoryOwner, MixedComputePass, OptimizationReport, OutputBinding,
-    OutputBindingError, OutputResource, Pass, PassId, PlanStep, ProviderExecutionReport,
-    ProviderKind, ProviderPolicy, RenderGraph, RenderPlan, ReportUnavailable, ReportValue,
-    ResolvedIoBinding, ResourceAllocation, ResourceLifetime, SegmentedEvent, SegmentedExecution,
-    SegmentedExecutionError, SegmentedExecutionReport, SegmentedExecutor, ShaderId, StepId,
-    SubmissionStatus, SyncMechanism, SyncProducer, SynchronizationToken, TensorConversionExecution,
-    TensorConversionExecutionError, TensorConversionKind, TensorConversionPass,
-    TensorConversionPlacement, TensorDescriptor, TensorDescriptorError, TensorDimension, TensorId,
-    TensorInteropCapabilities, TensorMemory, TensorResource, TensorShape,
-    TextureAllocationInspection, TextureId, TextureLifetime, TextureResource, TileExecutionError,
-    TileExecutionPlan, TileExecutionReport, TileLoweringError, TilePassCompatibility,
-    TilePassRejection, TilePlanError, ZeroCopyError, ZeroCopyExecutionReport, ZeroCopyPlan,
-    ZeroCopyRequest, ZeroCopyStrictness,
+    OutputBindingError, OutputResource, Pass, PassId, PlanStep, PointwiseAlphaBehavior,
+    PointwiseEvaluationError, PointwiseFusionError, PointwiseNumericDomain, PointwiseOperation,
+    PointwisePrecision, PointwiseSemantics, ProviderExecutionReport, ProviderKind, ProviderPolicy,
+    RenderGraph, RenderPlan, ReportUnavailable, ReportValue, ResolvedIoBinding, ResourceAllocation,
+    ResourceLifetime, SegmentedEvent, SegmentedExecution, SegmentedExecutionError,
+    SegmentedExecutionReport, SegmentedExecutor, ShaderId, StepId, SubmissionStatus, SyncMechanism,
+    SyncProducer, SynchronizationToken, TensorConversionExecution, TensorConversionExecutionError,
+    TensorConversionKind, TensorConversionPass, TensorConversionPlacement, TensorDescriptor,
+    TensorDescriptorError, TensorDimension, TensorId, TensorInteropCapabilities, TensorMemory,
+    TensorResource, TensorShape, TextureAllocationInspection, TextureId, TextureLifetime,
+    TextureResource, TileExecutionError, TileExecutionPlan, TileExecutionReport, TileLoweringError,
+    TilePassCompatibility, TilePassRejection, TilePlanError, ZeroCopyError,
+    ZeroCopyExecutionReport, ZeroCopyPlan, ZeroCopyRequest, ZeroCopyStrictness,
 };
 #[cfg(feature = "ffmpeg")]
 pub use motionforge_io::{
@@ -104,12 +106,14 @@ pub use motionforge_io::{
     ExrPartSpec, ExrSampleType, ImageChannel, ImageDocument, ImageLayer, ImageMetadata, ImagePart,
     ImagePlane, MultipartImageDocument, PlaneSelection,
 };
+#[cfg(feature = "ome-zarr")]
+pub use motionforge_io::{
+    OmeZarrDataset, ZarrExecutionConfig, ZarrExecutionReport, read_ome_zarr, write_ome_zarr,
+};
 #[cfg(any(feature = "ome-tiff", feature = "ome-zarr"))]
 pub use motionforge_io::{ScientificDatasetFile, ScientificFormatError, ScientificFormatSupport};
 #[cfg(feature = "ome-tiff")]
 pub use motionforge_io::{read_ome_tiff, write_ome_tiff};
-#[cfg(feature = "ome-zarr")]
-pub use motionforge_io::{read_ome_zarr, write_ome_zarr};
 #[cfg(all(feature = "metal", target_os = "macos"))]
 pub use motionforge_metal::{MetalBackend, MetalEncoder, MetalError, MetalSubmission};
 #[cfg(feature = "onnx")]
@@ -321,8 +325,8 @@ mod session;
 #[cfg(feature = "wgpu")]
 pub use session::{
     GraphOutput, GraphOutputBatch, GraphOutputValue, GraphSession, GraphSessionOutput,
-    ProcessedFrame, ProcessingSessionError, SessionCapability, TemporalConfigurationError,
-    TemporalFrameReport,
+    HostStagedProcessingError, ProcessedFrame, ProcessingSessionError, SessionCapability,
+    TemporalConfigurationError, TemporalFrameReport,
 };
 
 /// Advanced graph types that remain available without exposing implementation crate names.
@@ -348,13 +352,17 @@ pub mod graph {
     pub use motionforge_algorithms::{StatisticsGpuError, StatisticsGraphError};
     pub use motionforge_gpu::{
         Access, AllocationClass, AllocationInspection, AllocationPlan, AllocationReport,
-        AllocationResource, AllocationSlot, AllocationSlotId, Backend, ComputePass,
-        ExecutionReport, ExecutionSegment, Executor, ExternalExecutionState, ExternalInferencePass,
-        ExternalOperationIdentity, ExternalPassExecutor, ExternalResourceLease,
-        ExternalTensorBinding, FusionExecutionReport, GraphBindingError, GraphError, GraphInputs,
-        GraphNode, GraphOutputs, HostStagedExecution, HostTensorPayload, HostTensorPayloadError,
-        InferencePlacement, InputBinding, InputResource, MixedComputePass, OptimizationReport,
-        OutputBinding, OutputBindingError, OutputResource, Pass, PassId, PlanStep,
+        AllocationResource, AllocationReuseLevel, AllocationSlot, AllocationSlotId, AutoTilePolicy,
+        AutoTilePolicyError, Backend, BorderPolicy, ComputePass, ExecutionReport, ExecutionSegment,
+        ExecutionSelection, ExecutionSelectionError, Executor, ExternalExecutionState,
+        ExternalInferencePass, ExternalOperationIdentity, ExternalPassExecutor,
+        ExternalResourceLease, ExternalTensorBinding, FusionBarrier, FusionCandidate,
+        FusionExecutionReport, FusionExplanation, FusionReport, GraphBindingError, GraphError,
+        GraphInputs, GraphNode, GraphOutputs, HostStagedExecution, HostTensorPayload,
+        HostTensorPayloadError, InferencePlacement, InputBinding, InputResource, MixedComputePass,
+        OptimizationReport, OutputBinding, OutputBindingError, OutputResource, Pass, PassId,
+        PlanStep, PointwiseAlphaBehavior, PointwiseEvaluationError, PointwiseFusionError,
+        PointwiseNumericDomain, PointwiseOperation, PointwisePrecision, PointwiseSemantics,
         ProviderExecutionReport, ProviderKind, ProviderPolicy, RenderGraph, RenderPlan,
         ReportUnavailable, ReportValue, ResourceAllocation, ResourceLifetime, SegmentedEvent,
         SegmentedExecution, SegmentedExecutionError, SegmentedExecutionReport, SegmentedExecutor,
@@ -364,7 +372,7 @@ pub mod graph {
         TensorId, TensorMemory, TensorResource, TensorShape, TextureAllocationInspection,
         TextureId, TextureLifetime, TextureResource, TileExecutionError, TileExecutionPlan,
         TileExecutionReport, TileLoweringError, TilePassCompatibility, TilePassRejection,
-        TilePlanError,
+        TilePlanError, TileShape,
     };
     #[cfg(feature = "onnx")]
     pub use motionforge_onnx::{CudaZeroCopyCertificate, CudaZeroCopyError, CudaZeroCopyRuntime};
@@ -375,7 +383,8 @@ pub mod graph {
 /// Most applications should use [`graph`] and [`GraphSession`]. These types remain public so
 /// custom runtimes can integrate without depending on workspace implementation crates.
 pub mod advanced {
-    pub use crate::{EffectChain, EffectContext, EffectError, EffectNode, Executor};
+    pub use crate::Executor;
+    pub use motionforge_fx::{EffectChain, EffectContext, EffectError, EffectNode};
 
     #[cfg(feature = "wgpu")]
     pub use crate::{GraphSession, ProcessingSessionError};
@@ -395,7 +404,7 @@ mod tests {
     #[test]
     fn facade_exposes_the_library_vertical_slice() {
         let config = GaussianBlur::new(2, 1.0).unwrap();
-        let mut effects = EffectChain::new();
+        let mut effects = advanced::EffectChain::new();
         effects.push(GaussianBlurEffect::new(config));
         effects.push(SobelEffect);
         assert_eq!(effects.len(), 2);
