@@ -20,6 +20,7 @@ mod flare_tracking;
 mod gpu_statistics;
 mod gpu_watershed;
 mod morphology;
+mod object_marker;
 mod statistics;
 
 pub use blend::*;
@@ -32,6 +33,7 @@ pub use flare_tracking::*;
 pub use gpu_statistics::*;
 pub use gpu_watershed::*;
 pub use morphology::*;
+pub use object_marker::*;
 pub use statistics::*;
 
 mod shader_sources;

@@ -36,6 +36,8 @@ ownership; those are integration contracts, not a third recommended processing m
   `GraphSession`, including bounded submission ownership and readback;
 - `morphology/main.rs` — attach one direct `MorphologyNode` for binary dilate, erode, opening,
   closing, gradient, top-hat, and black-hat transforms and write GPU outputs;
+- `object_marker/main.rs` — run GPU HSL segmentation on a tracked 640x360 showcase image,
+  with separate tiny fixtures for autosplit, hole filling, and bounded polygon tracing;
 - `gpu_storage/main.rs` — execute a texture-input/storage-buffer-output graph through
   `GraphSession`, submit two frames without recompilation, and verify ordered typed readback;
 - `allocation_plan/main.rs` — inspect the neutral `RenderPlan::allocation_plan` contract,
@@ -45,6 +47,8 @@ ownership; those are integration contracts, not a third recommended processing m
 - `color/input/` and `custom_shader/input/` — tracked 640x360 example input frames;
 - `color_management/input/` — tracked HDR/profile conversion fixture;
 - `post_correction/input/` — tracked post-correction source fixture;
+- `object_marker/input/showcase-001.png` — tracked 640x360 deterministic segmentation scene;
+- `object_marker/input/` — tiny edge fixtures remain dedicated to GPU boundary and polygon tests;
 - `volume/input/` — documents the procedural volume source;
 - `lut/input/` — contains the tracked `.cube` LUT source;
 - `temporal_blend/input/` — documents the current-frame and history inputs;

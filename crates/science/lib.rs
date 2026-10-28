@@ -2,7 +2,9 @@
 
 use motionforge_core::{PhysicalCalibration, Unit};
 
+mod contours;
 mod dataset;
+pub use contours::{ContourPoint, ObjectContour, object_contours};
 pub mod metrics;
 pub mod registration;
 pub mod tracking;
@@ -19,7 +21,10 @@ pub use dataset::{
 #[derive(Clone, Debug, PartialEq)]
 pub enum ScienceError {
     EmptyExtent,
-    LengthMismatch { expected: usize, actual: usize },
+    LengthMismatch {
+        expected: usize,
+        actual: usize,
+    },
     InvalidProbability(f32),
     ProbabilityOutOfRange(f32),
     InvalidSpacing,
@@ -27,6 +32,8 @@ pub enum ScienceError {
     InvalidConnectivity,
     InvalidLabel,
     InvalidCsv,
+    /// Contour traversal did not close within its bounded step budget.
+    ContourTraceLimit,
 }
 
 impl std::fmt::Display for ScienceError {
@@ -47,6 +54,7 @@ impl std::fmt::Display for ScienceError {
             }
             Self::InvalidLabel => f.write_str("label zero is reserved for background"),
             Self::InvalidCsv => f.write_str("CSV serialization failed"),
+            Self::ContourTraceLimit => f.write_str("contour traversal failed to close"),
         }
     }
 }
@@ -629,6 +637,44 @@ impl RegionTable {
 /// Converts a calibration to a physical area for a pixel count.
 pub fn physical_area(pixel_count: u64, calibration: Option<PhysicalCalibration>) -> Option<f64> {
     calibration.map(|value| pixel_count as f64 * value.spacing[0] * value.spacing[1])
+}
+
+/// Fills background regions disconnected from the image boundary using four-connectivity.
+///
+/// This is an explicit host operation on the mask; GPU results must be read back first.
+/// Exterior background remains unchanged, including components touching an image edge.
+pub fn fill_holes(mask: &BinaryMask) -> BinaryMask {
+    let mut exterior = vec![false; mask.values.len()];
+    let mut queue = std::collections::VecDeque::new();
+    for y in 0..mask.height {
+        for x in 0..mask.width {
+            if x != 0 && y != 0 && x + 1 != mask.width && y + 1 != mask.height {
+                continue;
+            }
+            let index = (y * mask.width + x) as usize;
+            if mask.values[index] == 0 && !exterior[index] {
+                exterior[index] = true;
+                queue.push_back((x, y));
+            }
+        }
+    }
+    while let Some((x, y)) = queue.pop_front() {
+        for (nx, ny) in neighbors(x, y, mask.width, mask.height, Connectivity::Four) {
+            let index = (ny * mask.width + nx) as usize;
+            if mask.values[index] == 0 && !exterior[index] {
+                exterior[index] = true;
+                queue.push_back((nx, ny));
+            }
+        }
+    }
+    BinaryMask {
+        width: mask.width,
+        height: mask.height,
+        values: exterior
+            .into_iter()
+            .map(|outside| u8::from(!outside))
+            .collect(),
+    }
 }
 
 #[cfg(test)]

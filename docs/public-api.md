@@ -435,3 +435,49 @@ are rejected before graph resources are committed.
 provider only for an explicit CoreML request after runtime capability discovery. CoreML remains
 host-staged with one input and one output copy; it is hardware-accelerated provider selection,
 not device interop or zero-copy.
+
+### HSL object selection
+
+`motionforge::algorithms::HslThreshold` declares a graph compute pass producing an opaque binary RGBA8 mask. Hue ranges use degrees and can wrap across zero; saturation and lightness use normalized inclusive ranges. Selection uses floating-point HSL from encoded RGB and does not guarantee OpenCV integer rounding parity. The graph remains responsible for execution; `examples/object_marker` demonstrates the mask. This operation alone does not extract objects or perform autosplit.
+
+`motionforge::algorithms::GaussianAdaptiveThreshold` adds an inverted local Gaussian threshold pass with clamp borders, a radius of 1–15 and an offset in 8-bit luminance units. It computes floating-point luminance and weights; OpenCV rounding equivalence is not asserted. The direct 2D kernel has work proportional to the neighborhood area and has not been benchmarked.
+
+`BinaryMorphologyConfig::add_elliptical_to_graph` lowers binary morphology with rounded elliptical row extents and supports primitive, opening, closing, gradient, top-hat, and black-hat transforms. It uses the existing border, channel, and alpha policies.
+
+With the `scientific` feature, `motionforge::scientific::fill_holes` fills host masks using four-connected exterior background. `object_contours` extracts eight-connected external polygons in pixel-center coordinates, omits nested contours, simplifies them and filters polygons below three square pixels. GPU-produced masks require explicit readback and conversion to `BinaryMask`. Vertex parity with AS/OpenCV is not guaranteed.
+
+GPU object segmentation primitives are available in `motionforge::algorithms` as graph builders:
+`add_object_distance_to_graph`, `add_object_peaks_to_graph`, `add_object_components_to_graph`,
+`add_object_marker_fallback_to_graph`, `add_object_watershed_to_graph`, and
+`add_object_fill_holes_to_graph`. Their work stays in the supplied `RenderGraph`. Distance is
+exact Euclidean in floating-point precision rather than OpenCV's mask-5 approximation; its alpha
+channel carries the foreground mask. The peak stage uses Gaussian sigma 1 and elliptical local
+maxima. Component propagation and watershed use caller-supplied fixed iteration budgets; checked
+buffers expose convergence and callers must reject nonzero statuses. A failed hole-fill component
+check returns a black image plus a nonzero status, not a valid empty result. The synchronous
+four-connected watershed uses explicit boundaries and preserves foreground extent; it is not an
+OpenCV queue-equivalent implementation. `examples/object_marker` demonstrates the graph and
+checks its final result. The direct distance scans and quadratic-radius neighborhood, as well as
+single-invocation convergence reductions and graph-size growth with iteration budgets, have not
+been benchmarked for production-scale images. `add_object_contour_edges_to_graph` emits directed
+pixel-cell boundary edges into a fixed-capacity GPU buffer, computes successor cycles, canonical
+IDs, ranks, signed integer areas, and lossless corner compaction on GPU, and supports up to
+`MAX_GPU_OBJECT_CONTOUR_EDGE_PIXELS` (2,097,152) pixels under the current 128 MiB storage-binding
+budget. `add_object_label_contour_edges_to_graph` uses the same pipeline with a converged watershed
+label buffer and returns separate rings for each foreground label. Include the contour buffer and
+label buffer in one ordered graph output batch, then call
+`GpuObjectContourEdges::decode(edge_words, Some(label_words))`. Binary masks use
+`decode(edge_words, None)`. Decoding validates records and serializes GPU-computed geometry and
+order; it does not infer or repair geometry. Both paths include hole rings and use cell-corner
+coordinates; diagonal foreground cells remain separate rings. The old pixel-center external and
+label polygon builders were removed. This pre-1.0 migration changes geometry and returns all rings
+instead of only external polygons; callers must migrate to the new graph builders and update
+expected winding/area semantics. OpenCV vertex parity and universal artifact freedom are not
+claimed. On the current adapter, a solid rectangle completed at 640x360 in about 81 ms with a
+14,745,600-byte buffer and at 1920x1080 in about 502 ms with a 132,710,400-byte buffer. These
+measurements demonstrate supported dimensions, not real-time throughput.
+
+Iterative component and watershed stages accept budgets of 1 through
+`MAX_OBJECT_GRAPH_ITERATIONS` (4096); larger or zero values return
+`ObjectThresholdError::InvalidIterationBudget` before adding passes. This bound limits graph
+construction, not GPU execution time or memory, and a status of zero is still required at output.

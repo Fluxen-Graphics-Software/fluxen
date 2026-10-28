@@ -124,11 +124,11 @@ pub use motionforge_onnx::{
 };
 #[cfg(feature = "scientific")]
 pub use motionforge_science::{
-    BinaryMask, BoundingBox, Centroid, ComponentConfig, Connectivity, DistanceMetric,
+    BinaryMask, BoundingBox, Centroid, ComponentConfig, Connectivity, ContourPoint, DistanceMetric,
     DistanceTransformConfig, LabelId, LabelImage, MaskStorage, MeasurementUnit, MeasurementValue,
-    ProbabilityMap, RegionColumn, RegionId, RegionRecord, RegionTable, RegionTableSchema,
-    ScienceError, connected_components, connected_components_with_config, distance_transform,
-    distance_transform_with_config,
+    ObjectContour, ProbabilityMap, RegionColumn, RegionId, RegionRecord, RegionTable,
+    RegionTableSchema, ScienceError, connected_components, connected_components_with_config,
+    distance_transform, distance_transform_with_config,
 };
 #[cfg(feature = "wgpu")]
 pub use motionforge_wgpu::{
@@ -231,11 +231,12 @@ pub mod scientific {
         ScalarType, ScientificDescriptorError, ScientificImageDesc, TensorDesc, TensorLayout, Unit,
     };
     pub use motionforge_science::{
-        BinaryMask, BoundingBox, Centroid, ComponentConfig, Connectivity, DistanceMetric,
-        DistanceTransformConfig, LabelId, LabelImage, MaskStorage, MeasurementUnit,
-        MeasurementValue, ProbabilityMap, RegionColumn, RegionId, RegionRecord, RegionTable,
-        RegionTableSchema, ScienceError, connected_components, connected_components_with_config,
-        distance_transform, distance_transform_with_config,
+        BinaryMask, BoundingBox, Centroid, ComponentConfig, Connectivity, ContourPoint,
+        DistanceMetric, DistanceTransformConfig, LabelId, LabelImage, MaskStorage, MeasurementUnit,
+        MeasurementValue, ObjectContour, ProbabilityMap, RegionColumn, RegionId, RegionRecord,
+        RegionTable, RegionTableSchema, ScienceError, connected_components,
+        connected_components_with_config, distance_transform, distance_transform_with_config,
+        fill_holes, object_contours,
     };
 
     /// Deterministic foreground-mask validation metrics in physical coordinates.

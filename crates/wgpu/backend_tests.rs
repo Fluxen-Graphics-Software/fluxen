@@ -3768,3 +3768,461 @@ textureStore(output_texture, vec3<i32>(id), vec4<f32>(1.0 - pixel.rgb, pixel.a))
         motionforge_gpu::SubmissionStatus::Ready
     );
 }
+
+#[test]
+fn executes_hsl_threshold_on_partial_workgroup() {
+    let width = 17;
+    let height = 1;
+    let mut pixels = [0, 255, 0, 255].repeat(width as usize);
+    pixels[..4].copy_from_slice(&[255, 0, 0, 123]);
+    pixels[64..68].copy_from_slice(&[255, 0, 32, 255]);
+    let mut expected = [0, 0, 0, 255].repeat(width as usize);
+    expected[..4].copy_from_slice(&[255, 255, 255, 255]);
+    expected[64..68].copy_from_slice(&[255, 255, 255, 255]);
+    let mut graph = RenderGraph::new();
+    let desc = TextureDesc::rgba8_2d(
+        width,
+        height,
+        TextureUsage::SAMPLED | TextureUsage::COPY_DST,
+    );
+    let input = graph.import_texture(desc).unwrap();
+    graph.add_upload(input, pixels).unwrap();
+    let output = motionforge_algorithms::HslThreshold::new([350.0, 10.0], [0.5, 1.0], [0.2, 0.8])
+        .unwrap()
+        .add_to_graph(&mut graph, input)
+        .unwrap();
+    let plan = graph.finish().unwrap();
+    let frame = FrameDesc {
+        image: desc,
+        color: ColorMetadata {
+            color_space: ColorSpace::Srgb,
+            alpha_mode: AlphaMode::Opaque,
+        },
+        timestamp: Timestamp(0.0),
+        index: 0,
+    };
+    let backend = match WgpuBackend::new() {
+        Ok(backend) => backend,
+        Err(error) => {
+            if std::env::var("MOTIONFORGE_REQUIRE_GPU").as_deref() == Ok("1") {
+                panic!("required GPU unavailable: {error}");
+            }
+            eprintln!("skipping HSL GPU validation: {error}");
+            return;
+        }
+    };
+    let mut executor = Executor::new(backend);
+    let (mut submission, mut readback) = executor
+        .backend_mut()
+        .execute_with_readback(&frame, &plan, output, width, height)
+        .unwrap();
+    let mut actual = Vec::new();
+    while !executor
+        .backend_mut()
+        .poll_readback_into(&mut readback, &mut actual)
+        .unwrap()
+    {
+        std::thread::yield_now();
+    }
+    assert_eq!(actual, expected, "HSL hue wrap mask mismatch");
+    assert_eq!(
+        executor.poll_submission(&mut submission).unwrap(),
+        SubmissionStatus::Ready
+    );
+}
+
+#[test]
+fn executes_gaussian_adaptive_threshold_for_dark_center() {
+    let width = 3;
+    let height = 3;
+    let mut pixels = [200, 200, 200, 255].repeat(9);
+    pixels[16..20].copy_from_slice(&[0, 0, 0, 255]);
+    let mut expected = [0, 0, 0, 255].repeat(9);
+    expected[16..20].copy_from_slice(&[255, 255, 255, 255]);
+    let mut graph = RenderGraph::new();
+    let desc = TextureDesc::rgba8_2d(
+        width,
+        height,
+        TextureUsage::SAMPLED | TextureUsage::COPY_DST,
+    );
+    let input = graph.import_texture(desc).unwrap();
+    graph.add_upload(input, pixels).unwrap();
+    let output = motionforge_algorithms::GaussianAdaptiveThreshold::new(1, 1.0)
+        .unwrap()
+        .add_to_graph(&mut graph, input)
+        .unwrap();
+    let plan = graph.finish().unwrap();
+    let frame = FrameDesc {
+        image: desc,
+        color: ColorMetadata {
+            color_space: ColorSpace::Srgb,
+            alpha_mode: AlphaMode::Opaque,
+        },
+        timestamp: Timestamp(0.0),
+        index: 0,
+    };
+    let backend = match WgpuBackend::new() {
+        Ok(backend) => backend,
+        Err(error) => {
+            if std::env::var("MOTIONFORGE_REQUIRE_GPU").as_deref() == Ok("1") {
+                panic!("required GPU unavailable: {error}");
+            }
+            eprintln!("skipping adaptive GPU validation: {error}");
+            return;
+        }
+    };
+    let mut executor = Executor::new(backend);
+    let (mut submission, mut readback) = executor
+        .backend_mut()
+        .execute_with_readback(&frame, &plan, output, width, height)
+        .unwrap();
+    let mut actual = Vec::new();
+    while !executor
+        .backend_mut()
+        .poll_readback_into(&mut readback, &mut actual)
+        .unwrap()
+    {
+        std::thread::yield_now();
+    }
+    assert_eq!(actual, expected, "Gaussian adaptive threshold mismatch");
+    assert_eq!(
+        executor.poll_submission(&mut submission).unwrap(),
+        SubmissionStatus::Ready
+    );
+}
+
+#[test]
+fn executes_elliptical_binary_dilation_as_cross_for_unit_radius() {
+    let width = 5;
+    let height = 5;
+    let mut pixels = [0, 0, 0, 255].repeat(25);
+    pixels[48..52].copy_from_slice(&[255, 255, 255, 255]);
+    let mut expected = [0, 0, 0, 255].repeat(25);
+    for index in [7, 11, 12, 13, 17] {
+        expected[index * 4..index * 4 + 4].copy_from_slice(&[255, 255, 255, 255]);
+    }
+    let mut graph = RenderGraph::new();
+    let desc = TextureDesc::rgba8_2d(
+        width,
+        height,
+        TextureUsage::SAMPLED | TextureUsage::COPY_DST,
+    );
+    let input = graph.import_texture(desc).unwrap();
+    graph.add_upload(input, pixels).unwrap();
+    let config = BinaryMorphologyConfig::new(128, MorphologyRadius::square(1).unwrap());
+    let output = config
+        .add_elliptical_to_graph(
+            &mut graph,
+            input,
+            MorphologyTransform::Primitive(MorphologyOperation::Dilate),
+        )
+        .unwrap();
+    let plan = graph.finish().unwrap();
+    let frame = FrameDesc {
+        image: desc,
+        color: ColorMetadata {
+            color_space: ColorSpace::Srgb,
+            alpha_mode: AlphaMode::Opaque,
+        },
+        timestamp: Timestamp(0.0),
+        index: 0,
+    };
+    let backend = match WgpuBackend::new() {
+        Ok(b) => b,
+        Err(error) => {
+            if std::env::var("MOTIONFORGE_REQUIRE_GPU").as_deref() == Ok("1") {
+                panic!("required GPU unavailable: {error}");
+            }
+            eprintln!("skipping elliptical GPU validation: {error}");
+            return;
+        }
+    };
+    let mut executor = Executor::new(backend);
+    let (mut submission, mut readback) = executor
+        .backend_mut()
+        .execute_with_readback(&frame, &plan, output, width, height)
+        .unwrap();
+    let mut actual = Vec::new();
+    while !executor
+        .backend_mut()
+        .poll_readback_into(&mut readback, &mut actual)
+        .unwrap()
+    {
+        std::thread::yield_now();
+    }
+    assert_eq!(actual, expected, "elliptical dilation mismatch");
+    assert_eq!(
+        executor.poll_submission(&mut submission).unwrap(),
+        SubmissionStatus::Ready
+    );
+}
+
+#[test]
+fn binary_morphology_applies_threshold_to_gray_pixels() {
+    let width = 5;
+    let height = 5;
+    let mut pixels = [0, 0, 0, 255].repeat(25);
+    pixels[48..52].copy_from_slice(&[127, 127, 127, 255]);
+    let expected = [0, 0, 0, 255].repeat(25);
+    let mut graph = RenderGraph::new();
+    let desc = TextureDesc::rgba8_2d(
+        width,
+        height,
+        TextureUsage::SAMPLED | TextureUsage::COPY_DST,
+    );
+    let input = graph.import_texture(desc).unwrap();
+    graph.add_upload(input, pixels).unwrap();
+    let config = BinaryMorphologyConfig::new(128, MorphologyRadius::square(1).unwrap());
+    let output = config
+        .add_elliptical_to_graph(
+            &mut graph,
+            input,
+            MorphologyTransform::Primitive(MorphologyOperation::Dilate),
+        )
+        .unwrap();
+    let plan = graph.finish().unwrap();
+    let frame = FrameDesc {
+        image: desc,
+        color: ColorMetadata {
+            color_space: ColorSpace::Srgb,
+            alpha_mode: AlphaMode::Opaque,
+        },
+        timestamp: Timestamp(0.0),
+        index: 0,
+    };
+    let backend = match WgpuBackend::new() {
+        Ok(b) => b,
+        Err(error) => {
+            if std::env::var("MOTIONFORGE_REQUIRE_GPU").as_deref() == Ok("1") {
+                panic!("required GPU unavailable: {error}");
+            }
+            eprintln!("skipping elliptical GPU validation: {error}");
+            return;
+        }
+    };
+    let mut executor = Executor::new(backend);
+    let (mut submission, mut readback) = executor
+        .backend_mut()
+        .execute_with_readback(&frame, &plan, output, width, height)
+        .unwrap();
+    let mut actual = Vec::new();
+    while !executor
+        .backend_mut()
+        .poll_readback_into(&mut readback, &mut actual)
+        .unwrap()
+    {
+        std::thread::yield_now();
+    }
+    assert_eq!(actual, expected, "binary threshold mismatch");
+    assert_eq!(
+        executor.poll_submission(&mut submission).unwrap(),
+        SubmissionStatus::Ready
+    );
+}
+
+#[test]
+fn executes_object_distance_transform_on_gpu_against_fixed_reference() {
+    let width = 3;
+    let height = 3;
+    let mut pixels = [255, 255, 255, 255].repeat(9);
+    pixels[16..20].copy_from_slice(&[0, 0, 0, 255]);
+    let mut graph = RenderGraph::new();
+    let desc = TextureDesc::rgba8_2d(
+        width,
+        height,
+        TextureUsage::SAMPLED | TextureUsage::COPY_DST,
+    );
+    let input = graph.import_texture(desc).unwrap();
+    graph.add_upload(input, pixels).unwrap();
+    let output = motionforge_algorithms::add_object_distance_to_graph(&mut graph, input).unwrap();
+    let plan = graph.finish().unwrap();
+    let frame = FrameDesc {
+        image: desc,
+        color: ColorMetadata {
+            color_space: ColorSpace::Srgb,
+            alpha_mode: AlphaMode::Opaque,
+        },
+        timestamp: Timestamp(0.0),
+        index: 0,
+    };
+    let backend = match WgpuBackend::new() {
+        Ok(b) => b,
+        Err(error) => {
+            if std::env::var("MOTIONFORGE_REQUIRE_GPU").as_deref() == Ok("1") {
+                panic!("required GPU unavailable: {error}");
+            }
+            eprintln!("skipping distance GPU validation: {error}");
+            return;
+        }
+    };
+    let mut executor = Executor::new(backend);
+    let (mut submission, mut readback) = executor
+        .backend_mut()
+        .execute_with_readback(&frame, &plan, output, width, height)
+        .unwrap();
+    let mut actual = Vec::new();
+    while !executor
+        .backend_mut()
+        .poll_readback_into(&mut readback, &mut actual)
+        .unwrap()
+    {
+        std::thread::yield_now();
+    }
+    let expected = [
+        2.0_f32.sqrt(),
+        1.0,
+        2.0_f32.sqrt(),
+        1.0,
+        0.0,
+        1.0,
+        2.0_f32.sqrt(),
+        1.0,
+        2.0_f32.sqrt(),
+    ];
+    assert_eq!(actual.len(), 9 * 16);
+    for (i, &want) in expected.iter().enumerate() {
+        let got = f32::from_ne_bytes(actual[i * 16..i * 16 + 4].try_into().unwrap());
+        assert!(
+            (got - want).abs() < 1e-5,
+            "distance mismatch at {i}: {got} versus {want}"
+        );
+    }
+    assert_eq!(
+        executor.poll_submission(&mut submission).unwrap(),
+        SubmissionStatus::Ready
+    );
+}
+
+#[test]
+fn gpu_object_distance_peaks_select_center_of_single_object() {
+    let width = 5;
+    let height = 1;
+    let input_pixels = [
+        [0, 0, 0, 255],
+        [255, 255, 255, 255],
+        [255, 255, 255, 255],
+        [255, 255, 255, 255],
+        [0, 0, 0, 255],
+    ]
+    .concat();
+    let expected = [
+        [0, 0, 0, 255],
+        [0, 0, 0, 255],
+        [255, 255, 255, 255],
+        [0, 0, 0, 255],
+        [0, 0, 0, 255],
+    ]
+    .concat();
+    let mut graph = RenderGraph::new();
+    let desc = TextureDesc::rgba8_2d(
+        width,
+        height,
+        TextureUsage::SAMPLED | TextureUsage::COPY_DST,
+    );
+    let input = graph.import_texture(desc).unwrap();
+    graph.add_upload(input, input_pixels).unwrap();
+    let distances =
+        motionforge_algorithms::add_object_distance_to_graph(&mut graph, input).unwrap();
+    let output =
+        motionforge_algorithms::add_object_peaks_to_graph(&mut graph, distances, 1).unwrap();
+    let plan = graph.finish().unwrap();
+    let frame = FrameDesc {
+        image: desc,
+        color: ColorMetadata {
+            color_space: ColorSpace::Srgb,
+            alpha_mode: AlphaMode::Opaque,
+        },
+        timestamp: Timestamp(0.0),
+        index: 0,
+    };
+    let backend = match WgpuBackend::new() {
+        Ok(b) => b,
+        Err(error) => {
+            if std::env::var("MOTIONFORGE_REQUIRE_GPU").as_deref() == Ok("1") {
+                panic!("required GPU unavailable: {error}");
+            }
+            eprintln!("skipping GPU peak validation: {error}");
+            return;
+        }
+    };
+    let mut executor = Executor::new(backend);
+    let (mut submission, mut readback) = executor
+        .backend_mut()
+        .execute_with_readback(&frame, &plan, output, width, height)
+        .unwrap();
+    let mut actual = Vec::new();
+    while !executor
+        .backend_mut()
+        .poll_readback_into(&mut readback, &mut actual)
+        .unwrap()
+    {
+        std::thread::yield_now();
+    }
+    assert_eq!(actual, expected, "GPU peak detection mismatch");
+    assert_eq!(
+        executor.poll_submission(&mut submission).unwrap(),
+        SubmissionStatus::Ready
+    );
+}
+
+#[test]
+fn gpu_object_boundary_extracts_outer_pixels_of_filled_square() {
+    let width = 5;
+    let height = 5;
+    let mut pixels = [0, 0, 0, 255].repeat(25);
+    for y in 1..4 {
+        for x in 1..4 {
+            let i = (y * 5 + x) * 4;
+            pixels[i..i + 4].copy_from_slice(&[255, 255, 255, 255]);
+        }
+    }
+    let mut expected = pixels.clone();
+    expected[48..52].copy_from_slice(&[0, 0, 0, 255]);
+    let mut graph = RenderGraph::new();
+    let desc = TextureDesc::rgba8_2d(
+        width,
+        height,
+        TextureUsage::SAMPLED | TextureUsage::COPY_DST,
+    );
+    let input = graph.import_texture(desc).unwrap();
+    graph.add_upload(input, pixels).unwrap();
+    let output = motionforge_algorithms::add_object_boundary_to_graph(&mut graph, input).unwrap();
+    let plan = graph.finish().unwrap();
+    let frame = FrameDesc {
+        image: desc,
+        color: ColorMetadata {
+            color_space: ColorSpace::Srgb,
+            alpha_mode: AlphaMode::Opaque,
+        },
+        timestamp: Timestamp(0.0),
+        index: 0,
+    };
+    let backend = match WgpuBackend::new() {
+        Ok(b) => b,
+        Err(e) => {
+            if std::env::var("MOTIONFORGE_REQUIRE_GPU").as_deref() == Ok("1") {
+                panic!("GPU required: {e}");
+            }
+            eprintln!("skipping object boundary: {e}");
+            return;
+        }
+    };
+    let mut executor = Executor::new(backend);
+    let (mut submission, mut readback) = executor
+        .backend_mut()
+        .execute_with_readback(&frame, &plan, output, width, height)
+        .unwrap();
+    let mut actual = Vec::new();
+    while !executor
+        .backend_mut()
+        .poll_readback_into(&mut readback, &mut actual)
+        .unwrap()
+    {
+        std::thread::yield_now();
+    }
+    assert_eq!(actual, expected, "GPU boundary mask mismatch");
+    assert_eq!(
+        executor.poll_submission(&mut submission).unwrap(),
+        SubmissionStatus::Ready
+    );
+}

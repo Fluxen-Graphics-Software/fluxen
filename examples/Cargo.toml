@@ -148,3 +148,7 @@ path = "verify.rs"
 
 [dependencies]
 motionforge = { workspace = true, features = ["scientific", "onnx", "ome-tiff", "ome-zarr"] }
+
+[[bin]]
+name = "object-marker"
+path = "object_marker/main.rs"

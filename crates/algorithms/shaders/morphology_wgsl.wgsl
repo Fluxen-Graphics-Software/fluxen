@@ -7,8 +7,8 @@ struct Params {
     channels: u32,
     alpha: u32,
     border: u32,
-    threshold: u32,
     binary: u32,
+    threshold: u32,
     padding: vec2<u32>,
     border_value: vec4<f32>,
 };
@@ -94,6 +94,11 @@ fn main(@builtin(global_invocation_id) id: vec3<u32>) {
 
     for (var offset_y: i32 = -i32(params.radius_y); offset_y <= i32(params.radius_y); offset_y = offset_y + 1) {
         for (var offset_x: i32 = -i32(params.radius_x); offset_x <= i32(params.radius_x); offset_x = offset_x + 1) {
+            if (params.padding.x == 1u && params.radius_y > 0u) {
+                let relative_y = f32(offset_y) / f32(params.radius_y);
+                let row_radius = i32(round(f32(params.radius_x) * sqrt(max(0.0, 1.0 - relative_y * relative_y))));
+                if (abs(offset_x) > row_radius) { continue; }
+            }
             let sample = project_sample(sample_pixel(coordinate + vec2<i32>(offset_x, offset_y)));
             if (params.channels == 0u) {
                 let value = luma(sample);

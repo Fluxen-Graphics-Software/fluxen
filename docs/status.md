@@ -1,5 +1,39 @@
 # MotionForge Status
 
+## 2026-10-28 Object Marker GPU segmentation slice
+
+The scalable binary contour edge path now runs entirely in the existing render graph: parallel
+cell-edge emission, local successor linking with an explicit diagonal-saddle rule, pointer-jump
+cycle identity and ordering, signed integer area, and lossless corner compaction. The only host
+work after buffer readback is validating and serializing GPU-produced records into ordered rings.
+An independent CPU edge-topology oracle covers all 4x4 masks; strict GPU fixtures compare diagonal
+saddles, holes, nested islands, and thin lines. Strict GPU rectangle runs completed at 640x360 in
+80.756 ms with 14,745,600 bytes read back and at 1920x1080 in 501.636 ms with 132,710,400 bytes;
+both returned four corners and the expected cell area. Full HD is therefore a tested supported
+extent, though the measured latency is not real-time throughput. Binary and watershed-label
+contours now use the same scalable cell-edge pipeline; label cycles stay separate on GPU, and
+readback returns ordered rings tagged with the corresponding label. The former serial
+pixel-center polygon builders and shader were removed. The new maximum is 2,097,152 pixels based
+on a 128 MiB per-binding limit; larger memory requirements and adversarial full-resolution
+patterns still need measurement. See
+`docs/audits/2026-10-28/object-marker-scalable-contours/decision.md`.
+
+Object segmentation now has graph-native HSL and Gaussian adaptive masks, elliptical binary
+morphology, four-connected hole fill, distance and peak detection, marker fallback, component
+labeling, and a bounded GPU marker watershed. The touching-disk example checks distinct labels,
+boundaries, and convergence. Binary morphology's previously reversed threshold/binary uniform
+fields were corrected and covered by a GPU regression test. All intermediate autosplit resources
+remain on the GPU; final output readback is explicit. Component and watershed iteration budgets
+require checking status, including nonconvergence and missing marker states.
+
+This is not full AS parity or a production-ready Object Marker: Euclidean distance differs from
+OpenCV mask-5, Gaussian and HSL quantization/shift semantics differ, and the synchronous watershed
+is not OpenCV's queue algorithm. The direct kernels and serial convergence checks are not yet
+benchmarked on production images. Cell-edge contours use pixel-cell coordinates and preserve
+holes, unlike the removed external-only pixel-center API; real AS fixture comparisons are still
+required. See
+`docs/audits/2026-10-28/object-marker/hsl-selection.md` for evidence and visual review.
+
 ## 2026-10-28 bounded GraphSession host-staged external execution
 
 `GraphSession::new_host_staged` and `GraphSession::process_host_staged` now execute the existing

@@ -175,7 +175,248 @@ fn main() -> Result<(), String> {
     verify_scientific_workflow(&root)?;
     verify_onnx_segmentation(&root)?;
     verify_morphology(&root)?;
+    verify_object_marker(&root)?;
     println!("verified all registered examples");
+    Ok(())
+}
+
+fn verify_object_marker(root: &Path) -> Result<(), String> {
+    let showcase_input = decode_one(root, "object_marker/input/showcase-%03d.png")?;
+    let showcase_output = decode_one(root, "object_marker/output/showcase-mask-%03d.png")?;
+    if showcase_input.width != 640
+        || showcase_input.height != 360
+        || showcase_output.width != showcase_input.width
+        || showcase_output.height != showcase_input.height
+    {
+        return Err("object marker showcase must be a 640x360 input and mask".into());
+    }
+    let mut selected = 0usize;
+    for (index, (source, mask)) in showcase_input
+        .pixels
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .zip(showcase_output.pixels.as_chunks::<4>().0.iter())
+        .enumerate()
+    {
+        let expected = if source[0] > source[1] && source[0] > source[2] {
+            selected += 1;
+            255
+        } else {
+            0
+        };
+        if *mask != [expected, expected, expected, 255] {
+            return Err(format!(
+                "object marker showcase mask mismatch at pixel {index}: {mask:?}"
+            ));
+        }
+    }
+    if selected < 20_000 {
+        return Err(format!(
+            "object marker showcase selected too few pixels: {selected}"
+        ));
+    }
+    let input = decode_one(root, "object_marker/input/frame-%03d.png")?;
+    let output = decode_one(root, "object_marker/output/mask-%03d.png")?;
+    if input.width != output.width || input.height != output.height {
+        return Err("object marker extent mismatch".into());
+    }
+    for (index, (source, mask)) in input
+        .pixels
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .zip(output.pixels.as_chunks::<4>().0.iter())
+        .enumerate()
+    {
+        let expected = if source[0] > source[1] { 255 } else { 0 };
+        if *mask != [expected, expected, expected, 255] {
+            return Err(format!(
+                "object marker mask mismatch at pixel {index}: {mask:?}"
+            ));
+        }
+    }
+    let adaptive_input = decode_one(root, "object_marker/input/adaptive-%03d.png")?;
+    let adaptive_output = decode_one(root, "object_marker/output/adaptive-%03d.png")?;
+    if adaptive_input.width != adaptive_output.width
+        || adaptive_input.height != adaptive_output.height
+    {
+        return Err("adaptive threshold extent mismatch".into());
+    }
+    for (index, (source, mask)) in adaptive_input
+        .pixels
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .zip(adaptive_output.pixels.as_chunks::<4>().0.iter())
+        .enumerate()
+    {
+        let expected = if source[0] == 0 { 255 } else { 0 };
+        if *mask != [expected, expected, expected, 255] {
+            return Err(format!(
+                "adaptive threshold mismatch at pixel {index}: {mask:?}"
+            ));
+        }
+    }
+    let ellipse_input = decode_one(root, "object_marker/input/ellipse-%03d.png")?;
+    let ellipse_output = decode_one(root, "object_marker/output/ellipse-%03d.png")?;
+    if ellipse_input.width != ellipse_output.width || ellipse_input.height != ellipse_output.height
+    {
+        return Err("elliptical morphology extent mismatch".into());
+    }
+    for (index, mask) in ellipse_output.pixels.as_chunks::<4>().0.iter().enumerate() {
+        let x = index as u32 % ellipse_output.width;
+        let y = index as u32 / ellipse_output.width;
+        let expected = if x.abs_diff(8) + y.abs_diff(4) <= 1 {
+            255
+        } else {
+            0
+        };
+        if *mask != [expected, expected, expected, 255] {
+            return Err(format!(
+                "elliptical mask mismatch at pixel {index}: {mask:?}"
+            ));
+        }
+    }
+    let gpu_contours =
+        std::fs::read_to_string(root.join("object_marker/output/gpu-mask-contours.txt"))
+            .map_err(|error| format!("GPU contour artifact from mask: {error}"))?;
+    if gpu_contours != "110 4\n-2 4\n" {
+        return Err(format!("GPU contour mismatch from mask: {gpu_contours}"));
+    }
+    let contours = std::fs::read_to_string(root.join("object_marker/output/contours.txt"))
+        .map_err(|error| format!("GPU contour artifact: {error}"))?;
+    if contours != "90 4\n-2 4\n" {
+        return Err(format!("GPU contour artifact mismatch: {contours}"));
+    }
+    let distance_input = decode_one(root, "object_marker/input/distance-%03d.png")?;
+    let distance_output = decode_one(root, "object_marker/output/distance-%03d.png")?;
+    if distance_input.width != distance_output.width
+        || distance_input.height != distance_output.height
+    {
+        return Err("distance extent mismatch".into());
+    }
+    for (index, pixel) in distance_output.pixels.as_chunks::<4>().0.iter().enumerate() {
+        let x = index as u32 % distance_output.width;
+        let y = index as u32 / distance_output.width;
+        let dx = x.abs_diff(8) as f32;
+        let dy = y.abs_diff(4) as f32;
+        let expected = ((dx * dx + dy * dy).sqrt() * 25.0)
+            .round()
+            .clamp(0.0, 255.0) as u8;
+        if *pixel != [expected, expected, expected, 255] {
+            return Err(format!(
+                "distance mismatch at pixel {index}: {pixel:?}, expected {expected}"
+            ));
+        }
+    }
+    let autosplit_input = decode_one(root, "object_marker/input/autosplit-%03d.png")?;
+    let autosplit_output = decode_one(root, "object_marker/output/autosplit-%03d.png")?;
+    if autosplit_input.width != autosplit_output.width
+        || autosplit_input.height != autosplit_output.height
+    {
+        return Err("autosplit extent mismatch".into());
+    }
+    let left = ((180 * autosplit_output.width + 280) * 4) as usize;
+    let right = ((180 * autosplit_output.width + 360) * 4) as usize;
+    if autosplit_output.pixels[left..left + 4] != [220, 64, 64, 255]
+        || autosplit_output.pixels[right..right + 4] != [64, 160, 255, 255]
+    {
+        return Err("autosplit disk centers were not separated".into());
+    }
+    if !autosplit_output
+        .pixels
+        .as_chunks::<4>()
+        .0
+        .contains(&[255, 255, 255, 255])
+    {
+        return Err("autosplit boundary is missing".into());
+    }
+    let autosplit_contours =
+        std::fs::read_to_string(root.join("object_marker/output/autosplit-contours.txt"))
+            .map_err(|error| format!("per-label contour artifact: {error}"))?;
+    let contour_records: Vec<_> = autosplit_contours
+        .lines()
+        .map(|line| {
+            let values: Vec<_> = line
+                .split_whitespace()
+                .map(|value| value.parse::<i64>().map_err(|error| error.to_string()))
+                .collect::<Result<_, _>>()?;
+            if values.len() != 3 {
+                return Err("contour record must have label, area, and vertex count".to_owned());
+            }
+            Ok((values[0], values[1], values[2]))
+        })
+        .collect::<Result<_, String>>()?;
+    let labels: std::collections::BTreeSet<_> = contour_records.iter().map(|r| r.0).collect();
+    if contour_records.len() != 2
+        || labels.len() != 2
+        || contour_records
+            .iter()
+            .any(|(_, area, vertices)| *area <= 0 || *vertices < 4)
+    {
+        return Err(format!(
+            "per-label contour contract mismatch: {autosplit_contours}"
+        ));
+    }
+    let contour_overlay = decode_one(root, "object_marker/output/autosplit-contours-%03d.png")?;
+    if contour_overlay.width != autosplit_output.width
+        || contour_overlay.height != autosplit_output.height
+    {
+        return Err("autosplit contour overlay extent mismatch".into());
+    }
+    for color in [[255, 32, 32, 255], [32, 255, 96, 255]] {
+        let count = contour_overlay
+            .pixels
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .filter(|pixel| **pixel == color)
+            .count();
+        if count < 8 {
+            return Err(format!("autosplit contour color {color:?} is missing"));
+        }
+    }
+    let boundary = decode_one(root, "object_marker/output/boundary-%03d.png")?;
+    for (index, pixel) in boundary.pixels.as_chunks::<4>().0.iter().enumerate() {
+        let x = index as u32 % boundary.width;
+        let y = index as u32 / boundary.width;
+        let expected = if (4..=12).contains(&x)
+            && (2..=6).contains(&y)
+            && (x == 4 || x == 12 || y == 2 || y == 6)
+        {
+            255
+        } else {
+            0
+        };
+        if *pixel != [expected, expected, expected, 255] {
+            return Err(format!("boundary mismatch at pixel {index}: {pixel:?}"));
+        }
+    }
+    let hole_input = decode_one(root, "object_marker/input/holes-%03d.png")?;
+    let hole_output = decode_one(root, "object_marker/output/holes-%03d.png")?;
+    if hole_input.width != hole_output.width || hole_input.height != hole_output.height {
+        return Err("hole filling extent mismatch".into());
+    }
+    for (index, (input, output)) in hole_input
+        .pixels
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .zip(hole_output.pixels.as_chunks::<4>().0.iter())
+        .enumerate()
+    {
+        let expected = if index == (4 * hole_input.width + 8) as usize {
+            255
+        } else {
+            input[0]
+        };
+        if *output != [expected, expected, expected, 255] {
+            return Err(format!(
+                "hole filling mismatch at pixel {index}: {output:?}"
+            ));
+        }
+    }
     Ok(())
 }
 

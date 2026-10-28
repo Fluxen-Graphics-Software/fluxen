@@ -434,6 +434,94 @@ impl GrayscaleMorphologyConfig {
 }
 
 impl BinaryMorphologyConfig {
+    /// Lowers an elliptical binary primitive or composite transform into the graph.
+    /// Rows use rounded ellipse extents, including the center pixel for zero radii.
+    pub fn add_elliptical_to_graph(
+        self,
+        graph: &mut RenderGraph,
+        input: TextureId,
+        transform: MorphologyTransform,
+    ) -> Result<TextureId, MorphologyGraphError> {
+        match transform {
+            MorphologyTransform::Primitive(op) => self.add_elliptical_primitive(graph, input, op),
+            MorphologyTransform::Opening => {
+                let intermediate =
+                    self.add_elliptical_primitive(graph, input, MorphologyOperation::Erode)?;
+                self.add_elliptical_primitive(graph, intermediate, MorphologyOperation::Dilate)
+            }
+            MorphologyTransform::Closing => {
+                let intermediate =
+                    self.add_elliptical_primitive(graph, input, MorphologyOperation::Dilate)?;
+                self.add_elliptical_primitive(graph, intermediate, MorphologyOperation::Erode)
+            }
+            MorphologyTransform::Gradient => {
+                let dilated =
+                    self.add_elliptical_primitive(graph, input, MorphologyOperation::Dilate)?;
+                let eroded =
+                    self.add_elliptical_primitive(graph, input, MorphologyOperation::Erode)?;
+                MorphologyConfig::Binary(self).add_arithmetic_to_graph(
+                    graph,
+                    [dilated, eroded],
+                    input,
+                    0,
+                )
+            }
+            MorphologyTransform::TopHat => {
+                let opened =
+                    self.add_elliptical_to_graph(graph, input, MorphologyTransform::Opening)?;
+                MorphologyConfig::Binary(self).add_arithmetic_to_graph(
+                    graph,
+                    [input, opened],
+                    input,
+                    1,
+                )
+            }
+            MorphologyTransform::BlackHat => {
+                let closed =
+                    self.add_elliptical_to_graph(graph, input, MorphologyTransform::Closing)?;
+                MorphologyConfig::Binary(self).add_arithmetic_to_graph(
+                    graph,
+                    [closed, input],
+                    input,
+                    2,
+                )
+            }
+        }
+    }
+    fn add_elliptical_primitive(
+        self,
+        graph: &mut RenderGraph,
+        input: TextureId,
+        operation: MorphologyOperation,
+    ) -> Result<TextureId, MorphologyGraphError> {
+        let desc = graph
+            .texture_desc(input)
+            .ok_or(GraphError::UnknownTexture { texture: input })?;
+        validate_texture(desc)?;
+        let output = graph.create_texture(TextureDesc {
+            format: PixelFormat::Rgba8,
+            usage: TextureUsage::SAMPLED | TextureUsage::STORAGE,
+            ..desc
+        })?;
+        let shader = ShaderId::new("motionforge.morphology");
+        graph.register_wgsl(shader.clone(), MORPHOLOGY_WGSL)?;
+        let mut parameters = self.parameters(operation, desc.extent.width, desc.extent.height);
+        write_u32(&mut parameters, 40, 1);
+        graph.add_compute_pass(ComputePass {
+            label: format!("elliptical binary morphology {operation:?}"),
+            shader,
+            reads: vec![input],
+            writes: vec![output],
+            workgroups: [
+                desc.extent.width.div_ceil(16),
+                desc.extent.height.div_ceil(16),
+                1,
+            ],
+            parameters,
+        })?;
+        Ok(output)
+    }
+
     /// Lowers binary RGBA8 morphology with threshold-before-reduction semantics.
     pub fn add_to_graph(
         self,

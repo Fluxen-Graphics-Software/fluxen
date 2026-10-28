@@ -147,3 +147,135 @@ fn workflow_configuration_rejects_invalid_physical_inputs_with_typed_errors() {
         Err(TrackingError::InvalidSpacing)
     );
 }
+
+#[test]
+fn fill_holes_retains_border_connected_background() {
+    use motionforge_science::{BinaryMask, fill_holes};
+    let mask = BinaryMask::from_bools(
+        5,
+        5,
+        vec![
+            false, false, false, false, false, false, true, true, true, false, false, true, false,
+            true, false, false, true, true, true, false, false, false, false, false, false,
+        ],
+    )
+    .unwrap();
+    let filled = fill_holes(&mask);
+    assert!(filled.is_foreground(2, 2));
+    assert!(!filled.is_foreground(0, 0));
+    assert!(filled.is_foreground(1, 1));
+}
+
+#[test]
+fn fill_holes_uses_four_connected_background() {
+    use motionforge_science::{BinaryMask, fill_holes};
+    let mask = BinaryMask::from_bools(
+        3,
+        3,
+        vec![false, true, true, true, false, true, true, true, true],
+    )
+    .unwrap();
+    let filled = fill_holes(&mask);
+    assert!(!filled.is_foreground(0, 0));
+    assert!(
+        filled.is_foreground(1, 1),
+        "diagonal background is not four-connected"
+    );
+}
+
+#[test]
+fn object_contours_trace_external_rectangle_and_reject_singleton() {
+    use motionforge_science::{BinaryMask, object_contours};
+    let mut values = vec![false; 49];
+    for y in 1..=4 {
+        for x in 1..=4 {
+            values[y * 7 + x] = true;
+        }
+    }
+    values[6 * 7 + 6] = true;
+    let mask = BinaryMask::from_bools(7, 7, values).unwrap();
+    let contours = object_contours(&mask).unwrap();
+    assert_eq!(contours.len(), 1);
+    assert_eq!(contours[0].area, 9.0);
+    assert_eq!(contours[0].vertices.len(), 4);
+    assert_ne!(contours[0].vertices.first(), contours[0].vertices.last());
+}
+
+#[test]
+fn object_contours_ignore_holes() {
+    use motionforge_science::{BinaryMask, object_contours};
+    let mut values = vec![false; 49];
+    for y in 1..=5 {
+        for x in 1..=5 {
+            values[y * 7 + x] = true;
+        }
+    }
+    values[3 * 7 + 3] = false;
+    let mask = BinaryMask::from_bools(7, 7, values).unwrap();
+    let contours = object_contours(&mask).unwrap();
+    assert_eq!(contours.len(), 1);
+    assert_eq!(contours[0].area, 16.0);
+}
+
+#[test]
+fn object_contours_ignore_components_nested_in_holes() {
+    use motionforge_science::{BinaryMask, object_contours};
+    let mut values = vec![false; 121];
+    for y in 1..10 {
+        for x in 1..10 {
+            if x == 1 || x == 9 || y == 1 || y == 9 {
+                values[y * 11 + x] = true;
+            }
+        }
+    }
+    for y in 4..7 {
+        for x in 4..7 {
+            values[y * 11 + x] = true;
+        }
+    }
+    let mask = BinaryMask::from_bools(11, 11, values).unwrap();
+    let contours = object_contours(&mask).unwrap();
+    assert_eq!(
+        contours.len(),
+        1,
+        "nested object should not be an external contour"
+    );
+    assert_eq!(contours[0].area, 64.0);
+}
+
+#[test]
+fn object_contour_tracing_terminates_on_all_three_by_three_masks() {
+    use motionforge_science::{BinaryMask, object_contours};
+    for bits in 0_u32..512 {
+        let values = (0..9).map(|index| bits & (1 << index) != 0).collect();
+        let mask = BinaryMask::from_bools(3, 3, values).unwrap();
+        assert!(
+            object_contours(&mask).is_ok(),
+            "contour did not close for mask {bits:09b}"
+        );
+    }
+}
+
+#[test]
+fn contour_area_describes_the_simplified_polygon() {
+    use motionforge_science::{BinaryMask, object_contours};
+    for bits in 0_u32..65536 {
+        let values = (0..16).map(|index| bits & (1 << index) != 0).collect();
+        let mask = BinaryMask::from_bools(4, 4, values).unwrap();
+        for contour in object_contours(&mask).unwrap() {
+            let vertices = &contour.vertices;
+            let area = vertices
+                .iter()
+                .zip(vertices.iter().cycle().skip(1))
+                .take(vertices.len())
+                .map(|(a, b)| a.x * b.y - b.x * a.y)
+                .sum::<f64>()
+                .abs()
+                * 0.5;
+            assert_eq!(
+                contour.area, area,
+                "area differs from exported polygon for mask {bits:016b}"
+            );
+        }
+    }
+}
