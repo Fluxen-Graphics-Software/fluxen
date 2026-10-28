@@ -845,13 +845,14 @@ pub fn add_object_boundary_to_graph(
 
 /// GPU edge records for deterministic cell-boundary cycles.
 ///
-/// The readback contains four `u32` words per pixel-side slot in row-major order:
-/// `(active, cycle_id, rank, signed_area2)`. Each foreground pixel contributes at most four
-/// directed cell edges. The GPU computes cycle identity, rank, area, and corner compaction; host
+/// The readback contains three `u32` words per pixel-side slot in row-major order:
+/// `(cycle_id, active_and_rank, signed_area2)`. The high rank bit marks an active corner; inactive
+/// slots use zero and nonzero low-bit values encode pipeline errors. Each foreground pixel
+/// contributes at most four directed cell edges. The GPU computes cycle identity, rank, area, and corner compaction; host
 /// code only groups records by cycle and rank when materializing rings.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct GpuObjectContourEdges {
-    /// Storage buffer containing one record per possible pixel-side edge.
+    /// Storage buffer containing a packed three-word record per possible pixel-side edge.
     pub buffer: BufferId,
     /// Number of bytes to read back from the edge record buffer.
     pub byte_len: u64,
@@ -981,15 +982,19 @@ impl GpuObjectContourEdges {
         }
         let pixel_count = self.width as usize * self.height as usize;
         let mut rings = BTreeMap::<u32, Vec<(u32, GpuContourPoint, i32, Option<u32>)>>::new();
-        for (slot, record) in words.as_chunks::<4>().0.iter().enumerate() {
-            match record[0] {
-                0 => continue,
-                1 => {}
-                state => return Err(GpuContourDecodeError::InvalidEdgeState { slot, state }),
+        for (slot, record) in words.as_chunks::<3>().0.iter().enumerate() {
+            if record[1] == 0 {
+                continue;
+            }
+            if record[1] & 0x8000_0000 == 0 {
+                return Err(GpuContourDecodeError::InvalidEdgeState {
+                    slot,
+                    state: record[1],
+                });
             }
             if slot >= pixel_count * 4 {
                 return Err(GpuContourDecodeError::WordCount {
-                    expected: pixel_count * 16,
+                    expected: pixel_count * 12,
                     actual: words.len(),
                 });
             }
@@ -1005,13 +1010,15 @@ impl GpuObjectContourEdges {
             let label = labels.map(|labels| labels[pixel]);
             if label.is_some_and(|label| label <= 1 || label == u32::MAX) {
                 return Err(GpuContourDecodeError::InvalidRing {
-                    cycle_id: record[1],
+                    cycle_id: record[0],
                 });
             }
-            rings
-                .entry(record[1])
-                .or_default()
-                .push((record[2], point, record[3] as i32, label));
+            rings.entry(record[0]).or_default().push((
+                record[1] & 0x7fff_ffff,
+                point,
+                record[2] as i32,
+                label,
+            ));
         }
         let mut output = Vec::with_capacity(rings.len());
         for (cycle_id, mut vertices) in rings {
@@ -1120,15 +1127,18 @@ fn add_object_contour_edges_impl(
     let edge_count = pixels
         .checked_mul(4)
         .ok_or(ObjectThresholdError::InvalidRange)?;
-    let byte_len = u64::from(edge_count)
+    let intermediate_byte_len = u64::from(edge_count)
         .checked_mul(16)
         .ok_or(ObjectThresholdError::InvalidRange)?;
+    let byte_len = u64::from(edge_count)
+        .checked_mul(12)
+        .ok_or(ObjectThresholdError::InvalidRange)?;
     let first = graph.create_buffer(BufferDesc::new(
-        byte_len,
+        intermediate_byte_len,
         BufferUsage::STORAGE | BufferUsage::COPY_SRC,
     ))?;
     let second = graph.create_buffer(BufferDesc::new(
-        byte_len,
+        intermediate_byte_len,
         BufferUsage::STORAGE | BufferUsage::COPY_SRC,
     ))?;
     let dimensions = [desc.extent.width, desc.extent.height, edge_count, 0]

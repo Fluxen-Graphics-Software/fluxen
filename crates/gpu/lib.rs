@@ -565,6 +565,8 @@ pub struct OutputBinding {
     pub name: String,
     /// Logical resource selected as the result.
     pub resource: OutputResource,
+    /// Optional byte range when reading a storage-buffer output.
+    pub buffer_range: Option<BufferRange>,
 }
 
 impl OutputBinding {
@@ -573,7 +575,14 @@ impl OutputBinding {
         Self {
             name: name.into(),
             resource,
+            buffer_range: None,
         }
+    }
+
+    /// Limits a storage-buffer output readback to a validated range.
+    pub fn with_buffer_range(mut self, range: BufferRange) -> Self {
+        self.buffer_range = Some(range);
+        self
     }
 }
 
@@ -614,6 +623,8 @@ pub enum GraphBindingError {
     EmptyName,
     /// Two bindings use the same name.
     DuplicateName { name: String },
+    /// A byte range was attached to a non-buffer output.
+    BufferRangeRequiresBuffer,
 }
 
 impl fmt::Display for GraphBindingError {
@@ -622,6 +633,9 @@ impl fmt::Display for GraphBindingError {
             Self::EmptyName => formatter.write_str("graph binding name must not be empty"),
             Self::DuplicateName { name } => {
                 write!(formatter, "graph binding name {name:?} is duplicated")
+            }
+            Self::BufferRangeRequiresBuffer => {
+                formatter.write_str("an output byte range requires a storage-buffer resource")
             }
         }
     }
@@ -670,6 +684,11 @@ impl GraphOutputs {
     /// Validates and creates an ordered output set.
     pub fn try_new(bindings: Vec<OutputBinding>) -> Result<Self, GraphBindingError> {
         validate_binding_names(bindings.iter().map(|binding| binding.name.as_str()))?;
+        if bindings.iter().any(|binding| {
+            binding.buffer_range.is_some() && !matches!(binding.resource, OutputResource::Buffer(_))
+        }) {
+            return Err(GraphBindingError::BufferRangeRequiresBuffer);
+        }
         Ok(Self { bindings })
     }
 

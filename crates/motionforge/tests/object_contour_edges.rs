@@ -18,7 +18,7 @@ struct OracleEdge {
     direction: u32,
 }
 
-fn cpu_edge_oracle(width: usize, height: usize, mask: &[bool]) -> Vec<[u32; 4]> {
+fn cpu_edge_oracle(width: usize, height: usize, mask: &[bool]) -> Vec<[u32; 3]> {
     let foreground = |x: i32, y: i32| {
         x >= 0
             && y >= 0
@@ -27,9 +27,7 @@ fn cpu_edge_oracle(width: usize, height: usize, mask: &[bool]) -> Vec<[u32; 4]> 
             && mask[y as usize * width + x as usize]
     };
     let mut edges = Vec::new();
-    let mut expected: Vec<_> = (0..width * height * 4)
-        .map(|slot| [0, slot as u32, 0, 0])
-        .collect();
+    let mut expected: Vec<_> = (0..width * height * 4).map(|_| [0, 0, 0]).collect();
     for y in 0..height as i32 {
         for x in 0..width as i32 {
             if !foreground(x, y) {
@@ -51,7 +49,7 @@ fn cpu_edge_oracle(width: usize, height: usize, mask: &[bool]) -> Vec<[u32; 4]> 
                     end,
                     direction: direction as u32,
                 });
-                expected[slot] = [1, 0, 0, slot as u32];
+                expected[slot] = [0, 0, 0];
             }
         }
     }
@@ -116,22 +114,15 @@ fn cpu_edge_oracle(width: usize, height: usize, mask: &[bool]) -> Vec<[u32; 4]> 
             let slot = edges[edge_index].slot;
             let rank = position as u32;
             let previous = edges[cycle[(position + cycle.len() - 1) % cycle.len()]].direction;
-            expected[slot] = [
-                u32::from(previous != edges[edge_index].direction),
-                anchor as u32,
-                rank,
-                if previous != edges[edge_index].direction {
-                    area as u32
-                } else {
-                    0
-                },
-            ];
+            if previous != edges[edge_index].direction {
+                expected[slot] = [anchor as u32, 0x8000_0000 | rank, area as u32];
+            }
         }
     }
     expected
 }
 
-fn gpu_edge_records(width: u32, height: u32, mask: &[bool]) -> Vec<[u32; 4]> {
+fn gpu_edge_records(width: u32, height: u32, mask: &[bool]) -> Vec<[u32; 3]> {
     let mut pixels = Vec::with_capacity(mask.len() * 4);
     for &foreground in mask {
         let value = if foreground { 255 } else { 0 };
@@ -178,7 +169,7 @@ fn gpu_edge_records(width: u32, height: u32, mask: &[bool]) -> Vec<[u32; 4]> {
         .unwrap();
     loop {
         if let Some((_, readback)) = session.poll_buffer_completed().unwrap() {
-            return readback.into_u32s().unwrap().as_chunks::<4>().0.to_vec();
+            return readback.into_u32s().unwrap().as_chunks::<3>().0.to_vec();
         }
         std::thread::yield_now();
     }
@@ -260,7 +251,8 @@ fn gpu_label_cell_edges_return_separate_ordered_rings_for_each_label() {
         .unwrap();
     let contours = add_object_label_contour_edges_to_graph(&mut graph, image, labels).unwrap();
     let outputs = GraphOutputs::try_new(vec![
-        OutputBinding::new("contours", OutputResource::Buffer(contours.buffer)),
+        OutputBinding::new("contours", OutputResource::Buffer(contours.buffer))
+            .with_buffer_range(BufferRange::new(0, contours.byte_len)),
         OutputBinding::new("labels", OutputResource::Buffer(labels)),
     ])
     .unwrap();
@@ -370,7 +362,8 @@ fn gpu_label_cell_edges_preserve_hole_rings_with_their_label() {
     let contours =
         add_object_label_contour_edges_to_graph(&mut graph, image, label_buffer).unwrap();
     let outputs = GraphOutputs::try_new(vec![
-        OutputBinding::new("contours", OutputResource::Buffer(contours.buffer)),
+        OutputBinding::new("contours", OutputResource::Buffer(contours.buffer))
+            .with_buffer_range(BufferRange::new(0, contours.byte_len)),
         OutputBinding::new("labels", OutputResource::Buffer(label_buffer)),
     ])
     .unwrap();

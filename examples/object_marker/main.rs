@@ -352,7 +352,8 @@ fn main() -> Result<()> {
         let contours = add_object_label_contour_edges_to_graph(&mut graph, opened, labels)
             .map_err(|e| Error::InvalidArgument(e.to_string()))?;
         let outputs = GraphOutputs::try_new(vec![
-            OutputBinding::new("contours", OutputResource::Buffer(contours.buffer)),
+            OutputBinding::new("contours", OutputResource::Buffer(contours.buffer))
+                .with_buffer_range(motionforge::BufferRange::new(0, contours.byte_len)),
             OutputBinding::new("labels", OutputResource::Buffer(labels)),
         ])
         .map_err(|e| Error::InvalidArgument(e.to_string()))?;

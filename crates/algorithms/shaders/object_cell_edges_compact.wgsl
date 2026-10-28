@@ -8,10 +8,10 @@
 fn main(@builtin(global_invocation_id) id: vec3<u32>) {
     if (id.x >= arrayLength(&source) / 4u) { return; }
     let base = id.x * 4u;
-    output[base] = select(0u, 2u, source[base] == 2u);
-    output[base + 1u] = source[base + 2u];
-    output[base + 2u] = source[base + 3u];
-    output[base + 3u] = 0u;
+    let packed = id.x * 3u;
+    output[packed] = 0u;
+    output[packed + 1u] = select(0u, 2u, source[base] == 2u);
+    output[packed + 2u] = 0u;
     if (source[base] != 1u) { return; }
 
     let size = textureDimensions(mask);
@@ -25,7 +25,7 @@ fn main(@builtin(global_invocation_id) id: vec3<u32>) {
     )[direction];
     let cycle = source[base + 2u];
     let length = counts[cycle];
-    if (length == 0u) { output[base] = 2u; return; }
+    if (length == 0u) { output[packed + 1u] = 2u; return; }
     let rank = source[base + 3u];
     let previous_rank = select(rank - 1u, length - 1u, rank == 0u);
     let offsets = array<vec2<i32>, 4>(
@@ -46,8 +46,9 @@ fn main(@builtin(global_invocation_id) id: vec3<u32>) {
             previous_direction = directions[i];
         }
     }
-    if (previous_direction == 0xffffffffu) { output[base] = 2u; return; }
+    if (previous_direction == 0xffffffffu) { output[packed + 1u] = 2u; return; }
     if (previous_direction == direction) { return; }
-    output[base] = 1u;
-    output[base + 3u] = bitcast<u32>(areas[cycle]);
+    output[packed] = cycle;
+    output[packed + 1u] = 0x80000000u | source[base + 3u];
+    output[packed + 2u] = bitcast<u32>(areas[cycle]);
 }

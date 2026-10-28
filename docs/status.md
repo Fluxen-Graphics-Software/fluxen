@@ -18,6 +18,15 @@ on a 128 MiB per-binding limit; larger memory requirements and adversarial full-
 patterns still need measurement. See
 `docs/audits/2026-10-28/object-marker-scalable-contours/decision.md`.
 
+The first release contour benchmark covers six deterministic 640x360 masks. Packing each output
+edge from four u32 words to three reduced readback from 14,745,600 to 11,059,200 bytes (25%) while
+keeping estimated scratch storage at 36,864,000 bytes and graph passes at 48. Checkerboard warmed
+measurement fell from 23.17 ms to 18.25 ms in the initial comparison, but subsequent five-sample
+packed medians were 17.1 ms and show meaningful run-to-run variation. The timing evidence does not
+establish a general GPU-time improvement; the demonstrated win is reduced readback at unchanged
+storage and topology.
+The benchmark command and fixture definitions are in `benchmarks/README.md`.
+
 Object segmentation now has graph-native HSL and Gaussian adaptive masks, elliptical binary
 morphology, four-connected hole fill, distance and peak detection, marker fallback, component
 labeling, and a bounded GPU marker watershed. The touching-disk example checks distinct labels,

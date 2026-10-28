@@ -186,7 +186,10 @@ ordered event. The wgpu host-staged adapter now owns the concrete RGBA32Float re
 boundary for `SegmentedExecutor`; unsupported formats and layouts return typed errors. No
 conversion is silently skipped or reported as zero-copy.
 Named `GraphInputs` and `GraphOutputs` store typed bindings in insertion order and reject empty or
-duplicate names without relying on map iteration order. `ExecutionReport` uses `ReportValue` so
+duplicate names without relying on map iteration order. `OutputBinding::with_buffer_range` can bind
+a validated byte range of a buffer output when a graph produces a compact result inside a larger
+scratch allocation; range offsets and sizes must satisfy the buffer alignment contract.
+`ExecutionReport` uses `ReportValue` so
 an unavailable measurement is distinct from an observed zero. The neutral graph does not
 manufacture runtime metrics before an executor has actually run.
 
@@ -401,6 +404,11 @@ host copy bytes. This path requires an externally supplied ONNX Runtime dynamic 
 without hardcoding a platform-specific filename. Tests skip with an explicit reason when the
 runtime or GPU is unavailable, unless `MOTIONFORGE_REQUIRE_ONNX=1` or
 `MOTIONFORGE_REQUIRE_GPU=1` makes that prerequisite mandatory.
+
+Low-level host-staged integrations can use `motionforge::inference::InferenceNode`,
+`TensorBinding`, and `OnnxExternalExecutor` with `SegmentedExecutor`. The model-bound
+`OnnxModel::inference()` builder remains the normal graph-construction API; these adapter types are
+for hosts that explicitly own segmented execution and its synchronization boundary.
 
 The optional CUDA zero-copy proof boundary is exposed as
 `motionforge::inference::{CudaZeroCopyRuntime, CudaZeroCopyCertificate, CudaZeroCopyError}` and

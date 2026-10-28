@@ -40,6 +40,7 @@ fn gpu_contour_decoder_rejects_incomplete_or_invalid_gpu_records() {
         .import_texture(TextureDesc::rgba8_2d(1, 1, TextureUsage::SAMPLED))
         .unwrap();
     let output = add_object_contour_edges_to_graph(&mut graph, input).unwrap();
+    assert_eq!(output.byte_len, 3 * 4 * 4);
     assert!(matches!(
         output.decode(&[], Some(&[])),
         Err(GpuContourDecodeError::UnexpectedLabels)
@@ -47,19 +48,19 @@ fn gpu_contour_decoder_rejects_incomplete_or_invalid_gpu_records() {
     assert!(matches!(
         output.decode(&[], None),
         Err(GpuContourDecodeError::WordCount {
-            expected: 16,
+            expected: 12,
             actual: 0
         })
     ));
-    let mut failed = vec![0; 16];
-    failed[0] = 2;
+    let mut failed = vec![0; 12];
+    failed[1] = 2;
     assert!(matches!(
         output.decode(&failed, None),
         Err(GpuContourDecodeError::InvalidEdgeState { slot: 0, state: 2 })
     ));
-    let mut duplicate_rank = vec![0; 16];
-    duplicate_rank[0..4].copy_from_slice(&[1, 4, 0, 2]);
-    duplicate_rank[4..8].copy_from_slice(&[1, 4, 0, 2]);
+    let mut duplicate_rank = vec![0; 12];
+    duplicate_rank[0..3].copy_from_slice(&[4, 0x8000_0000, 2]);
+    duplicate_rank[3..6].copy_from_slice(&[4, 0x8000_0000, 2]);
     assert!(matches!(
         output.decode(&duplicate_rank, None),
         Err(GpuContourDecodeError::InvalidRing { cycle_id: 4 })
@@ -1170,10 +1171,10 @@ fn gpu_contours_accept_a_640_by_360_showcase_extent() {
     };
     let elapsed = start.elapsed();
     let active: Vec<_> = words
-        .as_chunks::<4>()
+        .as_chunks::<3>()
         .0
         .iter()
-        .filter(|r| r[0] == 1)
+        .filter(|r| r[1] & 0x8000_0000 != 0)
         .collect();
     assert_eq!(
         active.len(),
@@ -1181,8 +1182,11 @@ fn gpu_contours_accept_a_640_by_360_showcase_extent() {
         "collinear boundary edges are compacted on GPU"
     );
     let cycle = 4 * (10 * width + 10);
-    assert!(active.iter().all(|record| record[1] == cycle));
-    let mut ranks: Vec<_> = active.iter().map(|record| record[2]).collect();
+    assert!(active.iter().all(|record| record[0] == cycle));
+    let mut ranks: Vec<_> = active
+        .iter()
+        .map(|record| record[1] & 0x7fff_ffff)
+        .collect();
     ranks.sort_unstable();
     assert_eq!(ranks, [0, 620, 960, 1580]);
     let rings = output.decode(&words, None).unwrap();
@@ -1319,15 +1323,15 @@ fn gpu_cell_edge_cycles_are_ordered_and_resolve_diagonal_saddles() {
         }
         std::thread::yield_now();
     };
-    assert_eq!(words.len(), 64, "four u32 fields per edge slot");
-    let records = words.as_chunks::<4>().0;
+    assert_eq!(words.len(), 48, "three u32 fields per edge slot");
+    let records = words.as_chunks::<3>().0;
     let first: Vec<_> = records[..4]
         .iter()
-        .filter(|record| record[0] != 0)
+        .filter(|record| record[1] & 0x8000_0000 != 0)
         .collect();
     let second: Vec<_> = records[12..16]
         .iter()
-        .filter(|record| record[0] != 0)
+        .filter(|record| record[1] & 0x8000_0000 != 0)
         .collect();
     assert_eq!(
         first.len(),
@@ -1339,11 +1343,11 @@ fn gpu_cell_edge_cycles_are_ordered_and_resolve_diagonal_saddles() {
         4,
         "second diagonal pixel has four exposed sides"
     );
-    assert!(first.iter().all(|record| record[1] == first[0][1]));
-    assert!(second.iter().all(|record| record[1] == second[0][1]));
-    assert_ne!(first[0][1], second[0][1], "saddles form separate cycles");
+    assert!(first.iter().all(|record| record[0] == first[0][0]));
+    assert!(second.iter().all(|record| record[0] == second[0][0]));
+    assert_ne!(first[0][0], second[0][0], "saddles form separate cycles");
     for cycle in [first, second] {
-        let mut ranks: Vec<_> = cycle.iter().map(|record| record[2]).collect();
+        let mut ranks: Vec<_> = cycle.iter().map(|record| record[1] & 0x7fff_ffff).collect();
         ranks.sort_unstable();
         assert_eq!(ranks, [0, 1, 2, 3], "cycle order is GPU assigned");
     }
@@ -1425,7 +1429,8 @@ fn gpu_autosplit_produces_ordered_polygons_without_host_staging() {
         add_object_watershed_to_graph(&mut graph, opened, markers, components, 32).unwrap();
     let contours = add_object_label_contour_edges_to_graph(&mut graph, opened, output).unwrap();
     let outputs = GraphOutputs::try_new(vec![
-        OutputBinding::new("contours", OutputResource::Buffer(contours.buffer)),
+        OutputBinding::new("contours", OutputResource::Buffer(contours.buffer))
+            .with_buffer_range(motionforge::BufferRange::new(0, contours.byte_len)),
         OutputBinding::new("labels", OutputResource::Buffer(output)),
     ])
     .unwrap();

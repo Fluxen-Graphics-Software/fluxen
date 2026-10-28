@@ -291,9 +291,10 @@ pub mod dataset {
 pub mod inference {
     pub use motionforge_onnx::{
         CudaZeroCopyCertificate, CudaZeroCopyError, CudaZeroCopyRuntime, InferenceBuildError,
-        InferenceError, InferenceOpBuilder, InferenceOutputs, InferencePlacement, InferenceReport,
-        OnnxModel, OutputLookupError, ProviderCapabilities, ProviderKind, ProviderPolicy,
-        RuntimeConfig, Tensor, TensorError, TensorLayout, TransferMetrics,
+        InferenceError, InferenceNode, InferenceOpBuilder, InferenceOutputs, InferencePlacement,
+        InferenceReport, OnnxExternalExecutor, OnnxModel, OutputLookupError, ProviderCapabilities,
+        ProviderKind, ProviderPolicy, RuntimeConfig, Tensor, TensorBinding, TensorError,
+        TensorLayout, TransferMetrics,
     };
 }
 

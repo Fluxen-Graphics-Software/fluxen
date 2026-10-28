@@ -477,7 +477,11 @@ impl GraphSession {
                         .find(|resource| resource.id == buffer)
                         .expect("validated output buffer")
                         .desc;
-                    Some(BufferRange::new(0, descriptor.size))
+                    Some(
+                        binding
+                            .buffer_range
+                            .unwrap_or(BufferRange::new(0, descriptor.size)),
+                    )
                 }
                 _ => None,
             })
@@ -575,6 +579,18 @@ impl GraphSession {
                         return Err(ProcessingSessionError::UnsupportedCapability {
                             capability: SessionCapability::BufferReadback,
                         });
+                    }
+                    if let Some(range) = binding.buffer_range {
+                        range.validate(descriptor)?;
+                        if range.size == 0
+                            || !range.offset.is_multiple_of(4)
+                            || !range.size.is_multiple_of(4)
+                        {
+                            return Err(ProcessingSessionError::BufferReadbackAlignment {
+                                offset: range.offset,
+                                size: range.size,
+                            });
+                        }
                     }
                 }
                 OutputResource::Tensor(_) => {

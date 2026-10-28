@@ -27,3 +27,47 @@ The engine automatically fuses compatible color stages and reuses the validated 
 upload/readback allocations, and texture views across frames. These are regression measurements,
 not portable performance claims: record the GPU, OS, build profile, and both iteration variables
 with any comparison.
+
+## Object contour baseline
+
+Run the deterministic cell-edge contour workloads with a GPU from the Nix development shell:
+
+```sh
+MOTIONFORGE_REQUIRE_GPU=1 nix develop --command cargo run -p motionforge-benchmarks --release --bin object_contours
+```
+
+The harness reports graph construction/validation time, cold and warmed GPU submission plus final
+readback time, declared dispatch count, output ring and vertex counts, fixed readback bytes, and
+estimated storage bytes for a 640x360 rectangle, ring, checkerboard, island field, thin snake, and disk. Set
+`MOTIONFORGE_CONTOUR_BENCH_FULL_HD=1` to repeat those workloads at 1920x1080; this can require
+substantial adapter memory and should be treated as an explicit stress run. Timings include
+readback and vary by adapter; compare runs on the same machine and retain each fixture's semantic
+validation alongside any performance change.
+
+On the development Mac GPU used for the current baseline, the packed 3-word edge output measured
+13.1–17.2 ms warm GPU submit plus readback at 640x360 across the six cases (five-sample medians).
+The same workloads read back 11,059,200 bytes, use an estimated 36,864,000 bytes of contour
+storage, and declare 48 passes. Two repeated benchmark batches showed about 1–2 ms of timing noise.
+The previous 4-word output read back 14,745,600 bytes, so packing reduces transfer volume by 25%;
+available before/after timings do not establish a consistent end-to-end latency improvement.
+These numbers are machine-specific and are not a real-time guarantee.
+
+## ONNX host-staged benchmark
+
+Run the deterministic Add-plus-ReLU model through both the CPU provider alone and the complete
+GPU-prefix/readback/provider/upload/GPU-suffix route:
+
+```sh
+MOTIONFORGE_REQUIRE_ONNX=1 MOTIONFORGE_REQUIRE_GPU=1 \
+  nix develop --command cargo run -p motionforge-benchmarks --release --bin onnx_host_staged
+```
+
+The benchmark reports model load and backend initialization separately from warm processing, plus
+GPU submissions, provider calls, transfer bytes, and host copy count. On the current development
+GPU at 640x360, three release runs measured provider-only warm latency at 0.85–0.87 ms (ORT
+inference 0.68 ms, tensor conversion 0.17 ms). Full host-staged processing measured 7.4–10.4 ms
+warm median. Each frame used two GPU submissions, one CPU provider invocation, 7,372,800 bytes of
+readback, 3,686,400 bytes of upload, and three host copies. Model load was 48–124 ms and backend
+initialization 23–34 ms. These are device-specific results for the synthetic Add-plus-ReLU model,
+not general ONNX performance claims. Strict environment variables make unavailable ORT/GPU
+prerequisites fail rather than silently skip.
