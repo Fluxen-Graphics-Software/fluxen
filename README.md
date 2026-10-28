@@ -173,8 +173,9 @@ resources, output formats, graph metadata or temporal requirements.
 
 ## Benchmarks
 
-The repository contains a reproducible wgpu Full HD benchmark for a nine-effect chain. Run it in
-the Nix development shell:
+The repository contains reproducible benchmarks for the nine-effect frame pipeline, Object Marker
+contours, and ONNX host-staged inference. Run the frame-pipeline benchmark in the Nix development
+shell:
 
 ```sh
 MOTIONFORGE_BENCH_ITERATIONS=128 \
@@ -182,20 +183,48 @@ MOTIONFORGE_BENCH_ITERATIONS=128 \
 ```
 
 Observed range across repeated `1920x1080` RGBA8 runs, with 128 measured iterations and 64
-high-level batch iterations:
+batched-frame iterations:
 
-| Path | Throughput | Frame time |
+| Measured stage | Throughput | Time per frame |
 | --- | ---: | ---: |
-| `graph_build` | ≈2,750–2,925 FPS | ≈0.34–0.36 ms |
-| `gpu_no_readback` | ≈350–457 FPS | ≈2.19–2.83 ms |
-| `session_with_readback` | ≈299–347 FPS | ≈2.88–3.35 ms |
-| `high_level_sync` | ≈157–190 FPS | ≈5.28–6.35 ms |
-| `high_level` / `process_frames` | ≈285–309 FPS | ≈3.24–3.51 ms |
+| Graph build and validation | ≈2,750–2,925 FPS | ≈0.34–0.36 ms |
+| GPU execution without readback | ≈350–457 FPS | ≈2.19–2.83 ms |
+| Bounded session with readback | ≈299–347 FPS | ≈2.88–3.35 ms |
+| One frame, synchronous readback | ≈157–190 FPS | ≈5.28–6.35 ms |
+| Batched frames with GPU overlap | ≈285–309 FPS | ≈3.24–3.51 ms |
 
-`process_frames` reaches nearly the throughput of the mid-level session while keeping the public
-API at the high level. `process` is intentionally latency-oriented and waits for one readback per
-call. These are regression measurements from one machine, not universal hardware claims; repeat
-the benchmark several times when comparing changes.
+These are regression measurements from one machine, not universal hardware claims; repeat the
+benchmark several times when comparing changes.
+
+### Object Marker contour pipeline
+
+The contour benchmark exercises rectangle, hole, checkerboard, island, thin-snake, and disk masks
+at `640x360`:
+
+```sh
+MOTIONFORGE_REQUIRE_GPU=1 nix develop --command cargo run -p motionforge-benchmarks --release --bin object_contours
+```
+
+Warm GPU processing plus readback measured **13.1–17.2 ms** across the six cases on the current
+development GPU. The packed output transfers 11.06 MB per mask, 25% less than the prior format;
+the benchmark has not shown a consistent overall time reduction. Set
+`MOTIONFORGE_CONTOUR_BENCH_FULL_HD=1` for a `1920x1080` stress run. Current full-HD rectangle
+timing is about 502 ms, so this path is not presented as real-time processing.
+
+### ONNX host-staged inference
+
+The ONNX benchmark separates CPU provider inference from the complete GPU-prefix, host readback,
+CPU provider, upload, and GPU-suffix path. It uses a deterministic Add-plus-ReLU model at `640x360`:
+
+```sh
+MOTIONFORGE_REQUIRE_ONNX=1 MOTIONFORGE_REQUIRE_GPU=1 nix develop --command cargo run -p motionforge-benchmarks --release --bin onnx_host_staged
+```
+
+Across three release runs, provider-only warm latency was **0.85–0.87 ms**. The full host-staged
+path measured **7.4–10.4 ms** warm median, with two GPU submissions, one CPU provider invocation,
+7.37 MB readback, 3.69 MB upload, and three host copies. These device-specific measurements do
+not claim zero-copy or general ONNX model performance. See [benchmarks/README.md](benchmarks/README.md)
+for methodology and additional measurements.
 
 ## Examples
 
