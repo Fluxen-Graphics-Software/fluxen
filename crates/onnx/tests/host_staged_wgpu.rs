@@ -3,15 +3,12 @@ use motionforge_core::{
     Timestamp,
 };
 use motionforge_gpu::{
-    ComputePass, ExternalInferencePass, ExternalTensorBinding,
-    InferencePlacement as GraphPlacement, ProviderKind as GraphProvider,
-    ProviderPolicy as GraphProviderPolicy, RenderGraph, SegmentedEvent, SegmentedExecutor,
-    ShaderId, TensorConversionKind, TensorConversionPass, TensorConversionPlacement,
-    TensorDescriptor, TensorMemory, TensorResource, TensorShape,
+    ComputePass, RenderGraph, SegmentedEvent, SegmentedExecutor, ShaderId, TensorConversionKind,
+    TensorConversionPass, TensorConversionPlacement, TensorDescriptor, TensorMemory,
+    TensorResource, TensorShape,
 };
 use motionforge_onnx::{
-    InferenceNode, InferencePlacement as OnnxPlacement, OnnxExternalExecutor, OnnxModel,
-    RuntimeConfig, TensorBinding, TensorLayout,
+    OnnxExternalExecutor, OnnxModel, ProviderPolicy, RuntimeConfig, TensorLayout,
 };
 use motionforge_wgpu::{WgpuBackend, WgpuHostTensorBridge};
 use std::{fs, path::PathBuf};
@@ -125,6 +122,7 @@ fn add_relu_model() -> Vec<u8> {
     field_bytes(5, &initializer(), &mut graph);
     field_bytes(11, &value_info("input", &[1, 1, 1, 4]), &mut graph);
     field_bytes(12, &value_info("output", &[1, 1, 1, 4]), &mut graph);
+    field_bytes(12, &value_info("sum", &[1, 1, 1, 4]), &mut graph);
 
     let mut opset = Vec::new();
     field_varint(2, 13, &mut opset);
@@ -181,9 +179,6 @@ fn real_wgpu_host_staging_invokes_onnx_and_uploads_provider_bytes() {
             | TextureUsage::COPY_DST,
     );
     let tensor = tensor_descriptor();
-    let node = InferenceNode::new(TensorBinding::new("input", TensorLayout::NHWC).unwrap())
-        .with_output(TensorBinding::new("output", TensorLayout::NHWC).unwrap())
-        .with_placement(OnnxPlacement::HostStaging);
     let mut graph = RenderGraph::new();
     let source = graph.import_texture(descriptor).unwrap();
     graph
@@ -200,9 +195,6 @@ fn real_wgpu_host_staging_invokes_onnx_and_uploads_provider_bytes() {
     let output = graph.create_texture(descriptor).unwrap();
     let input_tensor = graph
         .create_tensor(TensorResource::new("input", tensor.clone()))
-        .unwrap();
-    let output_tensor = graph
-        .create_tensor(TensorResource::new("output", tensor.clone()))
         .unwrap();
     let final_tensor = graph
         .create_tensor(TensorResource::new("final", tensor.clone()))
@@ -233,25 +225,17 @@ fn real_wgpu_host_staging_invokes_onnx_and_uploads_provider_bytes() {
             },
         })
         .unwrap();
-    graph
-        .add_external_inference_pass(ExternalInferencePass {
-            label: "onnx.add-relu".into(),
-            operation: "onnx.inference".into(),
-            identity: model.descriptor().operation_identity(&node),
-            inputs: vec![ExternalTensorBinding {
-                name: "input".into(),
-                tensor: input_tensor,
-                descriptor: tensor.clone(),
-            }],
-            outputs: vec![ExternalTensorBinding {
-                name: "output".into(),
-                tensor: output_tensor,
-                descriptor: tensor.clone(),
-            }],
-            provider: GraphProviderPolicy::required(GraphProvider::Cpu),
-            placement: GraphPlacement::HostStaging,
-        })
+    let inference_outputs = model
+        .inference()
+        .input("input", input_tensor)
+        .output("output", tensor.clone())
+        .output("sum", tensor.clone())
+        .provider(ProviderPolicy::required(
+            motionforge_onnx::ProviderKind::Cpu,
+        ))
+        .attach(&mut graph)
         .unwrap();
+    let output_tensor = inference_outputs.tensor("output").unwrap();
     graph
         .add_tensor_conversion_pass(TensorConversionPass {
             label: "onnx.host-to-image".into(),
@@ -293,7 +277,7 @@ fn real_wgpu_host_staging_invokes_onnx_and_uploads_provider_bytes() {
     let plan = graph.finish().unwrap();
 
     let mut executor =
-        SegmentedExecutor::new(backend, OnnxExternalExecutor::new(model, node).unwrap());
+        SegmentedExecutor::new(backend, OnnxExternalExecutor::for_graph(model).unwrap());
     let mut bridge = WgpuHostTensorBridge::new();
     let (report, outputs) = executor
         .execute_host_staged_with_bridge(&frame(descriptor), &plan, &mut bridge)
@@ -309,13 +293,21 @@ fn real_wgpu_host_staging_invokes_onnx_and_uploads_provider_bytes() {
     assert_eq!(report.host_readback_bytes(), 32);
     assert_eq!(report.host_upload_bytes(), 16);
     assert_eq!(report.host_copy_count(), 3);
-    assert!(report.events().contains(&SegmentedEvent::ExternalInvoked {
-        label: "onnx.add-relu".into()
-    }));
-    assert_eq!(outputs.len(), 2);
-    assert_eq!(outputs[0].tensor(), output_tensor);
-    assert_eq!(outputs[1].tensor(), final_tensor);
-    assert_eq!(outputs[0].bytes(), expected.as_slice());
-    assert_eq!(outputs[1].bytes(), expected.as_slice());
+    assert!(report.events().iter().any(|event| matches!(
+        event,
+        SegmentedEvent::ExternalInvoked { label }
+            if label.starts_with("onnx.motionforge-host-staged-add-relu-")
+    )));
+    assert_eq!(outputs.len(), 3);
+    let provider_output = outputs
+        .iter()
+        .find(|payload| payload.tensor() == output_tensor)
+        .unwrap();
+    let final_output = outputs
+        .iter()
+        .find(|payload| payload.tensor() == final_tensor)
+        .unwrap();
+    assert_eq!(provider_output.bytes(), expected.as_slice());
+    assert_eq!(final_output.bytes(), expected.as_slice());
     let _ = fs::remove_file(model_path);
 }

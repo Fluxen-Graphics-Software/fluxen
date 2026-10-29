@@ -44,6 +44,32 @@ fn dataset_chunks_are_bounded_and_row_major() {
 }
 
 #[test]
+fn dataset_descriptor_rejects_invalid_public_calibration_values() {
+    let axes = AxisSet::new(vec![
+        Axis::new(AxisType::Y, 5).unwrap(),
+        Axis::new(AxisType::X, 7).unwrap(),
+    ])
+    .unwrap();
+    for calibration in [
+        PhysicalCalibration {
+            spacing: [0.0, 0.5, 1.0],
+            origin: [0.0; 3],
+            unit: Unit::Micrometer,
+        },
+        PhysicalCalibration {
+            spacing: [0.25, 0.5, 1.0],
+            origin: [f64::NAN, 0.0, 0.0],
+            unit: Unit::Micrometer,
+        },
+    ] {
+        assert_eq!(
+            DatasetDesc::new(ScalarType::U16, axes.clone(), calibration),
+            Err(DatasetError::InvalidCalibration)
+        );
+    }
+}
+
+#[test]
 fn scheduler_reports_bounded_residency_and_prefetch() {
     let dataset = descriptor();
     let mut scheduler = dataset

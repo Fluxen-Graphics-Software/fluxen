@@ -198,6 +198,138 @@ fn direct_nodes_compose_with_blend_using_explicit_resource_edges() {
 }
 
 #[test]
+fn blend_node_rejects_formats_not_supported_by_its_rgba8_shader() {
+    let mut graph = RenderGraph::new();
+    let descriptor = TextureDesc {
+        format: motionforge::PixelFormat::Rgba16,
+        ..image_descriptor()
+    };
+    let background = graph.import_texture(descriptor).unwrap();
+    let foreground = graph.import_texture(descriptor).unwrap();
+    let error = graph.attach(BlendNode::new(
+        background,
+        foreground,
+        Blend::new(BlendMode::Screen, 0.5).unwrap(),
+    ));
+
+    assert!(matches!(
+        error,
+        Err(motionforge::advanced::EffectError::Graph(
+            GraphError::UnsupportedTextureFormat { texture }
+        )) if texture == foreground
+    ));
+    assert!(graph.finish().unwrap().passes().is_empty());
+}
+
+#[test]
+fn masked_blend_validates_sources_before_declaring_the_mask_pass() {
+    let mut graph = RenderGraph::new();
+    let unsupported = TextureDesc {
+        format: motionforge::PixelFormat::Rgba16,
+        ..image_descriptor()
+    };
+    let background = graph.import_texture(unsupported).unwrap();
+    let foreground = graph.import_texture(unsupported).unwrap();
+    let mask = graph.import_texture(image_descriptor()).unwrap();
+
+    let error = graph.attach(
+        BlendNode::new(
+            background,
+            foreground,
+            Blend::new(BlendMode::Screen, 0.5).unwrap(),
+        )
+        .with_mask(mask),
+    );
+
+    assert!(matches!(
+        error,
+        Err(motionforge::advanced::EffectError::Graph(
+            GraphError::UnsupportedTextureFormat { texture }
+        )) if texture == foreground
+    ));
+    assert!(graph.finish().unwrap().passes().is_empty());
+}
+
+#[test]
+fn masked_blend_keeps_explicit_mask_and_blend_passes() {
+    let (mut graph, background) = graph_with_input();
+    let foreground = graph.import_texture(image_descriptor()).unwrap();
+    let mask = graph.import_texture(image_descriptor()).unwrap();
+    let output = graph
+        .attach(
+            BlendNode::new(
+                background,
+                foreground,
+                Blend::new(BlendMode::Screen, 0.5).unwrap(),
+            )
+            .with_mask(mask),
+        )
+        .unwrap();
+    let plan = graph.finish().unwrap();
+
+    assert_eq!(plan.passes().len(), 2);
+    let masked_foreground = match &plan.passes()[0] {
+        motionforge::Pass::Compute(pass) => {
+            assert_eq!(pass.shader.as_str(), "motionforge.apply-mask");
+            assert_eq!(pass.reads, [foreground, mask]);
+            assert_eq!(pass.writes.len(), 1);
+            pass.writes[0]
+        }
+        pass => panic!("expected mask compute pass, got {pass:?}"),
+    };
+    match &plan.passes()[1] {
+        motionforge::Pass::Compute(pass) => {
+            assert_eq!(pass.shader.as_str(), "motionforge.blend");
+            assert_eq!(pass.reads, [background, masked_foreground]);
+            assert_eq!(pass.writes, [output]);
+        }
+        pass => panic!("expected blend compute pass, got {pass:?}"),
+    }
+}
+
+#[test]
+fn color_grade_node_attaches_an_optional_lut_without_effect_wrapping() {
+    let (mut graph, input) = graph_with_input();
+    let lut = motionforge::color::Lut3d::identity(2).unwrap();
+
+    let output = graph
+        .attach(motionforge::graph::ColorGradeNode::new(input, ColorGrade::default()).with_lut(lut))
+        .unwrap();
+    let plan = graph.finish().unwrap();
+
+    assert_eq!(plan.passes().len(), 2);
+    let lut_texture = match &plan.passes()[0] {
+        motionforge::Pass::Upload { texture, data } => {
+            assert_eq!(data.len(), 2 * 2 * 2 * 4);
+            *texture
+        }
+        pass => panic!("expected the LUT upload before the fused compute, got {pass:?}"),
+    };
+    let lut_descriptor = plan
+        .textures()
+        .iter()
+        .find(|resource| resource.id == lut_texture)
+        .expect("the uploaded LUT texture must have a graph descriptor");
+    assert_eq!(
+        lut_descriptor.desc.dimension,
+        motionforge::ResourceDimension::D3
+    );
+    assert_eq!(
+        lut_descriptor.desc.extent,
+        motionforge::Extent::new_3d(2, 2, 2)
+    );
+
+    let motionforge::Pass::Compute(pass) = &plan.passes()[1] else {
+        panic!("the fused LUT grade must declare one compute pass");
+    };
+    assert_eq!(pass.shader.as_str(), "motionforge.color-grade-lut");
+    assert_eq!(pass.reads, [input, lut_texture]);
+    assert_eq!(pass.writes, [output]);
+    assert_eq!(pass.workgroups, [2, 1, 1]);
+    assert_eq!(pass.parameters.len(), 160);
+}
+
+#[test]
 fn morphology_node_supports_binary_configuration_through_facade() {
     let (mut graph, input) = graph_with_input();
     let output = graph.attach(motionforge::graph::MorphologyNode::new(
@@ -340,6 +472,31 @@ fn temporal_node_rejects_missing_or_mismatched_history_transactionally() {
     );
     assert!(matches!(error, Err(EffectError::HistoryMismatch { .. })));
     assert_eq!(graph.finish().unwrap().passes().len(), 0);
+}
+
+#[test]
+fn temporal_denoise_accepts_history_with_compatible_shape_and_format() {
+    let (mut graph, input) = graph_with_input();
+    let history = graph
+        .import_history_texture(TextureDesc::rgba8_2d(17, 9, TextureUsage::SAMPLED))
+        .unwrap();
+    let output = graph
+        .attach(
+            TemporalNode::new(
+                input,
+                motionforge::TemporalDenoiseEffect::new(TemporalDenoise::new(0.5, 0.1).unwrap()),
+            )
+            .with_history_texture(history),
+        )
+        .unwrap();
+
+    let plan = graph.finish().unwrap();
+    assert!(plan.history_textures().contains(&history));
+    assert!(matches!(
+        &plan.passes()[0],
+        motionforge::Pass::Compute(pass)
+            if pass.reads == [input, history] && pass.writes == [output]
+    ));
 }
 
 #[test]

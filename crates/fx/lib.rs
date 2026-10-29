@@ -10,12 +10,12 @@ use motionforge_algorithms::{
     FrameInterpolation, GAMMA_WGSL, Gamma, GaussianBlur, HUE_ROTATE_WGSL, HueRotate,
     INTERPOLATE_WGSL, LENS_FLARE_MULTI_CONFIDENCE_WGSL, LENS_FLARE_MULTI_OCCLUDED_WGSL,
     LENS_FLARE_MULTI_WGSL, LENS_FLARE_WGSL, LEVELS_WGSL, LIFT_GAMMA_GAIN_WGSL, LUT3D_WGSL,
-    LensFlare, Levels, LiftGammaGain, Lut3d, MorphologyConfig, MorphologyGraphError,
-    MorphologyOperation, MorphologyTransform, ProjectiveWarp, ROLLING_SHUTTER_WGSL,
-    RollingShutterCorrection, SATURATION_WGSL, SHARPEN_WGSL, Saturation, Sharpen, Sobel,
-    SourceConfidenceReduction, StabilizationTransform, TEMPORAL_BLEND_WGSL, TEMPORAL_DENOISE_WGSL,
-    TemporalBlend, TemporalDenoise, TransferFunction, TranslationWarp, VIBRANCE_WGSL, Vibrance,
-    WHITE_BALANCE_WGSL, WhiteBalance,
+    LensFlare, Levels, LiftGammaGain, Lut3d, MAX_GPU_FLARE_ELEMENTS, MorphologyConfig,
+    MorphologyGraphError, MorphologyOperation, MorphologyTransform, ProjectiveWarp,
+    ROLLING_SHUTTER_WGSL, RollingShutterCorrection, SATURATION_WGSL, SHARPEN_WGSL, Saturation,
+    Sharpen, Sobel, SourceConfidenceReduction, StabilizationTransform, TEMPORAL_BLEND_WGSL,
+    TEMPORAL_DENOISE_WGSL, TemporalBlend, TemporalDenoise, TransferFunction, TranslationWarp,
+    VIBRANCE_WGSL, Vibrance, WHITE_BALANCE_WGSL, WhiteBalance,
 };
 use motionforge_core::{
     DiscontinuityPolicy, PixelFormat, ResourceDimension, TemporalRequirements, TextureDesc,
@@ -182,6 +182,13 @@ impl EffectNode for LensFlareEffect {
         context: &mut EffectContext<'_>,
         input: TextureId,
     ) -> Result<TextureId, EffectError> {
+        let element_count = self.flare.elements().len();
+        if element_count > MAX_GPU_FLARE_ELEMENTS {
+            return Err(EffectError::TooManyFlareElements {
+                actual: element_count,
+                maximum: MAX_GPU_FLARE_ELEMENTS,
+            });
+        }
         let flare = self
             .animation
             .map(|animation| self.flare.animated(animation, self.frame));
@@ -400,6 +407,13 @@ pub enum EffectError {
     MissingHistory,
     /// The effect received both a matte and a source-confidence map.
     ConflictingOcclusionInputs,
+    /// The configured scene exceeds the element capacity of the current GPU shaders.
+    TooManyFlareElements {
+        /// Number of configured elements.
+        actual: usize,
+        /// Maximum number supported by the current GPU shader ABI.
+        maximum: usize,
+    },
     /// A temporal history texture does not match the current frame resource.
     HistoryMismatch {
         /// Descriptor required by the current frame.
@@ -426,6 +440,10 @@ impl std::fmt::Display for EffectError {
             Self::MissingHistory => formatter.write_str("effect requires a bound history texture"),
             Self::ConflictingOcclusionInputs => formatter.write_str(
                 "lens flares cannot combine an external matte with a source-confidence map",
+            ),
+            Self::TooManyFlareElements { actual, maximum } => write!(
+                formatter,
+                "lens flare has {actual} elements, but the GPU shader supports at most {maximum}"
             ),
             Self::HistoryMismatch { expected, actual } => write!(
                 formatter,

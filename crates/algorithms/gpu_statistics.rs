@@ -1,4 +1,6 @@
-use motionforge_core::{BufferDesc, BufferUsage, Extent, PixelFormat, TextureDesc, TextureUsage};
+use motionforge_core::{
+    BufferDesc, BufferUsage, Extent, PixelFormat, ResourceDimension, TextureDesc, TextureUsage,
+};
 use motionforge_gpu::{
     Access, BufferBinding, BufferComputePass, GraphError, MixedComputePass, RenderGraph,
     RenderPlan, ShaderId, TextureId,
@@ -163,10 +165,14 @@ impl std::fmt::Display for StatisticsGpuError {
 impl std::error::Error for StatisticsGpuError {}
 
 /// Errors raised while attaching a GPU statistics operation to an existing graph.
-#[derive(Debug, PartialEq, Eq)]
+#[derive(Debug, PartialEq)]
 pub enum StatisticsGraphError {
     /// The graph operation failed validation or could not be recorded.
     Graph(GraphError),
+    /// The graph input is not a 2D texture.
+    UnsupportedInputDimension { actual: ResourceDimension },
+    /// The graph input descriptor cannot produce a GPU statistics plan.
+    Plan(StatisticsGpuError),
     /// The graph input does not match the validated operation extent.
     InputExtentMismatch { expected: Extent, actual: Extent },
     /// The graph input does not match the validated operation format.
@@ -180,6 +186,13 @@ impl std::fmt::Display for StatisticsGraphError {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             Self::Graph(error) => error.fmt(formatter),
+            Self::UnsupportedInputDimension { actual } => {
+                write!(
+                    formatter,
+                    "GPU statistics require a 2D input, got {actual:?}"
+                )
+            }
+            Self::Plan(error) => error.fmt(formatter),
             Self::InputExtentMismatch { expected, actual } => {
                 write!(
                     formatter,

@@ -71,3 +71,19 @@ readback, 3,686,400 bytes of upload, and three host copies. Model load was 48–
 initialization 23–34 ms. These are device-specific results for the synthetic Add-plus-ReLU model,
 not general ONNX performance claims. Strict environment variables make unavailable ORT/GPU
 prerequisites fail rather than silently skip.
+
+## Similarity registration baseline
+
+Measure CPU registration on the checked-in 15-frame multifocus fixture in an optimized build:
+
+```sh
+MOTIONFORGE_REGISTRATION_BENCH_SAMPLES=5 \
+  nix develop --command cargo run --release -p motionforge-benchmarks --bin similarity_registration
+```
+
+The benchmark separates fixture decode and proxy creation from repeated single-pair estimates and
+the concurrent 14-pair batch. It reports median and p95, worker count, confidence, overlap, and
+iteration counts. The exact image set and estimator settings match `examples/multifocus`; compare
+repeated runs on the same machine and build profile. This is a benchmark, not a timing-threshold
+test, and the CPU/GPU output and registration-quality checks in `make examples-quality` remain
+required for algorithm changes.

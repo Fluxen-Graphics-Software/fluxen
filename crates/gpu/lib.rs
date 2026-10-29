@@ -1691,7 +1691,8 @@ impl AllocationResource {
 pub enum AllocationReuseLevel {
     /// The neutral planner assigned both logical resources to one transient slot.
     LogicalSlot,
-    /// A backend reused one resource handle after the previous use completed.
+    /// A backend reused one resource handle across compatible non-overlapping transient uses or
+    /// after a completed pooled allocation.
     ResourceHandle,
     /// A backend proved that two resources share driver-managed memory.
     PhysicalMemory,
@@ -3027,11 +3028,12 @@ impl RenderPlan {
         })
     }
 
-    /// Selects a full-frame or tiled execution schedule from a caller-owned memory budget.
+    /// Selects a full-frame or tiled execution schedule from an output-size threshold.
     ///
-    /// The policy compares the packed output allocation estimate with the budget. A full-frame
-    /// plan remains the default when it fits; otherwise the existing validated tile lowering is
-    /// used. This method only selects an executable schedule and never claims that a backend can
+    /// The policy compares the selected output texture's packed allocation size with
+    /// `max_output_bytes`. A full-frame plan remains the default when it fits; otherwise the
+    /// existing validated tile lowering is used. This is not a graph-wide or physical GPU memory
+    /// limit. This method only selects an executable schedule and never claims that a backend can
     /// execute a tile ABI it does not advertise.
     pub fn select_execution(
         &self,
@@ -3047,7 +3049,7 @@ impl RenderPlan {
             .desc
             .byte_size()
             .ok_or(ExecutionSelectionError::UnknownTextureSize { texture: output })?;
-        if bytes <= policy.memory_budget_bytes {
+        if bytes <= policy.max_output_bytes {
             return Ok(ExecutionSelection::FullFrame);
         }
         let grid = TileGrid::new(resource.desc.extent, policy.tile_shape).map_err(|error| {
@@ -3965,7 +3967,8 @@ pub enum AllocationCapability {
 /// Capabilities that separate logical reuse, handle reuse, and driver-memory aliasing.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct AllocationCapabilities {
-    /// Whether backend-owned resource handles can be safely reused after completion.
+    /// Whether backend-owned resource handles can be reused across compatible non-overlapping
+    /// transient uses or after completion.
     pub resource_handle_reuse: AllocationCapability,
     /// Whether driver-level memory aliasing is explicitly proven by the backend.
     pub physical_memory_aliasing: AllocationCapability,
@@ -4000,7 +4003,7 @@ impl AllocationCapabilities {
 pub struct AllocationReport {
     /// Number of logical transient slots reused by the executor.
     pub logical_slot_reuse: ReportValue<usize>,
-    /// Number of backend resource handles physically reused.
+    /// Number of backend resource handles reused within this execution or from a completed pool.
     pub physical_resource_reuse: ReportValue<usize>,
     /// Number of driver-level memory allocations physically aliased.
     pub physical_memory_reuse: ReportValue<usize>,
@@ -4120,12 +4123,14 @@ impl ExecutionReport {
     }
 }
 
-/// Policy used by [`RenderPlan::select_execution`] to choose a schedule automatically.
+/// Output-size threshold used by [`RenderPlan::select_execution`] to choose a schedule.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct AutoTilePolicy {
     /// Maximum packed output allocation that may use the full-frame path.
-    pub memory_budget_bytes: usize,
-    /// Core tile dimensions and halo used when the budget requires tiling.
+    ///
+    /// This does not bound graph-wide allocations, staging memory, or physical GPU memory.
+    pub max_output_bytes: usize,
+    /// Core tile dimensions and halo used when the output exceeds the threshold.
     pub tile_shape: TileShape,
     /// Region that must be produced by a tiled execution.
     pub roi: Roi,
@@ -4134,18 +4139,18 @@ pub struct AutoTilePolicy {
 }
 
 impl AutoTilePolicy {
-    /// Creates a policy with a positive full-frame memory budget.
+    /// Creates a policy with a positive full-frame output-size threshold.
     pub fn new(
-        memory_budget_bytes: usize,
+        max_output_bytes: usize,
         tile_shape: TileShape,
         roi: Roi,
         border_policy: BorderPolicy,
     ) -> Result<Self, AutoTilePolicyError> {
-        if memory_budget_bytes == 0 {
-            return Err(AutoTilePolicyError::ZeroMemoryBudget);
+        if max_output_bytes == 0 {
+            return Err(AutoTilePolicyError::ZeroOutputLimit);
         }
         Ok(Self {
-            memory_budget_bytes,
+            max_output_bytes,
             tile_shape,
             roi,
             border_policy,
@@ -4156,14 +4161,16 @@ impl AutoTilePolicy {
 /// Invalid automatic tile policy configuration.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum AutoTilePolicyError {
-    /// A zero budget would make the selection ambiguous and is rejected explicitly.
-    ZeroMemoryBudget,
+    /// A zero output-size threshold is rejected explicitly.
+    ZeroOutputLimit,
 }
 
 impl fmt::Display for AutoTilePolicyError {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Self::ZeroMemoryBudget => formatter.write_str("automatic tile memory budget is zero"),
+            Self::ZeroOutputLimit => {
+                formatter.write_str("automatic tile output-size limit is zero")
+            }
         }
     }
 }
@@ -4885,47 +4892,53 @@ pub struct RenderGraph {
     history_textures: Vec<TextureId>,
 }
 
-#[derive(Clone)]
-struct GraphState {
+// Every public RenderGraph mutator appends to one or more of these collections. Keeping their
+// lengths avoids cloning already-declared passes and owned upload payloads for each node.
+#[derive(Clone, Copy)]
+struct GraphCheckpoint {
     graph_id: u64,
-    textures: Vec<TextureResource>,
-    buffers: Vec<BufferResource>,
-    tensors: Vec<TensorResource>,
-    passes: Vec<Pass>,
-    steps: Vec<PlanStep>,
-    tensor_conversions: Vec<TensorConversionPass>,
-    shader_sources: Vec<(ShaderId, String)>,
-    pointwise_semantics: Vec<(ShaderId, PointwiseSemantics)>,
-    history_textures: Vec<TextureId>,
+    texture_count: usize,
+    buffer_count: usize,
+    tensor_count: usize,
+    pass_count: usize,
+    step_count: usize,
+    tensor_conversion_count: usize,
+    shader_source_count: usize,
+    pointwise_semantics_count: usize,
+    history_texture_count: usize,
 }
 
-impl GraphState {
+impl GraphCheckpoint {
     fn capture(graph: &RenderGraph) -> Self {
         Self {
             graph_id: graph.graph_id,
-            textures: graph.textures.clone(),
-            buffers: graph.buffers.clone(),
-            tensors: graph.tensors.clone(),
-            passes: graph.passes.clone(),
-            steps: graph.steps.clone(),
-            tensor_conversions: graph.tensor_conversions.clone(),
-            shader_sources: graph.shader_sources.clone(),
-            pointwise_semantics: graph.pointwise_semantics.clone(),
-            history_textures: graph.history_textures.clone(),
+            texture_count: graph.textures.len(),
+            buffer_count: graph.buffers.len(),
+            tensor_count: graph.tensors.len(),
+            pass_count: graph.passes.len(),
+            step_count: graph.steps.len(),
+            tensor_conversion_count: graph.tensor_conversions.len(),
+            shader_source_count: graph.shader_sources.len(),
+            pointwise_semantics_count: graph.pointwise_semantics.len(),
+            history_texture_count: graph.history_textures.len(),
         }
     }
 
     fn restore(self, graph: &mut RenderGraph) {
         graph.graph_id = self.graph_id;
-        graph.textures = self.textures;
-        graph.buffers = self.buffers;
-        graph.tensors = self.tensors;
-        graph.passes = self.passes;
-        graph.steps = self.steps;
-        graph.tensor_conversions = self.tensor_conversions;
-        graph.shader_sources = self.shader_sources;
-        graph.pointwise_semantics = self.pointwise_semantics;
-        graph.history_textures = self.history_textures;
+        graph.textures.truncate(self.texture_count);
+        graph.buffers.truncate(self.buffer_count);
+        graph.tensors.truncate(self.tensor_count);
+        graph.passes.truncate(self.pass_count);
+        graph.steps.truncate(self.step_count);
+        graph
+            .tensor_conversions
+            .truncate(self.tensor_conversion_count);
+        graph.shader_sources.truncate(self.shader_source_count);
+        graph
+            .pointwise_semantics
+            .truncate(self.pointwise_semantics_count);
+        graph.history_textures.truncate(self.history_texture_count);
     }
 }
 
@@ -4950,13 +4963,14 @@ impl RenderGraph {
     ///
     /// The operation is still represented by the graph's neutral intermediate form. Backend
     /// dispatch, pass fusion, resource lifetime analysis, and execution happen after
-    /// [`Self::finish`] compiles the complete graph.
+    /// [`Self::finish`] compiles the complete graph. A failed attachment rolls back newly appended
+    /// graph state without copying resources already declared by earlier nodes.
     pub fn attach<N: GraphNode>(&mut self, node: N) -> Result<N::Output, N::Error> {
-        let state = GraphState::capture(self);
+        let checkpoint = GraphCheckpoint::capture(self);
         match node.attach(self) {
             Ok(output) => Ok(output),
             Err(error) => {
-                state.restore(self);
+                checkpoint.restore(self);
                 Err(error)
             }
         }

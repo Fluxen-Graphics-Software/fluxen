@@ -532,12 +532,39 @@ define_unary_effect_node!(
     Levels
 );
 
-define_unary_effect_node!(
-    /// A graph node for the fused professional color-grade effect.
-    ColorGradeNode,
-    ColorGradeEffect,
-    ColorGrade
-);
+/// A graph node for the fused professional color-grade effect with an optional 3D LUT.
+pub struct ColorGradeNode {
+    inner: UnaryEffectNode<ColorGradeEffect>,
+}
+
+impl ColorGradeNode {
+    /// Creates a fused color-grade node without a LUT.
+    pub const fn new(input: TextureId, config: ColorGrade) -> Self {
+        Self::from_effect(input, ColorGradeEffect::new(config))
+    }
+
+    /// Creates a color-grade node from a fully configured effect.
+    pub const fn from_effect(input: TextureId, effect: ColorGradeEffect) -> Self {
+        Self {
+            inner: UnaryEffectNode::new(input, effect),
+        }
+    }
+
+    /// Applies a 3D LUT after the primary grade in the same compute pass.
+    pub fn with_lut(mut self, lut: motionforge_algorithms::Lut3d) -> Self {
+        self.inner.effect = self.inner.effect.with_lut(lut);
+        self
+    }
+}
+
+impl GraphNode for ColorGradeNode {
+    type Output = TextureId;
+    type Error = EffectError;
+
+    fn attach(self, graph: &mut RenderGraph) -> Result<Self::Output, Self::Error> {
+        self.inner.attach(graph)
+    }
+}
 
 define_unary_effect_node!(
     /// A graph node for integer translation warp.
@@ -601,12 +628,51 @@ define_unary_effect_node!(
     BilinearTranslationWarp
 );
 
-define_unary_effect_node!(
-    /// A graph node for affine warp.
-    AffineWarpNode,
-    AffineWarpEffect,
-    AffineWarp
-);
+/// A graph node for affine warp with an optional explicit output extent.
+pub struct AffineWarpNode {
+    inner: UnaryEffectNode<AffineWarpEffect>,
+    output_extent: Option<Extent>,
+}
+
+impl AffineWarpNode {
+    /// Creates an affine-warp node whose output preserves the input extent.
+    pub const fn new(input: TextureId, config: AffineWarp) -> Self {
+        Self::from_effect(input, AffineWarpEffect::new(config))
+    }
+
+    /// Creates an affine-warp node from a configured effect.
+    pub const fn from_effect(input: TextureId, effect: AffineWarpEffect) -> Self {
+        Self {
+            inner: UnaryEffectNode::new(input, effect),
+            output_extent: None,
+        }
+    }
+
+    /// Sets an explicit output extent, allowing crop or canvas-size changes during the warp.
+    ///
+    /// Without this setting, the node derives its output extent from the graph input descriptor.
+    pub const fn with_output_extent(mut self, output_extent: Extent) -> Self {
+        self.output_extent = Some(output_extent);
+        self
+    }
+}
+
+impl GraphNode for AffineWarpNode {
+    type Output = TextureId;
+    type Error = EffectError;
+
+    fn attach(self, graph: &mut RenderGraph) -> Result<Self::Output, Self::Error> {
+        if let Some(output_extent) = self.output_extent {
+            self.inner
+                .effect
+                .config
+                .add_to_graph_with_extent(graph, self.inner.input, output_extent)
+                .map_err(EffectError::from)
+        } else {
+            self.inner.attach(graph)
+        }
+    }
+}
 
 define_unary_effect_node!(
     /// A graph node for projective warp.

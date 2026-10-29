@@ -43,15 +43,14 @@ fn motion_nodes_preserve_explicit_input_topology_and_metadata() {
         .unwrap();
     let plan = graph.finish().unwrap();
 
-    assert_eq!(
-        plan.textures()
-            .iter()
-            .find(|resource| resource.id == flow)
-            .unwrap()
-            .desc
-            .format,
-        PixelFormat::Rgba32Float
-    );
+    let flow_desc = plan
+        .textures()
+        .iter()
+        .find(|resource| resource.id == flow.texture)
+        .unwrap()
+        .desc;
+    assert_eq!(flow_desc.format, PixelFormat::Rgba32Float);
+    assert_eq!(flow_desc.extent, flow.field.extent);
     assert_eq!(
         plan.textures()
             .iter()
@@ -64,12 +63,29 @@ fn motion_nodes_preserve_explicit_input_topology_and_metadata() {
     assert!(plan.passes().iter().any(|pass| matches!(
         pass,
         motionforge::Pass::Compute(pass)
-            if pass.reads == vec![reference, current] && pass.writes == vec![flow]
+            if pass.reads == vec![reference, current]
+                && pass.writes == vec![flow.texture]
+                && pass.shader.as_str() == "motionforge.dense_optical_flow"
+                && pass.workgroups == [1, 1, 1]
+                && pass.parameters == [
+                    16_u32.to_ne_bytes(),
+                    8_u32.to_ne_bytes(),
+                    1_u32.to_ne_bytes(),
+                    0_u32.to_ne_bytes(),
+                ].concat()
     )));
-    assert!(
-        plan.shader_sources()
-            .any(|(shader, _)| shader.as_str() == "motionforge.dense_optical_flow")
+    assert_eq!(flow.field.extent, motionforge::Extent::new_2d(16, 8));
+    assert_eq!(
+        flow.field.convention,
+        motionforge::MotionVectorConvention::ReferenceToCurrent
     );
+    assert_eq!(
+        flow.field.units,
+        motionforge::MotionVectorUnits::PixelsPerFrame
+    );
+    assert_eq!(flow.confidence.extent, flow.field.extent);
+    assert!(flow.confidence.normalized);
+    assert_eq!(flow.pixel_format, PixelFormat::Rgba32Float);
 }
 
 #[test]

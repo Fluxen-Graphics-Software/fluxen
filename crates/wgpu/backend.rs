@@ -11,13 +11,14 @@ use motionforge_core::{
     TimelineError,
 };
 use motionforge_gpu::{
-    Access, AllocationCapabilities, AllocationReport, Backend, BufferId, HostTensorBridge,
-    HostTensorPayload, MixedComputePass, Pass, PlanStep, RenderPlan, ReportUnavailable,
-    ReportValue, ShaderId, SubmissionStatus, TensorConversionExecution, TensorConversionKind,
-    TensorId, TensorLayout, TextureId, TextureResource, TileExecutionPlan, TilePassCompatibility,
+    Access, AllocationCapabilities, AllocationReport, AllocationSlotId, Backend, BufferId,
+    HostTensorBridge, HostTensorPayload, MixedComputePass, Pass, PlanStep, RenderPlan,
+    ReportUnavailable, ReportValue, ShaderId, SubmissionStatus, TensorConversionExecution,
+    TensorConversionKind, TensorId, TensorLayout, TextureId, TextureResource, TileExecutionPlan,
+    TilePassCompatibility,
 };
 use std::{
-    collections::HashMap,
+    collections::{HashMap, HashSet},
     error::Error,
     fmt,
     hash::{Hash, Hasher},
@@ -105,6 +106,8 @@ pub struct WgpuEncoder {
     pub(crate) allocation_logical_slot_reuse: usize,
     pub(crate) allocation_resource_handle_reuse: usize,
     pub(crate) tracks_graph_allocations: bool,
+    pub(crate) pinned_readback_textures: HashSet<TextureId>,
+    pub(crate) allow_transient_texture_aliasing: bool,
 }
 
 /// A typed readback request appended to one graph command submission.
@@ -370,6 +373,8 @@ pub(crate) struct FrameResources {
     buffer_descs: HashMap<BufferId, motionforge_core::BufferDesc>,
     views: HashMap<TextureId, wgpu::TextureView>,
     texture_descs: HashMap<TextureId, TextureDesc>,
+    texture_owners: HashMap<TextureId, TextureId>,
+    transient_texture_aliases: HashSet<TextureId>,
     persistent_textures: std::collections::HashSet<TextureId>,
     parameter_buffers: Vec<(usize, wgpu::Buffer)>,
     readback_leases: Arc<AtomicUsize>,
@@ -1223,6 +1228,10 @@ impl WgpuBackend {
     /// The returned tickets retain the request order. Texture and storage-buffer copies share
     /// the same command encoder and completion token, so callers can retire the complete output
     /// batch atomically without submitting once per output.
+    /// Requested textures are pinned for readback. Unrequested transient textures may share
+    /// their allocation slots, so a later readback of one returns
+    /// [`WgpuBackendError::TransientTextureAliased`]. Include every texture needed after submit
+    /// in `requests`.
     pub fn execute_with_output_readbacks(
         &mut self,
         frame: &FrameDesc,
@@ -1230,6 +1239,12 @@ impl WgpuBackend {
         requests: &[OutputReadbackRequest],
     ) -> Result<(WgpuSubmission, Vec<OutputReadbackTicket>), WgpuBackendError> {
         let mut encoder = <Self as Backend>::begin_frame(self, frame)?;
+        encoder.allow_transient_texture_aliasing = true;
+        for request in requests {
+            if let OutputReadbackRequest::Texture { texture, .. } = request {
+                encoder.pinned_readback_textures.insert(*texture);
+            }
+        }
         if let Err(error) = <Self as Backend>::execute_plan(self, plan, &mut encoder) {
             <Self as Backend>::abort(self, encoder);
             return Err(error);
@@ -1424,6 +1439,9 @@ impl WgpuBackend {
     }
 
     /// Starts a readback for a specific submitted frame without waiting for it.
+    ///
+    /// Returns [`WgpuBackendError::TransientTextureAliased`] if this logical texture shared a
+    /// transient allocation with another texture during `execute_with_output_readbacks`.
     pub fn begin_readback_for_submission(
         &mut self,
         submission: &WgpuSubmission,
@@ -1512,6 +1530,13 @@ impl WgpuBackend {
         height: u32,
         depth: u32,
     ) -> Result<(ReadbackTicket, wgpu::TexelCopyBufferLayout), WgpuBackendError> {
+        if self
+            .frames
+            .get(&slot_id)
+            .is_some_and(|resources| resources.transient_texture_aliases.contains(&texture))
+        {
+            return Err(WgpuBackendError::TransientTextureAliased { texture });
+        }
         let desc = self
             .frames
             .get(&slot_id)
@@ -2018,6 +2043,7 @@ impl WgpuBackend {
         };
         for (id, texture) in resources.textures.drain() {
             if !resources.persistent_textures.contains(&id)
+                && resources.texture_owners.get(&id).copied().unwrap_or(id) == id
                 && let Some(desc) = resources.texture_descs.get(&id)
             {
                 self.texture_pool.entry(*desc).or_default().push(texture);
@@ -2033,6 +2059,8 @@ impl WgpuBackend {
         }
         resources.views.clear();
         resources.texture_descs.clear();
+        resources.texture_owners.clear();
+        resources.transient_texture_aliases.clear();
         resources.buffer_descs.clear();
         resources.persistent_textures.clear();
         resources.completed = false;
@@ -2164,6 +2192,8 @@ impl Backend for WgpuBackend {
             buffer_descs: HashMap::new(),
             views: HashMap::new(),
             texture_descs: HashMap::new(),
+            texture_owners: HashMap::new(),
+            transient_texture_aliases: HashSet::new(),
             persistent_textures: std::collections::HashSet::new(),
             parameter_buffers: Vec::new(),
             readback_leases: Arc::new(AtomicUsize::new(0)),
@@ -2182,6 +2212,8 @@ impl Backend for WgpuBackend {
             allocation_logical_slot_reuse: 0,
             allocation_resource_handle_reuse: 0,
             tracks_graph_allocations: true,
+            pinned_readback_textures: HashSet::new(),
+            allow_transient_texture_aliasing: false,
         })
     }
 
@@ -2195,6 +2227,10 @@ impl Backend for WgpuBackend {
             return Err(WgpuBackendError::NoActiveFrame);
         }
         let mut resource_handle_reuse = 0;
+        let allocation_plan = plan.allocation_plan();
+        let mut aliased_textures = HashMap::<AllocationSlotId, wgpu::Texture>::new();
+        let mut slot_owners = HashMap::<AllocationSlotId, TextureId>::new();
+        let mut slot_members = HashMap::<AllocationSlotId, Vec<TextureId>>::new();
         for resource in plan.textures() {
             let persistent = plan.is_history_texture(resource.id);
             let existing = self
@@ -2202,8 +2238,37 @@ impl Backend for WgpuBackend {
                 .get(&slot_id)
                 .and_then(|resources| resources.textures.get(&resource.id))
                 .cloned();
-            let (texture, reused) = if let Some(texture) = existing {
-                (texture, false)
+            let existing_owner = self
+                .frames
+                .get(&slot_id)
+                .and_then(|resources| resources.texture_owners.get(&resource.id))
+                .copied()
+                .unwrap_or(resource.id);
+            let reusable_slot = if encoder.allow_transient_texture_aliasing
+                && !persistent
+                && !resource.external
+                && !encoder.pinned_readback_textures.contains(&resource.id)
+            {
+                allocation_plan
+                    .resource(resource.id)
+                    .and_then(|allocation| allocation.slot)
+            } else {
+                None
+            };
+            if let Some(slot) = reusable_slot {
+                slot_members.entry(slot).or_default().push(resource.id);
+            }
+            let (texture, reused, owner) = if let Some(texture) = existing {
+                let owner = reusable_slot
+                    .and_then(|slot| slot_owners.get(&slot).copied())
+                    .unwrap_or(existing_owner);
+                if let Some(slot) = reusable_slot {
+                    aliased_textures
+                        .entry(slot)
+                        .or_insert_with(|| texture.clone());
+                    slot_owners.entry(slot).or_insert(owner);
+                }
+                (texture, false, owner)
             } else if persistent {
                 let history = self.history_bindings.get(&resource.id).ok_or(
                     WgpuBackendError::UnboundHistory {
@@ -2225,9 +2290,25 @@ impl Backend for WgpuBackend {
                         .map(|seed| seed.destination.clone())
                         .ok_or(WgpuBackendError::HistoryEmpty)?,
                 };
-                (texture, false)
+                (texture, false, resource.id)
+            } else if encoder.pinned_readback_textures.contains(&resource.id) {
+                let (texture, reused) = self.create_texture(resource.desc)?;
+                (texture, reused, resource.id)
+            } else if let Some(slot) = reusable_slot
+                && let Some(texture) = aliased_textures.get(&slot)
+            {
+                resource_handle_reuse += 1;
+                let owner = *slot_owners
+                    .get(&slot)
+                    .expect("aliased slot has a logical owner");
+                (texture.clone(), true, owner)
             } else {
-                self.create_texture(resource.desc)?
+                let (texture, reused) = self.create_texture(resource.desc)?;
+                if let Some(slot) = reusable_slot {
+                    aliased_textures.insert(slot, texture.clone());
+                    slot_owners.insert(slot, resource.id);
+                }
+                (texture, reused, resource.id)
             };
             resource_handle_reuse += usize::from(reused);
             let resources = self
@@ -2235,6 +2316,7 @@ impl Backend for WgpuBackend {
                 .get_mut(&slot_id)
                 .expect("frame slot validated before resource allocation");
             resources.textures.insert(resource.id, texture);
+            resources.texture_owners.insert(resource.id, owner);
             let view = resources
                 .textures
                 .get(&resource.id)
@@ -2244,6 +2326,18 @@ impl Backend for WgpuBackend {
             resources.texture_descs.insert(resource.id, resource.desc);
             if persistent {
                 resources.persistent_textures.insert(resource.id);
+            }
+        }
+
+        if encoder.allow_transient_texture_aliasing {
+            let resources = self
+                .frames
+                .get_mut(&slot_id)
+                .expect("frame slot validated before resource allocation");
+            for members in slot_members.values().filter(|members| members.len() > 1) {
+                resources
+                    .transient_texture_aliases
+                    .extend(members.iter().copied());
             }
         }
 
@@ -2897,6 +2991,7 @@ impl Backend for WgpuBackend {
             allocation_logical_slot_reuse,
             allocation_resource_handle_reuse,
             tracks_graph_allocations,
+            ..
         } = encoder;
         let command = command.take().ok_or(WgpuBackendError::NoActiveFrame)?;
         self.context.queue().submit([command.finish()]);

@@ -7,6 +7,12 @@ use motionforge_core::PixelFormat;
 /// Maximum number of independently positioned sources in one procedural pass.
 pub const MAX_FLARE_SOURCES: usize = 8;
 
+/// Maximum number of procedural flare elements supported by the current GPU shaders.
+///
+/// CPU reference rendering accepts more elements; graph effects return a typed error above this
+/// limit rather than silently omitting configured elements.
+pub const MAX_GPU_FLARE_ELEMENTS: usize = 8;
+
 /// Storage precision used by the flare output resource.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum FlareOutput {

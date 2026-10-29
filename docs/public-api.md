@@ -37,6 +37,183 @@ Use the focused namespaces below when a pipeline grows beyond a small example:
 - `testing` — deterministic trace backend for graph and effect contract tests.
 - `frame` — media-independent CPU-owned buffers for callers that supply their own pixels.
 
+## Spatial graph effects
+
+Spatial image effects attach to `RenderGraph` with a graph-local input texture and a typed
+operation config. The graph derives input format and extent from that texture; blur, Sobel, sharpen,
+translation, bilinear warp, and projective warp preserve the input extent. For example:
+
+```rust
+use motionforge::algorithms::{AffineWarp, GaussianBlur};
+use motionforge::graph::{AffineWarpNode, BlurNode, RenderGraph, SobelNode};
+use motionforge::prelude::{Extent, TextureDesc, TextureUsage};
+
+let mut graph = RenderGraph::new();
+let input = graph.import_texture(TextureDesc::rgba8_2d(
+    1920,
+    1080,
+    TextureUsage::SAMPLED | TextureUsage::COPY_DST,
+))?;
+let blurred = graph.attach(BlurNode::new(input, GaussianBlur::new(3, 1.2)?))?;
+let edges = graph.attach(SobelNode::new(blurred))?;
+let warped = graph.attach(AffineWarpNode::new(edges, AffineWarp::identity()))?;
+```
+
+Affine warp preserves the input extent by default. Set an explicit extent when the warp should crop
+or change the output canvas:
+
+```rust
+let cropped = graph.attach(
+    AffineWarpNode::new(input, transform).with_output_extent(Extent::new_2d(1280, 720)),
+)?;
+```
+
+The explicit output extent changes only the declared output descriptor, workgroups, and warp
+parameters; it does not add an intermediate image or a graph pass. Host-buffer references such as
+`motionforge::algorithms::warp_rgba8_affine_to_extent` and CPU geometry such as `crop_rgba8` and
+`resize_rgba8` remain direct algorithm calls and do not submit GPU work.
+
+## Scientific distance images
+
+`motionforge::scientific::distance_transform` returns a `DistanceImage2d` containing the image
+extent, validated `[x, y]` spacing, and row-major distance values. Read pixels through `values()`;
+use `into_values()` to move the existing allocation into an API that accepts a `Vec<f64>`.
+Spacing retains the caller's units, and distances are reported in those same units.
+
+This is a pre-1.0 migration from `Vec<f64>`: use `distance.values()` instead of iterating the
+returned value directly. `distance_transform_with_config` returns the same typed image.
+
+## GPU focus stacking
+
+`motionforge::algorithms::FocusStack` adds a multiscale focus-stack pipeline to an existing
+`RenderGraph`. It accepts two or more D2 RGBA8 textures with matching extents. The graph converts
+them to float, builds Gaussian pyramids, computes Laplacian bands, derives local focus weights,
+accumulates the weighted bands, and reconstructs an RGBA8 result. All image processing passes run
+through the selected graph executor; inputs are not read back between pyramid stages. Use
+`motionforge::algorithms::focus_stack_rgba8` as a deterministic CPU reference for validation.
+The output alpha channel is preserved from the first input frame.
+
+The input textures must already be aligned and describe a static scene. `FocusStack` remains the
+low-level fusion primitive for callers that already own graph-local textures.
+
+For owned RGBA8 frames that need registration, crop, fusion, and post-processing, attach one
+`motionforge::graph::MultifocusNode`:
+
+```rust
+use motionforge::graph::{MultifocusNode, RenderGraph};
+
+let mut graph = RenderGraph::new();
+let output = graph.attach(
+    MultifocusNode::new(images)
+        .with_maximum_iterations(200)
+        .with_automatic_crop(true)
+        .with_sharpness(1.0)
+        .with_contrast_enhancement(false),
+)?;
+let output_texture = output.texture;
+let output_extent = output.extent;
+```
+
+The defaults match these settings: 200 maximum similarity-refinement rounds, automatic common crop
+with a 1.5% inward inset, six focus levels, sharpen amount 1.0, and contrast enhancement disabled.
+`MultifocusOutput` includes the output texture and extent, inherited color metadata, crop origin,
+safe crop scale, CPU proxy/registration/crop `preparation_duration`, and one cumulative
+output-to-input transform with confidence, overlap, and actual iteration count for each source
+frame. This duration excludes graph lowering and GPU execution; measure those separately through
+the graph/session execution boundary. Invalid sharpness is rejected before CPU registration begins.
+Inputs must share an extent and color metadata and use RGBA8.
+Registration compares RGB luminance; alpha does not participate in transform estimation. No input
+color conversion is performed, and the returned `color` value is metadata for the caller to
+associate with the output texture.
+
+Attachment performs CPU similarity registration and crop calculation synchronously so the output
+extent is known before graph compilation. It then moves the source pixel buffers into graph uploads
+and declares the affine warps, GPU focus fusion, sharpening, and optional percentile auto-levels.
+Attachment does not submit GPU work; graph compilation and execution remain with `RenderGraph` and
+its executor. The registration estimator is deterministic and bounded, but is not equivalent to an
+ITK optimizer and does not correct parallax or moving subjects. The crop-aware warp maps output
+coordinates to each source; `warp_rgba8_affine_to_extent` and `focus_stack_rgba8` remain independent
+CPU references. The `examples/multifocus/` fixture exercises the complete 15-frame operation.
+
+## GPU object marker autosplit
+
+`motionforge::graph::ObjectMarkerNode` packages the existing graph-native binary-mask autosplit
+stages behind `RenderGraph::attach`:
+
+```rust
+use motionforge::graph::{ObjectMarkerNode, RenderGraph};
+
+let mut graph = RenderGraph::new();
+let result = graph.attach(ObjectMarkerNode::new(foreground_mask))?;
+let labels_and_status = result.labels_and_status;
+let optional_contours = result.contours;
+```
+
+The input is a 2D RGBA8 foreground mask. Defaults match the example: threshold 128, elliptical
+opening with radius 1, peak radius 2, 256 iterations for component and watershed propagation, and
+label-separated contour edge output enabled. `ObjectMarkerConfig` carries these settings when a
+caller needs to change them; invalid radius/budget values and contour extents over 2,097,152 pixels
+are rejected before graph mutation.
+
+This node accepts a graph-local mask so callers can reuse graph resources and avoid an implicit
+upload. The convenience is in declaring the established stage sequence as one typed `GraphNode`;
+composition, execution, and readback still use `RenderGraph` and `GraphSession`. Existing callers of
+individual `motionforge::algorithms` builders need no migration and can keep composing custom stages.
+
+`labels_and_status` is a GPU buffer containing one `u32` per pixel and a trailing watershed status
+word. The component-labeling status is consumed by later GPU stages; the final watershed status
+must still be inspected by the caller after explicit `GraphSession` readback. Optional contour output
+is only a graph buffer descriptor. Decoded host rings do not exist at attachment time: include both
+the contour buffer range and labels/status buffer in explicit outputs, then call
+`GpuObjectContourEdges::decode` after readback. Intermediate masks, distances, peaks, and labels stay
+GPU-resident, with no implicit submission or readback. This is the deterministic synchronous
+wavefront implementation, not OpenCV watershed parity; callers must treat a nonzero status as an
+incomplete or failed segmentation. Low-level functions remain available under `motionforge::algorithms`.
+
+## GPU translation panorama
+
+Pass captures in any order and attach `PanoramaNode` to the existing graph:
+
+```rust
+let panorama = graph.attach(
+    PanoramaNode::new(images)
+        .canvas(PanoramaCanvas::new(Extent::new_2d(896, 896), (0, 0))?)
+        .feather_width(48),
+)?;
+```
+
+The node registers image pairs, validates their overlap with luminance and local high-pass
+correlation, solves source poses using full-resolution content scores, and checks redundant matches.
+A contradictory edge weaker than the solved path is discarded; an equally strong or stronger
+contradiction returns a typed status. The node then accumulates weighted RGBA and geometric feather
+weights through storage-buffer passes followed by one normalization pass. Every image contributes
+alpha as well as color. All work is declared in one `RenderGraph`; attach performs no submission,
+pixel readback, or host-side image processing. Source images are uploaded once by the caller and the
+plan executes in one submission.
+
+`PanoramaNodeOutput` contains the output texture, fixed extent/origin, `source_count`, and a storage
+`layout` buffer. Read the layout only when host diagnostics or placements are needed, then call
+`PanoramaReadback::decode_buffer(bytes, source_count)`. Its little-endian header contains a typed
+status and u32 source/pair index, followed by signed canvas-relative x/y positions. Disconnected or
+inconsistent registration returns a typed status; a canvas-bounds failure has no valid placement
+list. Any runtime failure makes the output transparent rather than clipping silently.
+
+The node accepts any runtime source count, subject to quadratic all-pairs work and the selected
+backend's storage-binding and device-memory limits; it has no fixed four-image limit. Inputs must be
+same-size RGBA8 images with power-of-two dimensions of at least 8×8. Their overlap graph must be
+connected, with distinct integer phase-correlation matches and at least 30% common area for each
+accepted pair. The caller supplies fixed canvas bounds because exact output bounds depend on
+registration results. Storage buffers use at least WebGPU's guaranteed 128 MiB binding limit, while
+actual adapters may expose lower limits.
+
+The lower-level `PanoramaRegistration`, `PanoramaGridAlignment`, and `PanoramaStitch` operations
+remain available for custom compositions and staged exact-union output. That staged path explicitly
+reads registration controls and reuploads source images into a later graph. The semantic node is
+translation-only; it does not provide SIFT/RANSAC, rotation, scale, perspective, exposure correction,
+Graph Cut, multiband blending, parallax correction, or arbitrary real-photo robustness. All-pairs
+registration costs O(N²) pair comparisons. See `examples/panorama/` and
+`docs/audits/2026-10-29/panorama-unordered/` for the shuffled fixture and acceptance evidence.
+
 The neutral allocation planner is available from both `motionforge::graph` and the facade root.
 `RenderPlan::allocation_plan()` returns typed `AllocationResource`, `ResourceAllocation`, and
 `AllocationSlot` records grouped by `AllocationClass`, with deterministic `AllocationSlotId`
@@ -49,7 +226,8 @@ Allocation evidence has three distinct levels and must not be collapsed into one
 - `AllocationReuseLevel::LogicalSlot` means that the neutral planner assigned compatible,
   non-overlapping resources to one logical transient slot.
 - `AllocationReuseLevel::ResourceHandle` means that a concrete backend reused its own completed
-  resource handle, such as a pooled `wgpu::Texture` or storage buffer.
+  resource handle, either by applying a planned non-overlapping transient slot in one execution or
+  by reusing a pooled `wgpu::Texture` or storage buffer from a completed execution.
 - `AllocationReuseLevel::PhysicalMemory` means that the backend proved driver-managed memory
   aliasing. This is a stronger claim than handle reuse and requires backend-specific allocation,
   synchronization, and lifetime evidence.
@@ -60,10 +238,19 @@ when a metric is not supported or has not been observed, so an unavailable value
 mistaken for an observed zero. For the current `WgpuBackend`:
 
 - logical slot reuse is reported from the compiled neutral allocation plan;
-- resource-handle reuse is available and comes from completed transient texture and storage-buffer
-  pool reuse across executions;
+- resource-handle reuse is available and includes planned transient texture-slot reuse for
+  `WgpuBackend::execute_with_output_readbacks` plus completed texture and storage-buffer pool reuse;
 - physical-memory aliasing is explicitly unavailable with
   `AllocationCapabilityUnavailable::Unsupported`, so physical-memory reuse is not reported.
+
+`execute_with_output_readbacks` pins every requested texture through its same-submission copy. A
+requested texture receives a unique handle even when its logical allocation slot is shared; other
+transient textures in that slot can reuse one handle according to their non-overlapping lifetimes.
+Unrequested transient textures may be overwritten by a later logical resource that shares their
+slot. A late `begin_readback_for_submission` for such an ID returns the typed
+`WgpuBackendError::TransientTextureAliased`; add every texture needed after submit to the output
+request list to pin it. Pinned requested IDs remain valid for later readback. The ordinary delayed
+readback path does not enable within-plan aliasing.
 
 The wgpu backend therefore supports safe pooled handle reuse, not native driver-memory aliasing.
 This API does not claim native heap/suballocation control or cross-API allocation import.
@@ -246,6 +433,9 @@ use motionforge::graph::{
 };
 
 let flow = graph.attach(DenseOpticalFlowNode::new(reference, current, 1920, 1080, 2)?)?;
+let flow_texture = flow.texture;
+let vector_semantics = flow.field;
+let confidence_semantics = flow.confidence;
 let shift_surface = graph.attach(PhaseCorrelationNode::new(reference, current, 1024, 1024)?)?;
 let spectrum = graph.attach(FftNode::forward(float_image, 1024, 1024)?)?;
 let corrected = graph.attach(RollingShutterNode::new(input, rolling_model))?;
@@ -261,37 +451,46 @@ submit GPU work while the graph is being assembled. `UnaryAlgorithmNode<O>` is a
 custom unary operation that implements `UnaryGraphOperation`; multi-input and auxiliary-resource
 operations keep named types so their resource topology remains visible.
 
+`DenseOpticalFlowNode` returns `DenseOpticalFlowOutput`: a graph-local RGBA32Float texture and typed
+field metadata. Its channels are `(dx, dy, confidence, 1.0)`. The vector maps a reference-frame
+pixel to its location in the current frame, measured in source pixels per frame; confidence is
+normalized to `[0, 1]`. Border and singular-window pixels contain `(0, 0, 0, 1)`. The texture stays
+GPU-resident and can feed later graph nodes without conversion. This pre-1.0 return-type change
+requires callers that previously used the node result as a `TextureId` to use `output.texture`;
+other metadata is available through `output.field`, `output.confidence`, and `output.pixel_format`.
+
 `FlareSourceExtractionNode` and `FlareVisibilityNode` expose the confidence-map and source-set
 stages used by lens-flare tracking. GPU statistics and bounded watershed also have direct graph
 nodes, but their buffer-shaped contracts remain explicit:
+
+The pre-1.0 statistics node constructors no longer take an extent and pixel format already
+declared by the input texture. Migrate `EqualizationNode::new(input, extent, format, config)` to
+`EqualizationNode::new(input, config)`, `AutoLevelsNode::new(input, extent, format, config)` to
+`AutoLevelsNode::new(input, config)`, and `HistogramNode::new(input, extent, format)` to
+`HistogramNode::new(input)`. Remove the constructor-level `?`; descriptor and configuration errors
+are returned by `RenderGraph::attach` as `StatisticsGraphError` before graph mutation.
 
 ```rust
 use motionforge::graph::{AutoLevelsNode, EqualizationNode, HistogramNode, WatershedNode};
 use motionforge::{AutoLevelsGpuConfig, EqualizationConfig, GpuWatershedConfig};
 
-let equalized = graph.attach(EqualizationNode::new(
-    input,
-    motionforge::Extent::new_2d(1920, 1080),
-    motionforge::PixelFormat::Rgba8,
-    EqualizationConfig,
-)?)?;
+let equalized = graph.attach(EqualizationNode::new(input, EqualizationConfig))?;
 let auto_levels = graph.attach(AutoLevelsNode::new(
     input,
-    motionforge::Extent::new_2d(1920, 1080),
-    motionforge::PixelFormat::Rgba8,
     AutoLevelsGpuConfig::new(0.05, 0.95)?,
-)?)?;
-let histogram = graph.attach(HistogramNode::new(
-    input,
-    motionforge::Extent::new_2d(1920, 1080),
-    motionforge::PixelFormat::Rgba8,
-)?)?;
+))?;
+let histogram = graph.attach(HistogramNode::new(input))?;
 let labels = graph.attach(WatershedNode::new(
     markers,
     foreground,
     GpuWatershedConfig::new(1920, 1080, 64)?,
 ))?;
 ```
+
+The CPU lens-flare reference accepts any number of procedural elements. The current GPU shader
+supports at most `algorithms::MAX_GPU_FLARE_ELEMENTS` (8); `OpticalFlareNode` returns
+`motionforge::advanced::EffectError::TooManyFlareElements` before changing the graph when that
+limit is exceeded. It never silently drops configured elements.
 
 `EqualizationNode` returns the output image plus its histogram, partial-histogram, and LUT
 buffers. `AutoLevelsNode` uses the same typed multi-stage graph contract, but builds a percentile

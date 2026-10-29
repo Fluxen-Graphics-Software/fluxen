@@ -38,6 +38,9 @@ ownership; those are integration contracts, not a third recommended processing m
   closing, gradient, top-hat, and black-hat transforms and write GPU outputs;
 - `object_marker/main.rs` — run GPU HSL segmentation on a tracked 640x360 showcase image,
   with separate tiny fixtures for autosplit, hole filling, and bounded polygon tracing;
+- `panorama/main.rs` — estimate four horizontal and vertical pairwise translations on the GPU,
+  read four compact control texels, validate a 2×2 cycle, and feather the union canvas in a second
+  graph;
 - `gpu_storage/main.rs` — execute a texture-input/storage-buffer-output graph through
   `GraphSession`, submit two frames without recompilation, and verify ordered typed readback;
 - `allocation_plan/main.rs` — inspect the neutral `RenderPlan::allocation_plan` contract,
@@ -48,6 +51,7 @@ ownership; those are integration contracts, not a third recommended processing m
 - `color_management/input/` — tracked HDR/profile conversion fixture;
 - `post_correction/input/` — tracked post-correction source fixture;
 - `object_marker/input/showcase-001.png` — tracked 640x360 deterministic segmentation scene;
+- `panorama/input/` — tracked synthetic 512x512 RGBA8 panorama crops for a 2×2 grid;
 - `object_marker/input/` — tiny edge fixtures remain dedicated to GPU boundary and polygon tests;
 - `volume/input/` — documents the procedural volume source;
 - `lut/input/` — contains the tracked `.cube` LUT source;

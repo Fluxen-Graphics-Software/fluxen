@@ -1,3 +1,5 @@
+#![cfg(feature = "onnx")]
+
 use motionforge::inference::{
     InferenceNode, OnnxExternalExecutor, ProviderKind, TensorBinding, TensorLayout,
 };

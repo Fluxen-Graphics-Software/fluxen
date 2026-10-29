@@ -1005,13 +1005,29 @@ impl AffineWarp {
         let input_desc = graph
             .texture_desc(input)
             .ok_or(GraphError::UnknownTexture { texture: input })?;
+        self.add_to_graph_with_extent(graph, input, input_desc.extent)
+    }
+
+    /// Encodes an affine warp into a graph with an explicit output extent.
+    ///
+    /// The transform maps output pixel coordinates to input pixel coordinates. This allows
+    /// callers to crop during the warp without creating a full-size intermediate texture.
+    pub fn add_to_graph_with_extent(
+        self,
+        graph: &mut RenderGraph,
+        input: TextureId,
+        output_extent: Extent,
+    ) -> Result<TextureId, GraphError> {
+        let input_desc = graph
+            .texture_desc(input)
+            .ok_or(GraphError::UnknownTexture { texture: input })?;
         if input_desc.dimension != ResourceDimension::D2 || input_desc.format != PixelFormat::Rgba8
         {
             return Err(GraphError::UnsupportedTextureFormat { texture: input });
         }
         let output = graph.create_texture(motionforge_core::TextureDesc::rgba8_2d(
-            input_desc.extent.width,
-            input_desc.extent.height,
+            output_extent.width,
+            output_extent.height,
             TextureUsage::SAMPLED | TextureUsage::STORAGE,
         ))?;
         graph.register_wgsl(ShaderId::new("motionforge.warp.affine"), WARP_AFFINE_WGSL)?;
@@ -1021,22 +1037,28 @@ impl AffineWarp {
             reads: vec![input],
             writes: vec![output],
             workgroups: [
-                input_desc.extent.width.div_ceil(16),
-                input_desc.extent.height.div_ceil(16),
+                output_extent.width.div_ceil(16),
+                output_extent.height.div_ceil(16),
                 1,
             ],
-            parameters: self.parameters(input_desc.extent),
+            parameters: self.parameters_with_extents(input_desc.extent, output_extent),
         })?;
         Ok(output)
     }
 
-    /// Serializes dimensions and the 2x3 output-to-input matrix for the warp shader.
+    /// Serializes matching input/output dimensions and the 2x3 output-to-input matrix.
     pub fn parameters(self, extent: Extent) -> Vec<u8> {
-        let mut bytes = vec![0_u8; 32];
-        bytes[0..4].copy_from_slice(&extent.width.to_ne_bytes());
-        bytes[4..8].copy_from_slice(&extent.height.to_ne_bytes());
+        self.parameters_with_extents(extent, extent)
+    }
+
+    fn parameters_with_extents(self, input_extent: Extent, output_extent: Extent) -> Vec<u8> {
+        let mut bytes = vec![0_u8; 40];
+        bytes[0..4].copy_from_slice(&input_extent.width.to_ne_bytes());
+        bytes[4..8].copy_from_slice(&input_extent.height.to_ne_bytes());
+        bytes[8..12].copy_from_slice(&output_extent.width.to_ne_bytes());
+        bytes[12..16].copy_from_slice(&output_extent.height.to_ne_bytes());
         for (index, value) in self.x.into_iter().chain(self.y).enumerate() {
-            let start = 8 + index * 4;
+            let start = 16 + index * 4;
             bytes[start..start + 4].copy_from_slice(&value.to_ne_bytes());
         }
         bytes
@@ -1272,8 +1294,24 @@ pub fn warp_rgba8_affine(
     height: u32,
     warp: AffineWarp,
 ) -> Result<Vec<u8>, MotionError> {
-    let extent = Extent::new_2d(width, height);
-    let expected = extent
+    warp_rgba8_affine_to_extent(input, width, height, width, height, warp)
+}
+
+/// Applies an affine warp into a separately sized RGBA8 output image on the host.
+///
+/// The transform maps output pixel coordinates to input pixel coordinates. Samples outside
+/// the source image are transparent black.
+pub fn warp_rgba8_affine_to_extent(
+    input: &[u8],
+    input_width: u32,
+    input_height: u32,
+    output_width: u32,
+    output_height: u32,
+    warp: AffineWarp,
+) -> Result<Vec<u8>, MotionError> {
+    let input_extent = Extent::new_2d(input_width, input_height);
+    let output_extent = Extent::new_2d(output_width, output_height);
+    let expected = input_extent
         .element_count()
         .and_then(|pixels| pixels.checked_mul(PixelFormat::Rgba8.bytes_per_texel()))
         .ok_or(MotionError::ImageTooLarge)?;
@@ -1283,21 +1321,25 @@ pub fn warp_rgba8_affine(
             actual: input.len(),
         });
     }
-    let mut output = vec![0_u8; input.len()];
-    for y in 0..height {
-        for x in 0..width {
+    let output_len = output_extent
+        .element_count()
+        .and_then(|pixels| pixels.checked_mul(PixelFormat::Rgba8.bytes_per_texel()))
+        .ok_or(MotionError::ImageTooLarge)?;
+    let mut output = vec![0_u8; output_len];
+    for y in 0..output_height {
+        for x in 0..output_width {
             let source_x = warp.x[0] * x as f32 + warp.x[1] * y as f32 + warp.x[2];
             let source_y = warp.y[0] * x as f32 + warp.y[1] * y as f32 + warp.y[2];
             let base_x = source_x.floor() as i64;
             let base_y = source_y.floor() as i64;
             let weight_x = source_x - base_x as f32;
             let weight_y = source_y - base_y as f32;
-            let destination = (y * width + x) as usize * 4;
+            let destination = (y * output_width + x) as usize * 4;
             for channel in 0..4 {
                 let value = bilinear_sample_channel(
                     input,
-                    width,
-                    height,
+                    input_width,
+                    input_height,
                     [base_x, base_y],
                     [weight_x, weight_y],
                     channel,

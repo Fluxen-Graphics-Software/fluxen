@@ -1,6 +1,7 @@
 //! Deterministic segmentation validation metrics with physical-distance semantics.
 
 use crate::BinaryMask;
+use motionforge_core::Unit;
 
 /// Errors returned by segmentation metric evaluation.
 #[derive(Clone, Debug, PartialEq)]
@@ -46,6 +47,8 @@ pub struct MetricConfig {
     spacing: [f64; 2],
     /// Inclusive physical matching radius for boundary F1.
     boundary_tolerance: f64,
+    /// Unit label for spacing, tolerance, and returned distances; values are not converted.
+    unit: Unit,
 }
 
 impl MetricConfig {
@@ -63,7 +66,14 @@ impl MetricConfig {
         Ok(Self {
             spacing,
             boundary_tolerance,
+            unit: Unit::Unitless,
         })
+    }
+
+    /// Labels the configured spacing and distance thresholds without converting their values.
+    pub const fn with_unit(mut self, unit: Unit) -> Self {
+        self.unit = unit;
+        self
     }
 
     /// Returns the validated physical pixel spacing in `[x, y]` order.
@@ -74,6 +84,11 @@ impl MetricConfig {
     /// Returns the validated inclusive physical boundary tolerance.
     pub const fn boundary_tolerance(self) -> f64 {
         self.boundary_tolerance
+    }
+
+    /// Returns the unit label for spacing, tolerance, and distance outputs.
+    pub const fn unit(self) -> Unit {
+        self.unit
     }
 }
 
@@ -86,6 +101,8 @@ pub struct HausdorffDistance {
     pub prediction_to_reference: f64,
     /// Maximum of both directed distances.
     pub symmetric: f64,
+    /// Unit for all directed and symmetric distances.
+    pub unit: Unit,
 }
 
 /// A grouped deterministic segmentation-validation report.
@@ -99,6 +116,8 @@ pub struct SegmentationMetrics {
     pub boundary_f1: f64,
     /// Directed and symmetric foreground-set distances.
     pub hausdorff: HausdorffDistance,
+    /// Unit label for `hausdorff` and the configured boundary tolerance; overlap scores are unitless.
+    pub distance_unit: Unit,
 }
 
 /// Computes Dice for foreground masks.
@@ -191,6 +210,7 @@ pub fn hausdorff(
         reference_to_prediction,
         prediction_to_reference,
         symmetric: reference_to_prediction.max(prediction_to_reference),
+        unit: config.unit,
     })
 }
 
@@ -205,6 +225,7 @@ pub fn evaluate(
         iou: iou(reference, prediction)?,
         boundary_f1: boundary_f1(reference, prediction, config)?,
         hausdorff: hausdorff(reference, prediction, config)?,
+        distance_unit: config.unit,
     })
 }
 

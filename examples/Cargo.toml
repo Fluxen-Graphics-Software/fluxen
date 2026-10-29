@@ -152,3 +152,11 @@ motionforge = { workspace = true, features = ["scientific", "onnx", "ome-tiff", 
 [[bin]]
 name = "object-marker"
 path = "object_marker/main.rs"
+
+[[bin]]
+name = "multifocus"
+path = "multifocus/main.rs"
+
+[[bin]]
+name = "panorama"
+path = "panorama/main.rs"

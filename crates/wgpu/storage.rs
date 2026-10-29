@@ -319,12 +319,12 @@ impl WgpuBackend {
         };
         let _ = self.poll_submission(&mut probe.0)?;
         let converged = labels_after_budget == labels_after_probe;
-        let unlabeled = labels_after_probe
+        let unlabeled = labels_after_budget
             .iter()
             .filter(|label| **label == u32::MAX)
             .count();
         Ok(GpuWatershedReport {
-            labels: labels_after_probe,
+            labels: labels_after_budget,
             iterations: config.max_iterations,
             converged,
             unlabeled,
@@ -770,6 +770,8 @@ impl WgpuBackend {
             allocation_logical_slot_reuse: 0,
             allocation_resource_handle_reuse: 0,
             tracks_graph_allocations: false,
+            pinned_readback_textures: Default::default(),
+            allow_transient_texture_aliasing: false,
         }
     }
 

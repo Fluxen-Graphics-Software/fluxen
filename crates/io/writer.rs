@@ -293,7 +293,15 @@ impl FrameSink for FrameWriter {
             let frame_rate = self.output_frame_rate();
             let expected_delta =
                 f64::from(frame_rate.denominator()) / f64::from(frame_rate.numerator());
-            if (envelope.pts_seconds - previous - expected_delta).abs() > 1e-4 {
+            let timestamp_resolution =
+                2.0 * f64::EPSILON * envelope.pts_seconds.abs().max(previous.abs());
+            let tolerance = (expected_delta * 0.0025)
+                .min(1e-4)
+                .max(timestamp_resolution);
+            let actual_delta = envelope.pts_seconds - previous;
+            if tolerance >= expected_delta * 0.5
+                || (actual_delta - expected_delta).abs() > tolerance
+            {
                 return Err(Error::VariableFrameRate);
             }
         }
@@ -487,6 +495,70 @@ mod tests {
         ));
         writer.finish()?;
         let _ = fs::remove_file(path);
+        Ok(())
+    }
+
+    #[test]
+    fn rejects_duplicate_timestamps_at_high_constant_frame_rates() -> Result<()> {
+        if Command::new("ffmpeg").arg("-version").status().is_err() {
+            return Ok(());
+        }
+        let stem = std::env::temp_dir().join(format!(
+            "motionforge-high-fps-{}-{}",
+            std::process::id(),
+            std::thread::current().name().unwrap_or("test")
+        ));
+        let pattern = stem.with_file_name(format!(
+            "{}-%03d.png",
+            stem.file_name().unwrap().to_string_lossy()
+        ));
+        let rate = FrameRate::new(20_000, 1)?;
+        let mut writer = FrameWriter::open(Output::Sequence {
+            pattern: pattern.clone(),
+            format: SequenceFormat::Png,
+            frame_rate: rate,
+            start_number: 1,
+        })?;
+        writer.write_envelope(&frame(0))?;
+        let duplicate = FrameEnvelope::new(
+            1,
+            0.0,
+            FramePayload::Packed(PackedImage {
+                width: 2,
+                height: 2,
+                pixel_format: PixelFormat::Rgba8,
+                color: ColorMetadata {
+                    color_space: ColorSpace::Srgb,
+                    alpha_mode: AlphaMode::Straight,
+                },
+                pixels: [255, 0, 0, 255].repeat(4),
+            }),
+        )?;
+        let result = writer.write_envelope(&duplicate);
+        let valid_high_rate_frame = FrameEnvelope::new(
+            1,
+            1.0 / 20_000.0,
+            FramePayload::Packed(PackedImage {
+                width: 2,
+                height: 2,
+                pixel_format: PixelFormat::Rgba8,
+                color: ColorMetadata {
+                    color_space: ColorSpace::Srgb,
+                    alpha_mode: AlphaMode::Straight,
+                },
+                pixels: [255, 0, 0, 255].repeat(4),
+            }),
+        )?;
+        writer.write_envelope(&valid_high_rate_frame)?;
+        writer.finish()?;
+        for index in 1..=2 {
+            let path = stem.with_file_name(format!(
+                "{}-{index:03}.png",
+                stem.file_name().unwrap().to_string_lossy()
+            ));
+            let _ = fs::remove_file(path);
+        }
+        assert!(matches!(result, Err(Error::VariableFrameRate)));
         Ok(())
     }
 

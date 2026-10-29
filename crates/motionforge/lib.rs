@@ -232,9 +232,9 @@ pub mod scientific {
     };
     pub use motionforge_science::{
         BinaryMask, BoundingBox, Centroid, ComponentConfig, Connectivity, ContourPoint,
-        DistanceMetric, DistanceTransformConfig, LabelId, LabelImage, MaskStorage, MeasurementUnit,
-        MeasurementValue, ObjectContour, ProbabilityMap, RegionColumn, RegionId, RegionRecord,
-        RegionTable, RegionTableSchema, ScienceError, connected_components,
+        DistanceImage2d, DistanceMetric, DistanceTransformConfig, LabelId, LabelImage, MaskStorage,
+        MeasurementUnit, MeasurementValue, ObjectContour, ProbabilityMap, RegionColumn, RegionId,
+        RegionRecord, RegionTable, RegionTableSchema, ScienceError, connected_components,
         connected_components_with_config, distance_transform, distance_transform_with_config,
         fill_holes, object_contours,
     };
@@ -336,11 +336,13 @@ pub use session::{
 /// This is the canonical low-level API for multi-input and custom GPU computation.
 pub mod graph {
     pub use crate::algorithm_nodes::{
-        AutoLevelsNode, DenseOpticalFlowNode, EqualizationNode, FftNode, FlareSourceExtractionNode,
-        FlareVisibilityNode, GpuEqualizationGraphOutput, GpuHistogramGraphOutput, HistogramNode,
-        PhaseCorrelationNode, RollingShutterNode, StabilizationNode, TemporalBlendNode,
-        TemporalDenoiseNode, UnaryAlgorithmNode, UnaryGraphOperation, WatershedNode,
-        WatershedOutput,
+        AutoLevelsNode, DenseOpticalFlowNode, DenseOpticalFlowOutput, EqualizationNode, FftNode,
+        FlareSourceExtractionNode, FlareVisibilityNode, GpuEqualizationGraphOutput,
+        GpuHistogramGraphOutput, HistogramNode, MultifocusError, MultifocusNode, MultifocusOutput,
+        MultifocusRegistration, ObjectMarkerConfig, ObjectMarkerError, ObjectMarkerNode,
+        ObjectMarkerOutput, PanoramaNode, PanoramaNodeOutput, PhaseCorrelationNode,
+        RollingShutterNode, StabilizationNode, TemporalBlendNode, TemporalDenoiseNode,
+        UnaryAlgorithmNode, UnaryGraphOperation, WatershedNode, WatershedOutput,
     };
     pub use crate::compositing::{
         AffineWarpNode, BilinearWarpNode, BlendNode, BlurNode, BrightnessContrastNode,

@@ -250,7 +250,8 @@ core ROI, source ROI, halo, image extent, and border policy. The shader reads th
 writes only the core region.
 
 The neutral plan now chooses full-frame or tiled execution automatically under an explicit
-`AutoTilePolicy` budget and emits a validated `ExecutionSelection`. Backend execution still must
+`AutoTilePolicy::max_output_bytes` output-size threshold and emits a validated `ExecutionSelection`.
+It is not a graph-wide or physical GPU memory budget. Backend execution still must
 consume the tile ABI and emit real dispatch telemetry. Global statistics, FFT, temporal, external,
 and reduction passes remain full-frame barriers in this slice.
 

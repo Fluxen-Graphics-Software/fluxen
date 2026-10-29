@@ -81,6 +81,61 @@ Already implemented:
 The current implementation is still a vertical-slice prototype. APIs may be reorganized while
 preserving the application-facing `motionforge` facade.
 
+### Multifocus foundation
+
+The graph supports multiscale GPU focus fusion for arbitrary-size stacks of same-size, pre-aligned
+RGBA8 frames. The complete registered operation is now available through
+`motionforge::graph::MultifocusNode` and `RenderGraph::attach`. The node accepts owned `ImageBuffer`
+frames plus typed settings; attachment synchronously estimates transforms/crop on CPU, then adds
+uploads, native GPU affine warps, six-level focus fusion, and optional contrast/sharpen passes. It
+does not submit GPU work. Keep `FocusStack` as the lower-level primitive for callers with
+pre-aligned graph textures. The public example now attaches one node instead of manually composing
+the algorithm stages.
+
+The CPU estimator uses a phase-correlation translation seed with score/ambiguity gates and preserves
+the exhaustive search as fallback. On the supplied 15-frame fixture, release 14-pair batch latency
+improved from 1.213s median / 1.239s p95 to 0.634s / 0.635s on eight workers (about 1.9x); uncertain
+first-pair registration uses the unchanged exhaustive fallback. The earlier 40s measurement was a
+sequential debug run. A GPU similarity search remains a promising experiment, but its runtime
+transforms determine tight crop extents before plan compilation. It needs either a fixed output
+canvas or an explicit staged-control/replan contract; do not represent it as a one-plan GPU node
+without resolving that dependency.
+
+The measured example builds 291 passes in one submission; 122 logical allocation slots and 92 peak
+live resources are planner evidence, not physical VRAM measurements. Current output passes the
+independent native CPU oracle (max channel error 5), edge-support 0.920, closure 1.747px, and
+detail-energy +80.1% gates. Strict GPU tests and `make examples-quality` pass. This estimator is not
+ITK parity and cannot remove parallax or subject motion. See
+`docs/audits/2026-10-29/multifocus-node-registration/verification.md` for commands, benchmarks,
+and visual review.
+
+### Semantic graph-node APIs
+
+Continue the same configured `GraphNode`/`RenderGraph::attach` model after Multifocus:
+
+1. `ObjectMarkerNode::autosplit` as a bounded semantic operation returning typed graph-local label,
+   status, and optional contour resources. Readback and output decoding remain caller-managed via
+   `GraphSession`.
+2. `PanoramaNode::new(Vec<TextureId>)` provides an ordered, arbitrary-source-count fixed-canvas
+   path. It runs adjacent registrations and weighted source accumulation through one GPU graph;
+   exact-minimal-canvas output remains an explicit staged advanced workflow.
+
+The low-level algorithm builders remain usable for applications that need custom compositions.
+
+### Panorama foundation
+
+The public graph API supports GPU integer-translation registration between same-size RGBA8 frames,
+two-image stitching, a staged exact-union workflow, and `PanoramaNode::new(Vec<TextureId>)` for a
+fixed caller-selected canvas. The semantic node registers adjacent captures and accumulates weighted
+RGBA from any runtime input count in one graph submission. A storage-buffer layout/status record is
+available for explicit readback. Seven reproducible synthetic inputs are compared pixel-by-pixel
+with an independent CPU weighted-accumulation reference. Inputs must be power-of-two with at least
+30% overlap per adjacent registered edge. General image registration,
+general-photo SIFT/RANSAC matching, subpixel or projective alignment, panorama-wide optimization,
+parallax handling, Graph Cut, and multiband blending remain open. See
+`docs/audits/2026-10-29/api-unification/panorama/` and
+`docs/audits/2026-10-28/panorama-grid/` for the decision and evidence.
+
 ## Phase 1 — Spatial dispatch contract
 
 Goal: make portable shader effects describe 2D and 3D work without duplicating effect APIs.

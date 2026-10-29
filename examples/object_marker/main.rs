@@ -302,12 +302,9 @@ fn main() -> Result<()> {
         )?;
     }
     {
-        use motionforge::algorithms::{
-            GaussianBlur, add_object_components_to_graph, add_object_distance_to_graph,
-            add_object_label_contour_edges_to_graph, add_object_marker_fallback_to_graph,
-            add_object_peaks_to_graph, add_object_watershed_to_graph,
+        use motionforge::graph::{
+            GraphOutputs, ObjectMarkerConfig, ObjectMarkerNode, OutputBinding, OutputResource,
         };
-        use motionforge::graph::{GraphOutputs, OutputBinding, OutputResource};
         let (w, h) = (640, 360);
         let mut source = [0, 0, 0, 255].repeat((w * h) as usize);
         for y in 0..h {
@@ -330,27 +327,19 @@ fn main() -> Result<()> {
         graph
             .add_upload(input, source.clone())
             .map_err(|e| Error::InvalidArgument(e.to_string()))?;
-        let opened = BinaryMorphologyConfig::new(128, MorphologyRadius::square(1).unwrap())
-            .add_elliptical_to_graph(&mut graph, input, MorphologyTransform::Opening)
+        let marker_output = graph
+            .attach(ObjectMarkerNode::with_config(
+                input,
+                ObjectMarkerConfig {
+                    iteration_budget: 256,
+                    ..ObjectMarkerConfig::default()
+                },
+            ))
             .map_err(|e| Error::InvalidArgument(e.to_string()))?;
-        let distance = add_object_distance_to_graph(&mut graph, opened)
-            .map_err(|e| Error::InvalidArgument(e.to_string()))?;
-        let peaks = add_object_peaks_to_graph(&mut graph, distance, 2)
-            .map_err(|e| Error::InvalidArgument(e.to_string()))?;
-        let smooth = GaussianBlur::new(4, 1.0)
-            .unwrap()
-            .add_to_graph(&mut graph, distance)
-            .map_err(|e| Error::InvalidArgument(e.to_string()))?;
-        let components = add_object_components_to_graph(&mut graph, opened, 256)
-            .map_err(|e| Error::InvalidArgument(e.to_string()))?;
-        let peaks = add_object_marker_fallback_to_graph(&mut graph, smooth, peaks, components)
-            .map_err(|e| Error::InvalidArgument(e.to_string()))?;
-        let markers = add_object_components_to_graph(&mut graph, peaks, 256)
-            .map_err(|e| Error::InvalidArgument(e.to_string()))?;
-        let labels = add_object_watershed_to_graph(&mut graph, opened, markers, components, 256)
-            .map_err(|e| Error::InvalidArgument(e.to_string()))?;
-        let contours = add_object_label_contour_edges_to_graph(&mut graph, opened, labels)
-            .map_err(|e| Error::InvalidArgument(e.to_string()))?;
+        let labels = marker_output.labels_and_status;
+        let contours = marker_output
+            .contours
+            .ok_or_else(|| Error::InvalidArgument("missing configured contour output".into()))?;
         let outputs = GraphOutputs::try_new(vec![
             OutputBinding::new("contours", OutputResource::Buffer(contours.buffer))
                 .with_buffer_range(motionforge::BufferRange::new(0, contours.byte_len)),

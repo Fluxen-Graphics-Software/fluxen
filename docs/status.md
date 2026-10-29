@@ -1,5 +1,118 @@
 # MotionForge Status
 
+## 2026-10-29 order-independent GPU panorama
+
+The panorama follow-up removes dependence on input order while preserving `PanoramaNode` and the
+single `RenderGraph` API. The selected design evaluates undirected image pairs on the GPU, validates
+actual overlap content, solves source poses on the GPU, and checks redundant edges before blending.
+Registration uses GPU downsampled coarse candidate scoring and local full-resolution refinement;
+pair content is checked with luminance and local high-pass correlation. GPU pose selection weights
+accepted edges by full-resolution content score, and weaker contradictory redundant edges are
+rejected while stronger contradictions remain typed failures. The required-GPU panorama suite
+passes 21/21, including a strong inconsistent-cycle case, the 512×512 off-grid case, and a
+nine-source shuffled fixture with exact
+caller-order placements. The nine-source example completes in one submission with 229 graph
+passes, 20 allocation slots, 18 peak live resources, and a 12.0-second measured execution on the
+current device. `verify-examples` passes and the visual oracle found all four markers and six joins
+continuous, without visible gaps or doubled edges. Full audit evidence is in
+`docs/audits/2026-10-29/panorama-unordered/verification.md`.
+
+## 2026-10-29 library API unification audit
+
+The library API audit spans 21 capability areas and is complete. `RenderGraph` remains the single
+composition surface. The universal unordered `PanoramaNode::new(Vec<TextureId>)` implementation
+declares all-pairs registration, GPU pose solving, weighted RGBA and weight accumulation, and one
+final resolve in one graph submission. The current nine-capture example, integration tests, and
+quality gates pass. The capability matrix and per-area evidence are in
+`docs/audits/2026-10-29/api-unification/implementation-plan.md`.
+
+## 2026-10-29 Multifocus graph node and registration optimization
+
+`motionforge::graph::MultifocusNode` now packages owned RGBA8 frames, adjacent registration,
+automatic crop, native GPU warps, focus fusion, optional contrast, and sharpening behind the
+existing `GraphNode`/`RenderGraph::attach` API. The example only decodes frames, configures and
+attaches one node, executes the graph, and writes the image and registration manifest. Attachment
+performs bounded CPU registration/crop control synchronously; it does not submit GPU work. The
+pre-aligned `FocusStack` algorithm remains available as the lower-level graph operation.
+
+The example estimator uses a phase-correlation translation seed with ambiguity/quality gates and
+retains the original exhaustive similarity search as fallback. Release benchmark results for the
+15-image fixture and eight workers: the concurrent 14-pair batch improved from 1.213s median /
+1.239s p95 to 0.634s / 0.635s (about 1.9x). The first pair takes 0.564s / 0.567s because it uses
+the exhaustive fallback. The 200-round cap is unchanged; fast accepts use 22 refinement rounds.
+The earlier 40.268s measurement was a sequential debug run. `make examples-quality` runs the debug
+example; attachment plus graph lowering took 4.079s in this verification.
+
+The current crop is 1208x906 (target 1213x912), graph plan 291 passes, 122 logical allocation slots,
+92 peak live resources, and GPU execution 0.499s. The logical resource count is not physical VRAM
+measurement. CPU-oracle max pixel error was 5; detail energy rose from 5,993,493 to 10,794,056
+(+80.1%), adjacent edge support was 0.920, and direct-vs-cumulative closure was 1.747px. Strict GPU
+execution passed with a mandatory adapter, 63/63 tests; `make examples-quality`, workspace clippy,
+and formatting passed.
+
+Visual review of `examples/multifocus/input/frame-001.jpg`, `frame-015.jpg`, the generated
+`examples/multifocus/output/frame-001.png`, and `examples/multifocus/reference/pano_etalon.png`
+found preserved microscope composition and combined focus-plane detail, with no black/transparent
+crop edges or new obvious seams, doubled edges, halos, or ringing. The output remains softer and
+lower in contrast than the supplied reference; contrast enhancement is disabled. The estimator is
+not ITK parity, the phase-seeded ambiguity screen does not refine every lower-scoring basin, and
+similarity transforms cannot remove parallax or subject-motion artifacts. GPU similarity scoring
+is plausible, but tight crop extents require a staged control/replan capability not provided by the
+current graph plan. See
+`docs/audits/2026-10-29/multifocus-node-registration/verification.md` for complete evidence.
+
+The Object Marker and Multifocus semantic graph nodes are implemented. Panorama now has a
+universal unordered all-pairs node with a fixed-canvas GPU path; exact-union remains an advanced
+staged path.
+
+The earlier 640x480 pre-aligned focus-stack slice is superseded by this 15-frame example. Its
+underlying `FocusStack` contract remains available for callers that already have aligned textures.
+
+## 2026-10-29 earlier universal ordered GPU PanoramaNode (superseded)
+
+The predecessor implementation accepted ordered adjacent captures and is superseded by the
+order-independent all-pairs node documented above. Its historical tests and resource constraints
+remain relevant to the shared weighted-RGBA stitch and layout/status output.
+
+Required-GPU facade tests pass for N=1,2,4,7 plans; the seven-image 64×64 fixture matches an
+independent CPU weighted-RGBA oracle at every pixel. Ambiguous registration emits a typed edge
+status and transparent output. A metadata-only 3840×2160 plan verifies 2D dispatch bounds. The
+layout is explicitly readable (`STORAGE | COPY_SRC`); no control or pixel readback occurs during
+attachment or graph execution. Each individual storage binding must fit the backend limit; the
+implementation checks WebGPU's guaranteed 128 MiB minimum before graph mutation. The final
+unordered implementation and current visual/example evidence are recorded in
+`docs/audits/2026-10-29/panorama-unordered/verification.md`.
+
+## 2026-10-28 GPU panorama foundation
+
+`motionforge::algorithms::PanoramaRegistration` declares integer translation registration between
+two same-size RGBA8 frames with GPU phase correlation and hierarchical peak reduction. Its graph
+ends in a 1x1 RGBA32Float texture; the application reads and decodes its 16-byte control texel.
+`PanoramaStitch` consumes that decoded translation and builds a feathered union canvas on the GPU.
+Registration requires power-of-two dimensions of at least 8x8, and accepts only estimates with a
+30% or greater overlap.
+The reported shift describes content movement; stitching places the current frame at the inverse
+shift. Graph-local texture IDs require re-uploading both source frames into the stitch graph.
+
+The public example uses two checked-in 512x256 crops with a known 128-pixel shift from one synthetic
+640x256 textured scene. Its verifier checks decoded output pixels against the CPU stitch oracle,
+origin and extent, exclusive regions, seam continuity, and a single high-contrast edge. A measured
+run reported 82 registration passes and one submission, followed by three stitch-graph passes and
+one submission. Each graph uploaded 1,048,576 source bytes; registration read back only 16 control
+bytes. Observed stage times were 1,246.964 ms for registration and 141.219 ms for stitching in one
+run, not a steady-state benchmark. This is a bounded translation-and-feather foundation, not legacy
+SIFT/RANSAC registration, graph optimization, parallax correction, Graph Cut, or multiband blending.
+See `docs/audits/2026-10-28/panorama/verification.md`.
+
+## 2026-10-28 GPU 2×2 panorama grid (superseded)
+
+The early `PanoramaGridAlignment` and `PanoramaStitch::add_grid_to_graph` APIs solved and blended a
+four-input grid with one sampled-texture pass. That historical pass was bounded by the backend
+sampled-resource limit; this was never an input-count limit for the current semantic API. The
+advanced grid helpers remain available, while `PanoramaNode::new(Vec<TextureId>)` now handles
+arbitrary ordered source counts with sequential GPU accumulation. Historical evidence remains in
+`docs/audits/2026-10-28/panorama-grid/verification.md`.
+
 ## 2026-10-28 Object Marker GPU segmentation slice
 
 The scalable binary contour edge path now runs entirely in the existing render graph: parallel
@@ -96,9 +209,10 @@ feasibility work, not claims hidden behind capability metadata.
 ## 2026-10-28 bounded GPU runtime hardening
 
 `RenderPlan::select_execution` now chooses an ordinary full-frame schedule when the checked output
-byte estimate fits an explicit `AutoTilePolicy` budget, and otherwise returns a validated
-`TileExecutionPlan`. The selection is backend-neutral; a backend still decides whether its tile
-ABI is executable and returns a typed error when it is not.
+byte estimate fits an explicit `AutoTilePolicy::max_output_bytes` threshold, and otherwise returns
+a validated `TileExecutionPlan`. This threshold does not bound graph-wide allocations or physical
+GPU memory. The selection is backend-neutral; a backend still decides whether its tile ABI is
+executable and returns a typed error when it is not.
 
 `RenderPlan::explain_pointwise_fusion` exposes every inspected adjacent pair, including typed
 barrier reasons for unknown shaders, resource mismatches, and semantic incompatibilities.

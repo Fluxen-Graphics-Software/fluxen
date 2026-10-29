@@ -102,6 +102,8 @@ pub enum DistanceMetric {
 pub struct DistanceTransformConfig {
     pub spacing: [f64; 2],
     pub metric: DistanceMetric,
+    /// Unit label for `spacing` and output values; no numeric conversion is performed.
+    pub unit: Unit,
 }
 
 impl DistanceTransformConfig {
@@ -110,7 +112,69 @@ impl DistanceTransformConfig {
         Self {
             spacing,
             metric: DistanceMetric::Euclidean,
+            unit: Unit::Unitless,
         }
+    }
+
+    /// Labels spacing and output values without converting their numeric values.
+    pub const fn with_unit(mut self, unit: Unit) -> Self {
+        self.unit = unit;
+        self
+    }
+}
+
+/// A row-major 2D Euclidean distance image with its pixel spacing.
+///
+/// Spacing is stored in `[x, y]` order. `unit` labels the scale supplied by the caller; it does not
+/// convert spacing or distance values. Values are laid out left-to-right, then top-to-bottom.
+#[derive(Clone, Debug, PartialEq)]
+pub struct DistanceImage2d {
+    width: u32,
+    height: u32,
+    spacing: [f64; 2],
+    unit: Unit,
+    values: Vec<f64>,
+}
+
+impl DistanceImage2d {
+    fn new(width: u32, height: u32, spacing: [f64; 2], unit: Unit, values: Vec<f64>) -> Self {
+        Self {
+            width,
+            height,
+            spacing,
+            unit,
+            values,
+        }
+    }
+
+    /// Width in pixels.
+    pub const fn width(&self) -> u32 {
+        self.width
+    }
+
+    /// Height in pixels.
+    pub const fn height(&self) -> u32 {
+        self.height
+    }
+
+    /// Pixel spacing in `[x, y]` order, in the units supplied to the transform.
+    pub const fn spacing(&self) -> [f64; 2] {
+        self.spacing
+    }
+
+    /// Unit label for spacing and distance values; accessing it never converts values.
+    pub const fn unit(&self) -> Unit {
+        self.unit
+    }
+
+    /// Row-major distances, indexed as `y * width + x`.
+    pub fn values(&self) -> &[f64] {
+        &self.values
+    }
+
+    /// Consumes the image and returns its row-major distances without copying.
+    pub fn into_values(self) -> Vec<f64> {
+        self.values
     }
 }
 
@@ -373,8 +437,19 @@ pub fn connected_components_with_config(
     connected_components(mask, config.connectivity)
 }
 
-/// Computes the exact Euclidean distance to background, in physical units.
-pub fn distance_transform(mask: &BinaryMask, spacing: [f64; 2]) -> Result<Vec<f64>, ScienceError> {
+/// Computes the exact Euclidean distance to background, in the supplied spacing units.
+pub fn distance_transform(
+    mask: &BinaryMask,
+    spacing: [f64; 2],
+) -> Result<DistanceImage2d, ScienceError> {
+    distance_transform_with_config(mask, DistanceTransformConfig::euclidean(spacing))
+}
+
+fn distance_transform_configured(
+    mask: &BinaryMask,
+    config: DistanceTransformConfig,
+) -> Result<DistanceImage2d, ScienceError> {
+    let spacing = config.spacing;
     if spacing
         .iter()
         .any(|value| !value.is_finite() || *value <= 0.0)
@@ -401,16 +476,22 @@ pub fn distance_transform(mask: &BinaryMask, spacing: [f64; 2]) -> Result<Vec<f6
         }
         *value = best;
     }
-    Ok(output)
+    Ok(DistanceImage2d::new(
+        mask.width,
+        mask.height,
+        spacing,
+        config.unit,
+        output,
+    ))
 }
 
 /// Computes a distance transform from an explicit configuration.
 pub fn distance_transform_with_config(
     mask: &BinaryMask,
     config: DistanceTransformConfig,
-) -> Result<Vec<f64>, ScienceError> {
+) -> Result<DistanceImage2d, ScienceError> {
     match config.metric {
-        DistanceMetric::Euclidean => distance_transform(mask, config.spacing),
+        DistanceMetric::Euclidean => distance_transform_configured(mask, config),
     }
 }
 
@@ -700,7 +781,7 @@ mod tests {
     fn distance_uses_anisotropic_spacing() {
         let mask = BinaryMask::new(3, 1, vec![1, 1, 0]).unwrap();
         let distance = distance_transform(&mask, [2.0, 1.0]).unwrap();
-        assert_eq!(distance, [4.0, 2.0, 0.0]);
+        assert_eq!(distance.values(), [4.0, 2.0, 0.0]);
     }
     #[test]
     fn region_table_has_physical_measurements_and_stable_csv() {

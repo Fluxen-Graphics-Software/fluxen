@@ -6,14 +6,18 @@ use std::{
     process::Command,
 };
 
+use motionforge::algorithms::{
+    AffineWarp, ResizeFilter, SimilarityRegistration, SimilarityRegistrationConfig,
+    SimilarityRegistrationError, focus_stack_rgba8, resize_rgba8, warp_rgba8_affine_to_extent,
+};
 use motionforge::{
     BorderPolicy, FrameInterpolation, FrameRate, FrameSequence, FrameStream, GaussianBlur,
     GrayscaleMorphologyConfig, HistogramAlphaPolicy, HistogramConfig, HistogramDomain,
     HistogramRange, ImageDocument, ImagePart, Input, MorphologyConfig, MorphologyRadius,
-    MultipartImageDocument, PackedImage, RollingShutterCorrection, TemporalBlend, TemporalDenoise,
-    TileShape, TranslationWarp, auto_contrast_rgba8, black_hat_rgba8, blur_rgba8, blur_rgba8_tiled,
-    brightness_histogram_rgba8, closing_rgba8, crop_rgba8, dilate_rgba8, erode_rgba8,
-    grayscale_rgba8, interpolate_rgba8, morphological_gradient_rgba8, negative_rgba8,
+    MultipartImageDocument, PackedImage, RollingShutterCorrection, Sharpen, TemporalBlend,
+    TemporalDenoise, TileShape, TranslationWarp, auto_contrast_rgba8, black_hat_rgba8, blur_rgba8,
+    blur_rgba8_tiled, brightness_histogram_rgba8, closing_rgba8, crop_rgba8, dilate_rgba8,
+    erode_rgba8, grayscale_rgba8, interpolate_rgba8, morphological_gradient_rgba8, negative_rgba8,
     opening_rgba8, rolling_shutter_rgba8, sobel_rgba8, temporal_blend_rgba8,
     temporal_denoise_rgba8, warp_rgba8_translation,
 };
@@ -154,6 +158,8 @@ fn main() -> Result<(), String> {
     for case in SEQUENCES {
         verify_sequence(&root, *case)?;
     }
+    verify_multifocus(&root)?;
+    verify_panorama(&root)?;
     verify_volume(&root)?;
     verify_exr(&root)?;
     verify_color_management(&root)?;
@@ -178,6 +184,702 @@ fn main() -> Result<(), String> {
     verify_object_marker(&root)?;
     println!("verified all registered examples");
     Ok(())
+}
+
+fn verify_panorama(root: &Path) -> Result<(), String> {
+    const INPUT_ORDER: [usize; 9] = [0, 8, 1, 6, 3, 5, 2, 7, 4];
+    let inputs = decode_sequence(
+        &root.join("panorama/input/frame-%03d.png"),
+        "panorama",
+        "input",
+    )?;
+    let outputs = decode_sequence(
+        &root.join("panorama/output/frame-%03d.png"),
+        "panorama",
+        "output",
+    )?;
+    if inputs.len() != 9 || outputs.len() != 1 {
+        return Err(format!(
+            "panorama: expected nine inputs and one output, got {} and {}",
+            inputs.len(),
+            outputs.len()
+        ));
+    }
+    let first = &inputs[0];
+    if first.width != 512
+        || first.height != 512
+        || inputs
+            .iter()
+            .any(|image| image.width != first.width || image.height != first.height)
+    {
+        return Err("panorama: checked-in inputs must be matching 512x512 frames".into());
+    }
+    let placements = [
+        (0_i32, 0_i32),
+        (192, 0),
+        (384, 0),
+        (384, 192),
+        (192, 192),
+        (0, 192),
+        (0, 384),
+        (192, 384),
+        (384, 384),
+    ];
+    let actual = &outputs[0];
+    if actual.width != 896 || actual.height != 896 {
+        return Err(format!(
+            "panorama: expected 896x896 fixed canvas, got {}x{}",
+            actual.width, actual.height
+        ));
+    }
+    let mut expected = vec![0_u8; actual.width as usize * actual.height as usize * 4];
+    for y in 0..actual.height as i32 {
+        for x in 0..actual.width as i32 {
+            let mut sums = [0.0_f32; 4];
+            let mut total_weight = 0.0_f32;
+            for &input_index in &INPUT_ORDER {
+                let image = &inputs[input_index];
+                let (left, top) = placements[input_index];
+                let local_x = x - left;
+                let local_y = y - top;
+                if !(0..512).contains(&local_x) || !(0..512).contains(&local_y) {
+                    continue;
+                }
+                let edge = (local_x + 1)
+                    .min(local_y + 1)
+                    .min(512 - local_x)
+                    .min(512 - local_y);
+                let weight = (edge as f32 / 48.0).clamp(0.0, 1.0);
+                let source_offset = (local_y as usize * 512 + local_x as usize) * 4;
+                for (channel, sum) in sums.iter_mut().enumerate() {
+                    *sum += image.pixels[source_offset + channel] as f32 * weight;
+                }
+                total_weight += weight;
+            }
+            if total_weight > 0.0 {
+                let offset = (y as usize * actual.width as usize + x as usize) * 4;
+                for channel in 0..4 {
+                    expected[offset + channel] = (sums[channel] / total_weight).round() as u8;
+                }
+            }
+        }
+    }
+    if actual
+        .pixels
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .any(|pixel| pixel[3] != 255)
+    {
+        return Err("panorama: covered scene pixels must retain fully opaque alpha".into());
+    }
+    let max_error = actual
+        .pixels
+        .iter()
+        .zip(&expected)
+        .map(|(actual, expected)| actual.abs_diff(*expected))
+        .max()
+        .unwrap_or(0);
+    if max_error > 1 {
+        return Err(format!(
+            "panorama: nine-source GPU weighted RGBA output differs from independent reference by {max_error} channel levels"
+        ));
+    }
+    for (x, y, color) in [
+        (58_usize, 62_usize, [80_u8, 26, 18]),
+        (838, 58, [20, 75, 35]),
+        (62, 838, [16, 44, 82]),
+        (838, 838, [81, 65, 15]),
+    ] {
+        let offset = (y * actual.width as usize + x) * 4;
+        if actual.pixels[offset..offset + 3] != color {
+            return Err(format!(
+                "panorama: exclusive source marker at ({x},{y}) is missing or misplaced"
+            ));
+        }
+    }
+    for seam in [192_usize, 384, 576] {
+        for sample_y in [128_usize, 256, 512, 704] {
+            for x in [seam - 1, seam] {
+                let offset = (sample_y * actual.width as usize + x) * 4;
+                if actual.pixels[offset..offset + 4] != expected[offset..offset + 4] {
+                    return Err(format!(
+                        "panorama: horizontal overlap differs at seam x={seam}, y={sample_y}"
+                    ));
+                }
+            }
+        }
+        for sample_x in [128_usize, 256, 512, 704] {
+            for y in [seam - 1, seam] {
+                let offset = (y * actual.width as usize + sample_x) * 4;
+                if actual.pixels[offset..offset + 4] != expected[offset..offset + 4] {
+                    return Err(format!(
+                        "panorama: vertical overlap differs at seam y={seam}, x={sample_x}"
+                    ));
+                }
+            }
+        }
+    }
+    println!(
+        "verified nine shuffled panorama captures against independent weighted RGBA pixels, four exclusive markers, and six overlap seams"
+    );
+    Ok(())
+}
+
+fn verify_multifocus(root: &Path) -> Result<(), String> {
+    let originals = decode_sequence(
+        &root.join("multifocus/input/frame-%03d.jpg"),
+        "multifocus",
+        "original source frames",
+    )?;
+    if originals.len() != 15
+        || originals
+            .iter()
+            .any(|image| image.width != 1280 || image.height != 960)
+    {
+        return Err(format!(
+            "multifocus: expected all 15 original 1280x960 source frames, got {}",
+            originals.len()
+        ));
+    }
+    let outputs = decode_sequence(
+        &root.join("multifocus/output/frame-%03d.png"),
+        "multifocus",
+        "output",
+    )?;
+    if outputs.len() != 1 {
+        return Err(format!(
+            "multifocus: expected one output image, got {}",
+            outputs.len()
+        ));
+    }
+    let transforms = read_multifocus_transforms(&root.join("multifocus/output/registration.csv"))?;
+    let output_width = transforms[0].output_width;
+    let output_height = transforms[0].output_height;
+    if output_width == 0
+        || output_height == 0
+        || transforms
+            .iter()
+            .any(|entry| entry.output_width != output_width || entry.output_height != output_height)
+    {
+        return Err(
+            "multifocus: all manifest rows must declare one nonzero common crop extent".into(),
+        );
+    }
+    const TARGET_WIDTH: u32 = 1213;
+    const TARGET_HEIGHT: u32 = 912;
+    let width_deviation = output_width.abs_diff(TARGET_WIDTH) * 100;
+    let height_deviation = output_height.abs_diff(TARGET_HEIGHT) * 100;
+    if width_deviation > TARGET_WIDTH * 2 || height_deviation > TARGET_HEIGHT * 2 {
+        return Err(format!(
+            "multifocus: manifest crop {output_width}x{output_height} differs from checked-in target {TARGET_WIDTH}x{TARGET_HEIGHT} by more than 2% (accepted dimensions: 1189..=1237 x 894..=930)"
+        ));
+    }
+    let mut registered = Vec::with_capacity(originals.len());
+    let mut source_frames = Vec::with_capacity(originals.len());
+    for (index, (source, transform)) in originals.iter().zip(&transforms).enumerate() {
+        let valid_iteration_count = if index == 0 {
+            transform.iterations_used == 0
+        } else {
+            (1..=200).contains(&transform.iterations_used)
+        };
+        if !valid_iteration_count {
+            return Err(format!(
+                "multifocus: frame {} reports invalid registration iteration count {} (frame 1 is identity/0; registered frames require 1..=200)",
+                index + 1,
+                transform.iterations_used
+            ));
+        }
+        source_frames.push(source.pixels.clone());
+        let aligned = warp_rgba8_affine_to_extent(
+            &source.pixels,
+            source.width,
+            source.height,
+            output_width,
+            output_height,
+            transform.warp,
+        )
+        .map_err(|error| {
+            format!(
+                "multifocus: could not natively warp source frame {}: {error}",
+                index + 1
+            )
+        })?;
+        if aligned
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .any(|pixel| pixel[3] != 255)
+        {
+            return Err(format!(
+                "multifocus: automatic crop includes out-of-source samples for frame {}",
+                index + 1
+            ));
+        }
+        registered.push(aligned);
+    }
+    let fused = focus_stack_rgba8(&registered, output_width, output_height, 6)
+        .map_err(|error| format!("multifocus: CPU oracle failed: {error}"))?;
+    let expected = Sharpen::new(1.0)
+        .map_err(|error| format!("multifocus: invalid sharp coefficient: {error}"))?
+        .apply_rgba8(&fused, output_width, output_height)
+        .map_err(|error| format!("multifocus: CPU sharpen oracle failed: {error}"))?;
+    let actual = &outputs[0];
+    if actual.width != output_width || actual.height != output_height {
+        return Err(format!(
+            "multifocus: expected the manifest crop {}x{} output from all 15 native frames, got {}x{}",
+            output_width, output_height, actual.width, actual.height
+        ));
+    }
+    if actual
+        .pixels
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .any(|pixel| pixel[3] != 255)
+    {
+        return Err("multifocus: covered output pixels must retain fully opaque alpha".into());
+    }
+    let max_error = actual
+        .pixels
+        .iter()
+        .zip(&expected)
+        .map(|(actual, expected)| actual.abs_diff(*expected))
+        .max()
+        .unwrap_or(0);
+    if max_error > 6 {
+        return Err(format!(
+            "multifocus: GPU output differs from the 15-frame CPU registration/focus oracle by {max_error} levels"
+        ));
+    }
+    let input_energy = registered
+        .iter()
+        .map(|pixels| laplacian_energy(pixels, output_width as usize, output_height as usize))
+        .sum::<u64>()
+        / registered.len() as u64;
+    let output_energy = laplacian_energy(
+        &actual.pixels,
+        output_width as usize,
+        output_height as usize,
+    );
+    if output_energy <= input_energy.saturating_mul(105) / 100 {
+        return Err(format!(
+            "multifocus: fused output did not improve aligned-stack detail by 5% (output {output_energy}, mean input {input_energy})"
+        ));
+    }
+    let reference_edge_support_ratio =
+        aligned_edge_support_ratio(&registered, output_width as usize, output_height as usize);
+    let adjacent_edge_support_ratio =
+        adjacent_edge_support_ratio(&registered, output_width as usize, output_height as usize);
+    let (direct_closure_count, direct_skip_count, maximum_direct_closure_rms) =
+        verify_multifocus_direct_closure(&source_frames, &transforms, output_width, output_height)?;
+    if adjacent_edge_support_ratio < 0.90 || maximum_direct_closure_rms > 2.0 {
+        let detail_gain_percent = (output_energy as f64 / input_energy.max(1) as f64 - 1.0) * 100.0;
+        return Err(format!(
+            "multifocus: local adjacent edge-support {adjacent_edge_support_ratio:.3} (minimum 0.90), direct closure max mapped RMS {maximum_direct_closure_rms:.3}px (maximum 2.0px, {direct_closure_count} successful, {direct_skip_count} typed skips), frame-001 long-range diagnostic {reference_edge_support_ratio:.3}; CPU pixel max error {max_error}, detail energy {input_energy} -> {output_energy} ({detail_gain_percent:.2}%); edge support does not prove ghost-free output"
+        ));
+    }
+    println!(
+        "verified all 15 native 1280x960 originals are warped to the manifest crop and included in the sharpened CPU oracle"
+    );
+    println!(
+        "verified 15-frame multifocus against CPU oracle; max pixel error {max_error}; detail energy {input_energy} -> {output_energy}"
+    );
+    println!(
+        "local adjacent edge-support screen: {adjacent_edge_support_ratio:.3} (minimum 0.90); frame-001 long-range diagnostic: {reference_edge_support_ratio:.3}; edge support does not prove ghost-free output"
+    );
+    println!(
+        "direct-vs-cumulative registration closure: {direct_closure_count} successful, {direct_skip_count} typed ambiguous/unreliable skips, max mapped RMS {maximum_direct_closure_rms:.3}px (maximum 2.0px)"
+    );
+    Ok(())
+}
+
+fn verify_multifocus_direct_closure(
+    source_frames: &[Vec<u8>],
+    cumulative_transforms: &[MultifocusTransform],
+    crop_width: u32,
+    crop_height: u32,
+) -> Result<(usize, usize, f32), String> {
+    const PROXY_WIDTH: u32 = 160;
+    const PROXY_HEIGHT: u32 = 120;
+    if source_frames.len() < 3 || cumulative_transforms.len() < 3 {
+        return Err(
+            "multifocus: direct closure validation requires source and transform rows for frames 001–003"
+                .into(),
+        );
+    }
+    let proxies = source_frames
+        .iter()
+        .take(3)
+        .enumerate()
+        .map(|(index, pixels)| {
+            resize_rgba8(
+                pixels,
+                1280,
+                960,
+                PROXY_WIDTH,
+                PROXY_HEIGHT,
+                ResizeFilter::Bilinear,
+            )
+            .map(|proxy| proxy.pixels)
+            .map_err(|error| {
+                format!(
+                    "multifocus: could not build closure proxy for frame {}: {error}",
+                    index + 1
+                )
+            })
+        })
+        .collect::<Result<Vec<_>, _>>()?;
+    let config = SimilarityRegistrationConfig::new(0.15, 0.75, 1.25, 0.50)
+        .and_then(|config| config.with_maximum_iterations(200))
+        .map_err(|error| format!("multifocus: invalid direct-closure config: {error}"))?;
+    let registration = SimilarityRegistration::new(config);
+    let crop = cumulative_transforms
+        .first()
+        .ok_or_else(|| "multifocus: registration manifest is empty".to_owned())?
+        .warp;
+    let mut successful = 0_usize;
+    let mut skipped = 0_usize;
+    let mut maximum_rms = 0.0_f32;
+    for index in 1..proxies.len() {
+        let direct = match registration.estimate_rgba8(
+            &proxies[0],
+            &proxies[index],
+            PROXY_WIDTH,
+            PROXY_HEIGHT,
+        ) {
+            Ok(estimate) => estimate,
+            Err(SimilarityRegistrationError::AmbiguousMatch { .. })
+            | Err(SimilarityRegistrationError::NoReliableMatch { .. }) => {
+                skipped += 1;
+                continue;
+            }
+            Err(error) => {
+                return Err(format!(
+                    "multifocus: direct registration closure failed unexpectedly for frame {}: {error}",
+                    index + 1
+                ));
+            }
+        };
+        let direct_full = scale_proxy_sampling_warp(direct.reference_to_moving);
+        let direct_cropped = compose_affine_warps(direct_full, crop);
+        let cumulative = cumulative_transforms[index].warp;
+        let rms = mapped_point_rms(direct_cropped, cumulative, crop_width, crop_height);
+        if !rms.is_finite() {
+            return Err(format!(
+                "multifocus: direct-vs-cumulative closure RMS for frame {} is non-finite",
+                index + 1
+            ));
+        }
+        successful += 1;
+        maximum_rms = maximum_rms.max(rms);
+    }
+    if successful < 2 {
+        return Err(format!(
+            "multifocus: only {successful} direct registration closures succeeded; at least two are required (typed skips: {skipped})"
+        ));
+    }
+    Ok((successful, skipped, maximum_rms))
+}
+
+fn scale_proxy_sampling_warp(warp: AffineWarp) -> AffineWarp {
+    const SCALE: f32 = 1280.0 / 160.0;
+    const CENTER_OFFSET: f32 = (SCALE - 1.0) * 0.5;
+    AffineWarp::new(
+        [
+            warp.x[0],
+            warp.x[1],
+            SCALE * warp.x[2] + CENTER_OFFSET * (1.0 - warp.x[0] - warp.x[1]),
+        ],
+        [
+            warp.y[0],
+            warp.y[1],
+            SCALE * warp.y[2] + CENTER_OFFSET * (1.0 - warp.y[0] - warp.y[1]),
+        ],
+    )
+}
+
+fn compose_affine_warps(outer: AffineWarp, inner: AffineWarp) -> AffineWarp {
+    AffineWarp::new(
+        [
+            outer.x[0] * inner.x[0] + outer.x[1] * inner.y[0],
+            outer.x[0] * inner.x[1] + outer.x[1] * inner.y[1],
+            outer.x[0] * inner.x[2] + outer.x[1] * inner.y[2] + outer.x[2],
+        ],
+        [
+            outer.y[0] * inner.x[0] + outer.y[1] * inner.y[0],
+            outer.y[0] * inner.x[1] + outer.y[1] * inner.y[1],
+            outer.y[0] * inner.x[2] + outer.y[1] * inner.y[2] + outer.y[2],
+        ],
+    )
+}
+
+fn mapped_point_rms(actual: AffineWarp, expected: AffineWarp, width: u32, height: u32) -> f32 {
+    let center_x = (width as f32 - 1.0) * 0.5;
+    let center_y = (height as f32 - 1.0) * 0.5;
+    let points = [
+        (0.0, 0.0),
+        (width as f32 - 1.0, 0.0),
+        (0.0, height as f32 - 1.0),
+        (width as f32 - 1.0, height as f32 - 1.0),
+        (center_x, center_y),
+    ];
+    let squared_error = points
+        .into_iter()
+        .map(|(x, y)| {
+            let actual = map_affine_point(actual, x, y);
+            let expected = map_affine_point(expected, x, y);
+            (actual.0 - expected.0).powi(2) + (actual.1 - expected.1).powi(2)
+        })
+        .sum::<f32>();
+    (squared_error / 5.0).sqrt()
+}
+
+fn map_affine_point(warp: AffineWarp, x: f32, y: f32) -> (f32, f32) {
+    (
+        warp.x[0] * x + warp.x[1] * y + warp.x[2],
+        warp.y[0] * x + warp.y[1] * y + warp.y[2],
+    )
+}
+
+struct MultifocusTransform {
+    warp: AffineWarp,
+    iterations_used: u32,
+    output_width: u32,
+    output_height: u32,
+}
+
+fn read_multifocus_transforms(path: &Path) -> Result<Vec<MultifocusTransform>, String> {
+    let content = fs::read_to_string(path).map_err(|error| {
+        format!(
+            "multifocus: cannot read registration manifest {}: {error}",
+            path.display()
+        )
+    })?;
+    let mut lines = content.lines();
+    let expected_header =
+        "frame,confidence,overlap,iterations_used,x0,x1,x2,y0,y1,y2,output_width,output_height";
+    if lines.next() != Some(expected_header) {
+        return Err(format!(
+            "multifocus: registration manifest must start with `{expected_header}`"
+        ));
+    }
+    let mut transforms = Vec::with_capacity(15);
+    for expected_frame in 1..=15 {
+        let line = lines.next().ok_or_else(|| {
+            format!("multifocus: registration manifest is missing frame {expected_frame}")
+        })?;
+        let values = line.split(',').map(str::trim).collect::<Vec<_>>();
+        if values.len() != 12 {
+            return Err(format!(
+                "multifocus: manifest row for frame {expected_frame} has {} fields instead of 12",
+                values.len()
+            ));
+        }
+        let frame = values[0].parse::<usize>().map_err(|error| {
+            format!("multifocus: invalid frame number in manifest row {expected_frame}: {error}")
+        })?;
+        if frame != expected_frame {
+            return Err(format!(
+                "multifocus: expected manifest frame {expected_frame}, got {frame}"
+            ));
+        }
+        let confidence = values[1]
+            .parse::<f32>()
+            .map_err(|error| format!("multifocus: invalid confidence in frame {frame}: {error}"))?;
+        let overlap = values[2]
+            .parse::<f32>()
+            .map_err(|error| format!("multifocus: invalid overlap in frame {frame}: {error}"))?;
+        let iterations_used = values[3].parse::<u32>().map_err(|error| {
+            format!("multifocus: invalid actual iteration count in frame {frame}: {error}")
+        })?;
+        let mut coefficients = [0.0_f32; 6];
+        for (index, value) in values[4..10].iter().enumerate() {
+            coefficients[index] = value.parse::<f32>().map_err(|error| {
+                format!(
+                    "multifocus: invalid numeric field {} in frame {frame}: {error}",
+                    index + 5
+                )
+            })?;
+            if !coefficients[index].is_finite() {
+                return Err(format!(
+                    "multifocus: non-finite registration field {} for frame {frame}",
+                    index + 5
+                ));
+            }
+        }
+        let output_width = values[10]
+            .parse::<u32>()
+            .map_err(|error| format!("multifocus: invalid crop width in frame {frame}: {error}"))?;
+        let output_height = values[11].parse::<u32>().map_err(|error| {
+            format!("multifocus: invalid crop height in frame {frame}: {error}")
+        })?;
+        let [x0, x1, x2, y0, y1, y2] = coefficients;
+        let valid_iteration_count = if frame == 1 {
+            iterations_used == 0
+        } else {
+            (1..=200).contains(&iterations_used)
+        };
+        if !valid_iteration_count {
+            return Err(format!(
+                "multifocus: frame {frame} has invalid iteration count {iterations_used} (frame 1 is identity/0; registered frames require 1..=200)"
+            ));
+        }
+        if output_width == 0 || output_height == 0 || output_width > 1280 || output_height > 960 {
+            return Err(format!(
+                "multifocus: frame {frame} declares invalid native crop extent {output_width}x{output_height}"
+            ));
+        }
+        if !confidence.is_finite() || confidence <= 0.65 || confidence > 1.0 {
+            return Err(format!(
+                "multifocus: frame {frame} confidence {confidence:.3} is below the accepted threshold 0.65"
+            ));
+        }
+        if !overlap.is_finite() || !(0.50..=1.0).contains(&overlap) {
+            return Err(format!(
+                "multifocus: frame {frame} overlap {overlap:.3} is below 0.50 or above 1.0"
+            ));
+        }
+        let determinant = x0 * y1 - x1 * y0;
+        if determinant <= 0.0 {
+            return Err(format!(
+                "multifocus: frame {frame} has an invalid/reflected similarity transform"
+            ));
+        }
+        transforms.push(MultifocusTransform {
+            warp: AffineWarp::new([x0, x1, x2], [y0, y1, y2]),
+            iterations_used,
+            output_width,
+            output_height,
+        });
+    }
+    if lines.any(|line| !line.trim().is_empty()) {
+        return Err("multifocus: registration manifest contains rows after frame 15".into());
+    }
+    if transforms.len() != 15 {
+        return Err(format!(
+            "multifocus: expected 15 manifest entries, got {}",
+            transforms.len()
+        ));
+    }
+    Ok(transforms)
+}
+
+fn aligned_edge_support_ratio(images: &[Vec<u8>], width: usize, height: usize) -> f64 {
+    let Some(reference) = images.first() else {
+        return 0.0;
+    };
+    let reference_edges = edge_map(reference, width, height, 24);
+    let mut matched = 0_u64;
+    let mut total = 0_u64;
+    for image in images.iter().skip(1) {
+        let edges = edge_map(image, width, height, 24);
+        for y in 2..height.saturating_sub(2) {
+            for x in 2..width.saturating_sub(2) {
+                let index = y * width + x;
+                if !edges[index] {
+                    continue;
+                }
+                total += 1;
+                let supported = (-2_i32..=2).any(|dy| {
+                    (-2_i32..=2).any(|dx| {
+                        let neighbor =
+                            ((y as i32 + dy) as usize) * width + (x as i32 + dx) as usize;
+                        reference_edges[neighbor]
+                    })
+                });
+                matched += u64::from(supported);
+            }
+        }
+    }
+    if total == 0 {
+        0.0
+    } else {
+        matched as f64 / total as f64
+    }
+}
+
+fn adjacent_edge_support_ratio(images: &[Vec<u8>], width: usize, height: usize) -> f64 {
+    let mut matched = 0_u64;
+    let mut total = 0_u64;
+    for pair in images.windows(2) {
+        let reference_edges = edge_map(&pair[0], width, height, 24);
+        let edges = edge_map(&pair[1], width, height, 24);
+        for y in 2..height.saturating_sub(2) {
+            for x in 2..width.saturating_sub(2) {
+                let index = y * width + x;
+                if !edges[index] {
+                    continue;
+                }
+                total += 1;
+                let supported = (-2_i32..=2).any(|dy| {
+                    (-2_i32..=2).any(|dx| {
+                        let neighbor =
+                            ((y as i32 + dy) as usize) * width + (x as i32 + dx) as usize;
+                        reference_edges[neighbor]
+                    })
+                });
+                matched += u64::from(supported);
+            }
+        }
+    }
+    if total == 0 {
+        0.0
+    } else {
+        matched as f64 / total as f64
+    }
+}
+
+fn edge_map(pixels: &[u8], width: usize, height: usize, threshold: i32) -> Vec<bool> {
+    let luma = pixels
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .map(|pixel| {
+            (299 * i32::from(pixel[0]) + 587 * i32::from(pixel[1]) + 114 * i32::from(pixel[2]))
+                / 1000
+        })
+        .collect::<Vec<_>>();
+    let mut edges = vec![false; width * height];
+    for y in 1..height.saturating_sub(1) {
+        for x in 1..width.saturating_sub(1) {
+            let index = y * width + x;
+            let valid_neighborhood = (-1_i32..=1).all(|dy| {
+                (-1_i32..=1).all(|dx| {
+                    let neighbor =
+                        ((y as i32 + dy) as usize * width + (x as i32 + dx) as usize) * 4;
+                    pixels[neighbor + 3] >= 224
+                })
+            });
+            if !valid_neighborhood {
+                continue;
+            }
+            let gx = (luma[index - width + 1] + 2 * luma[index + 1] + luma[index + width + 1])
+                - (luma[index - width - 1] + 2 * luma[index - 1] + luma[index + width - 1]);
+            let gy = (luma[index + width - 1] + 2 * luma[index + width] + luma[index + width + 1])
+                - (luma[index - width - 1] + 2 * luma[index - width] + luma[index - width + 1]);
+            edges[index] = gx.abs() + gy.abs() >= threshold;
+        }
+    }
+    edges
+}
+
+fn laplacian_energy(pixels: &[u8], width: usize, height: usize) -> u64 {
+    let mut energy = 0_u64;
+    for y in 0..height {
+        for x in 0..width {
+            let index = (y * width + x) * 4;
+            for (dx, dy) in [(1_usize, 0_usize), (0, 1)] {
+                let nx = (x + dx).min(width - 1);
+                let ny = (y + dy).min(height - 1);
+                let neighbor = (ny * width + nx) * 4;
+                energy += u64::from(pixels[index].abs_diff(pixels[neighbor]));
+                energy += u64::from(pixels[index + 1].abs_diff(pixels[neighbor + 1]));
+                energy += u64::from(pixels[index + 2].abs_diff(pixels[neighbor + 2]));
+            }
+        }
+    }
+    energy
 }
 
 fn verify_object_marker(root: &Path) -> Result<(), String> {

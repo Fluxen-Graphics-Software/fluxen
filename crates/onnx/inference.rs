@@ -1079,6 +1079,7 @@ impl InferenceNode {
 pub struct OnnxModel {
     descriptor: ModelDescriptor,
     capabilities: ProviderCapabilities,
+    provider: ProviderKind,
     session: Mutex<Session>,
     _environment: ort::environment::Environment,
 }
@@ -1217,6 +1218,7 @@ impl OnnxModel {
                 &bytes,
             ),
             capabilities: ProviderCapabilities::new(available),
+            provider,
             session: Mutex::new(session),
             _environment: environment,
         })
@@ -1225,6 +1227,11 @@ impl OnnxModel {
     /// Returns the model descriptor and artifact hash.
     pub const fn descriptor(&self) -> &ModelDescriptor {
         &self.descriptor
+    }
+
+    /// Returns the provider selected when the runtime session was loaded.
+    pub const fn provider(&self) -> ProviderKind {
+        self.provider
     }
 
     /// Starts a model-bound graph inference operation.
@@ -1333,7 +1340,7 @@ fn coreml_is_available() -> Result<bool, InferenceError> {
 /// A CPU ONNX Runtime adapter implementing the neutral host-staged external executor contract.
 pub struct OnnxExternalExecutor {
     model: OnnxModel,
-    node: InferenceNode,
+    node: Option<InferenceNode>,
     provider: ProviderKind,
     plan_cache: InferencePlanCache,
 }
@@ -1383,14 +1390,15 @@ impl OnnxExternalExecutor {
         }
         if placement == GraphInferencePlacement::HostStaging {
             let actual_provider = ProviderKind::Cpu;
+            let requested_provider = graph_requested_provider(provider);
             return Ok(ExecutionDecision {
-                requested_provider: graph_requested_provider(provider),
+                requested_provider,
                 actual_provider,
                 requested_placement: placement,
                 actual_placement: placement,
                 input_copies: 1,
                 output_copies: 1,
-                fell_back: false,
+                fell_back: requested_provider.is_some_and(|requested| requested != actual_provider),
             });
         }
 
@@ -1430,10 +1438,34 @@ impl OnnxExternalExecutor {
                 placement: node.placement,
             });
         }
+        if provider != model.provider {
+            return Err(InferenceError::LoadedProviderMismatch {
+                requested: provider,
+                loaded: model.provider,
+            });
+        }
         Ok(Self {
             model,
-            node,
+            node: Some(node),
             provider,
+            plan_cache: InferencePlanCache::new(),
+        })
+    }
+
+    /// Creates a host-staged executor for model-bound graph operations.
+    ///
+    /// This adapter currently requires a model session loaded with the CPU provider. Binding names
+    /// and descriptors are taken from each graph operation created by `OnnxModel::inference`.
+    pub fn for_graph(model: OnnxModel) -> Result<Self, InferenceError> {
+        if model.provider != ProviderKind::Cpu {
+            return Err(InferenceError::UnsupportedGraphProvider {
+                provider: format!("loaded provider {:?}", model.provider),
+            });
+        }
+        Ok(Self {
+            provider: model.provider,
+            model,
+            node: None,
             plan_cache: InferencePlanCache::new(),
         })
     }
@@ -1445,7 +1477,7 @@ impl OnnxExternalExecutor {
 
     /// Returns the placement used by this executor.
     pub const fn placement(&self) -> InferencePlacement {
-        self.node.placement
+        InferencePlacement::HostStaging
     }
 
     /// Executes a graph pass through host staging and returns its placement decision.
@@ -1454,7 +1486,11 @@ impl OnnxExternalExecutor {
         pass: &ExternalInferencePass,
         inputs: &[HostTensorPayload],
     ) -> Result<(Vec<HostTensorPayload>, InferenceReport), InferenceError> {
-        let expected_identity = self.model.descriptor.operation_identity(&self.node);
+        if self.node.is_none() {
+            return self.execute_graph_operation(pass, inputs);
+        }
+        let node = self.node.as_ref().expect("legacy node was checked");
+        let expected_identity = self.model.descriptor.operation_identity(node);
         if pass.identity != expected_identity {
             return Err(InferenceError::OperationIdentityMismatch);
         }
@@ -1467,9 +1503,9 @@ impl OnnxExternalExecutor {
         let binding = pass
             .inputs
             .iter()
-            .find(|binding| binding.name == self.node.input.name)
+            .find(|binding| binding.name == node.input.name)
             .ok_or_else(|| InferenceError::InputNotFound {
-                name: self.node.input.name.clone(),
+                name: node.input.name.clone(),
             })?;
         let payload = inputs
             .iter()
@@ -1483,13 +1519,13 @@ impl OnnxExternalExecutor {
         let input = Tensor::from_bytes(
             ScalarType::F32,
             static_shape(&binding.descriptor)?,
-            self.node.input.layout.clone(),
+            node.input.layout.clone(),
             payload.bytes().to_vec(),
         )?;
         let cache_size = self.plan_cache.len();
         self.plan_cache
-            .get_or_compile(&self.model, &self.node, input.shape(), None)?;
-        let (output, mut report) = self.node.run(&self.model, &input)?;
+            .get_or_compile(&self.model, node, input.shape(), None)?;
+        let (output, mut report) = node.run(&self.model, &input)?;
         report.decision = decision;
         report.fell_back = report.decision.fell_back;
         report.plan_reused = self.plan_cache.len() == cache_size;
@@ -1498,13 +1534,139 @@ impl OnnxExternalExecutor {
             .iter()
             .find(|binding| {
                 Some(binding.name.as_str())
-                    == self.node.output.as_ref().map(|output| output.name.as_str())
+                    == node.output.as_ref().map(|output| output.name.as_str())
             })
             .or_else(|| pass.outputs.first())
             .ok_or(InferenceError::NoOutputs)?;
         let output = HostTensorPayload::from_binding(output_binding, output.bytes().to_vec())
             .map_err(InferenceError::HostPayload)?;
         Ok((vec![output], report))
+    }
+
+    fn execute_graph_operation(
+        &mut self,
+        pass: &ExternalInferencePass,
+        inputs: &[HostTensorPayload],
+    ) -> Result<(Vec<HostTensorPayload>, InferenceReport), InferenceError> {
+        if pass.operation != "onnx.inference"
+            || pass.identity.model_hash != *self.model.descriptor.model_hash().as_bytes()
+            || pass.identity.signature_hash != signature_hash_for_external_pass(pass)?
+            || pass.identity.runtime_abi != RUNTIME_ABI
+        {
+            return Err(InferenceError::OperationIdentityMismatch);
+        }
+        if !pass_uses_cpu(&pass.provider) {
+            return Err(InferenceError::UnsupportedGraphProvider {
+                provider: graph_provider_name(&pass.provider),
+            });
+        }
+        let decision = Self::negotiate_graph_execution(&pass.provider, pass.placement)?;
+        let [binding] = pass.inputs.as_slice() else {
+            return Err(InferenceError::UnsupportedGraphInputCount {
+                actual: pass.inputs.len(),
+            });
+        };
+        let payload = inputs
+            .iter()
+            .find(|payload| payload.tensor() == binding.tensor)
+            .ok_or_else(|| InferenceError::HostInputMissing {
+                tensor: binding.tensor.index(),
+            })?;
+        if payload.descriptor() != &binding.descriptor {
+            return Err(InferenceError::HostInputDescriptorMismatch);
+        }
+        if binding.descriptor.scalar != ScalarType::F32 {
+            return Err(InferenceError::UnsupportedScalarType {
+                scalar: binding.descriptor.scalar,
+            });
+        }
+
+        let input_shape = static_shape(&binding.descriptor)?;
+        let conversion_start = Instant::now();
+        let input_values = payload
+            .bytes()
+            .as_chunks::<{ std::mem::size_of::<f32>() }>()
+            .0
+            .iter()
+            .map(|bytes| f32::from_ne_bytes(*bytes))
+            .collect::<Vec<_>>();
+        let conversion_nanos = conversion_start.elapsed().as_nanos();
+        let runtime_input = OrtTensor::from_array((input_shape, input_values.into_boxed_slice()))
+            .map_err(|error| InferenceError::Runtime {
+            message: error.to_string(),
+        })?;
+        let runtime_start = Instant::now();
+        let (host_outputs, output_bytes) = {
+            let mut session = self
+                .model
+                .session
+                .lock()
+                .map_err(|_| InferenceError::SessionPoisoned)?;
+            let outputs = session
+                .run(ort::inputs![binding.name.as_str() => runtime_input])
+                .map_err(|error| InferenceError::Runtime {
+                    message: error.to_string(),
+                })?;
+            let mut host_outputs = Vec::with_capacity(pass.outputs.len());
+            let mut output_bytes = 0usize;
+            for output in &pass.outputs {
+                if output.descriptor.scalar != ScalarType::F32 {
+                    return Err(InferenceError::UnsupportedScalarType {
+                        scalar: output.descriptor.scalar,
+                    });
+                }
+                let value = outputs.get(output.name.as_str()).ok_or_else(|| {
+                    InferenceError::OutputNotFound {
+                        name: output.name.clone(),
+                    }
+                })?;
+                let (shape, values) =
+                    value
+                        .try_extract_tensor::<f32>()
+                        .map_err(|error| InferenceError::Runtime {
+                            message: error.to_string(),
+                        })?;
+                let actual_shape = shape
+                    .iter()
+                    .map(|dimension| *dimension as usize)
+                    .collect::<Vec<_>>();
+                let expected_shape = static_shape(&output.descriptor)?;
+                if actual_shape != expected_shape {
+                    return Err(InferenceError::OutputShapeMismatch {
+                        name: output.name.clone(),
+                        expected: expected_shape,
+                        actual: actual_shape,
+                    });
+                }
+                let bytes = values
+                    .iter()
+                    .flat_map(|value| value.to_ne_bytes())
+                    .collect::<Vec<_>>();
+                output_bytes = output_bytes.saturating_add(bytes.len());
+                host_outputs.push(
+                    HostTensorPayload::from_binding(output, bytes)
+                        .map_err(InferenceError::HostPayload)?,
+                );
+            }
+            (host_outputs, output_bytes)
+        };
+        let report = InferenceReport {
+            provider: self.provider,
+            placement: InferencePlacement::HostStaging,
+            transfer: TransferMetrics {
+                input_bytes: payload.bytes().len(),
+                output_bytes,
+                conversion_nanos,
+            },
+            inference_nanos: runtime_start.elapsed().as_nanos(),
+            fell_back: decision.fell_back,
+            decision: ExecutionDecision {
+                output_copies: pass.outputs.len(),
+                ..decision
+            },
+            plan_reused: false,
+        };
+        Ok((host_outputs, report))
     }
 }
 
@@ -1625,6 +1787,32 @@ fn inference_signature_hash(
     hasher.finalize().into()
 }
 
+fn signature_hash_for_external_pass(
+    pass: &ExternalInferencePass,
+) -> Result<[u8; 32], InferenceError> {
+    let [input] = pass.inputs.as_slice() else {
+        return Err(InferenceError::UnsupportedGraphInputCount {
+            actual: pass.inputs.len(),
+        });
+    };
+    if pass.outputs.is_empty() {
+        return Err(InferenceError::NoOutputs);
+    }
+    let outputs = pass
+        .outputs
+        .iter()
+        .map(|binding| InferenceOutputSpec {
+            name: binding.name.clone(),
+            descriptor: binding.descriptor.clone(),
+        })
+        .collect::<Vec<_>>();
+    Ok(inference_signature_hash(
+        &input.name,
+        &input.descriptor,
+        &outputs,
+    ))
+}
+
 fn map_graph_provider(provider: motionforge_gpu::ProviderKind) -> ProviderKind {
     match provider {
         motionforge_gpu::ProviderKind::Cpu => ProviderKind::Cpu,
@@ -1644,6 +1832,59 @@ fn panic_message(panic: Box<dyn std::any::Any + Send>) -> String {
         message.clone()
     } else {
         "ONNX Runtime initialization panicked".into()
+    }
+}
+
+#[cfg(test)]
+mod graph_signature_tests {
+    use super::*;
+    use motionforge_gpu::{
+        ExternalTensorBinding, InferencePlacement as GraphPlacement, ProviderKind as GraphProvider,
+        ProviderPolicy as GraphProviderPolicy, TensorMemory, TensorShape,
+    };
+
+    #[test]
+    fn attached_graph_signature_is_reconstructed_from_its_bindings() {
+        let descriptor = TensorDescriptor {
+            scalar: ScalarType::F32,
+            shape: TensorShape::Static(vec![1, 1, 1, 4]),
+            layout: TensorLayout::NHWC,
+            strides: vec![16, 16, 16, 4],
+            alignment: 16,
+            memory: TensorMemory::Host,
+        };
+        let mut graph = RenderGraph::new();
+        let input = graph
+            .import_tensor(TensorResource::new("input", descriptor.clone()))
+            .unwrap();
+        let output = graph
+            .create_tensor(TensorResource::new("output", descriptor.clone()))
+            .unwrap();
+        let output_specs = vec![InferenceOutputSpec {
+            name: "output".into(),
+            descriptor: descriptor.clone(),
+        }];
+        let expected = inference_signature_hash("input", &descriptor, &output_specs);
+        let model = ModelDescriptor::from_bytes("test", b"deterministic model identity");
+        let pass = ExternalInferencePass {
+            label: "onnx.test".into(),
+            operation: "onnx.inference".into(),
+            identity: model.operation_identity_for_signature(expected),
+            inputs: vec![ExternalTensorBinding {
+                name: "input".into(),
+                tensor: input,
+                descriptor: descriptor.clone(),
+            }],
+            outputs: vec![ExternalTensorBinding {
+                name: "output".into(),
+                tensor: output,
+                descriptor,
+            }],
+            provider: GraphProviderPolicy::required(GraphProvider::Cpu),
+            placement: GraphPlacement::HostStaging,
+        };
+
+        assert_eq!(signature_hash_for_external_pass(&pass).unwrap(), expected);
     }
 }
 
@@ -1672,6 +1913,11 @@ pub enum InferenceBuildError {
 pub enum InferenceError {
     #[error("required provider {provider:?} is unavailable")]
     RequiredProviderUnavailable { provider: ProviderKind },
+    #[error("model session was loaded with {loaded:?}, but the operation requires {requested:?}")]
+    LoadedProviderMismatch {
+        requested: ProviderKind,
+        loaded: ProviderKind,
+    },
     #[error("no preferred provider is available")]
     NoPreferredProviderAvailable,
     #[error("no execution provider is available")]
@@ -1690,6 +1936,14 @@ pub enum InferenceError {
     OutputNotFound { name: String },
     #[error("model returned no outputs")]
     NoOutputs,
+    #[error("the current ONNX graph adapter requires exactly one input, got {actual}")]
+    UnsupportedGraphInputCount { actual: usize },
+    #[error("model output {name:?} has shape {actual:?}, expected {expected:?}")]
+    OutputShapeMismatch {
+        name: String,
+        expected: Vec<usize>,
+        actual: Vec<usize>,
+    },
     #[error("ONNX Runtime session mutex is poisoned")]
     SessionPoisoned,
     #[error("could not read ONNX model {path}: {message}")]

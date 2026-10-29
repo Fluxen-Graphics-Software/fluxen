@@ -1,7 +1,9 @@
 
 struct Parameters {
-    width: u32,
-    height: u32,
+    input_width: u32,
+    input_height: u32,
+    output_width: u32,
+    output_height: u32,
     x0: f32,
     x1: f32,
     x2: f32,
@@ -16,7 +18,7 @@ struct Parameters {
 
 fn sample_or_zero(coordinate: vec2<i32>) -> vec4<f32> {
     if (coordinate.x < 0 || coordinate.y < 0 ||
-        coordinate.x >= i32(parameters.width) || coordinate.y >= i32(parameters.height)) {
+        coordinate.x >= i32(parameters.input_width) || coordinate.y >= i32(parameters.input_height)) {
         return vec4<f32>(0.0);
     }
     return textureLoad(input_texture, coordinate, 0);
@@ -24,7 +26,7 @@ fn sample_or_zero(coordinate: vec2<i32>) -> vec4<f32> {
 
 @compute @workgroup_size(16, 16, 1)
 fn main(@builtin(global_invocation_id) id: vec3<u32>) {
-    if (id.x >= parameters.width || id.y >= parameters.height) {
+    if (id.x >= parameters.output_width || id.y >= parameters.output_height) {
         return;
     }
 

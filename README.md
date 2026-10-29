@@ -141,12 +141,22 @@ or execution API.
 | --- | --- |
 | Color | Levels, exposure, gamma, curves, lift/gamma/gain, white balance, saturation, vibrance, hue rotation, LUT3D, HDR transfer functions and profiles |
 | Image effects | Gaussian blur, Sobel, sharpen, affine/bilinear/projective warp, rolling-shutter correction |
+| Multi-image graph nodes | `MultifocusNode` for focus stacks, `PanoramaNode` for unordered translation-only captures, and `BlendNode` for independent image layers |
+| Object markers | GPU object selection, mask cleanup, distance fields, marker generation, watershed labels and contour output |
 | Temporal processing | Temporal blend, denoise, deflicker, interpolation contracts, stabilization, motion estimation, frame history and scheduling |
 | Compositing | Photoshop-style blend modes, opacity, alpha modes, masks and layer-oriented graph operations |
 | Optical effects | Procedural multi-source optical flares, occlusion, confidence maps and animation |
+| Inference | Optional ONNX Runtime graph operations with named tensors and explicit host-staged provider boundaries |
+| Scientific processing | GPU segmentation and distance fields, measurements, tracking, registration, volumes, and OME-TIFF/OME-Zarr data |
 | Formats | RGBA8, RGBA16, RGBA16Float, RGBA32Float, 3D textures and custom WGSL resources |
 | Professional IO | Flat/tiled/multipart/deep EXR, named channels, metadata, packet-level VFR and FFmpeg transport |
 | Backends | wgpu by default, native Metal on macOS, backend-neutral graph contracts for future runtimes |
+
+Multi-image nodes are attached to the same `RenderGraph` as other operations. For example,
+`PanoramaNode::new(images)` accepts captures in arbitrary order and performs pair matching, pose
+solving, validation, and weighted stitching on the GPU. It requires a connected overlap graph and a
+caller-selected output canvas; see the [panorama example](examples/panorama/README.md) and the
+[public API guide](docs/public-api.md#gpu-translation-panorama) for its limits and configuration.
 
 Custom effects can be declared through the public `ShaderEffect` API:
 
@@ -232,9 +242,11 @@ Every example depends only on `motionforge` and contains its source plus input/o
 The suite covers:
 
 - blur, Sobel, custom WGSL, warping and 3D volume processing;
+- 15-image multifocus, shuffled nine-image panorama, and GPU Object Marker segmentation;
 - professional color management, curves, LUTs and post-correction;
 - temporal blend, denoise, interpolation and rolling-shutter references;
 - Photoshop-style compositing and optical flares;
+- scientific segmentation and optional ONNX host-staged inference;
 - semantic descriptors, ROI/tile contracts and memory budgets;
 - flat, tiled, multipart and deep EXR transport;
 - VFR packet timestamps and automatic frame-rate detection.

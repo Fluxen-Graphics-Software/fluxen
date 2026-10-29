@@ -4,10 +4,19 @@
 //! graph-local inputs and delegate attachment to the corresponding algorithm or effect builder.
 
 use motionforge_algorithms::{
-    AutoLevelsGpuConfig, DenseOpticalFlow, EqualizationConfig, Fft2d, FftError, FlareSourceSet,
-    GpuStatisticsGraphBuilder, GpuStatisticsPlan, GpuWatershedConfig, LuminanceSourceExtraction,
-    MotionError, PhaseCorrelation, RollingShutterCorrection, SourceConfidenceReduction,
-    StabilizationTransform, StatisticsGpuError, StatisticsGraphError, TrackingError,
+    AffineWarp, AutoLevelsGpuConfig, BinaryMorphologyConfig, ClassicError, ColorEffectError,
+    DenseOpticalFlow, EqualizationConfig, Fft2d, FftError, FlareSourceSet, FocusStack,
+    FocusStackGraphError, GaussianBlur, GpuObjectContourEdges, GpuStatisticsGraphBuilder,
+    GpuStatisticsPlan, GpuWatershedConfig, LuminanceSourceExtraction,
+    MAX_GPU_OBJECT_CONTOUR_EDGE_PIXELS, MAX_OBJECT_GRAPH_ITERATIONS, MorphologyRadius,
+    MorphologyTransform, MotionError, PanoramaCanvas, PanoramaError, PanoramaRegistration,
+    PhaseCorrelation, RegisteredPanoramaSequenceOutput, ResizeFilter, RollingShutterCorrection,
+    Sharpen, SimilarityRegistration, SimilarityRegistrationConfig, SimilarityRegistrationError,
+    SimilarityTransform, SourceConfidenceReduction, StabilizationTransform, StatisticsGpuError,
+    StatisticsGraphError, TrackingError, add_object_components_to_graph,
+    add_object_distance_to_graph, add_object_label_contour_edges_to_graph,
+    add_object_marker_fallback_to_graph, add_object_peaks_to_graph, add_object_watershed_to_graph,
+    resize_rgba8,
 };
 pub use motionforge_algorithms::{
     GpuEqualizationGraphOutput, GpuHistogramGraphOutput, WatershedOutput,
@@ -16,32 +25,1007 @@ use motionforge_fx::{EffectError, TemporalBlendEffect, TemporalDenoiseEffect};
 use motionforge_gpu::BufferId;
 use motionforge_gpu::{GraphError, GraphNode, RenderGraph, TextureId};
 
-use crate::compositing::TemporalNode;
+use motionforge_core::{
+    BufferError, ColorMetadata, Extent, ImageBuffer, PixelFormat, TextureDesc, TextureUsage,
+};
+use std::time::{Duration, Instant};
+
+use crate::compositing::{SharpenNode, TemporalNode};
+
+/// Validated settings for GPU marker-based object splitting.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ObjectMarkerConfig {
+    /// Binary mask threshold in the encoded red channel, in 0..=255.
+    pub threshold: u8,
+    /// Square morphology radius used by the opening cleanup.
+    pub cleanup_radius: u32,
+    /// Local distance-maximum neighborhood radius used to seed markers.
+    pub peak_radius: u32,
+    /// Fixed propagation budget for component and watershed labeling.
+    pub iteration_budget: u32,
+    /// Whether to declare label-separated contour records in the graph.
+    pub include_contours: bool,
+}
+
+impl Default for ObjectMarkerConfig {
+    fn default() -> Self {
+        Self {
+            threshold: 128,
+            cleanup_radius: 1,
+            peak_radius: 2,
+            iteration_budget: 256,
+            include_contours: true,
+        }
+    }
+}
+
+/// Graph-local outputs from marker-based object splitting.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ObjectMarkerOutput {
+    /// Buffer containing one label per pixel followed by the watershed status word.
+    pub labels_and_status: BufferId,
+    /// Optional label-separated contour storage descriptor; host rings require explicit readback
+    /// and [`GpuObjectContourEdges::decode`].
+    pub contours: Option<GpuObjectContourEdges>,
+    /// Input extent shared by labels and optional contours.
+    pub extent: motionforge_core::Extent,
+}
+
+/// A graph node that discovers pairwise overlaps and stitches captures in any input order.
+pub struct PanoramaNode {
+    sources: Vec<TextureId>,
+    canvas: Option<PanoramaCanvas>,
+    feather_width: u32,
+}
+
+impl PanoramaNode {
+    /// Creates a panorama from an unordered collection of same-size captures.
+    ///
+    /// Pairwise translation registration, pose solving, and consistency checks are declared in
+    /// the attached graph and run on the GPU. Inputs must form a connected overlap set.
+    pub fn new(sources: Vec<TextureId>) -> Self {
+        Self {
+            sources,
+            canvas: None,
+            feather_width: 48,
+        }
+    }
+
+    /// Selects fixed output bounds. Placements that do not fit are reported through the
+    /// output's explicit placement/status readback rather than being clipped.
+    pub const fn canvas(mut self, canvas: PanoramaCanvas) -> Self {
+        self.canvas = Some(canvas);
+        self
+    }
+
+    /// Sets the feather width in source pixels. The default is 48 pixels.
+    pub const fn feather_width(mut self, feather_width: u32) -> Self {
+        self.feather_width = feather_width;
+        self
+    }
+}
+
+/// Graph-local outputs from a registered panorama node.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PanoramaNodeOutput {
+    /// Stitched RGBA8 output texture.
+    pub texture: TextureId,
+    /// Little-endian status header and signed canvas-relative source positions.
+    pub layout: BufferId,
+    /// Caller-selected output extent.
+    pub extent: Extent,
+    /// Caller-selected world coordinate at the upper-left output pixel.
+    pub origin: (i32, i32),
+    /// Number of inputs in caller order.
+    pub source_count: usize,
+}
+
+impl From<RegisteredPanoramaSequenceOutput> for PanoramaNodeOutput {
+    fn from(output: RegisteredPanoramaSequenceOutput) -> Self {
+        Self {
+            texture: output.texture,
+            layout: output.layout,
+            extent: output.extent,
+            origin: output.origin,
+            source_count: output.source_count,
+        }
+    }
+}
+
+impl GraphNode for PanoramaNode {
+    type Output = PanoramaNodeOutput;
+    type Error = PanoramaError;
+
+    fn attach(self, graph: &mut RenderGraph) -> Result<Self::Output, Self::Error> {
+        if self.sources.is_empty() {
+            return Err(PanoramaError::EmptyInputs);
+        }
+        let canvas = self.canvas.ok_or(PanoramaError::MissingCanvas)?;
+        let first = graph
+            .texture_desc(self.sources[0])
+            .ok_or(GraphError::UnknownTexture {
+                texture: self.sources[0],
+            })?;
+        if first.dimension != motionforge_core::ResourceDimension::D2
+            || first.format != PixelFormat::Rgba8
+        {
+            return Err(PanoramaError::UnsupportedInput);
+        }
+        let registration = PanoramaRegistration::new(first.extent.width, first.extent.height)?;
+        registration
+            .add_registered_sources_to_graph(graph, &self.sources, canvas, self.feather_width)
+            .map(Into::into)
+    }
+}
+
+/// Errors raised while validating or attaching an [`ObjectMarkerNode`].
+#[derive(Debug)]
+pub enum ObjectMarkerError {
+    /// A config field is outside the supported domain.
+    InvalidSetting { setting: &'static str },
+    /// Input must be a 2D RGBA8 foreground mask.
+    UnsupportedInput,
+    /// Requested contours exceed the documented GPU binding limit.
+    ContourExtentTooLarge { pixels: u32, maximum: u32 },
+    /// A low-level graph-native algorithm rejected its input or graph construction.
+    Algorithm(motionforge_algorithms::ObjectThresholdError),
+    /// Morphology lowering rejected the input graph resources.
+    Morphology(motionforge_algorithms::MorphologyGraphError),
+    /// Graph resource or pass construction failed.
+    Graph(GraphError),
+}
+
+impl std::fmt::Display for ObjectMarkerError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::InvalidSetting { setting } => {
+                write!(f, "invalid object marker setting `{setting}`")
+            }
+            Self::UnsupportedInput => f.write_str("object marker requires a 2D RGBA8 mask"),
+            Self::ContourExtentTooLarge { pixels, maximum } => {
+                write!(f, "contour extent {pixels} exceeds maximum {maximum}")
+            }
+            Self::Algorithm(error) => write!(f, "object marker algorithm: {error}"),
+            Self::Morphology(error) => write!(f, "object marker morphology: {error}"),
+            Self::Graph(error) => write!(f, "object marker graph construction failed: {error}"),
+        }
+    }
+}
+
+impl std::error::Error for ObjectMarkerError {}
+
+/// GPU-resident autosplit pipeline for a binary foreground mask.
+pub struct ObjectMarkerNode {
+    input: TextureId,
+    config: ObjectMarkerConfig,
+}
+
+impl ObjectMarkerNode {
+    /// Creates a node with defaults used by the autosplit example.
+    pub fn new(input: TextureId) -> Self {
+        Self::with_config(input, ObjectMarkerConfig::default())
+    }
+
+    /// Creates a node with explicit autosplit settings.
+    pub fn with_config(input: TextureId, config: ObjectMarkerConfig) -> Self {
+        Self { input, config }
+    }
+}
+
+impl GraphNode for ObjectMarkerNode {
+    type Output = ObjectMarkerOutput;
+    type Error = ObjectMarkerError;
+
+    fn attach(self, graph: &mut RenderGraph) -> Result<Self::Output, Self::Error> {
+        let config = self.config;
+        if config.cleanup_radius == 0 || config.cleanup_radius > 250 {
+            return Err(ObjectMarkerError::InvalidSetting {
+                setting: "cleanup_radius",
+            });
+        }
+        if config.peak_radius == 0 || config.peak_radius > 250 {
+            return Err(ObjectMarkerError::InvalidSetting {
+                setting: "peak_radius",
+            });
+        }
+        if !(1..=MAX_OBJECT_GRAPH_ITERATIONS).contains(&config.iteration_budget) {
+            return Err(ObjectMarkerError::InvalidSetting {
+                setting: "iteration_budget",
+            });
+        }
+        let desc = graph.texture_desc(self.input).ok_or({
+            ObjectMarkerError::Graph(GraphError::UnknownTexture {
+                texture: self.input,
+            })
+        })?;
+        if desc.dimension != motionforge_core::ResourceDimension::D2
+            || desc.format != PixelFormat::Rgba8
+        {
+            return Err(ObjectMarkerError::UnsupportedInput);
+        }
+        let pixels = desc
+            .extent
+            .width
+            .checked_mul(desc.extent.height)
+            .ok_or(ObjectMarkerError::UnsupportedInput)?;
+        if config.include_contours && pixels > MAX_GPU_OBJECT_CONTOUR_EDGE_PIXELS {
+            return Err(ObjectMarkerError::ContourExtentTooLarge {
+                pixels,
+                maximum: MAX_GPU_OBJECT_CONTOUR_EDGE_PIXELS,
+            });
+        }
+
+        let foreground = BinaryMorphologyConfig::new(
+            config.threshold,
+            MorphologyRadius::square(config.cleanup_radius).map_err(|_| {
+                ObjectMarkerError::InvalidSetting {
+                    setting: "cleanup_radius",
+                }
+            })?,
+        )
+        .add_elliptical_to_graph(graph, self.input, MorphologyTransform::Opening)
+        .map_err(ObjectMarkerError::Morphology)?;
+        let distance = add_object_distance_to_graph(graph, foreground)
+            .map_err(ObjectMarkerError::Algorithm)?;
+        let peaks = add_object_peaks_to_graph(graph, distance, config.peak_radius)
+            .map_err(ObjectMarkerError::Algorithm)?;
+        let smoothed = GaussianBlur::new(4, 1.0)
+            .expect("fixed Gaussian configuration is valid")
+            .add_to_graph(graph, distance)
+            .map_err(ObjectMarkerError::Graph)?;
+        let components = add_object_components_to_graph(graph, foreground, config.iteration_budget)
+            .map_err(ObjectMarkerError::Algorithm)?;
+        let peaks = add_object_marker_fallback_to_graph(graph, smoothed, peaks, components)
+            .map_err(ObjectMarkerError::Algorithm)?;
+        let markers = add_object_components_to_graph(graph, peaks, config.iteration_budget)
+            .map_err(ObjectMarkerError::Algorithm)?;
+        let labels = add_object_watershed_to_graph(
+            graph,
+            foreground,
+            markers,
+            components,
+            config.iteration_budget,
+        )
+        .map_err(ObjectMarkerError::Algorithm)?;
+        let contours = config
+            .include_contours
+            .then(|| add_object_label_contour_edges_to_graph(graph, foreground, labels))
+            .transpose()
+            .map_err(ObjectMarkerError::Algorithm)?;
+        Ok(ObjectMarkerOutput {
+            labels_and_status: labels,
+            contours,
+            extent: desc.extent,
+        })
+    }
+}
+
+/// Configured registered focus fusion for a set of owned RGBA8 frames.
+///
+/// Attachment performs CPU similarity-registration and crop control synchronously, then adds
+/// uploads and GPU warp, focus-fusion, and optional post-processing passes to the graph. It never
+/// submits GPU work. File decoding, graph execution, and output readback remain host operations.
+pub struct MultifocusNode {
+    images: Vec<ImageBuffer>,
+    maximum_iterations: usize,
+    automatic_crop: bool,
+    crop_inset_fraction: f32,
+    focus_levels: u32,
+    sharpness: f32,
+    enhance_contrast: bool,
+}
+
+/// Registered output transform and confidence information for one multifocus input frame.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct MultifocusRegistration {
+    /// Maps output crop coordinates to this source frame's coordinates.
+    pub output_to_input: AffineWarp,
+    /// Normalized registration confidence in `[0, 1]`.
+    pub confidence: f32,
+    /// Fraction of reference pixels that overlap this source frame.
+    pub overlap_ratio: f32,
+    /// Number of bounded similarity-refinement rounds used; zero for the identity frame.
+    pub iterations_used: usize,
+}
+
+/// Graph-local multifocus image output and the control metadata used to produce it.
+#[derive(Clone, Debug, PartialEq)]
+pub struct MultifocusOutput {
+    /// Fused output texture in the attached render graph.
+    pub texture: TextureId,
+    /// Extent of the fused output texture.
+    pub extent: Extent,
+    /// Color interpretation inherited from the input frames.
+    pub color: ColorMetadata,
+    /// Top-left coordinate of the crop in the common source coordinate system.
+    pub crop_origin: [f32; 2],
+    /// Safe common-crop scale before the configured inward inset is applied.
+    pub safe_scale: f32,
+    /// CPU proxy, registration, and crop-preparation time, excluding graph lowering and execution.
+    pub preparation_duration: Duration,
+    /// Cumulative output-to-input registration for each input, in input order.
+    pub registrations: Vec<MultifocusRegistration>,
+}
+
+/// Errors raised while validating or attaching a [`MultifocusNode`].
+#[derive(Debug)]
+pub enum MultifocusError {
+    /// At least two source images are required.
+    InputCount { minimum: usize, actual: usize },
+    /// An input image's public fields do not satisfy its packed-buffer contract.
+    InvalidImage { index: usize, source: BufferError },
+    /// The node currently supports packed RGBA8 input frames only.
+    UnsupportedPixelFormat { index: usize, format: PixelFormat },
+    /// All input images must use the same pixel extent.
+    MismatchedExtent { index: usize },
+    /// All input images must use the same color interpretation.
+    MismatchedColor { index: usize },
+    /// Similarity registration requires source images at least 8x8.
+    RegistrationExtent { width: u32, height: u32 },
+    /// A fluent setting is outside its documented range.
+    InvalidSetting { setting: &'static str },
+    /// Similarity-registration bounds or refinement budget are invalid.
+    RegistrationConfig(SimilarityRegistrationError),
+    /// Similarity registration failed for a specific input frame.
+    Registration {
+        frame: usize,
+        source: SimilarityRegistrationError,
+    },
+    /// A valid similarity estimate did not meet this node's confidence threshold.
+    LowConfidence {
+        frame: usize,
+        actual: f32,
+        minimum: f32,
+    },
+    /// Control-proxy generation failed for a specific input frame.
+    Resize { frame: usize, source: ClassicError },
+    /// Registered inputs have no shared valid crop at the requested inset.
+    NoCommonCrop,
+    /// Render-graph resource or pass construction failed.
+    Graph(GraphError),
+    /// The focus-stack inputs could not be lowered into the render graph.
+    FocusStack(FocusStackGraphError),
+    /// The focus-pyramid level count is invalid.
+    FocusLevels(motionforge_algorithms::FocusStackError),
+    /// Contrast-enhancement settings are invalid.
+    ContrastConfig(StatisticsGpuError),
+    /// Contrast enhancement could not be attached to the graph.
+    ContrastAttach(StatisticsGraphError),
+    /// The requested sharpen coefficient is invalid.
+    Sharpness(ColorEffectError),
+    /// The sharpen graph node could not be attached.
+    SharpenAttach(EffectError),
+    /// A scoped registration worker panicked.
+    RegistrationWorkerPanicked,
+}
+
+impl MultifocusNode {
+    /// Creates a registered focus-fusion node from owned CPU image buffers.
+    ///
+    /// Defaults match the native multifocus example: 200 maximum refinement rounds, automatic
+    /// crop with a 1.5% inward inset, six focus levels, sharpen amount 1.0, and contrast disabled.
+    pub fn new(images: Vec<ImageBuffer>) -> Self {
+        Self {
+            images,
+            maximum_iterations: 200,
+            automatic_crop: true,
+            crop_inset_fraction: 0.015,
+            focus_levels: 6,
+            sharpness: 1.0,
+            enhance_contrast: false,
+        }
+    }
+
+    /// Sets the maximum total similarity-refinement rounds for each registered frame.
+    ///
+    /// The value must be non-zero; invalid values return a typed attachment error.
+    pub fn with_maximum_iterations(mut self, maximum_iterations: usize) -> Self {
+        self.maximum_iterations = maximum_iterations;
+        self
+    }
+
+    /// Enables or disables a shared valid crop around all registered inputs.
+    pub fn with_automatic_crop(mut self, enabled: bool) -> Self {
+        self.automatic_crop = enabled;
+        self
+    }
+
+    /// Sets the fractional inward margin applied to each edge of an automatic crop.
+    ///
+    /// Values must be finite and in `[0, 0.5)`; invalid values return a typed attachment error.
+    pub fn with_crop_inset_fraction(mut self, inset_fraction: f32) -> Self {
+        self.crop_inset_fraction = inset_fraction;
+        self
+    }
+
+    /// Sets the maximum number of Gaussian/Laplacian focus-pyramid levels.
+    pub fn with_focus_levels(mut self, levels: u32) -> Self {
+        self.focus_levels = levels;
+        self
+    }
+
+    /// Sets the post-fusion sharpen amount in `[0, 4]`.
+    ///
+    /// Invalid values return a typed attachment error before CPU registration starts.
+    pub fn with_sharpness(mut self, amount: f32) -> Self {
+        self.sharpness = amount;
+        self
+    }
+
+    /// Enables or disables percentile-based GPU auto-levels after focus fusion.
+    pub fn with_contrast_enhancement(mut self, enabled: bool) -> Self {
+        self.enhance_contrast = enabled;
+        self
+    }
+}
+
+impl GraphNode for MultifocusNode {
+    type Output = MultifocusOutput;
+    type Error = MultifocusError;
+
+    fn attach(self, graph: &mut RenderGraph) -> Result<Self::Output, Self::Error> {
+        attach_multifocus(self, graph)
+    }
+}
+
+impl std::fmt::Display for MultifocusError {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::InputCount { minimum, actual } => {
+                write!(
+                    formatter,
+                    "multifocus requires at least {minimum} frames, got {actual}"
+                )
+            }
+            Self::InvalidImage { index, source } => {
+                write!(
+                    formatter,
+                    "multifocus frame {} is invalid: {source}",
+                    index + 1
+                )
+            }
+            Self::UnsupportedPixelFormat { index, format } => write!(
+                formatter,
+                "multifocus frame {} uses unsupported pixel format {format:?}; RGBA8 is required",
+                index + 1
+            ),
+            Self::MismatchedExtent { index } => write!(
+                formatter,
+                "multifocus frame {} does not match the first frame extent",
+                index + 1
+            ),
+            Self::MismatchedColor { index } => write!(
+                formatter,
+                "multifocus frame {} does not match the first frame color metadata",
+                index + 1
+            ),
+            Self::RegistrationExtent { width, height } => write!(
+                formatter,
+                "multifocus similarity registration requires at least 8x8 input, got {width}x{height}"
+            ),
+            Self::InvalidSetting { setting } => {
+                write!(formatter, "invalid multifocus setting `{setting}`")
+            }
+            Self::RegistrationConfig(source) => {
+                write!(
+                    formatter,
+                    "invalid multifocus registration configuration: {source}"
+                )
+            }
+            Self::Registration { frame, source } => write!(
+                formatter,
+                "multifocus registration failed for frame {}: {source}",
+                frame + 1
+            ),
+            Self::LowConfidence {
+                frame,
+                actual,
+                minimum,
+            } => write!(
+                formatter,
+                "multifocus frame {} registration confidence {actual:.3} is below {minimum:.3}",
+                frame + 1
+            ),
+            Self::Resize { frame, source } => write!(
+                formatter,
+                "multifocus control-proxy resize failed for frame {}: {source}",
+                frame + 1
+            ),
+            Self::NoCommonCrop => {
+                formatter.write_str("multifocus registration has no shared valid crop")
+            }
+            Self::Graph(source) => {
+                write!(formatter, "multifocus graph construction failed: {source}")
+            }
+            Self::FocusStack(source) => {
+                write!(
+                    formatter,
+                    "multifocus focus-stack construction failed: {source}"
+                )
+            }
+            Self::FocusLevels(source) => {
+                write!(
+                    formatter,
+                    "invalid multifocus focus-pyramid levels: {source}"
+                )
+            }
+            Self::ContrastConfig(source) => {
+                write!(
+                    formatter,
+                    "invalid multifocus contrast configuration: {source}"
+                )
+            }
+            Self::ContrastAttach(source) => {
+                write!(
+                    formatter,
+                    "multifocus contrast node could not attach: {source}"
+                )
+            }
+            Self::Sharpness(source) => {
+                write!(formatter, "invalid multifocus sharpen amount: {source}")
+            }
+            Self::SharpenAttach(source) => {
+                write!(
+                    formatter,
+                    "multifocus sharpen node could not attach: {source}"
+                )
+            }
+            Self::RegistrationWorkerPanicked => {
+                formatter.write_str("multifocus registration worker panicked")
+            }
+        }
+    }
+}
+
+impl std::error::Error for MultifocusError {}
+
+fn attach_multifocus(
+    node: MultifocusNode,
+    graph: &mut RenderGraph,
+) -> Result<MultifocusOutput, MultifocusError> {
+    const TARGET_PROXY_WIDTH: u32 = 160;
+    const TARGET_PROXY_HEIGHT: u32 = 120;
+    const MINIMUM_CONFIDENCE: f32 = 0.65;
+
+    if node.images.len() < 2 {
+        return Err(MultifocusError::InputCount {
+            minimum: 2,
+            actual: node.images.len(),
+        });
+    }
+    if node.maximum_iterations == 0 {
+        return Err(MultifocusError::InvalidSetting {
+            setting: "maximum_iterations",
+        });
+    }
+    if node.focus_levels == 0 {
+        return Err(MultifocusError::InvalidSetting {
+            setting: "focus_levels",
+        });
+    }
+    if !node.crop_inset_fraction.is_finite() || !(0.0..0.5).contains(&node.crop_inset_fraction) {
+        return Err(MultifocusError::InvalidSetting {
+            setting: "crop_inset_fraction",
+        });
+    }
+    let sharpen = Sharpen::new(node.sharpness).map_err(MultifocusError::Sharpness)?;
+
+    let first = &node.images[0];
+    let width = first.width;
+    let height = first.height;
+    if width < 8 || height < 8 {
+        return Err(MultifocusError::RegistrationExtent { width, height });
+    }
+    let color = first.color;
+    for (index, image) in node.images.iter().enumerate() {
+        image
+            .validate()
+            .map_err(|source| MultifocusError::InvalidImage { index, source })?;
+        if image.pixel_format != PixelFormat::Rgba8 {
+            return Err(MultifocusError::UnsupportedPixelFormat {
+                index,
+                format: image.pixel_format,
+            });
+        }
+        if image.width != width || image.height != height {
+            return Err(MultifocusError::MismatchedExtent { index });
+        }
+        if image.color != color {
+            return Err(MultifocusError::MismatchedColor { index });
+        }
+    }
+
+    let preparation_start = Instant::now();
+    let proxy_scale = width
+        .div_ceil(TARGET_PROXY_WIDTH)
+        .max(height.div_ceil(TARGET_PROXY_HEIGHT))
+        .min((width / 8).min(height / 8))
+        .max(1);
+    let proxy_width = width.div_ceil(proxy_scale);
+    let proxy_height = height.div_ceil(proxy_scale);
+    let proxies = node
+        .images
+        .iter()
+        .enumerate()
+        .map(|(index, image)| {
+            resize_rgba8(
+                &image.pixels,
+                image.width,
+                image.height,
+                proxy_width,
+                proxy_height,
+                ResizeFilter::Bilinear,
+            )
+            .map(|proxy| proxy.pixels)
+            .map_err(|source| MultifocusError::Resize {
+                frame: index,
+                source,
+            })
+        })
+        .collect::<Result<Vec<_>, _>>()?;
+
+    let config = SimilarityRegistrationConfig::new(0.15, 0.75, 1.25, 0.50)
+        .and_then(|config| config.with_maximum_iterations(node.maximum_iterations))
+        .map_err(MultifocusError::RegistrationConfig)?;
+    let registration = SimilarityRegistration::new(config);
+    let pair_estimates = estimate_adjacent_pairs(
+        &proxies,
+        registration,
+        proxy_width,
+        proxy_height,
+        MINIMUM_CONFIDENCE,
+    )?;
+
+    let mut cumulative = AffineWarp::identity();
+    let mut records = Vec::with_capacity(node.images.len());
+    records.push(MultifocusRegistration {
+        output_to_input: AffineWarp::identity(),
+        confidence: 1.0,
+        overlap_ratio: 1.0,
+        iterations_used: 0,
+    });
+    for (frame_index, estimate) in pair_estimates.into_iter().enumerate() {
+        let estimate = estimate.map_err(|source| MultifocusError::Registration {
+            frame: frame_index + 1,
+            source,
+        })?;
+        if estimate.confidence <= MINIMUM_CONFIDENCE {
+            return Err(MultifocusError::LowConfidence {
+                frame: frame_index + 1,
+                actual: estimate.confidence,
+                minimum: MINIMUM_CONFIDENCE,
+            });
+        }
+        cumulative = compose_affine(
+            proxy_to_native(
+                estimate.reference_to_moving,
+                width,
+                height,
+                proxy_width,
+                proxy_height,
+            ),
+            cumulative,
+        );
+        records.push(MultifocusRegistration {
+            output_to_input: cumulative,
+            confidence: estimate.confidence,
+            overlap_ratio: estimate.overlap_ratio,
+            iterations_used: estimate.iterations_used,
+        });
+    }
+
+    let (center, safe_scale) = if node.automatic_crop {
+        common_crop(&records, width, height).ok_or(MultifocusError::NoCommonCrop)?
+    } else {
+        (
+            [(width as f32 - 1.0) * 0.5, (height as f32 - 1.0) * 0.5],
+            1.0,
+        )
+    };
+    let crop_factor = if node.automatic_crop {
+        1.0 - 2.0 * node.crop_inset_fraction
+    } else {
+        1.0
+    };
+    let output_width = ((width - 1) as f32 * safe_scale * crop_factor).floor() as u32 + 1;
+    let output_height = ((height - 1) as f32 * safe_scale * crop_factor).floor() as u32 + 1;
+    let crop_start = [
+        center[0] - (output_width - 1) as f32 * 0.5,
+        center[1] - (output_height - 1) as f32 * 0.5,
+    ];
+    let output_extent = Extent::new_2d(output_width, output_height);
+    let final_warps = records
+        .iter()
+        .map(|record| compose_crop_translation(record.output_to_input, crop_start))
+        .collect::<Vec<_>>();
+    let preparation_duration = preparation_start.elapsed();
+
+    let mut aligned = Vec::with_capacity(node.images.len());
+    for (image, warp) in node.images.into_iter().zip(&final_warps) {
+        let source = graph
+            .import_texture(TextureDesc::rgba8_2d(
+                width,
+                height,
+                TextureUsage::SAMPLED | TextureUsage::COPY_DST,
+            ))
+            .map_err(MultifocusError::Graph)?;
+        graph
+            .add_upload(source, image.pixels)
+            .map_err(MultifocusError::Graph)?;
+        aligned.push(
+            warp.add_to_graph_with_extent(graph, source, output_extent)
+                .map_err(MultifocusError::Graph)?,
+        );
+    }
+    let focused = FocusStack::new(node.focus_levels)
+        .map_err(MultifocusError::FocusLevels)?
+        .add_to_graph(graph, &aligned)
+        .map_err(MultifocusError::FocusStack)?;
+
+    let sharpened = SharpenNode::new(focused, sharpen)
+        .attach(graph)
+        .map_err(MultifocusError::SharpenAttach)?;
+    let texture = if node.enhance_contrast {
+        let config =
+            AutoLevelsGpuConfig::new(0.01, 0.99).map_err(MultifocusError::ContrastConfig)?;
+        AutoLevelsNode::new(sharpened, config)
+            .attach(graph)
+            .map_err(MultifocusError::ContrastAttach)?
+            .image
+    } else {
+        sharpened
+    };
+
+    let registrations = records
+        .into_iter()
+        .zip(final_warps)
+        .map(|(mut record, output_to_input)| {
+            record.output_to_input = output_to_input;
+            record
+        })
+        .collect();
+    Ok(MultifocusOutput {
+        texture,
+        extent: output_extent,
+        color,
+        crop_origin: crop_start,
+        safe_scale,
+        preparation_duration,
+        registrations,
+    })
+}
+
+fn estimate_adjacent_pairs(
+    proxies: &[Vec<u8>],
+    registration: SimilarityRegistration,
+    width: u32,
+    height: u32,
+    minimum_confidence: f32,
+) -> Result<Vec<Result<SimilarityTransform, SimilarityRegistrationError>>, MultifocusError> {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    let pair_count = proxies.len() - 1;
+    let worker_count = std::thread::available_parallelism()
+        .map_or(1, usize::from)
+        .min(pair_count);
+    let next_pair = AtomicUsize::new(0);
+    std::thread::scope(|scope| {
+        let handles = (0..worker_count)
+            .map(|_| {
+                let next_pair = &next_pair;
+                scope.spawn(move || {
+                    let mut results = Vec::new();
+                    loop {
+                        let pair_index = next_pair.fetch_add(1, Ordering::Relaxed);
+                        if pair_index >= pair_count {
+                            break;
+                        }
+                        let estimate = registration.estimate_rgba8(
+                            &proxies[pair_index],
+                            &proxies[pair_index + 1],
+                            width,
+                            height,
+                        );
+                        results.push((pair_index, estimate));
+                    }
+                    results
+                })
+            })
+            .collect::<Vec<_>>();
+        let mut ordered = (0..pair_count).map(|_| None).collect::<Vec<_>>();
+        for handle in handles {
+            let estimates = handle
+                .join()
+                .map_err(|_| MultifocusError::RegistrationWorkerPanicked)?;
+            for (pair_index, estimate) in estimates {
+                if let Ok(estimate) = estimate
+                    && estimate.confidence <= minimum_confidence
+                {
+                    ordered[pair_index] = Some(Err(SimilarityRegistrationError::NoReliableMatch {
+                        score: estimate.confidence * 2.0 - 1.0,
+                    }));
+                    continue;
+                }
+                ordered[pair_index] = Some(estimate);
+            }
+        }
+        Ok(ordered
+            .into_iter()
+            .map(|estimate| estimate.expect("each adjacent pair is scheduled once"))
+            .collect())
+    })
+}
+
+fn proxy_to_native(
+    warp: AffineWarp,
+    source_width: u32,
+    source_height: u32,
+    proxy_width: u32,
+    proxy_height: u32,
+) -> AffineWarp {
+    let scale_x = source_width as f32 / proxy_width as f32;
+    let scale_y = source_height as f32 / proxy_height as f32;
+    let offset_x = (scale_x - 1.0) * 0.5;
+    let offset_y = (scale_y - 1.0) * 0.5;
+    AffineWarp::new(
+        [
+            warp.x[0],
+            warp.x[1] * scale_x / scale_y,
+            scale_x * warp.x[2] + offset_x * (1.0 - warp.x[0])
+                - offset_y * (scale_x / scale_y) * warp.x[1],
+        ],
+        [
+            warp.y[0] * scale_y / scale_x,
+            warp.y[1],
+            scale_y * warp.y[2] - offset_x * (scale_y / scale_x) * warp.y[0]
+                + offset_y * (1.0 - warp.y[1]),
+        ],
+    )
+}
+
+fn common_crop(
+    records: &[MultifocusRegistration],
+    width: u32,
+    height: u32,
+) -> Option<([f32; 2], f32)> {
+    let mut low = 0.0_f32;
+    let mut high = 1.0_f32;
+    let mut best = Vec::new();
+    for _ in 0..28 {
+        let scale = (low + high) * 0.5;
+        let polygon = valid_crop_centers(records, width, height, scale);
+        if polygon.len() >= 3 {
+            low = scale;
+            best = polygon;
+        } else {
+            high = scale;
+        }
+    }
+    if low < 0.05 || best.len() < 3 {
+        return None;
+    }
+    let center = best.iter().fold([0.0, 0.0], |sum, point| {
+        [sum[0] + point[0], sum[1] + point[1]]
+    });
+    let count = best.len() as f32;
+    Some(([center[0] / count, center[1] / count], low))
+}
+
+fn valid_crop_centers(
+    records: &[MultifocusRegistration],
+    width: u32,
+    height: u32,
+    scale: f32,
+) -> Vec<[f32; 2]> {
+    let half_width = (width - 1) as f32 * scale * 0.5;
+    let half_height = (height - 1) as f32 * scale * 0.5;
+    let mut polygon = vec![
+        [0.0, 0.0],
+        [(width - 1) as f32, 0.0],
+        [(width - 1) as f32, (height - 1) as f32],
+        [0.0, (height - 1) as f32],
+    ];
+    for record in records {
+        let warp = record.output_to_input;
+        let radius_x = warp.x[0].abs() * half_width + warp.x[1].abs() * half_height;
+        let radius_y = warp.y[0].abs() * half_width + warp.y[1].abs() * half_height;
+        polygon = clip_half_plane(
+            &polygon,
+            warp.x[0],
+            warp.x[1],
+            (width - 2) as f32 - 1.0 - radius_x - warp.x[2],
+        );
+        polygon = clip_half_plane(&polygon, -warp.x[0], -warp.x[1], warp.x[2] - radius_x - 1.0);
+        polygon = clip_half_plane(
+            &polygon,
+            warp.y[0],
+            warp.y[1],
+            (height - 2) as f32 - 1.0 - radius_y - warp.y[2],
+        );
+        polygon = clip_half_plane(&polygon, -warp.y[0], -warp.y[1], warp.y[2] - radius_y - 1.0);
+        if polygon.len() < 3 {
+            return Vec::new();
+        }
+    }
+    polygon
+}
+
+fn clip_half_plane(
+    polygon: &[[f32; 2]],
+    normal_x: f32,
+    normal_y: f32,
+    limit: f32,
+) -> Vec<[f32; 2]> {
+    if polygon.is_empty() {
+        return Vec::new();
+    }
+    let mut clipped = Vec::new();
+    let mut previous = *polygon.last().expect("non-empty polygon");
+    let mut previous_distance = normal_x * previous[0] + normal_y * previous[1] - limit;
+    for current in polygon.iter().copied() {
+        let current_distance = normal_x * current[0] + normal_y * current[1] - limit;
+        if (previous_distance <= 0.0) != (current_distance <= 0.0) {
+            let fraction = previous_distance / (previous_distance - current_distance);
+            clipped.push([
+                previous[0] + fraction * (current[0] - previous[0]),
+                previous[1] + fraction * (current[1] - previous[1]),
+            ]);
+        }
+        if current_distance <= 0.0 {
+            clipped.push(current);
+        }
+        previous = current;
+        previous_distance = current_distance;
+    }
+    clipped
+}
+
+fn compose_crop_translation(warp: AffineWarp, start: [f32; 2]) -> AffineWarp {
+    AffineWarp::new(
+        [
+            warp.x[0],
+            warp.x[1],
+            warp.x[0] * start[0] + warp.x[1] * start[1] + warp.x[2],
+        ],
+        [
+            warp.y[0],
+            warp.y[1],
+            warp.y[0] * start[0] + warp.y[1] * start[1] + warp.y[2],
+        ],
+    )
+}
+
+fn compose_affine(outer: AffineWarp, inner: AffineWarp) -> AffineWarp {
+    AffineWarp::new(
+        [
+            outer.x[0] * inner.x[0] + outer.x[1] * inner.y[0],
+            outer.x[0] * inner.x[1] + outer.x[1] * inner.y[1],
+            outer.x[0] * inner.x[2] + outer.x[1] * inner.y[2] + outer.x[2],
+        ],
+        [
+            outer.y[0] * inner.x[0] + outer.y[1] * inner.y[0],
+            outer.y[0] * inner.x[1] + outer.y[1] * inner.y[1],
+            outer.y[0] * inner.x[2] + outer.y[1] * inner.y[2] + outer.y[2],
+        ],
+    )
+}
 
 /// A facade node for the existing GPU equalization lowering.
 pub struct EqualizationNode {
     input: TextureId,
-    plan: GpuStatisticsPlan,
+    config: EqualizationConfig,
 }
 
 /// A facade node for percentile-based GPU auto-levels.
 pub struct AutoLevelsNode {
     input: TextureId,
-    plan: GpuStatisticsPlan,
+    config: AutoLevelsGpuConfig,
 }
 
 impl AutoLevelsNode {
-    /// Creates an RGBA8 auto-levels node with explicit percentile bounds.
-    pub fn new(
-        input: TextureId,
-        extent: motionforge_core::Extent,
-        format: motionforge_core::PixelFormat,
-        config: AutoLevelsGpuConfig,
-    ) -> Result<Self, StatisticsGpuError> {
-        Ok(Self {
-            input,
-            plan: GpuStatisticsGraphBuilder::new(extent, format).build_auto_levels(config)?,
-        })
+    /// Creates an auto-levels node with explicit percentile bounds.
+    pub const fn new(input: TextureId, config: AutoLevelsGpuConfig) -> Self {
+        Self { input, config }
     }
 }
 
@@ -50,22 +1034,20 @@ impl GraphNode for AutoLevelsNode {
     type Error = StatisticsGraphError;
 
     fn attach(self, graph: &mut RenderGraph) -> Result<Self::Output, Self::Error> {
-        self.plan.add_auto_levels_to_graph(graph, self.input)
+        let config =
+            AutoLevelsGpuConfig::new(self.config.low_percentile, self.config.high_percentile)
+                .map_err(StatisticsGraphError::Plan)?;
+        statistics_plan_for_input(graph, self.input, |builder| {
+            builder.build_auto_levels(config)
+        })?
+        .add_auto_levels_to_graph(graph, self.input)
     }
 }
 
 impl EqualizationNode {
-    /// Creates an RGBA8 equalization node for a graph-local input descriptor.
-    pub fn new(
-        input: TextureId,
-        extent: motionforge_core::Extent,
-        format: motionforge_core::PixelFormat,
-        config: EqualizationConfig,
-    ) -> Result<Self, StatisticsGpuError> {
-        Ok(Self {
-            input,
-            plan: GpuStatisticsGraphBuilder::new(extent, format).build_equalization(config)?,
-        })
+    /// Creates an equalization node for a graph-local input texture.
+    pub const fn new(input: TextureId, config: EqualizationConfig) -> Self {
+        Self { input, config }
     }
 }
 
@@ -74,27 +1056,22 @@ impl GraphNode for EqualizationNode {
     type Error = StatisticsGraphError;
 
     fn attach(self, graph: &mut RenderGraph) -> Result<Self::Output, Self::Error> {
-        self.plan.add_equalization_to_graph(graph, self.input)
+        statistics_plan_for_input(graph, self.input, |builder| {
+            builder.build_equalization(self.config)
+        })?
+        .add_equalization_to_graph(graph, self.input)
     }
 }
 
 /// A facade node for the histogram and reduction portion of GPU statistics.
 pub struct HistogramNode {
     input: TextureId,
-    plan: GpuStatisticsPlan,
 }
 
 impl HistogramNode {
-    /// Creates a brightness-histogram node for an RGBA8 graph input.
-    pub fn new(
-        input: TextureId,
-        extent: motionforge_core::Extent,
-        format: motionforge_core::PixelFormat,
-    ) -> Result<Self, StatisticsGpuError> {
-        Ok(Self {
-            input,
-            plan: GpuStatisticsGraphBuilder::new(extent, format).build_histogram()?,
-        })
+    /// Creates a brightness-histogram node for a graph-local input texture.
+    pub const fn new(input: TextureId) -> Self {
+        Self { input }
     }
 }
 
@@ -103,8 +1080,33 @@ impl GraphNode for HistogramNode {
     type Error = StatisticsGraphError;
 
     fn attach(self, graph: &mut RenderGraph) -> Result<Self::Output, Self::Error> {
-        self.plan.add_histogram_to_graph(graph, self.input)
+        statistics_plan_for_input(
+            graph,
+            self.input,
+            GpuStatisticsGraphBuilder::build_histogram,
+        )?
+        .add_histogram_to_graph(graph, self.input)
     }
+}
+
+fn statistics_plan_for_input(
+    graph: &RenderGraph,
+    input: TextureId,
+    build: impl FnOnce(GpuStatisticsGraphBuilder) -> Result<GpuStatisticsPlan, StatisticsGpuError>,
+) -> Result<GpuStatisticsPlan, StatisticsGraphError> {
+    let descriptor = graph
+        .texture_desc(input)
+        .ok_or(GraphError::UnknownTexture { texture: input })?;
+    if descriptor.dimension != motionforge_core::ResourceDimension::D2 {
+        return Err(StatisticsGraphError::UnsupportedInputDimension {
+            actual: descriptor.dimension,
+        });
+    }
+    build(GpuStatisticsGraphBuilder::new(
+        descriptor.extent,
+        descriptor.format,
+    ))
+    .map_err(StatisticsGraphError::Plan)
 }
 
 /// A direct graph node for bounded in-place GPU watershed propagation.
@@ -255,6 +1257,24 @@ pub struct DenseOpticalFlowNode {
     operation: DenseOpticalFlow,
 }
 
+/// GPU-resident dense optical-flow image and its channel semantics.
+///
+/// `texture` is RGBA32Float with channels `(dx, dy, confidence, 1)`. The vector maps a pixel
+/// from the reference frame to the current frame in source pixels per frame. Confidence is
+/// normalized to `[0, 1]`; the fourth channel is constant `1.0`. Border and singular-window
+/// samples are `(0, 0, 0, 1)`. Attachment does not read back or convert the texture.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct DenseOpticalFlowOutput {
+    /// Graph-local RGBA32Float texture containing the flow samples.
+    pub texture: TextureId,
+    /// Extent, vector direction, and units for the first two channels.
+    pub field: motionforge_core::MotionFieldDesc,
+    /// Normalized confidence semantics for the third channel.
+    pub confidence: motionforge_core::ConfidenceFieldDesc,
+    /// Pixel format of the packed four-channel output texture.
+    pub pixel_format: PixelFormat,
+}
+
 impl DenseOpticalFlowNode {
     /// Creates a dense-flow node after validating the image extent and window radius.
     pub fn new(
@@ -286,12 +1306,30 @@ impl DenseOpticalFlowNode {
 }
 
 impl GraphNode for DenseOpticalFlowNode {
-    type Output = TextureId;
+    type Output = DenseOpticalFlowOutput;
     type Error = GraphError;
 
     fn attach(self, graph: &mut RenderGraph) -> Result<Self::Output, Self::Error> {
-        self.operation
-            .add_to_graph(graph, self.reference, self.current)
+        let texture = self
+            .operation
+            .add_to_graph(graph, self.reference, self.current)?;
+        let descriptor = graph
+            .texture_desc(texture)
+            .expect("dense optical-flow builder creates its output texture");
+        let field = motionforge_core::MotionFieldDesc::new(
+            descriptor.extent,
+            motionforge_core::MotionVectorConvention::ReferenceToCurrent,
+            motionforge_core::MotionVectorUnits::PixelsPerFrame,
+        )
+        .expect("dense optical-flow dimensions are nonzero");
+        let confidence = motionforge_core::ConfidenceFieldDesc::normalized(descriptor.extent)
+            .expect("dense optical-flow dimensions are nonzero");
+        Ok(DenseOpticalFlowOutput {
+            texture,
+            field,
+            confidence,
+            pixel_format: descriptor.format,
+        })
     }
 }
 

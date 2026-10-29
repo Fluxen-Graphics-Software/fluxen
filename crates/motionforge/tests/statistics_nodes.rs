@@ -5,7 +5,8 @@ use motionforge::graph::{
 use motionforge::{
     AutoLevelsGpuConfig, BufferDesc, BufferUsage, EqualizationConfig, Extent,
     GpuStatisticsGraphBuilder, GpuWatershedConfig, GpuWatershedTiePolicy, Pass, PixelFormat,
-    RenderGraph, TextureDesc, TextureUsage,
+    RenderGraph, ResourceDimension, StatisticsGpuError, StatisticsGraphError, TextureDesc,
+    TextureUsage,
 };
 
 fn rgba8_input(graph: &mut RenderGraph, width: u32, height: u32) -> motionforge::TextureId {
@@ -34,18 +35,40 @@ fn equalization_node_preserves_mixed_gpu_resource_contract() {
     let input = rgba8_input(&mut graph, 17, 13);
 
     let output: GpuEqualizationGraphOutput = graph
-        .attach(
-            EqualizationNode::new(
-                input,
-                Extent::new_2d(17, 13),
-                PixelFormat::Rgba8,
-                EqualizationConfig,
-            )
-            .unwrap(),
-        )
+        .attach(EqualizationNode::new(input, EqualizationConfig))
         .expect("equalization node must attach");
     let plan = graph.finish().expect("graph must finish");
 
+    let shader_names = plan
+        .passes()
+        .iter()
+        .map(|pass| match pass {
+            Pass::Compute(pass) => pass.shader.as_str(),
+            Pass::MixedCompute(pass) => pass.shader.as_str(),
+            Pass::BufferCompute(pass) => pass.shader.as_str(),
+            other => panic!("unexpected equalization pass {other:?}"),
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(
+        shader_names,
+        [
+            "motionforge.statistics.clear",
+            "motionforge.statistics.build-histogram",
+            "motionforge.statistics.reduce",
+            "motionforge.statistics.equalization-lut",
+            "motionforge.statistics.apply-lut",
+        ]
+    );
+    assert_eq!(plan.passes().len(), 5);
+    assert_eq!(
+        plan.textures()
+            .iter()
+            .find(|resource| resource.id == output.image)
+            .unwrap()
+            .desc
+            .extent,
+        Extent::new_2d(17, 13)
+    );
     assert_eq!(
         plan.textures()
             .iter()
@@ -87,6 +110,12 @@ fn equalization_node_preserves_mixed_gpu_resource_contract() {
         Pass::MixedCompute(pass) if pass.writes == vec![output.image]
             && pass.buffer_reads.contains(&output.lut)
     )));
+    assert!(plan.passes().iter().any(|pass| matches!(
+        pass,
+        Pass::MixedCompute(pass)
+            if pass.shader.as_str() == "motionforge.statistics.build-histogram"
+                && pass.workgroups == [2, 1, 1]
+    )));
 }
 
 #[test]
@@ -95,10 +124,29 @@ fn histogram_node_exposes_buffer_outputs_without_hiding_them_as_texture() {
     let input = rgba8_input(&mut graph, 17, 13);
 
     let output: GpuHistogramGraphOutput = graph
-        .attach(HistogramNode::new(input, Extent::new_2d(17, 13), PixelFormat::Rgba8).unwrap())
+        .attach(HistogramNode::new(input))
         .expect("histogram node must attach");
     let plan = graph.finish().expect("graph must finish");
 
+    let shader_names = plan
+        .passes()
+        .iter()
+        .map(|pass| match pass {
+            Pass::Compute(pass) => pass.shader.as_str(),
+            Pass::MixedCompute(pass) => pass.shader.as_str(),
+            Pass::BufferCompute(pass) => pass.shader.as_str(),
+            other => panic!("unexpected histogram pass {other:?}"),
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(
+        shader_names,
+        [
+            "motionforge.statistics.clear",
+            "motionforge.statistics.build-histogram",
+            "motionforge.statistics.reduce",
+        ]
+    );
+    assert_eq!(plan.passes().len(), 3);
     assert_eq!(
         plan.buffers()
             .iter()
@@ -117,6 +165,12 @@ fn histogram_node_exposes_buffer_outputs_without_hiding_them_as_texture() {
             .size,
         2_u64 * 256 * 4
     );
+    assert!(plan.passes().iter().any(|pass| matches!(
+        pass,
+        Pass::MixedCompute(pass)
+            if pass.shader.as_str() == "motionforge.statistics.build-histogram"
+                && pass.workgroups == [2, 1, 1]
+    )));
 }
 
 #[test]
@@ -126,11 +180,10 @@ fn auto_levels_node_preserves_percentile_lut_parameters() {
     let config = AutoLevelsGpuConfig::new(0.05, 0.95).unwrap();
 
     let output = graph
-        .attach(
-            AutoLevelsNode::new(input, Extent::new_2d(17, 13), PixelFormat::Rgba8, config).unwrap(),
-        )
+        .attach(AutoLevelsNode::new(input, config))
         .expect("auto-levels node must attach");
     let plan = graph.finish().expect("graph must finish");
+    assert_eq!(plan.passes().len(), 5);
     let lut_pass = plan
         .passes()
         .iter()
@@ -197,21 +250,93 @@ fn bounded_watershed_node_declares_in_place_labels_and_all_iterations() {
 }
 
 #[test]
-fn statistics_nodes_reject_input_descriptor_mismatch_transactionally() {
+fn statistics_nodes_reject_unsupported_format_transactionally() {
+    let mut graph = RenderGraph::new();
+    let input = graph
+        .import_texture(TextureDesc::rgba32_float_2d(
+            8,
+            8,
+            TextureUsage::SAMPLED | TextureUsage::STORAGE,
+        ))
+        .unwrap();
+
+    let error = graph
+        .attach(EqualizationNode::new(input, EqualizationConfig))
+        .unwrap_err();
+
+    assert_eq!(
+        error,
+        StatisticsGraphError::Plan(StatisticsGpuError::UnsupportedFormat {
+            format: PixelFormat::Rgba32Float,
+        })
+    );
+    let plan = graph.finish().unwrap();
+    assert_eq!(plan.textures().len(), 1);
+    assert!(plan.passes().is_empty());
+}
+
+#[test]
+fn statistics_nodes_reject_non_2d_input_transactionally() {
+    let mut graph = RenderGraph::new();
+    let input = graph
+        .import_texture(TextureDesc::rgba8_3d(
+            8,
+            8,
+            2,
+            TextureUsage::SAMPLED | TextureUsage::STORAGE,
+        ))
+        .unwrap();
+
+    let error = graph.attach(HistogramNode::new(input)).unwrap_err();
+
+    assert_eq!(
+        error,
+        StatisticsGraphError::UnsupportedInputDimension {
+            actual: ResourceDimension::D3,
+        }
+    );
+    let plan = graph.finish().unwrap();
+    assert_eq!(plan.textures().len(), 1);
+    assert!(plan.passes().is_empty());
+}
+
+#[test]
+fn statistics_nodes_reject_foreign_input_transactionally() {
+    let mut graph = RenderGraph::new();
+    let mut foreign_graph = RenderGraph::new();
+    let foreign_input = rgba8_input(&mut foreign_graph, 8, 8);
+
+    let error = graph.attach(HistogramNode::new(foreign_input)).unwrap_err();
+
+    assert!(matches!(
+        error,
+        StatisticsGraphError::Graph(motionforge::GraphError::UnknownTexture { .. })
+    ));
+    let plan = graph.finish().unwrap();
+    assert!(plan.textures().is_empty());
+    assert!(plan.passes().is_empty());
+}
+
+#[test]
+fn auto_levels_node_preserves_typed_configuration_error_transactionally() {
     let mut graph = RenderGraph::new();
     let input = rgba8_input(&mut graph, 8, 8);
+    let invalid_config = AutoLevelsGpuConfig {
+        low_percentile: 0.95,
+        high_percentile: 0.05,
+    };
 
-    let node = EqualizationNode::new(
-        input,
-        Extent::new_2d(9, 8),
-        PixelFormat::Rgba8,
-        EqualizationConfig,
-    )
-    .unwrap();
-    let error = graph.attach(node);
+    let error = graph
+        .attach(AutoLevelsNode::new(input, invalid_config))
+        .unwrap_err();
 
-    assert!(error.is_err());
-    assert!(graph.finish().unwrap().passes().is_empty());
+    assert!(matches!(
+        error,
+        StatisticsGraphError::Plan(StatisticsGpuError::InvalidPercentiles { .. })
+    ));
+    let plan = graph.finish().unwrap();
+    assert_eq!(plan.textures().len(), 1);
+    assert!(plan.passes().is_empty());
 }
 
 #[test]

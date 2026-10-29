@@ -6,14 +6,16 @@ mod args;
 
 use args::{Cli, Command, EffectArgs};
 use clap::Parser;
-use motionforge::CachePaths;
 use motionforge::advanced::EffectChain;
-use motionforge::{
-    AlphaMode, ColorMetadata, ColorSpace, Error, Executor, FrameDesc, FrameRate, FrameRateSpec,
-    FrameSequence, FrameSink, FrameStream, GaussianBlur, GaussianBlurEffect, Input, IoPixelFormat,
-    Output, ReadbackTicket, RenderGraph, Result, SequenceFormat, SobelEffect, VideoCodec,
-    WgpuBackend, WgpuSubmission,
+use motionforge::effects::{GaussianBlurEffect, SobelEffect};
+use motionforge::graph::{Executor, RenderGraph};
+use motionforge::io::{
+    CachePaths, Error, FrameEnvelope, FramePayload, FrameRate, FrameRateSpec, FrameSequence,
+    FrameSink, FrameStream, FrameWriter, Input, Output, PackedImage, PixelFormat as IoPixelFormat,
+    SequenceFormat, VideoCodec,
 };
+use motionforge::prelude::{AlphaMode, ColorMetadata, ColorSpace, FrameDesc, Result, Timestamp};
+use motionforge::wgpu::{ReadbackTicket, WgpuBackend, WgpuSubmission};
 
 fn main() -> Result<()> {
     let command = match Cli::parse().command {
@@ -115,9 +117,9 @@ fn main() -> Result<()> {
         }
 
         if let Some((gpu, effects)) = executor.as_mut() {
-            let (submission, readback) = submit_frame(&frame, gpu, effects)?;
+            let (descriptor, submission, readback) = submit_frame(frame, gpu, effects)?;
             pending.push_back(PendingFrame {
-                frame,
+                descriptor,
                 submission,
                 readback,
             });
@@ -208,7 +210,7 @@ fn run_exr(
             color_space: ColorSpace::Linear,
             alpha_mode: AlphaMode::Straight,
         },
-        timestamp: motionforge::Timestamp(0.0),
+        timestamp: Timestamp(0.0),
         index: 0,
     };
     executor
@@ -235,23 +237,23 @@ fn run_exr(
 }
 
 struct PendingFrame {
-    frame: motionforge::FrameEnvelope,
+    descriptor: FrameDesc,
     submission: WgpuSubmission,
     readback: ReadbackTicket,
 }
 
 fn submit_frame(
-    frame: &motionforge::FrameEnvelope,
+    frame: FrameEnvelope,
     executor: &mut Executor<WgpuBackend>,
     effects: &mut EffectChain,
-) -> Result<(WgpuSubmission, ReadbackTicket)> {
-    let descriptor = frame.descriptor()?;
+) -> Result<(FrameDesc, WgpuSubmission, ReadbackTicket)> {
+    let (descriptor, packed) = into_upload_parts(frame)?;
     let mut graph = RenderGraph::new();
     let input = graph
         .import_texture(descriptor.image)
         .map_err(|error| Error::InvalidArgument(format!("invalid input texture: {error}")))?;
     graph
-        .add_upload(input, frame.packed()?.pixels.clone())
+        .add_upload(input, packed.pixels)
         .map_err(|error| Error::InvalidArgument(format!("invalid frame upload: {error}")))?;
     let output = effects
         .build(&mut graph, input)
@@ -267,11 +269,17 @@ fn submit_frame(
         .begin_readback_for_submission(
             &submission,
             output,
-            frame.packed()?.width,
-            frame.packed()?.height,
+            descriptor.image.extent.width,
+            descriptor.image.extent.height,
         )
         .map_err(|error| Error::InvalidArgument(format!("GPU readback failed: {error}")))?;
-    Ok((submission, readback))
+    Ok((descriptor, submission, readback))
+}
+
+fn into_upload_parts(frame: FrameEnvelope) -> Result<(FrameDesc, PackedImage)> {
+    let descriptor = frame.descriptor()?;
+    let packed = frame.into_packed()?;
+    Ok((descriptor, packed))
 }
 
 fn write_completed(
@@ -280,22 +288,27 @@ fn write_completed(
     writer: &mut Option<motionforge::FrameWriter>,
     output: &Output,
 ) -> Result<()> {
-    loop {
+    let output_frame = loop {
         if let Some(pixels) = executor
             .backend_mut()
             .poll_readback(&mut pending.readback)
             .map_err(|error| Error::InvalidArgument(format!("GPU readback failed: {error}")))?
         {
-            let packed = pending.frame.packed()?.clone();
-            pending.frame = motionforge::FrameEnvelope::new(
-                pending.frame.index,
-                pending.frame.pts_seconds,
-                motionforge::FramePayload::Packed(motionforge::PackedImage { pixels, ..packed }),
+            let image = PackedImage {
+                width: pending.descriptor.image.extent.width,
+                height: pending.descriptor.image.extent.height,
+                pixel_format: pending.descriptor.image.format,
+                color: pending.descriptor.color,
+                pixels,
+            };
+            break FrameEnvelope::new(
+                pending.descriptor.index,
+                pending.descriptor.timestamp.0,
+                FramePayload::Packed(image),
             )?;
-            break;
         }
         std::thread::yield_now();
-    }
+    };
     while executor
         .poll_submission(&mut pending.submission)
         .map_err(|error| Error::InvalidArgument(format!("GPU submission failed: {error}")))?
@@ -303,16 +316,16 @@ fn write_completed(
     {
         std::thread::yield_now();
     }
-    write_envelope(&pending.frame, writer, output)
+    write_envelope(&output_frame, writer, output)
 }
 
 fn write_envelope(
-    frame: &motionforge::FrameEnvelope,
-    writer: &mut Option<motionforge::FrameWriter>,
+    frame: &FrameEnvelope,
+    writer: &mut Option<FrameWriter>,
     output: &Output,
 ) -> Result<()> {
     if writer.is_none() {
-        *writer = Some(motionforge::FrameWriter::open(output.clone())?);
+        *writer = Some(FrameWriter::open(output.clone())?);
     }
     writer
         .as_mut()
@@ -325,22 +338,8 @@ fn parse_effects(args: EffectArgs) -> Result<Option<EffectChain>> {
     if args.sobel {
         chain.push(SobelEffect);
     }
-    if let Some(values) = args.blur {
-        let [radius, sigma] = values.as_slice() else {
-            return Err(Error::InvalidArgument(
-                "blur requires radius and sigma".into(),
-            ));
-        };
-        let radius = radius
-            .parse()
-            .map_err(|_| Error::InvalidArgument("blur radius must be a u32".into()))?;
-        let sigma = sigma
-            .parse()
-            .map_err(|_| Error::InvalidArgument("blur sigma must be a number".into()))?;
-        chain.push(GaussianBlurEffect::new(
-            GaussianBlur::new(radius, sigma)
-                .map_err(|error| Error::InvalidArgument(error.to_string()))?,
-        ));
+    if let Some(blur) = args.blur {
+        chain.push(GaussianBlurEffect::new(blur));
     }
     Ok((!chain.is_empty()).then_some(chain))
 }
@@ -364,10 +363,42 @@ fn parse_frame_rate(value: &str) -> Result<FrameRateSpec> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use motionforge::prelude::Timestamp;
 
     #[test]
     fn accepts_auto_frame_rate() {
         assert_eq!(parse_frame_rate("auto").unwrap(), FrameRateSpec::Auto);
         assert_eq!(parse_frame_rate("AUTO").unwrap(), FrameRateSpec::Auto);
+    }
+
+    #[test]
+    fn moving_frame_into_upload_parts_preserves_pixel_allocation_and_timing() {
+        let pixels = vec![17; 16];
+        let allocation = pixels.as_ptr();
+        let frame = FrameEnvelope::new(
+            9,
+            3.75,
+            FramePayload::Packed(
+                PackedImage::rgba8(
+                    2,
+                    2,
+                    pixels,
+                    ColorMetadata {
+                        color_space: ColorSpace::Srgb,
+                        alpha_mode: AlphaMode::Straight,
+                    },
+                )
+                .unwrap(),
+            ),
+        )
+        .unwrap();
+
+        let (descriptor, packed) = into_upload_parts(frame).unwrap();
+
+        assert_eq!(packed.pixels.as_ptr(), allocation);
+        assert_eq!(descriptor.index, 9);
+        assert_eq!(descriptor.timestamp, Timestamp(3.75));
+        assert_eq!(descriptor.image.extent.width, 2);
+        assert_eq!(descriptor.image.extent.height, 2);
     }
 }

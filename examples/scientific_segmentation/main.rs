@@ -88,6 +88,7 @@ fn main() -> Result<(), ExampleError> {
     fs::write(
         output.join("distance.txt"),
         distances
+            .values()
             .iter()
             .map(|value| format!("{value:.6}"))
             .collect::<Vec<_>>()

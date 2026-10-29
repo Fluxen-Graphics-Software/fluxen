@@ -20,6 +20,9 @@ pub enum WgpuBackendError {
     InvalidBufferDescriptor(motionforge_core::DescriptorError),
     /// A graph resource is not available to the backend.
     UnknownTexture { texture: TextureId },
+    /// A transient texture shared its allocation slot with another logical texture and cannot
+    /// be read back after submission because its contents may have been overwritten.
+    TransientTextureAliased { texture: TextureId },
     /// A graph buffer is not available to the backend.
     UnknownBuffer { buffer: BufferId },
     /// A readback request does not match the declared texture extent.
@@ -140,6 +143,10 @@ impl fmt::Display for WgpuBackendError {
             }
             Self::InvalidBufferDescriptor(error) => write!(formatter, "invalid buffer: {error}"),
             Self::UnknownTexture { texture } => write!(formatter, "unknown texture {texture:?}"),
+            Self::TransientTextureAliased { texture } => write!(
+                formatter,
+                "texture {texture:?} shared a transient allocation and is unavailable for late readback"
+            ),
             Self::UnknownBuffer { buffer } => write!(formatter, "unknown buffer {buffer:?}"),
             Self::ReadbackExtent {
                 texture,

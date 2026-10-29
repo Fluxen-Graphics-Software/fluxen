@@ -1,7 +1,7 @@
 use motionforge_core::{PhysicalCalibration, Unit};
 use motionforge_science::{
     BinaryMask, Connectivity, LabelImage, RegionTable,
-    metrics::{MetricConfig, MetricError, boundary_f1, dice, hausdorff, iou},
+    metrics::{MetricConfig, MetricError, boundary_f1, dice, evaluate, hausdorff, iou},
     registration::{
         RegistrationConfig, RegistrationError, RegistrationSpace, ScalarImage2d,
         register_translation,
@@ -43,6 +43,31 @@ fn metrics_define_empty_masks_and_physical_boundary_tolerance() {
             .symmetric
             .is_infinite()
     );
+}
+
+#[test]
+fn metric_distance_results_retain_the_configured_unit() {
+    let reference = mask(3, 1, &[(0, 0)]);
+    let prediction = mask(3, 1, &[(1, 0)]);
+    let unlabelled_config = MetricConfig::new([0.5, 2.0], 0.5).unwrap();
+    assert_eq!(unlabelled_config.unit(), Unit::Unitless);
+    assert_eq!(
+        hausdorff(&reference, &prediction, unlabelled_config)
+            .unwrap()
+            .unit,
+        Unit::Unitless
+    );
+
+    let config = unlabelled_config.with_unit(Unit::Micrometer);
+
+    assert_eq!(config.unit(), Unit::Micrometer);
+    let distance = hausdorff(&reference, &prediction, config).unwrap();
+    assert_eq!(distance.symmetric, 0.5);
+    assert_eq!(distance.unit, Unit::Micrometer);
+    let report = evaluate(&reference, &prediction, config).unwrap();
+    assert_eq!(report.distance_unit, Unit::Micrometer);
+    assert_eq!(report.dice, 0.0);
+    assert_eq!(report.iou, 0.0);
 }
 
 #[test]

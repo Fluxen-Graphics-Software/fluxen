@@ -37,7 +37,10 @@ impl EffectNode for TemporalDenoiseEffect {
             .graph
             .texture_desc(history)
             .ok_or(GraphError::UnknownTexture { texture: history })?;
-        if expected != actual {
+        if expected.dimension != actual.dimension
+            || expected.extent != actual.extent
+            || expected.format != actual.format
+        {
             return Err(EffectError::HistoryMismatch { expected, actual });
         }
         context.add_shader_pass(

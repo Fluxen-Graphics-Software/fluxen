@@ -1,6 +1,23 @@
 use std::path::PathBuf;
 
 use clap::{Args, Parser, Subcommand};
+use motionforge::algorithms::GaussianBlur;
+
+fn parse_blur(value: &str) -> Result<GaussianBlur, String> {
+    let (radius, sigma) = value
+        .split_once(',')
+        .ok_or_else(|| "blur must be RADIUS,SIGMA".to_owned())?;
+    if sigma.contains(',') {
+        return Err("blur must be RADIUS,SIGMA".into());
+    }
+    let radius = radius
+        .parse()
+        .map_err(|_| "blur radius must be a u32".to_owned())?;
+    let sigma = sigma
+        .parse()
+        .map_err(|_| "blur sigma must be a number".to_owned())?;
+    GaussianBlur::new(radius, sigma).map_err(|error| error.to_string())
+}
 
 /// Command-line interface definition for MotionForge.
 #[derive(Debug, Parser)]
@@ -73,9 +90,9 @@ pub struct EffectArgs {
     /// Apply a Sobel gradient.
     #[arg(long)]
     pub sobel: bool,
-    /// Apply Gaussian blur with radius and sigma.
-    #[arg(long, value_names = ["RADIUS", "SIGMA"], num_args = 2)]
-    pub blur: Option<Vec<String>>,
+    /// Apply Gaussian blur using `RADIUS,SIGMA`.
+    #[arg(long, value_name = "RADIUS,SIGMA", value_parser = parse_blur)]
+    pub blur: Option<GaussianBlur>,
 }
 
 #[cfg(test)]
@@ -95,8 +112,7 @@ mod tests {
             "after/%03d.png",
             "--sobel",
             "--blur",
-            "2",
-            "1.2",
+            "2,1.2",
         ])
         .unwrap();
 
@@ -108,7 +124,10 @@ mod tests {
         };
         assert_eq!(output, PathBuf::from("after/%03d.png"));
         assert!(effects.sobel);
-        assert_eq!(effects.blur, Some(vec!["2".into(), "1.2".into()]));
+        assert_eq!(
+            effects.blur,
+            Some(motionforge::algorithms::GaussianBlur::new(2, 1.2).unwrap())
+        );
     }
 
     #[test]
@@ -130,13 +149,30 @@ mod tests {
             "--output",
             "output.exr",
             "--blur",
-            "2",
-            "1.2",
+            "2,1.2",
         ])
         .unwrap();
 
         assert!(
-            matches!(cli.command, Command::Exr { effects, .. } if effects.blur == Some(vec!["2".into(), "1.2".into()]))
+            matches!(cli.command, Command::Exr { effects, .. } if effects.blur == Some(motionforge::algorithms::GaussianBlur::new(2, 1.2).unwrap()))
         );
+    }
+
+    #[test]
+    fn rejects_invalid_blur_settings_during_argument_parsing() {
+        let result = Cli::try_parse_from([
+            "motionforge",
+            "sequence",
+            "before/%03d.png",
+            "24/1",
+            "1",
+            "cache/stem",
+            "--output",
+            "after/%03d.png",
+            "--blur",
+            "2,0",
+        ]);
+
+        assert!(result.is_err());
     }
 }

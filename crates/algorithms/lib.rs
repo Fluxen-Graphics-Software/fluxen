@@ -4,11 +4,14 @@
 //! not own a wgpu device and can provide a deterministic host reference for validation.
 
 use motionforge_core::{
-    AlphaMode, BorderPolicy, ColorMetadata, ColorSpace, Extent, ImageDesc, MotionFieldDesc,
-    MotionVectorConvention, PixelFormat, ResourceDimension, TextureDesc, TextureUsage, TileGrid,
-    TileGridError, TileShape,
+    AlphaMode, BorderPolicy, BufferDesc, BufferUsage, ColorMetadata, ColorSpace, Extent, ImageDesc,
+    MotionFieldDesc, MotionVectorConvention, PixelFormat, ResourceDimension, TextureDesc,
+    TextureUsage, TileGrid, TileGridError, TileShape,
 };
-use motionforge_gpu::{ComputePass, GraphError, RenderGraph, ShaderId, TextureId};
+use motionforge_gpu::{
+    Access, BufferBinding, BufferId, ComputePass, GraphError, MixedComputePass, RenderGraph,
+    ShaderId, TextureId,
+};
 
 mod blend;
 mod blur;
@@ -20,7 +23,10 @@ mod flare_tracking;
 mod gpu_statistics;
 mod gpu_watershed;
 mod morphology;
+mod multifocus;
 mod object_marker;
+mod panorama;
+mod similarity_registration;
 mod statistics;
 
 pub use blend::*;
@@ -33,7 +39,10 @@ pub use flare_tracking::*;
 pub use gpu_statistics::*;
 pub use gpu_watershed::*;
 pub use morphology::*;
+pub use multifocus::*;
 pub use object_marker::*;
+pub use panorama::*;
+pub use similarity_registration::*;
 pub use statistics::*;
 
 mod shader_sources;

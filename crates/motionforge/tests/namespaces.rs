@@ -102,6 +102,7 @@ fn graph_namespace_exposes_automatic_execution_selection() {
         motionforge::BorderPolicy::Clamp,
     )
     .unwrap();
+    assert_eq!(policy.max_output_bytes, 1);
 
     assert!(matches!(
         plan.select_execution(output, policy).unwrap(),

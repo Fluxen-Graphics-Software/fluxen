@@ -14,13 +14,11 @@ impl BlendEffect {
         Self { config }
     }
 
-    /// Builds the blend using explicit background and foreground resources.
-    pub fn build_layers(
-        &mut self,
-        context: &mut EffectContext<'_>,
+    fn validate_layers(
+        context: &EffectContext<'_>,
         background: TextureId,
         foreground: TextureId,
-    ) -> Result<TextureId, EffectError> {
+    ) -> Result<(), EffectError> {
         let background_desc =
             context
                 .graph
@@ -37,7 +35,8 @@ impl BlendEffect {
                 })?;
         if background_desc.dimension != ResourceDimension::D2
             || foreground_desc.dimension != ResourceDimension::D2
-            || background_desc.format != foreground_desc.format
+            || background_desc.format != PixelFormat::Rgba8
+            || foreground_desc.format != PixelFormat::Rgba8
             || background_desc.extent != foreground_desc.extent
         {
             return Err(GraphError::UnsupportedTextureFormat {
@@ -45,6 +44,17 @@ impl BlendEffect {
             }
             .into());
         }
+        Ok(())
+    }
+
+    /// Builds the blend using explicit background and foreground resources.
+    pub fn build_layers(
+        &mut self,
+        context: &mut EffectContext<'_>,
+        background: TextureId,
+        foreground: TextureId,
+    ) -> Result<TextureId, EffectError> {
+        Self::validate_layers(context, background, foreground)?;
         context.add_shader_pass(
             ShaderPass::new(
                 "motionforge.blend",
@@ -69,6 +79,7 @@ impl BlendEffect {
         foreground: TextureId,
         mask: TextureId,
     ) -> Result<TextureId, EffectError> {
+        Self::validate_layers(context, background, foreground)?;
         let foreground_desc =
             context
                 .graph

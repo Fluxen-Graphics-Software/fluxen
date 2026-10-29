@@ -1313,6 +1313,10 @@ mod tests {
         let loaded = MultipartImageDocument::read(&path).unwrap();
         assert_eq!(loaded, source);
         assert_eq!(loaded.layout(), ExrLayout::Deep);
+        assert!(matches!(
+            ImageDocument::read_with_policy(&path, ExrFeaturePolicy::FlatOnly),
+            Err(Error::UnsupportedExrFeature(_))
+        ));
         let _ = std::fs::remove_file(path);
     }
 

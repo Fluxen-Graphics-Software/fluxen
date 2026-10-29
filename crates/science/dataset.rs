@@ -7,6 +7,7 @@ use motionforge_core::scientific::{AxisSet, AxisType, PhysicalCalibration, Scala
 pub enum DatasetError {
     MissingSpatialAxis,
     InvalidAxisOrder,
+    InvalidCalibration,
     EmptyChunkShape,
     InvalidChunkCoordinate { coord: ChunkCoord },
     ArithmeticOverflow,
@@ -25,6 +26,9 @@ impl std::fmt::Display for DatasetError {
             Self::InvalidAxisOrder => {
                 formatter.write_str("dataset axes must follow the canonical T,C,Z,Y,X order")
             }
+            Self::InvalidCalibration => formatter.write_str(
+                "dataset calibration must have finite origins and positive finite spacing",
+            ),
             Self::EmptyChunkShape => formatter.write_str("chunk shape values must be non-zero"),
             Self::InvalidChunkCoordinate { coord } => {
                 write!(
@@ -79,6 +83,8 @@ impl DatasetDesc {
         axes: AxisSet,
         calibration: PhysicalCalibration,
     ) -> Result<Self, DatasetError> {
+        PhysicalCalibration::new(calibration.spacing, calibration.origin, calibration.unit)
+            .map_err(|_| DatasetError::InvalidCalibration)?;
         if axes.get(AxisType::X).is_none() || axes.get(AxisType::Y).is_none() {
             return Err(DatasetError::MissingSpatialAxis);
         }

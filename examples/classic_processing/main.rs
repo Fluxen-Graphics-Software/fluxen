@@ -273,15 +273,9 @@ fn main() -> Result<(), ExampleError> {
     gpu_levels_graph
         .add_upload(gpu_levels_input, input.clone())
         .map_err(|error| ExampleError(error.to_string()))?;
-    let gpu_levels_output = AutoLevelsNode::new(
-        gpu_levels_input,
-        motionforge::Extent::new_2d(WIDTH, HEIGHT),
-        motionforge::PixelFormat::Rgba8,
-        gpu_levels_config,
-    )
-    .map_err(|error| ExampleError(error.to_string()))?
-    .attach(&mut gpu_levels_graph)
-    .map_err(|error| ExampleError(error.to_string()))?;
+    let gpu_levels_output = AutoLevelsNode::new(gpu_levels_input, gpu_levels_config)
+        .attach(&mut gpu_levels_graph)
+        .map_err(|error| ExampleError(error.to_string()))?;
     let gpu_levels_plan = gpu_levels_graph
         .finish()
         .map_err(|error| ExampleError(error.to_string()))?;

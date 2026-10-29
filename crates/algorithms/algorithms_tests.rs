@@ -42,6 +42,521 @@ fn production_shader_assets_are_non_empty_and_have_compute_entry_points() {
 }
 
 #[test]
+fn focus_stack_declares_a_complete_multiscale_graph_for_non_aligned_inputs() {
+    let width = 19;
+    let height = 13;
+    let mut graph = RenderGraph::new();
+    let descriptor = TextureDesc::rgba8_2d(
+        width,
+        height,
+        TextureUsage::SAMPLED | TextureUsage::COPY_DST,
+    );
+    let inputs = [
+        graph.import_texture(descriptor).unwrap(),
+        graph.import_texture(descriptor).unwrap(),
+    ];
+    let output = FocusStack::new(4)
+        .unwrap()
+        .add_to_graph(&mut graph, &inputs)
+        .unwrap();
+    let output_desc = graph.texture_desc(output).unwrap();
+    let plan = graph.finish().unwrap();
+
+    assert_ne!(output, inputs[0]);
+    assert_eq!(plan.passes().len(), 25);
+    let compute = plan
+        .passes()
+        .iter()
+        .map(|pass| match pass {
+            Pass::Compute(pass) => pass,
+            _ => panic!("focus-stack graph must contain compute passes only"),
+        })
+        .collect::<Vec<_>>();
+    assert!(compute.iter().all(|pass| pass.writes.len() == 1));
+    assert!(
+        compute
+            .iter()
+            .all(|pass| pass.workgroups[0] > 0 && pass.workgroups[1] > 0)
+    );
+    let conversions = compute
+        .iter()
+        .filter(|pass| pass.label.starts_with("focus float conversion"))
+        .collect::<Vec<_>>();
+    assert_eq!(conversions.len(), 2);
+    assert!(conversions.iter().all(|pass| pass.shader
+        == ShaderId::new("motionforge.focus.convert")
+        && pass.reads.len() == 1
+        && pass.parameters.len() == 16
+        && pass.workgroups == [2, 1, 1]));
+    let downsample = compute
+        .iter()
+        .find(|pass| pass.label.contains("image 0 level 1"))
+        .unwrap();
+    assert_eq!(
+        downsample.shader,
+        ShaderId::new("motionforge.focus.downsample")
+    );
+    assert_eq!(downsample.workgroups, [1, 1, 1]);
+    assert_eq!(
+        downsample.parameters,
+        [19_u32, 13, 10, 7]
+            .into_iter()
+            .flat_map(u32::to_ne_bytes)
+            .collect::<Vec<_>>()
+    );
+    assert_eq!(
+        compute
+            .iter()
+            .filter(|pass| pass.label.starts_with("focus Laplacian"))
+            .count(),
+        6
+    );
+    assert_eq!(
+        compute
+            .iter()
+            .filter(|pass| pass.label.starts_with("focus weights initialize"))
+            .count(),
+        3
+    );
+    assert_eq!(
+        compute
+            .iter()
+            .filter(|pass| pass.label.starts_with("focus weights and Laplacian blend"))
+            .count(),
+        3
+    );
+    assert_eq!(
+        compute
+            .iter()
+            .filter(|pass| pass.label.starts_with("focus pyramid reconstruct"))
+            .count(),
+        3
+    );
+    let accumulation = compute
+        .iter()
+        .find(|pass| pass.label.starts_with("focus weights and Laplacian blend"))
+        .unwrap();
+    assert_eq!(
+        accumulation.shader,
+        ShaderId::new("motionforge.focus.accumulate")
+    );
+    assert_eq!(accumulation.reads.len(), 2);
+    assert_eq!(accumulation.parameters.len(), 16);
+    let reconstruction = compute
+        .iter()
+        .find(|pass| pass.label.starts_with("focus pyramid reconstruct"))
+        .unwrap();
+    assert_eq!(
+        reconstruction.shader,
+        ShaderId::new("motionforge.focus.reconstruct")
+    );
+    assert_eq!(reconstruction.reads.len(), 3);
+    assert_eq!(reconstruction.parameters.len(), 16);
+    assert_eq!(output_desc.format, PixelFormat::Rgba8);
+    assert_eq!(output_desc.extent, Extent::new_2d(width, height));
+}
+
+#[test]
+fn focus_stack_accumulates_arbitrary_frame_counts_with_two_sampled_inputs_per_pass() {
+    let mut graph = RenderGraph::new();
+    let descriptor = TextureDesc::rgba8_2d(3, 3, TextureUsage::SAMPLED | TextureUsage::COPY_DST);
+    let inputs = (0..15)
+        .map(|_| graph.import_texture(descriptor).unwrap())
+        .collect::<Vec<_>>();
+    FocusStack::new(1)
+        .unwrap()
+        .add_to_graph(&mut graph, &inputs)
+        .unwrap();
+    let plan = graph.finish().unwrap();
+    assert_eq!(plan.passes().len(), 30);
+    assert!(plan.passes().iter().all(|pass| match pass {
+        Pass::Compute(pass) => pass.reads.len() <= 2,
+        _ => false,
+    }));
+}
+
+#[test]
+fn focus_stack_cpu_reference_selects_the_sharper_registered_detail() {
+    let width = 16;
+    let height = 12;
+    let mut soft = vec![128_u8; width * height * 4];
+    let mut sharp = soft.clone();
+    for y in 3..9 {
+        for x in 3..13 {
+            let offset = (y * width + x) * 4;
+            let value = if x % 2 == 0 { 240 } else { 16 };
+            sharp[offset..offset + 4].copy_from_slice(&[value, value, value, 255]);
+        }
+    }
+    for pixel in soft.as_chunks_mut::<4>().0 {
+        pixel[3] = 255;
+    }
+    let output = focus_stack_rgba8(
+        &[soft.clone(), sharp.clone()],
+        width as u32,
+        height as u32,
+        3,
+    )
+    .unwrap();
+    let region_energy = |image: &[u8]| -> u32 {
+        (4..8)
+            .flat_map(|y| (5..10).map(move |x| (y * width + x) * 4))
+            .map(|offset| image[offset].abs_diff(image[offset + 4]) as u32)
+            .sum()
+    };
+    assert!(region_energy(&output) > 5 * region_energy(&soft));
+    assert_eq!(
+        focus_stack_rgba8(&[Vec::new(), Vec::new()], 0, 1, 2),
+        Err(FocusStackError::InvalidExtent)
+    );
+}
+
+#[test]
+fn panorama_registration_builds_a_gpu_peak_reduction_to_one_rgba32_control_texel() {
+    let width = 8;
+    let height = 8;
+    let mut graph = RenderGraph::new();
+    let descriptor = TextureDesc::rgba8_2d(
+        width,
+        height,
+        TextureUsage::SAMPLED | TextureUsage::COPY_DST,
+    );
+    let reference = graph.import_texture(descriptor).unwrap();
+    let current = graph.import_texture(descriptor).unwrap();
+    let reduction = PanoramaRegistration::new(width, height)
+        .unwrap()
+        .add_to_graph(&mut graph, reference, current)
+        .unwrap();
+    let plan = graph.finish().unwrap();
+    let final_desc = plan
+        .textures()
+        .iter()
+        .find(|texture| texture.id == reduction)
+        .unwrap()
+        .desc;
+    assert_eq!(final_desc.format, PixelFormat::Rgba32Float);
+    assert_eq!(final_desc.extent, Extent::new_2d(1, 1));
+
+    let panorama_passes = plan
+        .passes()
+        .iter()
+        .filter_map(|pass| match pass {
+            Pass::Compute(compute)
+                if compute.shader.as_str().starts_with("motionforge.panorama.") =>
+            {
+                Some(compute)
+            }
+            _ => None,
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(panorama_passes.len(), 8);
+    assert_eq!(
+        panorama_passes
+            .iter()
+            .map(|pass| pass.shader.as_str())
+            .collect::<Vec<_>>(),
+        [
+            "motionforge.panorama.peak_reduce",
+            "motionforge.panorama.peak_reduce",
+            "motionforge.panorama.peak_reduce",
+            "motionforge.panorama.peak_filter",
+            "motionforge.panorama.peak_reduce",
+            "motionforge.panorama.peak_reduce",
+            "motionforge.panorama.peak_reduce",
+            "motionforge.panorama.peak_pack",
+        ]
+    );
+    for shader in [
+        "motionforge.panorama.peak_reduce",
+        "motionforge.panorama.peak_filter",
+        "motionforge.panorama.peak_pack",
+    ] {
+        assert!(plan.shader_source(&ShaderId::new(shader)).is_some());
+    }
+
+    let peak_reduce_passes = panorama_passes
+        .iter()
+        .copied()
+        .filter(|pass| pass.shader == ShaderId::new("motionforge.panorama.peak_reduce"))
+        .collect::<Vec<_>>();
+    assert_eq!(peak_reduce_passes.len(), 6);
+    let expected_reduce_extents = [
+        Extent::new_2d(4, 4),
+        Extent::new_2d(2, 2),
+        Extent::new_2d(1, 1),
+        Extent::new_2d(4, 4),
+        Extent::new_2d(2, 2),
+        Extent::new_2d(1, 1),
+    ];
+    let expected_reduce_parameters = [
+        [8_u32, 8, 4, 4, 1],
+        [4, 4, 2, 2, 0],
+        [2, 2, 1, 1, 0],
+        [8, 8, 4, 4, 1],
+        [4, 4, 2, 2, 0],
+        [2, 2, 1, 1, 0],
+    ];
+    for ((pass, expected_extent), expected_parameters) in peak_reduce_passes
+        .iter()
+        .zip(expected_reduce_extents)
+        .zip(expected_reduce_parameters)
+    {
+        assert_eq!(pass.reads.len(), 1);
+        assert_eq!(pass.writes.len(), 1);
+        assert_eq!(pass.parameters.len(), 20);
+        assert_eq!(
+            pass.parameters,
+            expected_parameters
+                .into_iter()
+                .flat_map(u32::to_ne_bytes)
+                .collect::<Vec<_>>()
+        );
+        assert_eq!(pass.workgroups, [1, 1, 1]);
+        let descriptor = plan
+            .textures()
+            .iter()
+            .find(|texture| texture.id == pass.writes[0])
+            .unwrap()
+            .desc;
+        assert_eq!(descriptor.format, PixelFormat::Rgba32Float);
+        assert_eq!(descriptor.extent, expected_extent);
+    }
+
+    let filter = panorama_passes[3];
+    assert_eq!(filter.reads.len(), 2);
+    assert_eq!(filter.writes.len(), 1);
+    assert_eq!(filter.reads[1], peak_reduce_passes[2].writes[0]);
+    let correlation_desc = plan
+        .textures()
+        .iter()
+        .find(|texture| texture.id == filter.reads[0])
+        .unwrap()
+        .desc;
+    assert_eq!(correlation_desc.format, PixelFormat::Rgba32Float);
+    assert_eq!(correlation_desc.extent, Extent::new_2d(width, height));
+    assert_eq!(filter.parameters.len(), 16);
+    assert_eq!(
+        filter.parameters,
+        [width, height, 2, 0]
+            .into_iter()
+            .flat_map(u32::to_ne_bytes)
+            .collect::<Vec<_>>()
+    );
+    assert_eq!(filter.workgroups, [1, 1, 1]);
+    let filter_output = plan
+        .textures()
+        .iter()
+        .find(|texture| texture.id == filter.writes[0])
+        .unwrap()
+        .desc;
+    assert_eq!(filter_output.format, PixelFormat::Rgba32Float);
+    assert_eq!(filter_output.extent, Extent::new_2d(width, height));
+    assert_eq!(peak_reduce_passes[3].reads, filter.writes);
+    let peak_desc = plan
+        .textures()
+        .iter()
+        .find(|texture| texture.id == peak_reduce_passes[2].writes[0])
+        .unwrap()
+        .desc;
+    assert_eq!(peak_desc.extent, Extent::new_2d(1, 1));
+    assert_eq!(peak_desc.format, PixelFormat::Rgba32Float);
+
+    let pack = panorama_passes[7];
+    assert_eq!(pack.reads.len(), 2);
+    assert_eq!(
+        pack.reads,
+        vec![
+            peak_reduce_passes[2].writes[0],
+            peak_reduce_passes[5].writes[0]
+        ]
+    );
+    assert_eq!(pack.writes, vec![reduction]);
+    assert_eq!(pack.parameters.len(), 16);
+    assert_eq!(
+        pack.parameters,
+        [width, height, 0, 0]
+            .into_iter()
+            .flat_map(u32::to_ne_bytes)
+            .collect::<Vec<_>>()
+    );
+    assert_eq!(pack.workgroups, [1, 1, 1]);
+}
+
+#[test]
+fn panorama_registration_decodes_translation_and_rejects_invalid_or_ambiguous_records() {
+    let registration = PanoramaRegistration::new(16, 8).unwrap();
+    let alignment = registration
+        .decode(&panorama_peak_record(3.0, -1.0, 0.8, 0.2))
+        .unwrap();
+    assert_eq!(alignment.translation(), MotionVector { dx: 3, dy: -1 });
+    assert!((alignment.confidence() - 0.75).abs() <= f32::EPSILON);
+
+    assert!(matches!(
+        registration.decode(&panorama_peak_record(0.0, 0.0, 0.8, 0.8)),
+        Err(PanoramaError::AmbiguousPeak { .. })
+    ));
+    assert!(matches!(
+        registration.decode(&panorama_peak_record(0.0, 0.0, 0.001, 0.00098)),
+        Err(PanoramaError::AmbiguousPeak { .. })
+    ));
+    assert!(matches!(
+        registration.decode(&panorama_peak_record(0.0, 0.0, 0.00005, 0.0)),
+        Err(PanoramaError::AmbiguousPeak { .. })
+    ));
+    assert!(matches!(
+        registration.decode(&[0_u8; 15]),
+        Err(PanoramaError::InvalidPeakRecord { .. })
+    ));
+}
+
+#[test]
+fn panorama_registration_rejects_extents_that_cannot_support_peak_suppression() {
+    assert!(matches!(
+        PanoramaRegistration::new(8, 4),
+        Err(PanoramaError::InsufficientRegistrationExtent {
+            width: 8,
+            height: 4,
+            minimum: 8,
+        })
+    ));
+}
+
+#[test]
+fn panorama_registration_rejects_a_diagonal_peak_with_less_than_thirty_percent_overlap() {
+    let registration = PanoramaRegistration::new(8, 8).unwrap();
+    assert!(matches!(
+        registration.decode(&panorama_peak_record(4.0, 4.0, 0.8, 0.2)),
+        Err(PanoramaError::InsufficientOverlap { .. })
+    ));
+}
+
+#[test]
+fn panorama_stitch_graph_declares_union_canvas_shift_direction_and_gpu_blend() {
+    let width = 8;
+    let height = 8;
+    let mut graph = RenderGraph::new();
+    let descriptor = TextureDesc::rgba8_2d(
+        width,
+        height,
+        TextureUsage::SAMPLED | TextureUsage::COPY_DST,
+    );
+    let reference = graph.import_texture(descriptor).unwrap();
+    let current = graph.import_texture(descriptor).unwrap();
+    let alignment = PanoramaRegistration::new(width, height)
+        .unwrap()
+        .decode(&panorama_peak_record(2.0, 0.0, 0.8, 0.2))
+        .unwrap();
+    let output = PanoramaStitch::new(2)
+        .unwrap()
+        .add_to_graph(&mut graph, reference, current, alignment)
+        .unwrap();
+    let output_desc = graph.texture_desc(output.texture).unwrap();
+    let plan = graph.finish().unwrap();
+
+    assert_eq!(output.extent, Extent::new_2d(10, 8));
+    assert_eq!(output.origin, (-2, 0));
+    assert_eq!(output_desc.extent, output.extent);
+    assert_eq!(output_desc.format, PixelFormat::Rgba8);
+    assert_eq!(plan.passes().len(), 1);
+    let Pass::Compute(stitch) = &plan.passes()[0] else {
+        panic!("panorama composition must be declared as a graph compute pass");
+    };
+    assert_eq!(stitch.shader, ShaderId::new("motionforge.panorama.stitch"));
+    assert_eq!(stitch.reads, vec![reference, current]);
+    assert_eq!(stitch.writes, vec![output.texture]);
+    assert_eq!(stitch.workgroups, [1, 1, 1]);
+    assert_eq!(
+        stitch.parameters,
+        [
+            8_u32,
+            8,
+            10,
+            8,
+            (-2_i32) as u32,
+            0,
+            (-2_i32) as u32,
+            0,
+            2,
+            0,
+            0,
+            0,
+        ]
+        .into_iter()
+        .flat_map(u32::to_ne_bytes)
+        .collect::<Vec<_>>()
+    );
+}
+
+#[test]
+fn panorama_cpu_reference_places_current_capture_opposite_its_measured_scene_shift() {
+    let width = 8;
+    let height = 4;
+    let reference = solid_rgba8(width, height, [240, 16, 16, 128]);
+    let current = solid_rgba8(width, height, [16, 16, 240, 64]);
+    let panorama = stitch_panorama_rgba8(
+        &reference,
+        &current,
+        width as u32,
+        height as u32,
+        MotionVector { dx: 2, dy: 0 },
+        2,
+    )
+    .unwrap();
+
+    assert_eq!(panorama.origin, (-2, 0));
+    assert_eq!(panorama.extent, Extent::new_2d(10, 4));
+    assert_eq!(panorama.pixels.len(), 10 * 4 * 4);
+    assert_eq!(
+        panorama_pixel(&panorama.pixels, 10, 0, 1),
+        [16, 16, 240, 64]
+    );
+    assert_eq!(
+        panorama_pixel(&panorama.pixels, 10, 9, 1),
+        [240, 16, 16, 128]
+    );
+    let overlap_center = panorama_pixel(&panorama.pixels, 10, 5, 1);
+    assert!(overlap_center[0] > 16 && overlap_center[2] > 16);
+    assert_eq!(overlap_center[3], 96);
+}
+
+#[test]
+fn panorama_cpu_reference_rejects_non_overlapping_translation_and_bad_inputs() {
+    let image = solid_rgba8(8, 4, [32, 64, 96, 255]);
+    assert!(matches!(
+        stitch_panorama_rgba8(&image, &image, 8, 4, MotionVector { dx: 8, dy: 0 }, 2,),
+        Err(PanoramaError::InsufficientOverlap { .. })
+    ));
+    assert!(
+        stitch_panorama_rgba8(
+            &image[..image.len() - 4],
+            &image,
+            8,
+            4,
+            MotionVector { dx: 1, dy: 0 },
+            2,
+        )
+        .is_err()
+    );
+}
+
+fn panorama_peak_record(dx: f32, dy: f32, peak: f32, runner_up: f32) -> [u8; 16] {
+    let mut record = [0_u8; 16];
+    for (index, value) in [dx, dy, peak, runner_up].into_iter().enumerate() {
+        record[index * 4..index * 4 + 4].copy_from_slice(&value.to_ne_bytes());
+    }
+    record
+}
+
+fn solid_rgba8(width: usize, height: usize, color: [u8; 4]) -> Vec<u8> {
+    color.repeat(width * height)
+}
+
+fn panorama_pixel(pixels: &[u8], width: usize, x: usize, y: usize) -> [u8; 4] {
+    let offset = (y * width + x) * 4;
+    pixels[offset..offset + 4].try_into().unwrap()
+}
+
+#[test]
 fn morphology_gpu_graph_declares_typed_grayscale_operations() {
     let mut graph = RenderGraph::new();
     let input = graph
