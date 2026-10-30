@@ -13,6 +13,7 @@ path = "lib.rs"
 [dependencies]
 motionforge-core.workspace = true
 motionforge-gpu.workspace = true
+rayon-core.workspace = true
 
 [dev-dependencies]
 naga.workspace = true

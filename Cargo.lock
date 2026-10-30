@@ -768,6 +768,7 @@ dependencies = [
  "motionforge-core",
  "motionforge-gpu",
  "naga",
+ "rayon-core",
 ]
 
 [[package]]
@@ -855,6 +856,7 @@ dependencies = [
 name = "motionforge-onnx"
 version = "0.1.0"
 dependencies = [
+ "bytemuck",
  "motionforge-core",
  "motionforge-gpu",
  "motionforge-wgpu",

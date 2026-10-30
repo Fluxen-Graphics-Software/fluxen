@@ -1,3 +1,5 @@
+use std::sync::Arc;
+
 use super::{AffineWarp, phase_correlate_rgba8};
 
 // The second full-resolution search can return nearby variants of one broad proxy peak.
@@ -109,9 +111,10 @@ impl SimilarityRegistration {
             .rev()
             .find(|factor| width.is_multiple_of(*factor) && height.is_multiple_of(*factor))
             .unwrap_or(1);
-        let reference_luma =
-            downsample_luminance(&luminance(reference), width, height, proxy_scale);
-        let moving_luma = downsample_luminance(&luminance(moving), width, height, proxy_scale);
+        let (full_reference_luma, reference_luma) =
+            registration_luminance(reference, width, height, proxy_scale);
+        let (full_moving_luma, moving_luma) =
+            registration_luminance(moving, width, height, proxy_scale);
         if variance(&reference_luma) < 4.0 || variance(&moving_luma) < 4.0 {
             return Err(SimilarityRegistrationError::InsufficientTexture);
         }
@@ -124,8 +127,6 @@ impl SimilarityRegistration {
         ];
         let center = [(width as f32 - 1.0) * 0.5, (height as f32 - 1.0) * 0.5];
         let maximum_shift = proxy_width.min(proxy_height) as f32 * 0.25;
-        let full_reference_luma = luminance(reference);
-        let full_moving_luma = luminance(moving);
         let search = SimilaritySearch {
             reference: &reference_luma,
             moving: &moving_luma,
@@ -146,46 +147,22 @@ impl SimilarityRegistration {
             return Ok(estimate);
         }
 
+        let coarse_step = 1.0_f32;
+        let mut coarse_scores = score_coarse_candidates(
+            &reference_luma,
+            &moving_luma,
+            proxy_width,
+            proxy_height,
+            proxy_center,
+            maximum_shift,
+            self.config,
+        );
         let mut best = Candidate::default();
         let mut best_score = f32::NEG_INFINITY;
-        let translation_steps = maximum_shift.ceil() as i32;
-        let coarse_step = 1.0_f32;
-        let mut coarse_scores =
-            Vec::with_capacity(9 * 9 * (translation_steps * 2 + 1).pow(2) as usize);
-
-        for rotation_index in 0..=8 {
-            let angle = -self.config.maximum_rotation_radians
-                + 2.0 * self.config.maximum_rotation_radians * rotation_index as f32 / 8.0;
-            for scale_index in 0..=8 {
-                let scale = self.config.minimum_scale
-                    + (self.config.maximum_scale - self.config.minimum_scale) * scale_index as f32
-                        / 8.0;
-                for y_index in -translation_steps..=translation_steps {
-                    let shift_y = y_index as f32;
-                    for x_index in -translation_steps..=translation_steps {
-                        let shift_x = x_index as f32;
-                        let candidate = Candidate {
-                            angle,
-                            scale,
-                            shift_x,
-                            shift_y,
-                        };
-                        let score = correlation_score(
-                            &reference_luma,
-                            &moving_luma,
-                            proxy_width,
-                            proxy_height,
-                            candidate,
-                            proxy_center,
-                            4,
-                        );
-                        if score > best_score {
-                            best = candidate;
-                            best_score = score;
-                        }
-                        coarse_scores.push((candidate, score));
-                    }
-                }
+        for (candidate, score) in &coarse_scores {
+            if *score > best_score {
+                best = *candidate;
+                best_score = *score;
             }
         }
         let coarse_best = best;
@@ -409,6 +386,228 @@ struct SimilaritySearch<'a> {
     center: [f32; 2],
     maximum_shift: f32,
     config: SimilarityRegistrationConfig,
+}
+
+const MIN_PARALLEL_CANDIDATE_CHUNK: usize = 8_192;
+const COARSE_SCORE_STRIDE: u32 = 4;
+
+struct CoarseReferenceSample {
+    x: f32,
+    y: f32,
+    value: f32,
+}
+
+struct CoarseAffineSampleBasis {
+    base_offset_x: f32,
+    base_offset_y: f32,
+    linear_x: Vec<f32>,
+    linear_y: Vec<f32>,
+    reference_samples: Arc<[CoarseReferenceSample]>,
+}
+
+fn coarse_affine_sample_bases(
+    reference: &[f32],
+    width: u32,
+    height: u32,
+    center: [f32; 2],
+    config: SimilarityRegistrationConfig,
+) -> Vec<CoarseAffineSampleBasis> {
+    let sample_count = width.div_ceil(COARSE_SCORE_STRIDE) as usize
+        * height.div_ceil(COARSE_SCORE_STRIDE) as usize;
+    let mut reference_samples = Vec::with_capacity(sample_count);
+    for y in (0..height).step_by(COARSE_SCORE_STRIDE as usize) {
+        for x in (0..width).step_by(COARSE_SCORE_STRIDE as usize) {
+            reference_samples.push(CoarseReferenceSample {
+                x: x as f32,
+                y: y as f32,
+                value: reference[(y * width + x) as usize],
+            });
+        }
+    }
+
+    let reference_samples: Arc<[CoarseReferenceSample]> = reference_samples.into();
+    let mut bases = Vec::with_capacity(9 * 9);
+    for rotation_index in 0..=8 {
+        let angle = -config.maximum_rotation_radians
+            + 2.0 * config.maximum_rotation_radians * rotation_index as f32 / 8.0;
+        let (sine, cosine) = angle.sin_cos();
+        for scale_index in 0..=8 {
+            let scale = config.minimum_scale
+                + (config.maximum_scale - config.minimum_scale) * scale_index as f32 / 8.0;
+            let a = scale * cosine;
+            let b = scale * sine;
+            let negative_b = -b;
+            let base_offset_x = center[0] - a * center[0] + b * center[1];
+            let base_offset_y = center[1] - b * center[0] - a * center[1];
+            let mut linear_x = Vec::with_capacity(reference_samples.len());
+            let mut linear_y = Vec::with_capacity(reference_samples.len());
+            for sample in reference_samples.iter() {
+                linear_x.push(a * sample.x + negative_b * sample.y);
+                linear_y.push(b * sample.x + a * sample.y);
+            }
+            bases.push(CoarseAffineSampleBasis {
+                base_offset_x,
+                base_offset_y,
+                linear_x,
+                linear_y,
+                reference_samples: Arc::clone(&reference_samples),
+            });
+        }
+    }
+    bases
+}
+
+fn correlation_score_with_basis(
+    moving: &[f32],
+    width: u32,
+    height: u32,
+    candidate: Candidate,
+    basis: &CoarseAffineSampleBasis,
+) -> f32 {
+    let offset_x = basis.base_offset_x + candidate.shift_x;
+    let offset_y = basis.base_offset_y + candidate.shift_y;
+    let mut count = 0.0_f64;
+    let mut reference_sum = 0.0_f64;
+    let mut moving_sum = 0.0_f64;
+    let mut reference_square_sum = 0.0_f64;
+    let mut moving_square_sum = 0.0_f64;
+    let mut product_sum = 0.0_f64;
+    for (index, sample) in basis.reference_samples.iter().enumerate() {
+        let source_x = basis.linear_x[index] + offset_x;
+        let source_y = basis.linear_y[index] + offset_y;
+        if source_x < 1.0
+            || source_y < 1.0
+            || source_x >= width as f32 - 2.0
+            || source_y >= height as f32 - 2.0
+        {
+            continue;
+        }
+        let moving_value = sample_bilinear(moving, width, source_x, source_y);
+        let reference_value = f64::from(sample.value);
+        let moving_value = f64::from(moving_value);
+        count += 1.0;
+        reference_sum += reference_value;
+        moving_sum += moving_value;
+        reference_square_sum += reference_value * reference_value;
+        moving_square_sum += moving_value * moving_value;
+        product_sum += reference_value * moving_value;
+    }
+    if count < 16.0 {
+        return f32::NEG_INFINITY;
+    }
+    let covariance = product_sum - reference_sum * moving_sum / count;
+    let reference_variance = reference_square_sum - reference_sum * reference_sum / count;
+    let moving_variance = moving_square_sum - moving_sum * moving_sum / count;
+    let denominator = (reference_variance.max(0.0) * moving_variance.max(0.0)).sqrt();
+    if denominator <= f64::EPSILON {
+        f32::NEG_INFINITY
+    } else {
+        (covariance / denominator) as f32
+    }
+}
+
+fn score_coarse_candidates(
+    reference: &[f32],
+    moving: &[f32],
+    width: u32,
+    height: u32,
+    center: [f32; 2],
+    maximum_shift: f32,
+    config: SimilarityRegistrationConfig,
+) -> Vec<(Candidate, f32)> {
+    let translation_steps = maximum_shift.ceil() as i32;
+    let translation_side = (translation_steps * 2 + 1) as usize;
+    let translation_count = translation_side * translation_side;
+    let candidate_count = 9 * 9 * translation_count;
+    let sample_bases = coarse_affine_sample_bases(reference, width, height, center, config);
+    let mut scores = vec![(Candidate::default(), f32::NEG_INFINITY); candidate_count];
+    score_coarse_candidate_range(
+        moving,
+        width,
+        height,
+        config,
+        translation_steps,
+        translation_side,
+        translation_count,
+        &sample_bases,
+        0,
+        &mut scores,
+    );
+    scores
+}
+
+#[allow(clippy::too_many_arguments)]
+fn score_coarse_candidate_range(
+    moving: &[f32],
+    width: u32,
+    height: u32,
+    config: SimilarityRegistrationConfig,
+    translation_steps: i32,
+    translation_side: usize,
+    translation_count: usize,
+    sample_bases: &[CoarseAffineSampleBasis],
+    start_index: usize,
+    output: &mut [(Candidate, f32)],
+) {
+    if output.len() > MIN_PARALLEL_CANDIDATE_CHUNK && rayon_core::current_num_threads() > 1 {
+        let midpoint = output.len() / 2;
+        let (left, right) = output.split_at_mut(midpoint);
+        rayon_core::join(
+            || {
+                score_coarse_candidate_range(
+                    moving,
+                    width,
+                    height,
+                    config,
+                    translation_steps,
+                    translation_side,
+                    translation_count,
+                    sample_bases,
+                    start_index,
+                    left,
+                );
+            },
+            || {
+                score_coarse_candidate_range(
+                    moving,
+                    width,
+                    height,
+                    config,
+                    translation_steps,
+                    translation_side,
+                    translation_count,
+                    sample_bases,
+                    start_index + midpoint,
+                    right,
+                );
+            },
+        );
+        return;
+    }
+
+    for (offset, slot) in output.iter_mut().enumerate() {
+        let candidate_index = start_index + offset;
+        let rotation_index = candidate_index / (9 * translation_count);
+        let scale_index = (candidate_index / translation_count) % 9;
+        let translation_index = candidate_index % translation_count;
+        let shift_y_index = (translation_index / translation_side) as i32 - translation_steps;
+        let shift_x_index = (translation_index % translation_side) as i32 - translation_steps;
+        let angle = -config.maximum_rotation_radians
+            + 2.0 * config.maximum_rotation_radians * rotation_index as f32 / 8.0;
+        let scale = config.minimum_scale
+            + (config.maximum_scale - config.minimum_scale) * scale_index as f32 / 8.0;
+        let candidate = Candidate {
+            angle,
+            scale,
+            shift_x: shift_x_index as f32,
+            shift_y: shift_y_index as f32,
+        };
+        let basis = &sample_bases[rotation_index * 9 + scale_index];
+        *slot = (
+            candidate,
+            correlation_score_with_basis(moving, width, height, candidate, basis),
+        );
+    }
 }
 
 fn try_phase_seeded_estimate(search: &SimilaritySearch<'_>) -> Option<SimilarityTransform> {
@@ -869,6 +1068,17 @@ fn luminance(pixels: &[u8]) -> Vec<f32> {
         .collect()
 }
 
+fn registration_luminance(
+    pixels: &[u8],
+    width: u32,
+    height: u32,
+    proxy_scale: u32,
+) -> (Vec<f32>, Vec<f32>) {
+    let full_resolution = luminance(pixels);
+    let proxy = downsample_luminance(&full_resolution, width, height, proxy_scale);
+    (full_resolution, proxy)
+}
+
 fn greatest_common_divisor(mut left: u32, mut right: u32) -> u32 {
     while right != 0 {
         (left, right) = (right, left % right);
@@ -1077,4 +1287,139 @@ fn candidate_precedes(left: Candidate, right: Candidate) -> bool {
         .then_with(|| left.shift_y.total_cmp(&right.shift_y))
         .then_with(|| left.shift_x.total_cmp(&right.shift_x))
         .is_lt()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{
+        Candidate, SimilarityRegistrationConfig, coarse_affine_sample_bases, correlation_score,
+        correlation_score_with_basis, registration_luminance, score_coarse_candidates,
+    };
+
+    #[test]
+    fn registration_luminance_reuses_exact_full_resolution_values_for_proxy() {
+        let pixels = (0..7 * 5)
+            .flat_map(|index| {
+                let value = (index * 37 % 251) as u8;
+                [value, value.wrapping_add(13), value.wrapping_add(29), 255]
+            })
+            .collect::<Vec<_>>();
+        let expected_full = pixels
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .map(|pixel| {
+                0.299 * f32::from(pixel[0])
+                    + 0.587 * f32::from(pixel[1])
+                    + 0.114 * f32::from(pixel[2])
+            })
+            .collect::<Vec<_>>();
+        let mut expected_proxy = Vec::new();
+        for output_y in 0..3 {
+            for output_x in 0..4 {
+                let mut sum = 0.0;
+                let mut count = 0;
+                for y in output_y * 2..((output_y + 1) * 2).min(5) {
+                    for x in output_x * 2..((output_x + 1) * 2).min(7) {
+                        sum += expected_full[(y * 7 + x) as usize];
+                        count += 1;
+                    }
+                }
+                expected_proxy.push(sum / count as f32);
+            }
+        }
+
+        let (full, proxy) = registration_luminance(&pixels, 7, 5, 2);
+
+        assert_eq!(full, expected_full);
+        assert_eq!(proxy, expected_proxy);
+    }
+
+    #[test]
+    fn coarse_candidate_parallel_scoring_matches_serial_order_and_bits() {
+        let (width, height) = (40_u32, 32_u32);
+        let reference = (0..width * height)
+            .map(|index| ((index * 73 + index / width * 19 + index % width * 31) % 251) as f32)
+            .collect::<Vec<_>>();
+        let moving = (0..width * height)
+            .map(|index| ((index * 37 + index / width * 29 + index % width * 13) % 239) as f32)
+            .collect::<Vec<_>>();
+        let center = [(width as f32 - 1.0) * 0.5, (height as f32 - 1.0) * 0.5];
+        let maximum_shift = 6.0_f32;
+        let config = SimilarityRegistrationConfig::new(0.08, 0.94, 1.08, 0.65)
+            .expect("test search bounds should be valid");
+        let steps = maximum_shift.ceil() as i32;
+        let mut expected = Vec::with_capacity(9 * 9 * (steps * 2 + 1).pow(2) as usize);
+        for rotation_index in 0..=8 {
+            let angle = -config.maximum_rotation_radians
+                + 2.0 * config.maximum_rotation_radians * rotation_index as f32 / 8.0;
+            for scale_index in 0..=8 {
+                let scale = config.minimum_scale
+                    + (config.maximum_scale - config.minimum_scale) * scale_index as f32 / 8.0;
+                for shift_y in -steps..=steps {
+                    for shift_x in -steps..=steps {
+                        let candidate = Candidate {
+                            angle,
+                            scale,
+                            shift_x: shift_x as f32,
+                            shift_y: shift_y as f32,
+                        };
+                        let score = correlation_score(
+                            &reference, &moving, width, height, candidate, center, 4,
+                        );
+                        expected.push((candidate, score));
+                    }
+                }
+            }
+        }
+
+        let affine_bases = coarse_affine_sample_bases(&reference, width, height, center, config);
+        for (candidate, expected_score) in &expected {
+            let rotation_index = ((candidate.angle + config.maximum_rotation_radians)
+                / (2.0 * config.maximum_rotation_radians)
+                * 8.0)
+                .round() as usize;
+            let scale_index = ((candidate.scale - config.minimum_scale)
+                / (config.maximum_scale - config.minimum_scale)
+                * 8.0)
+                .round() as usize;
+            let actual_score = correlation_score_with_basis(
+                &moving,
+                width,
+                height,
+                *candidate,
+                &affine_bases[rotation_index * 9 + scale_index],
+            );
+            assert_eq!(
+                actual_score.to_bits(),
+                expected_score.to_bits(),
+                "affine sample basis changed score bits for {candidate:?}"
+            );
+        }
+
+        let actual = score_coarse_candidates(
+            &reference,
+            &moving,
+            width,
+            height,
+            center,
+            maximum_shift,
+            config,
+        );
+
+        assert_eq!(actual.len(), expected.len());
+        for (index, ((actual_candidate, actual_score), (expected_candidate, expected_score))) in
+            actual.iter().zip(&expected).enumerate()
+        {
+            assert_eq!(
+                actual_candidate, expected_candidate,
+                "candidate ordering differs at index {index}"
+            );
+            assert_eq!(
+                actual_score.to_bits(),
+                expected_score.to_bits(),
+                "candidate score bits differ at index {index}"
+            );
+        }
+    }
 }
