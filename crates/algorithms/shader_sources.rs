@@ -116,6 +116,18 @@ pub const PHASE_CORRELATION_CROSS_POWER_WGSL: &str =
 /// WGSL Lucas–Kanade dense-flow pass over two RGBA8 frames.
 pub const DENSE_OPTICAL_FLOW_WGSL: &str = include_str!("shaders/dense_optical_flow_wgsl.wgsl");
 
+/// WGSL horizontal accumulation of the primary Lucas–Kanade structure-tensor moments.
+pub const DENSE_OPTICAL_FLOW_HORIZONTAL_PRIMARY_WGSL: &str =
+    include_str!("shaders/dense_optical_flow_horizontal_primary_wgsl.wgsl");
+
+/// WGSL horizontal accumulation of the secondary Lucas–Kanade structure-tensor moments.
+pub const DENSE_OPTICAL_FLOW_HORIZONTAL_SECONDARY_WGSL: &str =
+    include_str!("shaders/dense_optical_flow_horizontal_secondary_wgsl.wgsl");
+
+/// WGSL vertical accumulation and solve for the Lucas–Kanade structure tensor.
+pub const DENSE_OPTICAL_FLOW_VERTICAL_SOLVE_WGSL: &str =
+    include_str!("shaders/dense_optical_flow_vertical_solve_wgsl.wgsl");
+
 /// WGSL implementation of [`BilinearTranslationWarp`].
 pub const WARP_BILINEAR_TRANSLATION_WGSL: &str =
     include_str!("shaders/warp_bilinear_translation_wgsl.wgsl");

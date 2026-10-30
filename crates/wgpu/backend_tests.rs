@@ -14,12 +14,12 @@ use motionforge_algorithms::{
     PanoramaError, PanoramaGridAlignment, PanoramaRegistration, PanoramaStitch, PhaseCorrelation,
     ProjectiveWarp, SATURATION_WGSL, SHARPEN_WGSL, Sharpen, SimilarityRegistration,
     SimilarityRegistrationConfig, TranslationWarp, VIBRANCE_WGSL, WHITE_BALANCE_WGSL,
-    auto_levels_rgba8, black_hat_rgba8, blend_rgba8, blur_rgba8, closing_rgba8,
-    dense_optical_flow_rgba8, dilate_rgba8, equalize_rgb_rgba8, erode_rgba8, fft_2d,
-    focus_stack_rgba8, morphological_gradient_rgba8, opening_rgba8, phase_correlate_rgba8,
-    resize_rgba8, stitch_panorama_grid_rgba8, stitch_panorama_rgba8, top_hat_rgba8,
-    translation_from_correlation_surface, warp_rgba8_affine, warp_rgba8_affine_to_extent,
-    warp_rgba8_bilinear_translation, warp_rgba8_projective, warp_rgba8_translation,
+    auto_levels_rgba8, black_hat_rgba8, blend_rgba8, blur_rgba8, closing_rgba8, dilate_rgba8,
+    equalize_rgb_rgba8, erode_rgba8, fft_2d, focus_stack_rgba8, morphological_gradient_rgba8,
+    opening_rgba8, phase_correlate_rgba8, resize_rgba8, stitch_panorama_grid_rgba8,
+    stitch_panorama_rgba8, top_hat_rgba8, translation_from_correlation_surface, warp_rgba8_affine,
+    warp_rgba8_affine_to_extent, warp_rgba8_bilinear_translation, warp_rgba8_projective,
+    warp_rgba8_translation,
 };
 use motionforge_core::{
     AlphaMode, BorderPolicy, ColorMetadata, ColorSpace, DiscontinuityPolicy, Extent, FrameDesc,
@@ -2658,8 +2658,10 @@ fn gpu_phase_correlation_finds_translation() {
     );
     let reference_texture = graph.import_texture(descriptor).unwrap();
     let current_texture = graph.import_texture(descriptor).unwrap();
-    graph.add_upload(reference_texture, reference).unwrap();
-    graph.add_upload(current_texture, current).unwrap();
+    graph
+        .add_upload(reference_texture, reference.clone())
+        .unwrap();
+    graph.add_upload(current_texture, current.clone()).unwrap();
     let output = PhaseCorrelation::new(width, height)
         .unwrap()
         .add_to_graph(&mut graph, reference_texture, current_texture)
@@ -3544,16 +3546,19 @@ fn clip_test_half_plane(polygon: &[[f32; 2]], a: f32, b: f32, limit: f32) -> Vec
 }
 
 #[test]
-fn gpu_dense_optical_flow_matches_cpu_at_a_representative_pixel() {
+fn gpu_dense_optical_flow_matches_scalar_reference_for_the_full_field_and_border() {
     let backend = match WgpuBackend::new() {
         Ok(backend) => backend,
         Err(error) => {
+            if std::env::var("MOTIONFORGE_REQUIRE_GPU").as_deref() == Ok("1") {
+                panic!("MOTIONFORGE_REQUIRE_GPU=1 but wgpu is unavailable: {error}");
+            }
             eprintln!("skipping GPU dense-flow validation: {error}");
             return;
         }
     };
-    let width = 32_u32;
-    let height = 24_u32;
+    let width = 53_u32;
+    let height = 47_u32;
     let mut reference = vec![0_u8; (width * height * 4) as usize];
     for y in 0..height {
         for x in 0..width {
@@ -3571,7 +3576,122 @@ fn gpu_dense_optical_flow_matches_cpu_at_a_representative_pixel() {
             current[destination..destination + 4].copy_from_slice(&reference[source..source + 4]);
         }
     }
-    let expected = dense_optical_flow_rgba8(&reference, &current, width, height, 3).unwrap();
+    let mut executor = Executor::new(backend);
+    for radius in [1_u32, 3, 5, 9, 16] {
+        let expected =
+            scalar_dense_flow_reference_for_gpu(&reference, &current, width, height, radius);
+        let mut graph = RenderGraph::new();
+        let descriptor = TextureDesc::rgba8_2d(
+            width,
+            height,
+            TextureUsage::SAMPLED | TextureUsage::COPY_DST,
+        );
+        let reference_texture = graph.import_texture(descriptor).unwrap();
+        let current_texture = graph.import_texture(descriptor).unwrap();
+        graph
+            .add_upload(reference_texture, reference.clone())
+            .unwrap();
+        graph.add_upload(current_texture, current.clone()).unwrap();
+        let output = DenseOpticalFlow::new(width, height, radius)
+            .unwrap()
+            .add_to_graph(&mut graph, reference_texture, current_texture)
+            .unwrap();
+        let plan = graph.finish().unwrap();
+        let frame = FrameDesc {
+            image: descriptor,
+            color: ColorMetadata {
+                color_space: ColorSpace::Srgb,
+                alpha_mode: AlphaMode::Opaque,
+            },
+            timestamp: Timestamp(0.0),
+            index: u64::from(radius),
+        };
+        let mut submission = executor.execute(&frame, &plan).unwrap();
+        let mut readback = executor
+            .backend_mut()
+            .begin_readback(output, width, height)
+            .unwrap();
+        let actual = loop {
+            if let Some(bytes) = executor.backend_mut().poll_readback(&mut readback).unwrap() {
+                break bytes;
+            }
+            std::thread::yield_now();
+        };
+        for (index, expected) in expected.iter().enumerate() {
+            let x = index as u32 % width;
+            let y = index as u32 / width;
+            let base = index * 16;
+            let actual_dx = f32::from_ne_bytes(actual[base..base + 4].try_into().unwrap());
+            let actual_dy = f32::from_ne_bytes(actual[base + 4..base + 8].try_into().unwrap());
+            let actual_confidence =
+                f32::from_ne_bytes(actual[base + 8..base + 12].try_into().unwrap());
+            let actual_w = f32::from_ne_bytes(actual[base + 12..base + 16].try_into().unwrap());
+            assert_eq!(
+                actual_confidence > 0.0,
+                expected[2] > 0.0,
+                "GPU dense flow singularity mismatch at r={radius}, ({x}, {y}): actual={actual_confidence:?}, expected={:?}",
+                expected[2]
+            );
+            for (channel, actual, expected) in [
+                ("dx", actual_dx, expected[0]),
+                ("dy", actual_dy, expected[1]),
+                ("confidence", actual_confidence, expected[2]),
+            ] {
+                assert!(
+                    (actual - expected).abs() <= 0.001,
+                    "GPU dense flow {channel} mismatch at r={radius}, ({x}, {y}): actual={actual:?}, expected={expected:?}"
+                );
+            }
+            assert_eq!(actual_w, 1.0, "GPU flow alpha channel at ({x}, {y})");
+
+            let border = radius + 1;
+            if x < border || y < border || x + border >= width || y + border >= height {
+                assert_eq!(actual_dx, 0.0, "border dx at r={radius}, ({x}, {y})");
+                assert_eq!(actual_dy, 0.0, "border dy at r={radius}, ({x}, {y})");
+                assert_eq!(
+                    actual_confidence, 0.0,
+                    "border confidence at r={radius}, ({x}, {y})"
+                );
+            }
+        }
+        assert_eq!(
+            executor.poll_submission(&mut submission).unwrap(),
+            motionforge_gpu::SubmissionStatus::Ready
+        );
+    }
+}
+
+#[test]
+fn gpu_dense_optical_flow_preserves_byte_scale_low_contrast_classification() {
+    let backend = match WgpuBackend::new() {
+        Ok(backend) => backend,
+        Err(error) => {
+            if std::env::var("MOTIONFORGE_REQUIRE_GPU").as_deref() == Ok("1") {
+                panic!("MOTIONFORGE_REQUIRE_GPU=1 but wgpu is unavailable: {error}");
+            }
+            eprintln!("skipping GPU low-contrast dense-flow validation: {error}");
+            return;
+        }
+    };
+    let width = 19_u32;
+    let height = 15_u32;
+    let mut reference = vec![0_u8; (width * height * 4) as usize];
+    let mut current = vec![0_u8; reference.len()];
+    for y in 0..height {
+        for x in 0..width {
+            let value = 100 + ((x * 17 + y * 29 + x * y * 3) % 4) as u8;
+            let offset = ((y * width + x) * 4) as usize;
+            reference[offset..offset + 4].copy_from_slice(&[value, value, value, 255]);
+        }
+    }
+    for y in 0..height {
+        for x in 0..width {
+            let source_x = (x + width - 1) % width;
+            let source = ((y * width + source_x) * 4) as usize;
+            let destination = ((y * width + x) * 4) as usize;
+            current[destination..destination + 4].copy_from_slice(&reference[source..source + 4]);
+        }
+    }
     let mut graph = RenderGraph::new();
     let descriptor = TextureDesc::rgba8_2d(
         width,
@@ -3580,9 +3700,143 @@ fn gpu_dense_optical_flow_matches_cpu_at_a_representative_pixel() {
     );
     let reference_texture = graph.import_texture(descriptor).unwrap();
     let current_texture = graph.import_texture(descriptor).unwrap();
-    graph.add_upload(reference_texture, reference).unwrap();
+    graph
+        .add_upload(reference_texture, reference.clone())
+        .unwrap();
+    graph.add_upload(current_texture, current.clone()).unwrap();
+    let flat_reference = vec![100_u8; (width * height * 4) as usize];
+    let flat_current = flat_reference.clone();
+    let flat_reference_texture = graph.import_texture(descriptor).unwrap();
+    let flat_current_texture = graph.import_texture(descriptor).unwrap();
+    graph
+        .add_upload(flat_reference_texture, flat_reference.clone())
+        .unwrap();
+    graph
+        .add_upload(flat_current_texture, flat_current.clone())
+        .unwrap();
+    let mut outputs = Vec::new();
+    for radius in [2_u32, 5] {
+        outputs.push((
+            radius,
+            false,
+            DenseOpticalFlow::new(width, height, radius)
+                .unwrap()
+                .add_to_graph(&mut graph, reference_texture, current_texture)
+                .unwrap(),
+        ));
+        outputs.push((
+            radius,
+            true,
+            DenseOpticalFlow::new(width, height, radius)
+                .unwrap()
+                .add_to_graph(&mut graph, flat_reference_texture, flat_current_texture)
+                .unwrap(),
+        ));
+    }
+    let plan = graph.finish().unwrap();
+    let frame = FrameDesc {
+        image: descriptor,
+        color: ColorMetadata {
+            color_space: ColorSpace::Srgb,
+            alpha_mode: AlphaMode::Opaque,
+        },
+        timestamp: Timestamp(0.0),
+        index: 0,
+    };
+    let mut executor = Executor::new(backend);
+    let mut submission = executor.execute(&frame, &plan).unwrap();
+    for (radius, is_flat, output) in outputs {
+        let (source_reference, source_current, label) = if is_flat {
+            (&flat_reference, &flat_current, "flat singular")
+        } else {
+            (&reference, &current, "low-contrast translated")
+        };
+        let expected = scalar_dense_flow_reference_for_gpu(
+            source_reference,
+            source_current,
+            width,
+            height,
+            radius,
+        );
+        if is_flat {
+            assert!(expected.iter().all(|sample| sample[2] == 0.0));
+        } else {
+            assert!(
+                expected.iter().any(|sample| sample[2] > 0.0),
+                "{label} fixture at r={radius} must contain CPU-classified nonsingular windows"
+            );
+        }
+        let mut readback = executor
+            .backend_mut()
+            .begin_readback(output, width, height)
+            .unwrap();
+        let actual = loop {
+            if let Some(bytes) = executor.backend_mut().poll_readback(&mut readback).unwrap() {
+                break bytes;
+            }
+            std::thread::yield_now();
+        };
+        assert_gpu_dense_flow_matches_oracle(&actual, &expected, width, height, radius, label);
+    }
+    assert_eq!(
+        executor.poll_submission(&mut submission).unwrap(),
+        motionforge_gpu::SubmissionStatus::Ready
+    );
+}
+
+#[test]
+fn gpu_dense_optical_flow_preserves_near_cutoff_classification() {
+    let backend = match WgpuBackend::new() {
+        Ok(backend) => backend,
+        Err(error) => {
+            if std::env::var("MOTIONFORGE_REQUIRE_GPU").as_deref() == Ok("1") {
+                panic!("MOTIONFORGE_REQUIRE_GPU=1 but wgpu is unavailable: {error}");
+            }
+            eprintln!("skipping near-cutoff dense-flow validation: {error}");
+            return;
+        }
+    };
+    let width = 19_u32;
+    let height = 19_u32;
+    let radius = 7_u32;
+    let mut reference = vec![0_u8; (width * height * 4) as usize];
+    for y in 0..height {
+        for x in 0..width {
+            let base = ((y * width + x) * 4) as usize;
+            reference[base..base + 4].copy_from_slice(&[
+                40 + 9 * y as u8,
+                160 - 4 * y as u8,
+                160 - 3 * y as u8 + x as u8,
+                255,
+            ]);
+        }
+    }
+    let center = ((9 * width + 9) * 4) as usize;
+    reference[center] += 9;
+    reference[center + 1] -= 4;
+    reference[center + 2] -= 3;
+    let current = reference.clone();
+    let expected = scalar_dense_flow_reference_for_gpu(&reference, &current, width, height, radius);
+    let center_index = (9 * width + 9) as usize;
+    let center_confidence = expected[center_index][2];
+    assert!(
+        center_confidence > 0.0 && center_confidence < 1.0e-6,
+        "near-cutoff fixture center must be CPU-classified nonsingular with confidence below 1e-6; got {center_confidence:?}"
+    );
+
+    let mut graph = RenderGraph::new();
+    let descriptor = TextureDesc::rgba8_2d(
+        width,
+        height,
+        TextureUsage::SAMPLED | TextureUsage::COPY_DST,
+    );
+    let reference_texture = graph.import_texture(descriptor).unwrap();
+    let current_texture = graph.import_texture(descriptor).unwrap();
+    graph
+        .add_upload(reference_texture, reference.clone())
+        .unwrap();
     graph.add_upload(current_texture, current).unwrap();
-    let output = DenseOpticalFlow::new(width, height, 3)
+    let output = DenseOpticalFlow::new(width, height, radius)
         .unwrap()
         .add_to_graph(&mut graph, reference_texture, current_texture)
         .unwrap();
@@ -3608,18 +3862,117 @@ fn gpu_dense_optical_flow_matches_cpu_at_a_representative_pixel() {
         }
         std::thread::yield_now();
     };
-    let center = expected.get(16, 12).unwrap();
-    let base = ((12 * width + 16) * 16) as usize;
-    let actual_dx = f32::from_ne_bytes(actual[base..base + 4].try_into().unwrap());
-    let actual_dy = f32::from_ne_bytes(actual[base + 4..base + 8].try_into().unwrap());
-    let actual_confidence = f32::from_ne_bytes(actual[base + 8..base + 12].try_into().unwrap());
-    assert!((actual_dx - center.dx).abs() < 0.001);
-    assert!((actual_dy - center.dy).abs() < 0.001);
-    assert!((actual_confidence - center.confidence).abs() < 0.001);
+    assert_gpu_dense_flow_matches_oracle(&actual, &expected, width, height, radius, "near-cutoff");
     assert_eq!(
         executor.poll_submission(&mut submission).unwrap(),
         motionforge_gpu::SubmissionStatus::Ready
     );
+}
+
+fn assert_gpu_dense_flow_matches_oracle(
+    actual: &[u8],
+    expected: &[[f32; 3]],
+    width: u32,
+    height: u32,
+    radius: u32,
+    label: &str,
+) {
+    for (index, expected) in expected.iter().enumerate() {
+        let x = index as u32 % width;
+        let y = index as u32 / width;
+        let base = index * 16;
+        let actual_dx = f32::from_ne_bytes(actual[base..base + 4].try_into().unwrap());
+        let actual_dy = f32::from_ne_bytes(actual[base + 4..base + 8].try_into().unwrap());
+        let actual_confidence = f32::from_ne_bytes(actual[base + 8..base + 12].try_into().unwrap());
+        let actual_w = f32::from_ne_bytes(actual[base + 12..base + 16].try_into().unwrap());
+        assert_eq!(
+            actual_confidence > 0.0,
+            expected[2] > 0.0,
+            "GPU {label} singularity mismatch at r={radius}, ({x}, {y}): actual={actual_confidence:?}, expected={:?}",
+            expected[2]
+        );
+        for (channel, actual, expected) in [
+            ("dx", actual_dx, expected[0]),
+            ("dy", actual_dy, expected[1]),
+            ("confidence", actual_confidence, expected[2]),
+        ] {
+            assert!(
+                (actual - expected).abs() <= 0.001,
+                "GPU {label} {channel} mismatch at r={radius}, ({x}, {y}): actual={actual:?}, expected={expected:?}"
+            );
+        }
+        assert_eq!(actual_w, 1.0, "GPU {label} alpha mismatch at ({x}, {y})");
+
+        let border = radius + 1;
+        if x < border || y < border || x + border >= width || y + border >= height {
+            assert_eq!(actual_dx, 0.0, "GPU {label} border dx at ({x}, {y})");
+            assert_eq!(actual_dy, 0.0, "GPU {label} border dy at ({x}, {y})");
+            assert_eq!(
+                actual_confidence, 0.0,
+                "GPU {label} border confidence at ({x}, {y})"
+            );
+        }
+    }
+}
+
+fn scalar_dense_flow_reference_for_gpu(
+    reference: &[u8],
+    current: &[u8],
+    width: u32,
+    height: u32,
+    radius: u32,
+) -> Vec<[f32; 3]> {
+    let luma = |image: &[u8]| {
+        image
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .map(|pixel| {
+                0.299 * f32::from(pixel[0])
+                    + 0.587 * f32::from(pixel[1])
+                    + 0.114 * f32::from(pixel[2])
+            })
+            .collect::<Vec<_>>()
+    };
+    let reference = luma(reference);
+    let current = luma(current);
+    let mut field = vec![[0.0; 3]; (width * height) as usize];
+    let radius = radius as i32;
+    for y in radius + 1..height as i32 - radius - 1 {
+        for x in radius + 1..width as i32 - radius - 1 {
+            let mut xx = 0.0_f32;
+            let mut xy = 0.0_f32;
+            let mut yy = 0.0_f32;
+            let mut xt = 0.0_f32;
+            let mut yt = 0.0_f32;
+            let mut gradient_energy = 0.0_f32;
+            for sample_y in (y - radius)..=(y + radius) {
+                for sample_x in (x - radius)..=(x + radius) {
+                    let center = (sample_y as u32 * width + sample_x as u32) as usize;
+                    let ix = (reference[center + 1] - reference[center - 1]) * 0.5;
+                    let iy = (reference[center + width as usize]
+                        - reference[center - width as usize])
+                        * 0.5;
+                    let it = current[center] - reference[center];
+                    xx += ix * ix;
+                    xy += ix * iy;
+                    yy += iy * iy;
+                    xt += ix * it;
+                    yt += iy * it;
+                    gradient_energy += ix * ix + iy * iy;
+                }
+            }
+            let determinant = xx * yy - xy * xy;
+            if determinant > 1.0e-6 {
+                let dx = (xy * yt - yy * xt) / determinant;
+                let dy = (xy * xt - xx * yt) / determinant;
+                let confidence =
+                    (determinant / (gradient_energy * gradient_energy + 1.0e-6)).clamp(0.0, 1.0);
+                field[(y as u32 * width + x as u32) as usize] = [dx, dy, confidence];
+            }
+        }
+    }
+    field
 }
 
 #[test]

@@ -11,7 +11,7 @@ struct Parameters {
 @group(0) @binding(3) var current_texture: texture_2d<f32>;
 
 fn luma(texture: texture_2d<f32>, coordinate: vec2<i32>) -> f32 {
-    return dot(textureLoad(texture, coordinate, 0).rgb, vec3<f32>(0.299, 0.587, 0.114));
+    return dot(textureLoad(texture, coordinate, 0).rgb, vec3<f32>(0.299, 0.587, 0.114)) * 255.0;
 }
 
 @compute @workgroup_size(16, 16, 1)
@@ -20,8 +20,8 @@ fn main(@builtin(global_invocation_id) id: vec3<u32>) {
         return;
     }
     let radius = i32(parameters.window_radius);
-    if (id.x <= parameters.window_radius + 1u
-        || id.y <= parameters.window_radius + 1u
+    if (id.x < parameters.window_radius + 1u
+        || id.y < parameters.window_radius + 1u
         || id.x + parameters.window_radius + 1u >= parameters.width
         || id.y + parameters.window_radius + 1u >= parameters.height) {
         textureStore(output_texture, vec2<i32>(id.xy), vec4<f32>(0.0, 0.0, 0.0, 1.0));

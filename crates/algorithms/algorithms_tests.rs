@@ -31,6 +31,9 @@ fn production_shader_assets_are_non_empty_and_have_compute_entry_points() {
         PHASE_CORRELATION_LUMA_WGSL,
         PHASE_CORRELATION_CROSS_POWER_WGSL,
         DENSE_OPTICAL_FLOW_WGSL,
+        DENSE_OPTICAL_FLOW_HORIZONTAL_PRIMARY_WGSL,
+        DENSE_OPTICAL_FLOW_HORIZONTAL_SECONDARY_WGSL,
+        DENSE_OPTICAL_FLOW_VERTICAL_SOLVE_WGSL,
         MORPHOLOGY_WGSL,
         MORPHOLOGY_ARITHMETIC_WGSL,
     ];
@@ -884,6 +887,18 @@ fn production_shader_assets_parse_and_validate_as_wgsl() {
             PHASE_CORRELATION_CROSS_POWER_WGSL,
         ),
         ("dense_optical_flow", DENSE_OPTICAL_FLOW_WGSL),
+        (
+            "dense_optical_flow_horizontal_primary",
+            DENSE_OPTICAL_FLOW_HORIZONTAL_PRIMARY_WGSL,
+        ),
+        (
+            "dense_optical_flow_horizontal_secondary",
+            DENSE_OPTICAL_FLOW_HORIZONTAL_SECONDARY_WGSL,
+        ),
+        (
+            "dense_optical_flow_vertical_solve",
+            DENSE_OPTICAL_FLOW_VERTICAL_SOLVE_WGSL,
+        ),
         ("lens_flare", LENS_FLARE_WGSL),
         ("lens_flare_occluded", LENS_FLARE_OCCLUDED_WGSL),
         ("lens_flare_multi", LENS_FLARE_MULTI_WGSL),
@@ -1131,6 +1146,198 @@ fn dense_optical_flow_estimates_a_small_translation() {
 }
 
 #[test]
+fn dense_optical_flow_matches_independent_scalar_reference_across_radii() {
+    let width = 53_u32;
+    let height = 39_u32;
+    let reference = deterministic_flow_texture(width, height, 0x1234_5678);
+    let current = deterministic_flow_texture(width, height, 0x9abc_def0);
+
+    for radius in [1, 3, 5] {
+        let actual = dense_optical_flow_rgba8(&reference, &current, width, height, radius).unwrap();
+        let expected = scalar_dense_flow_reference(&reference, &current, width, height, radius);
+        assert_eq!(actual.extent(), (width, height));
+        assert_eq!(actual.values().len(), expected.len());
+        for (index, (actual, expected)) in actual.values().iter().zip(&expected).enumerate() {
+            let x = index as u32 % width;
+            let y = index as u32 / width;
+            assert_eq!(
+                actual.confidence == 0.0,
+                expected.confidence == 0.0,
+                "singular classification mismatch at ({x}, {y}) for radius {radius}: actual={actual:?}, expected={expected:?}"
+            );
+            assert_flow_component_close(actual.dx, expected.dx, x, y, radius, "dx");
+            assert_flow_component_close(actual.dy, expected.dy, x, y, radius, "dy");
+            assert_flow_component_close(
+                actual.confidence,
+                expected.confidence,
+                x,
+                y,
+                radius,
+                "confidence",
+            );
+
+            let border = radius + 1;
+            if x < border || y < border || x + border >= width || y + border >= height {
+                assert_eq!(
+                    *actual,
+                    DenseMotionVector::default(),
+                    "non-estimable border must stay zero at ({x}, {y}) for radius {radius}"
+                );
+            }
+        }
+
+        let tiled = dense_optical_flow_rgba8_tiled(
+            &reference,
+            &current,
+            width,
+            height,
+            radius,
+            TileShape::new(13, 11, radius + 1).unwrap(),
+            BorderPolicy::Clamp,
+        )
+        .unwrap();
+        assert_eq!(tiled.values().len(), expected.len());
+        for (index, (actual, expected)) in tiled.values().iter().zip(&expected).enumerate() {
+            let x = index as u32 % width;
+            let y = index as u32 / width;
+            assert_flow_component_close(actual.dx, expected.dx, x, y, radius, "tiled dx");
+            assert_flow_component_close(actual.dy, expected.dy, x, y, radius, "tiled dy");
+            assert_flow_component_close(
+                actual.confidence,
+                expected.confidence,
+                x,
+                y,
+                radius,
+                "tiled confidence",
+            );
+        }
+    }
+}
+
+#[test]
+fn dense_optical_flow_matches_scalar_reference_for_flat_singular_inputs() {
+    let width = 31_u32;
+    let height = 23_u32;
+    let reference = vec![0_u8; (width * height * 4) as usize];
+    let current = (0..width * height)
+        .flat_map(|_| [40, 40, 40, 255])
+        .collect::<Vec<_>>();
+
+    for radius in [1, 3, 5] {
+        let actual = dense_optical_flow_rgba8(&reference, &current, width, height, radius).unwrap();
+        let expected = scalar_dense_flow_reference(&reference, &current, width, height, radius);
+        assert_eq!(actual.values().len(), expected.len());
+        for (index, (actual, expected)) in actual.values().iter().zip(&expected).enumerate() {
+            let x = index as u32 % width;
+            let y = index as u32 / width;
+            assert_flow_component_close(actual.dx, expected.dx, x, y, radius, "flat dx");
+            assert_flow_component_close(actual.dy, expected.dy, x, y, radius, "flat dy");
+            assert_eq!(
+                actual.confidence, 0.0,
+                "singular flat window confidence at ({x}, {y}), radius {radius}"
+            );
+        }
+    }
+}
+
+fn deterministic_flow_texture(width: u32, height: u32, seed: u32) -> Vec<u8> {
+    let mut state = seed;
+    (0..width * height)
+        .flat_map(|index| {
+            state ^= state << 13;
+            state ^= state >> 17;
+            state ^= state << 5;
+            let x = index % width;
+            let y = index / width;
+            let red = ((state ^ x.wrapping_mul(37)) & 0xff) as u8;
+            let green = ((state.rotate_left(9) ^ y.wrapping_mul(53)) & 0xff) as u8;
+            let blue = ((state.rotate_right(7) ^ (x * 11 + y * 17)) & 0xff) as u8;
+            [red, green, blue, (index.wrapping_mul(29) & 0xff) as u8]
+        })
+        .collect()
+}
+
+fn scalar_dense_flow_reference(
+    reference: &[u8],
+    current: &[u8],
+    width: u32,
+    height: u32,
+    radius: u32,
+) -> Vec<DenseMotionVector> {
+    let to_luminance = |image: &[u8]| {
+        image
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .map(|pixel| {
+                0.299 * f32::from(pixel[0])
+                    + 0.587 * f32::from(pixel[1])
+                    + 0.114 * f32::from(pixel[2])
+            })
+            .collect::<Vec<_>>()
+    };
+    let reference_luma = to_luminance(reference);
+    let current_luma = to_luminance(current);
+    let mut result = vec![DenseMotionVector::default(); (width * height) as usize];
+    let radius = radius as i32;
+
+    for y in radius + 1..height as i32 - radius - 1 {
+        for x in radius + 1..width as i32 - radius - 1 {
+            let mut xx = 0.0_f32;
+            let mut xy = 0.0_f32;
+            let mut yy = 0.0_f32;
+            let mut xt = 0.0_f32;
+            let mut yt = 0.0_f32;
+            let mut gradient_energy = 0.0_f32;
+            for sample_y in (y - radius)..=(y + radius) {
+                for sample_x in (x - radius)..=(x + radius) {
+                    let center = (sample_y as u32 * width + sample_x as u32) as usize;
+                    let left = center - 1;
+                    let right = center + 1;
+                    let top = center - width as usize;
+                    let bottom = center + width as usize;
+                    let ix = (reference_luma[right] - reference_luma[left]) * 0.5;
+                    let iy = (reference_luma[bottom] - reference_luma[top]) * 0.5;
+                    let it = current_luma[center] - reference_luma[center];
+                    xx += ix * ix;
+                    xy += ix * iy;
+                    yy += iy * iy;
+                    xt += ix * it;
+                    yt += iy * it;
+                    gradient_energy += ix * ix + iy * iy;
+                }
+            }
+
+            let determinant = xx * yy - xy * xy;
+            if determinant > 1.0e-6 {
+                let dx = (xy * yt - yy * xt) / determinant;
+                let dy = (xy * xt - xx * yt) / determinant;
+                let confidence =
+                    (determinant / (gradient_energy * gradient_energy + 1.0e-6)).clamp(0.0, 1.0);
+                result[(y as u32 * width + x as u32) as usize] =
+                    DenseMotionVector { dx, dy, confidence };
+            }
+        }
+    }
+    result
+}
+
+fn assert_flow_component_close(
+    actual: f32,
+    expected: f32,
+    x: u32,
+    y: u32,
+    radius: u32,
+    component: &str,
+) {
+    let tolerance = 5e-4 + 5e-4 * expected.abs();
+    assert!(
+        (actual - expected).abs() <= tolerance,
+        "{component} differs at ({x}, {y}), radius {radius}: actual={actual:?}, expected={expected:?}, tolerance={tolerance:?}"
+    );
+}
+
+#[test]
 fn tiled_dense_optical_flow_matches_full_frame_reference() {
     let width = 37_usize;
     let height = 29_usize;
@@ -1226,6 +1433,125 @@ fn gpu_dense_optical_flow_builds_a_two_input_float_field() {
     assert_eq!(
         plan.shader_source(&ShaderId::new("motionforge.dense_optical_flow")),
         Some(DENSE_OPTICAL_FLOW_WGSL)
+    );
+}
+
+#[test]
+fn gpu_dense_optical_flow_declares_two_horizontal_maps_and_a_vertical_solve() {
+    let width = 37_u32;
+    let height = 29_u32;
+    let radius = 5_u32;
+    let mut graph = RenderGraph::new();
+    let descriptor = TextureDesc::rgba8_2d(width, height, TextureUsage::SAMPLED);
+    let reference = graph.import_texture(descriptor).unwrap();
+    let current = graph.import_texture(descriptor).unwrap();
+    let output = DenseOpticalFlow::new(width, height, radius)
+        .unwrap()
+        .add_to_graph(&mut graph, reference, current)
+        .unwrap();
+    let output_desc = graph.texture_desc(output).unwrap();
+    assert_eq!(
+        output_desc,
+        TextureDesc::rgba32_float_2d(width, height, TextureUsage::SAMPLED | TextureUsage::STORAGE,)
+    );
+    let plan = graph.finish().unwrap();
+
+    assert_eq!(
+        plan.passes().len(),
+        3,
+        "large-radius flow uses three passes"
+    );
+    let [
+        Pass::Compute(horizontal_primary),
+        Pass::Compute(horizontal_secondary),
+        Pass::Compute(vertical_solve),
+    ] = plan.passes()
+    else {
+        panic!("dense-flow candidate must be exactly three compute passes");
+    };
+    assert_eq!(
+        horizontal_primary.shader.as_str(),
+        "motionforge.dense_optical_flow.horizontal_primary"
+    );
+    assert_eq!(
+        horizontal_secondary.shader.as_str(),
+        "motionforge.dense_optical_flow.horizontal_secondary"
+    );
+    assert_eq!(
+        vertical_solve.shader.as_str(),
+        "motionforge.dense_optical_flow.vertical_solve"
+    );
+    assert_eq!(horizontal_primary.reads, [reference, current]);
+    assert_eq!(horizontal_secondary.reads, [reference, current]);
+    assert_eq!(horizontal_primary.writes.len(), 1);
+    assert_eq!(horizontal_secondary.writes.len(), 1);
+    let primary_map = horizontal_primary.writes[0];
+    let secondary_map = horizontal_secondary.writes[0];
+    assert_ne!(primary_map, secondary_map);
+    assert_eq!(vertical_solve.reads, [primary_map, secondary_map]);
+    assert_eq!(vertical_solve.writes, [output]);
+
+    let expected_workgroups = [width.div_ceil(16), height.div_ceil(16), 1];
+    let expected_parameters = [
+        width.to_ne_bytes(),
+        height.to_ne_bytes(),
+        radius.to_ne_bytes(),
+        0_u32.to_ne_bytes(),
+    ]
+    .concat();
+    for pass in [horizontal_primary, horizontal_secondary, vertical_solve] {
+        assert_eq!(pass.workgroups, expected_workgroups);
+        assert_eq!(pass.parameters, expected_parameters);
+        assert!(
+            plan.shader_source(&pass.shader)
+                .is_some_and(|source| !source.is_empty())
+        );
+    }
+
+    let map_desc =
+        TextureDesc::rgba32_float_2d(width, height, TextureUsage::SAMPLED | TextureUsage::STORAGE);
+    for texture in [primary_map, secondary_map] {
+        assert_eq!(
+            plan.textures()
+                .iter()
+                .find(|resource| resource.id == texture)
+                .unwrap()
+                .desc,
+            map_desc
+        );
+    }
+    assert_eq!(
+        plan.textures().len(),
+        5,
+        "two inputs, two moment maps, and one result must be declared"
+    );
+    for texture in [primary_map, secondary_map, output] {
+        assert_eq!(
+            plan.textures()
+                .iter()
+                .find(|resource| resource.id == texture)
+                .unwrap()
+                .desc
+                .format,
+            PixelFormat::Rgba32Float
+        );
+    }
+
+    let inspection = plan.allocation_inspection();
+    let primary_lifetime = inspection.texture(primary_map).unwrap().lifetime;
+    let secondary_lifetime = inspection.texture(secondary_map).unwrap().lifetime;
+    let output_lifetime = inspection.texture(output).unwrap().lifetime;
+    assert_eq!(primary_lifetime.first_use, Some(0));
+    assert_eq!(primary_lifetime.last_use, Some(2));
+    assert_eq!(secondary_lifetime.first_use, Some(1));
+    assert_eq!(secondary_lifetime.last_use, Some(2));
+    assert_eq!(output_lifetime.first_use, Some(2));
+    assert_eq!(output_lifetime.last_use, Some(2));
+    assert!(primary_lifetime.overlaps(secondary_lifetime));
+    assert_eq!(
+        inspection.peak_live_textures(),
+        4,
+        "two external inputs plus two live moment maps form the peak"
     );
 }
 

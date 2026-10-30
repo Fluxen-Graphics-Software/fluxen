@@ -677,21 +677,196 @@ pub fn dense_optical_flow_rgba8(
     let reference = luminance(reference);
     let current = luminance(current);
     let mut values = vec![DenseMotionVector::default(); (width * height) as usize];
-    dense_optical_flow_region(
-        &reference,
-        &current,
-        width,
-        height,
-        window_radius,
-        FlowRegion {
-            x_start: 0,
-            x_end: width,
-            y_start: 0,
-            y_end: height,
-        },
-        &mut values,
-    );
+    if window_radius >= 5 {
+        dense_optical_flow_separable(
+            &reference,
+            &current,
+            width,
+            height,
+            window_radius,
+            &mut values,
+        );
+    } else {
+        dense_optical_flow_region(
+            &reference,
+            &current,
+            width,
+            height,
+            window_radius,
+            FlowRegion {
+                x_start: 0,
+                x_end: width,
+                y_start: 0,
+                y_end: height,
+            },
+            &mut values,
+        );
+    }
     Ok(DenseMotionField::new(width, height, values))
+}
+
+type FlowStructure = [f32; 6];
+
+fn dense_optical_flow_separable(
+    reference: &[f32],
+    current: &[f32],
+    width: u32,
+    height: u32,
+    window_radius: u32,
+    values: &mut [DenseMotionVector],
+) {
+    let radius = window_radius as usize;
+    let window_length = radius * 2 + 1;
+    let width = width as usize;
+    let height = height as usize;
+    let first_x = radius + 1;
+    let end_x = width - radius - 1;
+    let mut horizontal_rows = vec![[0.0; 6]; window_length * width];
+    let mut vertical_sums = vec![[0.0; 6]; width];
+
+    for sample_y in 0..height {
+        let ring_row = sample_y % window_length;
+        let ring_start = ring_row * width;
+        let previous_row = &mut horizontal_rows[ring_start..ring_start + width];
+
+        if sample_y >= window_length {
+            for (vertical, previous) in vertical_sums.iter_mut().zip(previous_row.iter()) {
+                for component in 0..6 {
+                    vertical[component] -= previous[component];
+                }
+            }
+        }
+        previous_row.fill([0.0; 6]);
+
+        if sample_y > 0 && sample_y + 1 < height {
+            let mut horizontal = [0.0; 6];
+            for sample_x in 1..=radius * 2 + 1 {
+                let product = flow_structure_at(reference, current, width, sample_x, sample_y);
+                for component in 0..6 {
+                    horizontal[component] += product[component];
+                }
+            }
+            previous_row[first_x] = horizontal;
+
+            for (x, row_sum) in previous_row
+                .iter_mut()
+                .enumerate()
+                .take(end_x)
+                .skip(first_x + 1)
+            {
+                let outgoing =
+                    flow_structure_at(reference, current, width, x - radius - 1, sample_y);
+                let incoming = flow_structure_at(reference, current, width, x + radius, sample_y);
+                for component in 0..6 {
+                    horizontal[component] -= outgoing[component];
+                    horizontal[component] += incoming[component];
+                }
+                *row_sum = horizontal;
+            }
+        }
+
+        for (vertical, horizontal) in vertical_sums.iter_mut().zip(previous_row.iter()) {
+            for component in 0..6 {
+                vertical[component] += horizontal[component];
+            }
+        }
+
+        if sample_y < radius * 2 + 1 || sample_y + 1 >= height {
+            continue;
+        }
+        let y = sample_y - radius;
+        for x in first_x..end_x {
+            let structure = vertical_sums[x];
+            if flow_structure_needs_refinement(structure, width, height, window_length) {
+                values[y * width + x] = direct_flow_at(reference, current, width, x, y, radius);
+            } else {
+                values[y * width + x] = solve_flow_structure(structure);
+            }
+        }
+    }
+}
+
+fn flow_structure_at(
+    reference: &[f32],
+    current: &[f32],
+    width: usize,
+    x: usize,
+    y: usize,
+) -> FlowStructure {
+    let center = y * width + x;
+    let ix = (reference[center + 1] - reference[center - 1]) * 0.5;
+    let iy = (reference[center + width] - reference[center - width]) * 0.5;
+    let it = current[center] - reference[center];
+    [
+        ix * ix,
+        ix * iy,
+        iy * iy,
+        ix * it,
+        iy * it,
+        ix * ix + iy * iy,
+    ]
+}
+
+fn solve_flow_structure(structure: FlowStructure) -> DenseMotionVector {
+    let [xx, xy, yy, xt, yt, gradient_energy] = structure;
+    let determinant = xx * yy - xy * xy;
+    if determinant <= 1.0e-6 {
+        return DenseMotionVector::default();
+    }
+    let dx = (xy * yt - yy * xt) / determinant;
+    let dy = (xy * xt - xx * yt) / determinant;
+    let confidence = (determinant / (gradient_energy * gradient_energy + 1.0e-6)).clamp(0.0, 1.0);
+    DenseMotionVector { dx, dy, confidence }
+}
+
+fn flow_structure_needs_refinement(
+    structure: FlowStructure,
+    width: usize,
+    height: usize,
+    window_length: usize,
+) -> bool {
+    let [xx, xy, yy, _, _, _] = structure;
+    let determinant = xx * yy - xy * xy;
+    let scale = xx.abs() * yy.abs() + xy.abs() * xy.abs();
+    if scale == 0.0 {
+        return false;
+    }
+    let operation_count = (2 * width + 2 * height + 4 * window_length + 16) as f32;
+    let roundoff = (operation_count * f32::EPSILON).min(0.01);
+    (determinant - 1.0e-6).abs() <= roundoff * scale
+}
+
+fn direct_flow_at(
+    reference: &[f32],
+    current: &[f32],
+    width: usize,
+    x: usize,
+    y: usize,
+    radius: usize,
+) -> DenseMotionVector {
+    solve_flow_structure(direct_flow_structure(
+        reference, current, width, x, y, radius,
+    ))
+}
+
+fn direct_flow_structure(
+    reference: &[f32],
+    current: &[f32],
+    width: usize,
+    x: usize,
+    y: usize,
+    radius: usize,
+) -> FlowStructure {
+    let mut structure = [0.0; 6];
+    for sample_y in y - radius..=y + radius {
+        for sample_x in x - radius..=x + radius {
+            let product = flow_structure_at(reference, current, width, sample_x, sample_y);
+            for component in 0..6 {
+                structure[component] += product[component];
+            }
+        }
+    }
+    structure
 }
 
 #[derive(Clone, Copy)]
@@ -835,7 +1010,7 @@ pub fn dense_optical_flow_rgba8_tiled(
     Ok(DenseMotionField::new(width, height, values))
 }
 
-/// Builds a one-pass GPU Lucas–Kanade dense-flow estimate.
+/// Builds a GPU Lucas–Kanade dense-flow estimate.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct DenseOpticalFlow {
     width: u32,
@@ -883,20 +1058,71 @@ impl DenseOpticalFlow {
             self.height,
             TextureUsage::SAMPLED | TextureUsage::STORAGE,
         ))?;
-        let shader = ShaderId::new("motionforge.dense_optical_flow");
-        graph.register_wgsl(shader.clone(), DENSE_OPTICAL_FLOW_WGSL)?;
         let mut parameters = vec![0_u8; 16];
         parameters[0..4].copy_from_slice(&self.width.to_ne_bytes());
         parameters[4..8].copy_from_slice(&self.height.to_ne_bytes());
         parameters[8..12].copy_from_slice(&self.window_radius.to_ne_bytes());
-        graph.add_compute_pass(ComputePass {
-            label: "dense optical flow".into(),
-            shader,
-            reads: vec![reference, current],
-            writes: vec![output],
-            workgroups: [self.width.div_ceil(16), self.height.div_ceil(16), 1],
-            parameters,
-        })?;
+        let workgroups = [self.width.div_ceil(16), self.height.div_ceil(16), 1];
+        if self.window_radius >= 5 {
+            let map_desc = TextureDesc::rgba32_float_2d(
+                self.width,
+                self.height,
+                TextureUsage::SAMPLED | TextureUsage::STORAGE,
+            );
+            let primary_map = graph.create_texture(map_desc)?;
+            let secondary_map = graph.create_texture(map_desc)?;
+            let primary_shader = ShaderId::new("motionforge.dense_optical_flow.horizontal_primary");
+            let secondary_shader =
+                ShaderId::new("motionforge.dense_optical_flow.horizontal_secondary");
+            let vertical_shader = ShaderId::new("motionforge.dense_optical_flow.vertical_solve");
+            graph.register_wgsl(
+                primary_shader.clone(),
+                DENSE_OPTICAL_FLOW_HORIZONTAL_PRIMARY_WGSL,
+            )?;
+            graph.register_wgsl(
+                secondary_shader.clone(),
+                DENSE_OPTICAL_FLOW_HORIZONTAL_SECONDARY_WGSL,
+            )?;
+            graph.register_wgsl(
+                vertical_shader.clone(),
+                DENSE_OPTICAL_FLOW_VERTICAL_SOLVE_WGSL,
+            )?;
+            graph.add_compute_pass(ComputePass {
+                label: "dense optical flow horizontal primary moments".into(),
+                shader: primary_shader,
+                reads: vec![reference, current],
+                writes: vec![primary_map],
+                workgroups,
+                parameters: parameters.clone(),
+            })?;
+            graph.add_compute_pass(ComputePass {
+                label: "dense optical flow horizontal secondary moments".into(),
+                shader: secondary_shader,
+                reads: vec![reference, current],
+                writes: vec![secondary_map],
+                workgroups,
+                parameters: parameters.clone(),
+            })?;
+            graph.add_compute_pass(ComputePass {
+                label: "dense optical flow vertical solve".into(),
+                shader: vertical_shader,
+                reads: vec![primary_map, secondary_map],
+                writes: vec![output],
+                workgroups,
+                parameters,
+            })?;
+        } else {
+            let shader = ShaderId::new("motionforge.dense_optical_flow");
+            graph.register_wgsl(shader.clone(), DENSE_OPTICAL_FLOW_WGSL)?;
+            graph.add_compute_pass(ComputePass {
+                label: "dense optical flow".into(),
+                shader,
+                reads: vec![reference, current],
+                writes: vec![output],
+                workgroups,
+                parameters,
+            })?;
+        }
         Ok(output)
     }
 }
