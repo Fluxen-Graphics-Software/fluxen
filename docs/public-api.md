@@ -149,11 +149,38 @@ let labels_and_status = result.labels_and_status;
 let optional_contours = result.contours;
 ```
 
-The input is a 2D RGBA8 foreground mask. Defaults match the example: threshold 128, elliptical
-opening with radius 1, peak radius 2, 256 iterations for component and watershed propagation, and
-label-separated contour edge output enabled. `ObjectMarkerConfig` carries these settings when a
-caller needs to change them; invalid radius/budget values and contour extents over 2,097,152 pixels
-are rejected before graph mutation.
+The input is a 2D RGBA8 mask. Defaults match the example: threshold 128 on encoded luminance,
+elliptical opening with radius 1, peak radius 2, 256 iterations for component and watershed
+propagation, and label-separated contour edge output enabled. `ObjectMarkerConfig` can select the
+red channel instead of luminance and a rectangular opening instead of an ellipse, alongside the
+existing threshold, radius, iteration, contour, and component-solver settings. The default
+`ObjectMarkerComponentSolver::Synchronous` preserves the current finite-round intermediate labels.
+The opt-in `PointerJumping` solver propagates neighbor minima with parent-pointer jumps; converged
+labels match the canonical row-major components, but intermediate labels differ from synchronous
+mode. In both modes, nonzero output status means the component budget was exhausted and labels must
+not be consumed as complete. Invalid radius/budget values and
+contour extents over
+`MAX_GPU_OBJECT_CONTOUR_EDGE_PIXELS` (2,796,202 pixels) are rejected before graph mutation.
+
+Component labeling (foreground and marker masks) and watershed propagation have independent
+iteration settings, both defaulting to 256 and each validated in `1..=4096`. The component setting
+is a finite-round cap. For `ObjectMarkerNode`, the watershed setting controls the initial chunk;
+`GraphSession` checks the GPU status and repeats bounded chunks until propagation is stable. The
+extent-derived universal round bound is `width * height`, so graph size stays bounded as image size
+grows. Direct low-level `add_object_watershed_to_graph` calls retain finite-budget behavior. The former
+`iteration_budget` field was replaced; migrate it to both new fields to preserve the previous
+behavior, or tune them independently when the output status confirms convergence.
+
+To try pointer jumping in the full example, run it with
+`MOTIONFORGE_OBJECT_MARKER_COMPONENT_SOLVER=pointer-jump`. Its default example budget is 64 rounds;
+override that with `MOTIONFORGE_OBJECT_MARKER_COMPONENT_ITERATIONS`. This mode is an opt-in
+performance candidate and has no logarithmic worst-case round guarantee; exhaustion remains
+observable through the existing status word.
+
+The exact GPU distance transform always uses separable O(P) passes. Row and column batches reuse
+one scratch buffer sized to fit the portable 128 MiB storage binding limit. The graph remains GPU
+resident; explicit texture readback is still subject to the backend's maximum readback-buffer size.
+Contour output has its separate extent cap above.
 
 This node accepts a graph-local mask so callers can reuse graph resources and avoid an implicit
 upload. The convenience is in declaring the established stage sequence as one typed `GraphNode`;
@@ -655,36 +682,50 @@ With the `scientific` feature, `motionforge::scientific::fill_holes` fills host 
 
 GPU object segmentation primitives are available in `motionforge::algorithms` as graph builders:
 `add_object_distance_to_graph`, `add_object_peaks_to_graph`, `add_object_components_to_graph`,
-`add_object_marker_fallback_to_graph`, `add_object_watershed_to_graph`, and
+`add_object_marker_fallback_to_graph`, `add_object_watershed_to_graph`,
+`add_object_watershed_to_graph_until_converged`, and
 `add_object_fill_holes_to_graph`. Their work stays in the supplied `RenderGraph`. Distance is
 exact Euclidean in floating-point precision rather than OpenCV's mask-5 approximation; its alpha
 channel carries the foreground mask. The peak stage uses Gaussian sigma 1 and elliptical local
-maxima. Component propagation and watershed use caller-supplied fixed iteration budgets; checked
-buffers expose convergence and callers must reject nonzero statuses. A failed hole-fill component
-check returns a black image plus a nonzero status, not a valid empty result. The synchronous
+maxima. Component propagation uses a caller-supplied finite iteration budget; the low-level
+watershed builder does too, while the `ObjectMarkerNode` path continues bounded chunks through
+`GraphSession`. Checked buffers expose convergence, and callers must reject nonzero statuses. A
+failed hole-fill component check returns a black image plus a nonzero status, not a valid empty
+result. The synchronous
 four-connected watershed uses explicit boundaries and preserves foreground extent; it is not an
 OpenCV queue-equivalent implementation. `examples/object_marker` demonstrates the graph and
 checks its final result. The direct distance scans and quadratic-radius neighborhood, as well as
-single-invocation convergence reductions and graph-size growth with iteration budgets, have not
-been benchmarked for production-scale images. `add_object_contour_edges_to_graph` emits directed
+single-invocation convergence reductions, have not been benchmarked for production-scale images.
+Runtime repeat chunks keep graph size independent of the full convergence bound; the matched
+performance impact of status readbacks has not been measured. `add_object_contour_edges_to_graph` emits directed
 pixel-cell boundary edges into a fixed-capacity GPU buffer, computes successor cycles, canonical
-IDs, ranks, signed integer areas, and lossless corner compaction on GPU, and supports up to
-`MAX_GPU_OBJECT_CONTOUR_EDGE_PIXELS` (2,097,152) pixels under the current 128 MiB storage-binding
-budget. `add_object_label_contour_edges_to_graph` uses the same pipeline with a converged watershed
+IDs, ranks, and lossless corner compaction on GPU, and supports up to
+`MAX_GPU_OBJECT_CONTOUR_EDGE_PIXELS` (2,796,202) pixels under the current 128 MiB storage-binding
+budget. Internal ping-pong records pack edge state into successor indices and use three `u32` words
+per edge slot; the final two-word-per-slot wire format is unchanged. `add_object_label_contour_edges_to_graph` uses the same pipeline with a converged watershed
 label buffer and returns separate rings for each foreground label. Include the contour buffer and
 label buffer in one ordered graph output batch, then call
 `GpuObjectContourEdges::decode(edge_words, Some(label_words))`. Binary masks use
 `decode(edge_words, None)`. Decoding validates records and serializes GPU-computed geometry and
-order; it does not infer or repair geometry. Both paths include hole rings and use cell-corner
+order, then computes signed integer area from the returned cell corners. It does not infer or repair
+geometry. Both paths include hole rings and use cell-corner
 coordinates; diagonal foreground cells remain separate rings. The old pixel-center external and
 label polygon builders were removed. This pre-1.0 migration changes geometry and returns all rings
 instead of only external polygons; callers must migrate to the new graph builders and update
 expected winding/area semantics. OpenCV vertex parity and universal artifact freedom are not
-claimed. On the current adapter, a solid rectangle completed at 640x360 in about 81 ms with a
-14,745,600-byte buffer and at 1920x1080 in about 502 ms with a 132,710,400-byte buffer. These
-measurements demonstrate supported dimensions, not real-time throughput.
+claimed. The pre-0.1 `GpuObjectContourEdges.buffer` wire format changed from three to two `u32`
+words per pixel-side slot; consumers that inspect or serialize this low-level buffer directly must
+update their record stride. `GpuObjectContourEdges::decode` and `GpuContourRing` retain their
+semantic contract. On the current adapter, the Object Marker full-HD examples complete at 377 ms
+(sparse objects) and 570 ms (grid islands) with contours enabled; see the benchmark section for
+readback sizes and measurement conditions. These local measurements are not real-time guarantees.
 
-Iterative component and watershed stages accept budgets of 1 through
+The low-level iterative component and watershed graph builders accept budgets of 1 through
 `MAX_OBJECT_GRAPH_ITERATIONS` (4096); larger or zero values return
-`ObjectThresholdError::InvalidIterationBudget` before adding passes. This bound limits graph
-construction, not GPU execution time or memory, and a status of zero is still required at output.
+`ObjectThresholdError::InvalidIterationBudget` before adding passes. The high-level watershed node
+uses that same bound for its initial chunk, then lets `GraphSession` repeat a fixed-size GPU chunk
+until the status becomes terminal. This bounds graph construction while GPU execution time still
+depends on mask topology and the number of propagation rounds.
+`add_object_watershed_to_graph_until_converged` declares the same runtime continuation region for
+custom graphs; automatic continuation requires `GraphSession`, while direct executor use runs the
+declared initial and repeat chunks once and must inspect the status itself.
