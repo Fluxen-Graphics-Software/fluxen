@@ -19,6 +19,12 @@ struct IterationBudgets {
     component_solver: ObjectMarkerComponentSolver,
 }
 
+#[derive(Clone, Copy)]
+struct BenchmarkSettings {
+    samples: usize,
+    poll_interval: std::time::Duration,
+}
+
 fn main() -> Result<(), Box<dyn Error>> {
     if std::env::var("MOTIONFORGE_REQUIRE_GPU").as_deref() != Ok("1") {
         return Err("set MOTIONFORGE_REQUIRE_GPU=1 to run this GPU benchmark".into());
@@ -63,12 +69,16 @@ fn main() -> Result<(), Box<dyn Error>> {
         return Err("MOTIONFORGE_OBJECT_MARKER_BENCH_POLL_INTERVAL_US must be positive".into());
     }
     let poll_interval = std::time::Duration::from_micros(poll_interval_us);
+    let settings = BenchmarkSettings {
+        samples,
+        poll_interval,
+    };
     println!(
         "Object Marker complete graph benchmark; component_solver={component_solver:?}, component_iterations={component_iteration_budget}, watershed_iterations={watershed_iteration_budget}, samples={samples}, warmups={WARMUPS}, poll_interval_us={poll_interval_us}"
     );
     for (width, height) in [(640, 360), (1920, 1080)] {
         for pattern in [MaskPattern::SparseObjects, MaskPattern::GridIslands] {
-            benchmark_case(width, height, pattern, budgets, samples, poll_interval)?;
+            benchmark_case(width, height, pattern, budgets, settings)?;
         }
     }
     Ok(())
@@ -91,30 +101,11 @@ fn benchmark_case(
     height: u32,
     pattern: MaskPattern,
     budgets: IterationBudgets,
-    samples: usize,
-    poll_interval: std::time::Duration,
+    settings: BenchmarkSettings,
 ) -> Result<(), Box<dyn Error>> {
     let pixels = make_mask(width, height, pattern);
-    let contours = benchmark_mode(
-        width,
-        height,
-        pattern,
-        budgets,
-        &pixels,
-        true,
-        samples,
-        poll_interval,
-    )?;
-    let labels_only = benchmark_mode(
-        width,
-        height,
-        pattern,
-        budgets,
-        &pixels,
-        false,
-        samples,
-        poll_interval,
-    )?;
+    let contours = benchmark_mode(width, height, pattern, budgets, &pixels, true, settings)?;
+    let labels_only = benchmark_mode(width, height, pattern, budgets, &pixels, false, settings)?;
     if contours.labels != labels_only.labels {
         return Err(format!(
             "contour and labels-only outputs differ for {} {}x{}",
@@ -141,8 +132,7 @@ fn benchmark_case(
             },
             &pixels,
             false,
-            samples,
-            poll_interval,
+            settings,
         )?;
         if synchronous.labels != labels_only.labels {
             return Err(format!(
@@ -224,8 +214,7 @@ fn benchmark_mode(
     budgets: IterationBudgets,
     pixels: &[u8],
     include_contours: bool,
-    samples: usize,
-    poll_interval: std::time::Duration,
+    settings: BenchmarkSettings,
 ) -> Result<ModeResult, Box<dyn Error>> {
     let (graph, _, _, _) = build_graph(width, height, pixels, budgets, include_contours)?;
     let plan = graph.finish()?;
@@ -254,7 +243,7 @@ fn benchmark_mode(
             descriptor,
             pixels,
             contour_decoder,
-            poll_interval,
+            settings.poll_interval,
         )?;
         validate_output(
             &warmup.rings,
@@ -265,20 +254,20 @@ fn benchmark_mode(
             include_contours,
         )?;
     }
-    let mut execution_samples = Vec::with_capacity(samples);
-    let mut decode_samples = Vec::with_capacity(samples);
-    let mut submission_counts = Vec::with_capacity(samples);
-    let mut poll_counts = Vec::with_capacity(samples);
-    let mut poll_cpu_samples = Vec::with_capacity(samples);
-    let mut gpu_copy_counts = Vec::with_capacity(samples);
+    let mut execution_samples = Vec::with_capacity(settings.samples);
+    let mut decode_samples = Vec::with_capacity(settings.samples);
+    let mut submission_counts = Vec::with_capacity(settings.samples);
+    let mut poll_counts = Vec::with_capacity(settings.samples);
+    let mut poll_cpu_samples = Vec::with_capacity(settings.samples);
+    let mut gpu_copy_counts = Vec::with_capacity(settings.samples);
     let mut final_result = None;
-    for _ in 0..samples {
+    for _ in 0..settings.samples {
         let result = execute_sample(
             &mut session,
             descriptor,
             pixels,
             contour_decoder,
-            poll_interval,
+            settings.poll_interval,
         )?;
         validate_output(
             &result.rings,
