@@ -72,14 +72,33 @@ impl Tensor {
         layout: TensorLayout,
         bytes: Vec<u8>,
     ) -> Result<Self, TensorError> {
-        if shape.len() != layout_rank(&layout) {
+        Self::validate_byte_view(scalar_type, &shape, &layout, &bytes)?;
+        Ok(Self {
+            scalar_type,
+            shape,
+            layout,
+            bytes,
+        })
+    }
+
+    pub(crate) fn into_bytes(self) -> Vec<u8> {
+        self.bytes
+    }
+
+    pub(crate) fn validate_byte_view(
+        scalar_type: ScalarType,
+        shape: &[usize],
+        layout: &TensorLayout,
+        bytes: &[u8],
+    ) -> Result<(), TensorError> {
+        if shape.len() != layout_rank(layout) {
             return Err(TensorError::RankMismatch {
                 layout: layout.clone(),
-                expected: layout_rank(&layout),
+                expected: layout_rank(layout),
                 actual: shape.len(),
             });
         }
-        let expected = checked_element_count(&shape)?
+        let expected = checked_element_count(shape)?
             .checked_mul(scalar_type.byte_size())
             .ok_or(TensorError::ByteLengthMismatch {
                 expected: usize::MAX,
@@ -91,12 +110,7 @@ impl Tensor {
                 actual: bytes.len(),
             });
         }
-        Ok(Self {
-            scalar_type,
-            shape,
-            layout,
-            bytes,
-        })
+        Ok(())
     }
 
     /// Returns the scalar type.
@@ -200,10 +214,6 @@ impl Tensor {
             *value = source_values[source_index];
         }
         Self::f32(target_shape, target, target_values)
-    }
-
-    pub(crate) fn as_f32_slice(&self) -> Result<Vec<f32>, TensorError> {
-        self.f32_values()
     }
 }
 

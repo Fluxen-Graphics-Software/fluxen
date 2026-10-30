@@ -12,7 +12,7 @@ use motionforge_gpu::{ExternalTensorBinding, GraphError, PassId, RenderGraph, Te
 pub use motionforge_gpu::{InferencePlacement, ProviderKind, ProviderPolicy};
 #[cfg(any(feature = "cuda", feature = "coreml"))]
 use ort::ep::ExecutionProvider;
-use ort::{session::Session, value::Tensor as OrtTensor};
+use ort::{session::Session, value::TensorRef as OrtTensorRef};
 use sha2::{Digest, Sha256};
 use std::{
     collections::HashMap,
@@ -396,7 +396,10 @@ impl ProviderCapabilities {
 /// Host/runtime transfer measurements for one inference call.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct TransferMetrics {
-    /// Bytes copied into the runtime input tensor.
+    /// Bytes of temporary host input storage materialized by MotionForge before ORT execution.
+    ///
+    /// A borrowed, aligned input slice reports zero. Unaligned input requires a native-endian
+    /// conversion buffer and reports its size. Provider-internal staging is not included.
     pub input_bytes: usize,
     /// Bytes copied out of the runtime output tensor.
     pub output_bytes: usize,
@@ -986,6 +989,37 @@ impl InferenceNode {
         model: &OnnxModel,
         input: &Tensor,
     ) -> Result<(Tensor, InferenceReport), InferenceError> {
+        if input.scalar_type() != ScalarType::F32 {
+            return Err(InferenceError::UnsupportedScalarType {
+                scalar: input.scalar_type(),
+            });
+        }
+        let conversion_start = Instant::now();
+        let converted_input = if input.layout() == &self.input.layout {
+            None
+        } else {
+            Some(input.to_layout(self.input.layout.clone())?)
+        };
+        let runtime_input = converted_input.as_ref().unwrap_or(input);
+        let input_bytes = converted_input.as_ref().map_or(0, Tensor::byte_len);
+        let conversion_nanos = conversion_start.elapsed().as_nanos();
+        self.run_host_bytes(
+            model,
+            runtime_input.shape(),
+            runtime_input.bytes(),
+            input_bytes,
+            conversion_nanos,
+        )
+    }
+
+    fn run_host_bytes(
+        &self,
+        model: &OnnxModel,
+        input_shape: &[usize],
+        input_bytes: &[u8],
+        prior_materialized_bytes: usize,
+        prior_conversion_nanos: u128,
+    ) -> Result<(Tensor, InferenceReport), InferenceError> {
         if self.placement != InferencePlacement::HostStaging {
             return Err(InferenceError::UnsupportedPlacement {
                 placement: self.placement,
@@ -996,25 +1030,25 @@ impl InferenceNode {
             self.provider_policy,
             ProviderPolicy::Preferred(ref providers) if providers.first() != Some(&provider)
         );
-        if input.scalar_type() != ScalarType::F32 {
-            return Err(InferenceError::UnsupportedScalarType {
-                scalar: input.scalar_type(),
-            });
-        }
+        Tensor::validate_byte_view(
+            ScalarType::F32,
+            input_shape,
+            &self.input.layout,
+            input_bytes,
+        )?;
         let conversion_start = Instant::now();
-        let runtime_input = input.to_layout(self.input.layout.clone())?;
-        let values = runtime_input.as_f32_slice()?;
-        let conversion_nanos = conversion_start.elapsed().as_nanos();
+        let values = prepare_host_f32_input(input_bytes, element_count(input_shape)?);
+        let input_materialized_bytes = prior_materialized_bytes + values.materialized_bytes();
+        let conversion_nanos = prior_conversion_nanos + conversion_start.elapsed().as_nanos();
         let runtime_start = Instant::now();
         let mut session = model
             .session
             .lock()
             .map_err(|_| InferenceError::SessionPoisoned)?;
-        let ort_input =
-            OrtTensor::from_array((runtime_input.shape().to_vec(), values.into_boxed_slice()))
-                .map_err(|error| InferenceError::Runtime {
-                    message: error.to_string(),
-                })?;
+        let ort_input = OrtTensorRef::<f32>::from_array_view((input_shape, values.as_slice()))
+            .map_err(|error| InferenceError::Runtime {
+                message: error.to_string(),
+            })?;
         let outputs = session
             .run(ort::inputs![self.input.name.as_str() => ort_input])
             .map_err(|error| InferenceError::Runtime {
@@ -1054,7 +1088,7 @@ impl InferenceNode {
                 provider,
                 placement: self.placement,
                 transfer: TransferMetrics {
-                    input_bytes: input.byte_len(),
+                    input_bytes: input_materialized_bytes,
                     output_bytes,
                     conversion_nanos,
                 },
@@ -1516,16 +1550,17 @@ impl OnnxExternalExecutor {
         if payload.descriptor() != &binding.descriptor {
             return Err(InferenceError::HostInputDescriptorMismatch);
         }
-        let input = Tensor::from_bytes(
-            ScalarType::F32,
-            static_shape(&binding.descriptor)?,
-            node.input.layout.clone(),
-            payload.bytes().to_vec(),
-        )?;
+        if binding.descriptor.scalar != ScalarType::F32 {
+            return Err(InferenceError::UnsupportedScalarType {
+                scalar: binding.descriptor.scalar,
+            });
+        }
+        let input_shape = static_shape(&binding.descriptor)?;
         let cache_size = self.plan_cache.len();
         self.plan_cache
-            .get_or_compile(&self.model, node, input.shape(), None)?;
-        let (output, mut report) = node.run(&self.model, &input)?;
+            .get_or_compile(&self.model, node, &input_shape, None)?;
+        let (output, mut report) =
+            node.run_host_bytes(&self.model, &input_shape, payload.bytes(), 0, 0)?;
         report.decision = decision;
         report.fell_back = report.decision.fell_back;
         report.plan_reused = self.plan_cache.len() == cache_size;
@@ -1538,7 +1573,7 @@ impl OnnxExternalExecutor {
             })
             .or_else(|| pass.outputs.first())
             .ok_or(InferenceError::NoOutputs)?;
-        let output = HostTensorPayload::from_binding(output_binding, output.bytes().to_vec())
+        let output = HostTensorPayload::from_binding(output_binding, output.into_bytes())
             .map_err(InferenceError::HostPayload)?;
         Ok((vec![output], report))
     }
@@ -1583,18 +1618,13 @@ impl OnnxExternalExecutor {
 
         let input_shape = static_shape(&binding.descriptor)?;
         let conversion_start = Instant::now();
-        let input_values = payload
-            .bytes()
-            .as_chunks::<{ std::mem::size_of::<f32>() }>()
-            .0
-            .iter()
-            .map(|bytes| f32::from_ne_bytes(*bytes))
-            .collect::<Vec<_>>();
+        let input_values = prepare_host_f32_input(payload.bytes(), element_count(&input_shape)?);
         let conversion_nanos = conversion_start.elapsed().as_nanos();
-        let runtime_input = OrtTensor::from_array((input_shape, input_values.into_boxed_slice()))
-            .map_err(|error| InferenceError::Runtime {
-            message: error.to_string(),
-        })?;
+        let runtime_input =
+            OrtTensorRef::<f32>::from_array_view((input_shape.as_slice(), input_values.as_slice()))
+                .map_err(|error| InferenceError::Runtime {
+                    message: error.to_string(),
+                })?;
         let runtime_start = Instant::now();
         let (host_outputs, output_bytes) = {
             let mut session = self
@@ -1638,10 +1668,7 @@ impl OnnxExternalExecutor {
                         actual: actual_shape,
                     });
                 }
-                let bytes = values
-                    .iter()
-                    .flat_map(|value| value.to_ne_bytes())
-                    .collect::<Vec<_>>();
+                let bytes = output_f32_bytes(values);
                 output_bytes = output_bytes.saturating_add(bytes.len());
                 host_outputs.push(
                     HostTensorPayload::from_binding(output, bytes)
@@ -1654,7 +1681,7 @@ impl OnnxExternalExecutor {
             provider: self.provider,
             placement: InferencePlacement::HostStaging,
             transfer: TransferMetrics {
-                input_bytes: payload.bytes().len(),
+                input_bytes: input_values.materialized_bytes(),
                 output_bytes,
                 conversion_nanos,
             },
@@ -1699,6 +1726,47 @@ fn static_shape(
         motionforge_gpu::TensorShape::Static(shape) => Ok(shape.clone()),
         motionforge_gpu::TensorShape::Symbolic(_) => Err(InferenceError::SymbolicShapeUnsupported),
     }
+}
+
+enum HostF32Input<'a> {
+    Borrowed(&'a [f32]),
+    Owned(Vec<f32>),
+}
+
+impl HostF32Input<'_> {
+    fn as_slice(&self) -> &[f32] {
+        match self {
+            Self::Borrowed(values) => values,
+            Self::Owned(values) => values,
+        }
+    }
+
+    fn materialized_bytes(&self) -> usize {
+        match self {
+            Self::Borrowed(_) => 0,
+            Self::Owned(values) => values.len() * std::mem::size_of::<f32>(),
+        }
+    }
+}
+
+fn prepare_host_f32_input(bytes: &[u8], expected_elements: usize) -> HostF32Input<'_> {
+    if let Ok(values) = bytemuck::try_cast_slice::<u8, f32>(bytes)
+        && values.len() == expected_elements
+    {
+        return HostF32Input::Borrowed(values);
+    }
+
+    let values = bytes
+        .as_chunks::<{ std::mem::size_of::<f32>() }>()
+        .0
+        .iter()
+        .map(|chunk| f32::from_ne_bytes(*chunk))
+        .collect();
+    HostF32Input::Owned(values)
+}
+
+fn output_f32_bytes(values: &[f32]) -> Vec<u8> {
+    bytemuck::cast_slice(values).to_vec()
 }
 
 fn validate_shape(shape: &[usize]) -> Result<(), InferenceError> {
@@ -1885,6 +1953,69 @@ mod graph_signature_tests {
         };
 
         assert_eq!(signature_hash_for_external_pass(&pass).unwrap(), expected);
+    }
+}
+
+#[cfg(test)]
+mod host_tensor_input_tests {
+    use super::*;
+
+    #[test]
+    fn aligned_host_f32_bytes_are_borrowed_without_changing_bits() {
+        let values = [1.25_f32, -0.0, f32::from_bits(0x7fc0_1234)];
+        let bytes: &[u8] = bytemuck::cast_slice(&values);
+
+        match prepare_host_f32_input(bytes, values.len()) {
+            HostF32Input::Borrowed(actual) => assert_eq!(
+                actual
+                    .iter()
+                    .map(|value| value.to_bits())
+                    .collect::<Vec<_>>(),
+                values.map(f32::to_bits)
+            ),
+            HostF32Input::Owned(_) => panic!("aligned host bytes should use the borrowed path"),
+        }
+    }
+
+    #[test]
+    fn unaligned_host_f32_bytes_use_the_safe_native_endian_copy_path() {
+        let values = [1.25_f32, -0.0, f32::from_bits(0x7fc0_1234)];
+        let source: &[u8] = bytemuck::cast_slice(&values);
+        let mut storage = Vec::with_capacity(source.len() + 1);
+        storage.push(0);
+        storage.extend_from_slice(source);
+
+        match prepare_host_f32_input(&storage[1..], values.len()) {
+            HostF32Input::Owned(actual) => assert_eq!(
+                actual
+                    .iter()
+                    .map(|value| value.to_bits())
+                    .collect::<Vec<_>>(),
+                values.map(f32::to_bits)
+            ),
+            HostF32Input::Borrowed(_) => panic!("offset host bytes must use the copy path"),
+        }
+    }
+}
+
+#[cfg(test)]
+mod host_tensor_output_tests {
+    use super::*;
+
+    #[test]
+    fn output_f32_bytes_preserve_native_endian_bit_patterns() {
+        let values = [
+            1.25_f32,
+            -0.0,
+            f32::from_bits(0x7fc0_1234),
+            f32::from_bits(0xff80_0000),
+        ];
+        let expected = values
+            .iter()
+            .flat_map(|value| value.to_ne_bytes())
+            .collect::<Vec<_>>();
+
+        assert_eq!(output_f32_bytes(&values), expected);
     }
 }
 

@@ -187,7 +187,19 @@ fn model_bound_graph_builder_executes_through_the_public_host_adapter() {
     assert_eq!(report.decision.input_copies, 1);
     assert_eq!(report.decision.output_copies, 2);
     assert!(!report.decision.fell_back);
-    assert_eq!(report.transfer.input_bytes, input_bytes.len());
+    let expected_materialized_input_bytes = if input_bytes
+        .as_ptr()
+        .align_offset(std::mem::align_of::<f32>())
+        == 0
+    {
+        0
+    } else {
+        input_bytes.len()
+    };
+    assert_eq!(
+        report.transfer.input_bytes,
+        expected_materialized_input_bytes
+    );
     assert_eq!(
         report.transfer.output_bytes,
         expected_output.len() + expected_sum.len()

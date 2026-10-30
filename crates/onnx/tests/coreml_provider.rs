@@ -53,7 +53,17 @@ fn coreml_execution_is_host_staged_and_reports_provider() {
 
     assert_eq!(report.provider, ProviderKind::CoreMl);
     assert_eq!(report.placement, InferencePlacement::HostStaging);
-    assert_eq!(report.transfer.input_bytes, input.byte_len());
+    let expected_input_materialization = if input
+        .bytes()
+        .as_ptr()
+        .align_offset(std::mem::align_of::<f32>())
+        == 0
+    {
+        0
+    } else {
+        input.byte_len()
+    };
+    assert_eq!(report.transfer.input_bytes, expected_input_materialization);
     assert_eq!(report.decision.input_copies, 1);
     assert_eq!(report.decision.output_copies, 1);
     assert!(!report.decision.fell_back);

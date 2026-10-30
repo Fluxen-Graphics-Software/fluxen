@@ -1,12 +1,9 @@
-use motionforge_core::{
-    AlphaMode, ColorMetadata, ColorSpace, Extent, FrameDesc, PixelFormat, ResourceDimension,
-    TensorLayout as CoreTensorLayout, TextureDesc, TextureUsage, Timestamp,
-};
+use motionforge_core::TensorLayout as CoreTensorLayout;
 use motionforge_gpu::{
     ExternalInferencePass, ExternalTensorBinding, HostTensorPayload,
-    InferencePlacement as GraphPlacement, ProviderKind as GraphProvider,
-    ProviderPolicy as GraphProviderPolicy, RenderGraph, SegmentedExecutor, TensorDescriptor,
-    TensorMemory, TensorResource, TensorShape, TraceBackend,
+    InferencePlacement as GraphPlacement, Pass, ProviderKind as GraphProvider,
+    ProviderPolicy as GraphProviderPolicy, RenderGraph, TensorDescriptor, TensorMemory,
+    TensorResource, TensorShape,
 };
 use motionforge_onnx::{
     InferenceNode, InferencePlacement as OnnxPlacement, ModelDescriptor, OnnxExternalExecutor,
@@ -23,29 +20,6 @@ fn fixture_path(label: &str) -> PathBuf {
     let model = add_relu_model();
     fs::write(&path, model).expect("write deterministic ONNX fixture");
     path
-}
-
-fn frame() -> FrameDesc {
-    FrameDesc {
-        index: 0,
-        timestamp: Timestamp(0.0),
-        image: TextureDesc {
-            dimension: ResourceDimension::D2,
-            extent: Extent {
-                width: 1,
-                height: 1,
-                depth: 1,
-            },
-            format: PixelFormat::Rgba8,
-            usage: TextureUsage::STORAGE,
-            mip_levels: 1,
-            array_layers: 1,
-        },
-        color: ColorMetadata {
-            color_space: ColorSpace::Srgb,
-            alpha_mode: AlphaMode::Opaque,
-        },
-    }
 }
 
 fn graph_tensor_descriptor() -> TensorDescriptor {
@@ -200,6 +174,70 @@ fn provider_adapter_is_an_external_executor_and_preserves_host_staging() {
 }
 
 #[test]
+fn direct_node_borrows_matching_f32_input_and_materializes_only_layout_conversion() {
+    let model_path = fixture_path("direct-input-borrow");
+    let config = RuntimeConfig::from_env().unwrap();
+    let model = match OnnxModel::load(&model_path, config) {
+        Ok(model) => model,
+        Err(error) if std::env::var_os("MOTIONFORGE_REQUIRE_ONNX").is_none() => {
+            eprintln!("SKIP: ONNX Runtime prerequisite unavailable: {error}");
+            let _ = fs::remove_file(model_path);
+            return;
+        }
+        Err(error) => panic!("MOTIONFORGE_REQUIRE_ONNX=1 requires direct inference: {error}"),
+    };
+    let node = InferenceNode::new(
+        TensorBinding::new("input", motionforge_onnx::TensorLayout::NHWC).unwrap(),
+    )
+    .with_output(TensorBinding::new("output", motionforge_onnx::TensorLayout::NHWC).unwrap());
+
+    let matching = Tensor::f32(
+        vec![1, 1, 2, 1],
+        motionforge_onnx::TensorLayout::NHWC,
+        vec![-2.0, 2.0],
+    )
+    .unwrap();
+    let (matching_output, matching_report) = node.run(&model, &matching).unwrap();
+    assert_eq!(matching_output.f32_values().unwrap(), vec![0.0, 3.0]);
+    assert_eq!(matching_report.transfer.input_bytes, 0);
+    assert_eq!(matching_report.decision.input_copies, 1);
+    assert_eq!(matching_report.placement, OnnxPlacement::HostStaging);
+    let _ = fs::remove_file(model_path);
+}
+
+#[test]
+fn direct_node_materializes_differing_f32_layout_without_changing_values() {
+    let model_path = fixture_path("direct-layout-conversion");
+    let config = RuntimeConfig::from_env().unwrap();
+    let model = match OnnxModel::load(&model_path, config) {
+        Ok(model) => model,
+        Err(error) if std::env::var_os("MOTIONFORGE_REQUIRE_ONNX").is_none() => {
+            eprintln!("SKIP: ONNX Runtime prerequisite unavailable: {error}");
+            let _ = fs::remove_file(model_path);
+            return;
+        }
+        Err(error) => panic!("MOTIONFORGE_REQUIRE_ONNX=1 requires direct inference: {error}"),
+    };
+    let node = InferenceNode::new(
+        TensorBinding::new("input", motionforge_core::TensorLayout::NHWC).unwrap(),
+    )
+    .with_output(TensorBinding::new("output", motionforge_core::TensorLayout::NHWC).unwrap());
+    let converted = Tensor::f32(
+        vec![1, 1, 1, 2],
+        motionforge_core::TensorLayout::NCHW,
+        vec![-2.0, 2.0],
+    )
+    .unwrap();
+    let (converted_output, converted_report) = node.run(&model, &converted).unwrap();
+    assert_eq!(converted_output.f32_values().unwrap(), vec![0.0, 3.0]);
+    assert_eq!(converted_output.shape(), &[1, 1, 2, 1]);
+    assert_eq!(converted_report.transfer.input_bytes, converted.byte_len());
+    assert_eq!(converted_report.decision.input_copies, 1);
+    assert_eq!(converted_report.placement, OnnxPlacement::HostStaging);
+    let _ = fs::remove_file(model_path);
+}
+
+#[test]
 fn graph_segmented_executor_invokes_real_cpu_provider_with_typed_host_payloads() {
     let model_path = fixture_path("graph");
     let config = RuntimeConfig::from_env().unwrap();
@@ -252,13 +290,25 @@ fn graph_segmented_executor_invokes_real_cpu_provider_with_typed_host_payloads()
             .collect(),
     )
     .unwrap();
-    let mut executor = SegmentedExecutor::new(
-        TraceBackend::new(),
-        OnnxExternalExecutor::new(model, node).unwrap(),
-    );
-    let (_report, outputs) = executor
-        .execute_host_staged(&frame(), &plan, &[payload])
+    let inference_pass = plan
+        .passes()
+        .iter()
+        .find_map(|pass| match pass {
+            Pass::ExternalInference(pass) => Some(pass),
+            _ => None,
+        })
+        .expect("legacy graph contains its ONNX operation");
+    let mut executor = OnnxExternalExecutor::new(model, node).unwrap();
+    let (outputs, report) = executor
+        .execute_host_staged_with_report(inference_pass, std::slice::from_ref(&payload))
         .unwrap();
+    assert_eq!(
+        report.transfer.input_bytes, 0,
+        "aligned legacy graph input must be borrowed without a full-payload temporary"
+    );
+    assert_eq!(report.transfer.output_bytes, 8);
+    assert_eq!(report.decision.input_copies, 1);
+    assert_eq!(report.decision.output_copies, 1);
     assert_eq!(outputs.len(), 1);
     let values = outputs[0]
         .bytes()

@@ -1,29 +1,65 @@
 use motionforge::{
-    AlphaMode, ColorMetadata, ColorSpace, ComputePass, ExternalInferencePass,
-    ExternalTensorBinding, FrameDesc, InferencePlacement, OnnxModel, ProviderKind, ProviderPolicy,
-    RenderGraph, RuntimeConfig, ScalarType, SegmentedExecutor, TensorConversionKind,
-    TensorConversionPass, TensorConversionPlacement, TensorDescriptor, TensorLayout, TensorMemory,
-    TensorResource, TensorShape, TextureDesc, TextureUsage, Timestamp, WgpuBackend,
-    WgpuHostTensorBridge,
+    AlphaMode, ColorMetadata, ColorSpace, ComputePass, ExternalInferencePass, FrameDesc, OnnxModel,
+    Pass, ProviderKind, ProviderPolicy, RenderGraph, RuntimeConfig, ScalarType, SegmentedExecutor,
+    TensorConversionKind, TensorConversionPass, TensorConversionPlacement, TensorDescriptor,
+    TensorLayout, TensorMemory, TensorResource, TensorShape, TextureDesc, TextureUsage, Timestamp,
+    WgpuBackend, WgpuHostTensorBridge,
     inference::{InferenceNode, Tensor},
 };
 use std::{
     fs,
+    process::Command,
     time::{Duration, Instant},
 };
 
-use motionforge::inference::{OnnxExternalExecutor, TensorBinding};
+use motionforge::{
+    graph::HostTensorPayload,
+    inference::{OnnxExternalExecutor, TensorBinding},
+};
 
 const WIDTH: u32 = 640;
 const HEIGHT: u32 = 360;
 const WARMUPS: usize = 3;
 const SAMPLES: usize = 15;
+const LEGACY_WARMUPS: usize = 5;
+const LEGACY_SAMPLES: usize = 31;
 
 fn main() {
-    if let Err(error) = run() {
+    let result = if std::env::var_os("MOTIONFORGE_ONNX_BENCH_LEGACY_ONLY").is_some() {
+        run_legacy_only()
+    } else {
+        run().and_then(|()| benchmark_legacy_in_child())
+    };
+    if let Err(error) = result {
         eprintln!("ONNX benchmark failed: {error}");
         std::process::exit(1);
     }
+}
+
+fn benchmark_legacy_in_child() -> Result<(), Box<dyn std::error::Error>> {
+    let status = Command::new(std::env::current_exe()?)
+        .env("MOTIONFORGE_ONNX_BENCH_LEGACY_ONLY", "1")
+        .status()?;
+    if !status.success() {
+        return Err(format!("legacy ONNX benchmark process exited with {status}").into());
+    }
+    Ok(())
+}
+
+fn run_legacy_only() -> Result<(), Box<dyn std::error::Error>> {
+    let model_path = std::env::temp_dir().join(format!(
+        "motionforge-onnx-legacy-benchmark-{}.onnx",
+        std::process::id()
+    ));
+    fs::write(&model_path, add_relu_model(HEIGHT as u64, WIDTH as u64))?;
+    let config = RuntimeConfig::from_env()?;
+    let model = OnnxModel::load(&model_path, config)?;
+    let node = InferenceNode::new(TensorBinding::new("input", TensorLayout::NHWC)?)
+        .with_output(TensorBinding::new("output", TensorLayout::NHWC)?)
+        .with_provider_policy(ProviderPolicy::required(ProviderKind::Cpu));
+    benchmark_legacy_graph_provider(model, &node, tensor_descriptor(), &input_values())?;
+    let _ = fs::remove_file(model_path);
+    Ok(())
 }
 
 fn run() -> Result<(), Box<dyn std::error::Error>> {
@@ -68,8 +104,24 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
     };
     let backend_init = backend_init_start.elapsed();
 
-    let (plan, input) = build_graph(frame_desc.image, tensor_desc.clone(), &model, &node)?;
-    let mut executor = SegmentedExecutor::new(backend, OnnxExternalExecutor::new(model, node)?);
+    let (plan, input, input_tensor) = build_graph(frame_desc.image, tensor_desc.clone(), &model)?;
+    let inference_pass = plan
+        .passes()
+        .iter()
+        .find_map(|pass| match pass {
+            Pass::ExternalInference(pass) => Some(pass),
+            _ => None,
+        })
+        .ok_or("benchmark graph is missing its model-bound inference pass")?;
+    let mut external_executor = OnnxExternalExecutor::for_graph(model)?;
+    benchmark_graph_provider(
+        &mut external_executor,
+        inference_pass,
+        input_tensor,
+        tensor_desc.clone(),
+        &input_values,
+    )?;
+    let mut executor = SegmentedExecutor::new(backend, external_executor);
     let mut bridge = WgpuHostTensorBridge::new();
     let frame = FrameDesc {
         index: 0,
@@ -183,12 +235,86 @@ fn benchmark_provider(
     Ok(())
 }
 
+fn benchmark_legacy_graph_provider(
+    model: OnnxModel,
+    node: &InferenceNode,
+    descriptor: TensorDescriptor,
+    values: &[f32],
+) -> Result<(), Box<dyn std::error::Error>> {
+    let mut graph = RenderGraph::new();
+    let mut input_resource = TensorResource::new("legacy-input", descriptor.clone());
+    input_resource.external = true;
+    let graph_node = node.add_to_graph(
+        &mut graph,
+        model.descriptor(),
+        input_resource,
+        TensorResource::new("legacy-output", descriptor.clone()),
+    )?;
+    let plan = graph.finish()?;
+    let pass = plan
+        .passes()
+        .iter()
+        .find_map(|pass| match pass {
+            Pass::ExternalInference(pass) => Some(pass),
+            _ => None,
+        })
+        .ok_or("legacy graph has no inference operation")?;
+    let payload = HostTensorPayload::new(graph_node.input, descriptor, float_bytes(values))?;
+    let mut executor = OnnxExternalExecutor::new(model, node.clone())?;
+    for _ in 0..LEGACY_WARMUPS {
+        let (outputs, _) =
+            executor.execute_host_staged_with_report(pass, std::slice::from_ref(&payload))?;
+        validate_single_host_output(&outputs, values)?;
+    }
+
+    let mut wall = Vec::with_capacity(LEGACY_SAMPLES);
+    let mut materialized_input_bytes = 0;
+    let mut output_bytes = 0;
+    let mut output_checksum = 0;
+    for _ in 0..LEGACY_SAMPLES {
+        let start = Instant::now();
+        let (outputs, report) =
+            executor.execute_host_staged_with_report(pass, std::slice::from_ref(&payload))?;
+        wall.push(start.elapsed());
+        validate_single_host_output(&outputs, values)?;
+        materialized_input_bytes = report.transfer.input_bytes;
+        output_bytes = report.transfer.output_bytes;
+        output_checksum = outputs
+            .first()
+            .map_or(0, |output| checksum_bytes(output.bytes()));
+    }
+    wall.sort_unstable();
+    let median = wall[wall.len() / 2];
+    let p95 = wall[(wall.len() * 95).div_ceil(100) - 1];
+    let raw_samples = wall
+        .iter()
+        .map(|sample| format!("{:.3}", sample.as_secs_f64() * 1_000.0))
+        .collect::<Vec<_>>()
+        .join(",");
+    println!(
+        "benchmark=onnx_legacy_graph_provider_only width={WIDTH} height={HEIGHT} provider=CPU placement=HostStaging warm_median_ms={:.3} p95_ms={:.3} input_materialized_bytes={} output_bytes={} samples={} warmups={} samples_ms=[{raw_samples}] checksum={output_checksum}",
+        median.as_secs_f64() * 1_000.0,
+        p95.as_secs_f64() * 1_000.0,
+        materialized_input_bytes,
+        output_bytes,
+        LEGACY_SAMPLES,
+        LEGACY_WARMUPS,
+    );
+    Ok(())
+}
+
 fn build_graph(
     image: TextureDesc,
     tensor: TensorDescriptor,
     model: &OnnxModel,
-    node: &InferenceNode,
-) -> Result<(motionforge::RenderPlan, motionforge::TextureId), Box<dyn std::error::Error>> {
+) -> Result<
+    (
+        motionforge::RenderPlan,
+        motionforge::TextureId,
+        motionforge::graph::TensorId,
+    ),
+    Box<dyn std::error::Error>,
+> {
     let mut graph = RenderGraph::new();
     let source = graph.import_texture(image)?;
     let source_bytes = float_bytes(&input_values());
@@ -197,7 +323,6 @@ fn build_graph(
     let provider_texture = graph.create_texture(image)?;
     let output = graph.create_texture(image)?;
     let input_tensor = graph.create_tensor(TensorResource::new("input", tensor.clone()))?;
-    let output_tensor = graph.create_tensor(TensorResource::new("output", tensor.clone()))?;
     let final_tensor = graph.create_tensor(TensorResource::new("final", tensor.clone()))?;
     let prefix_shader = motionforge::ShaderId::new("motionforge.bench.onnx.prefix");
     graph.register_wgsl(prefix_shader.clone(), IDENTITY_SHADER)?;
@@ -219,23 +344,15 @@ fn build_graph(
             upload_copies: 0,
         },
     })?;
-    graph.add_external_inference_pass(ExternalInferencePass {
-        label: "benchmark.onnx.add-relu".into(),
-        operation: "onnx.inference".into(),
-        identity: model.descriptor().operation_identity(node),
-        inputs: vec![ExternalTensorBinding {
-            name: "input".into(),
-            tensor: input_tensor,
-            descriptor: tensor.clone(),
-        }],
-        outputs: vec![ExternalTensorBinding {
-            name: "output".into(),
-            tensor: output_tensor,
-            descriptor: tensor.clone(),
-        }],
-        provider: motionforge::ProviderPolicy::required(motionforge::ProviderKind::Cpu),
-        placement: InferencePlacement::HostStaging,
-    })?;
+    let inference_outputs = model
+        .inference()
+        .input("input", input_tensor)
+        .output("output", tensor.clone())
+        .provider(ProviderPolicy::required(ProviderKind::Cpu))
+        .attach(&mut graph)?;
+    let output_tensor = inference_outputs
+        .tensor("output")
+        .map_err(|error| format!("model-bound inference output lookup failed: {error}"))?;
     graph.add_tensor_conversion_pass(TensorConversionPass {
         label: "benchmark.host-to-image".into(),
         kind: TensorConversionKind::TensorToImage,
@@ -266,7 +383,75 @@ fn build_graph(
             upload_copies: 0,
         },
     })?;
-    Ok((graph.finish()?, source))
+    Ok((graph.finish()?, source, input_tensor))
+}
+
+fn benchmark_graph_provider(
+    executor: &mut OnnxExternalExecutor,
+    pass: &ExternalInferencePass,
+    input: motionforge::graph::TensorId,
+    descriptor: TensorDescriptor,
+    values: &[f32],
+) -> Result<(), Box<dyn std::error::Error>> {
+    let payload = HostTensorPayload::new(input, descriptor, float_bytes(values))?;
+    for _ in 0..WARMUPS {
+        let (outputs, _) =
+            executor.execute_host_staged_with_report(pass, std::slice::from_ref(&payload))?;
+        validate_single_host_output(&outputs, values)?;
+    }
+    let mut wall = Vec::with_capacity(SAMPLES);
+    let mut conversion_nanos = Vec::with_capacity(SAMPLES);
+    let mut input_materialized_bytes = 0;
+    let mut final_output = None;
+    for _ in 0..SAMPLES {
+        let start = Instant::now();
+        let (outputs, report) =
+            executor.execute_host_staged_with_report(pass, std::slice::from_ref(&payload))?;
+        wall.push(start.elapsed());
+        conversion_nanos.push(report.transfer.conversion_nanos);
+        input_materialized_bytes = report.transfer.input_bytes;
+        validate_single_host_output(&outputs, values)?;
+        final_output = outputs.into_iter().next();
+    }
+    let wall_median = median_duration(&mut wall);
+    let conversion_median = median_u128(&mut conversion_nanos);
+    println!(
+        "benchmark=onnx_graph_provider_only width={WIDTH} height={HEIGHT} provider=CPU placement=HostStaging warm_median_ms={:.3} conversion_median_us={:.1} input_materialized_bytes={} output_bytes={} samples={} warmups={} checksum={}",
+        wall_median.as_secs_f64() * 1_000.0,
+        conversion_median as f64 / 1_000.0,
+        input_materialized_bytes,
+        final_output
+            .as_ref()
+            .map_or(0, |output| output.bytes().len()),
+        SAMPLES,
+        WARMUPS,
+        final_output.map_or(0, |output| checksum_bytes(output.bytes())),
+    );
+    Ok(())
+}
+
+fn validate_single_host_output(
+    outputs: &[HostTensorPayload],
+    input: &[f32],
+) -> Result<(), Box<dyn std::error::Error>> {
+    if outputs.len() != 1 {
+        return Err(format!(
+            "expected one model-bound host output, got {}",
+            outputs.len()
+        )
+        .into());
+    }
+    let expected = float_bytes(&expected_values(input));
+    if outputs[0].bytes() != expected {
+        return Err("model-bound provider output differs from the Add+ReLU CPU reference".into());
+    }
+    Ok(())
+}
+
+fn checksum_bytes(bytes: &[u8]) -> u64 {
+    bytes.iter().fold(0xcbf29ce484222325, |hash, byte| {
+        (hash ^ u64::from(*byte)).wrapping_mul(0x100000001b3)
+    })
 }
 
 fn validate_outputs(

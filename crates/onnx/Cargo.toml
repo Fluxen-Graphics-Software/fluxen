@@ -20,6 +20,7 @@ webgpu = ["ort/webgpu"]
 [dependencies]
 motionforge-core.workspace = true
 motionforge-gpu.workspace = true
+bytemuck.workspace = true
 ort = { version = "2.0.0-rc.15", default-features = false, features = ["std", "ndarray", "load-dynamic", "api-27"] }
 sha2 = "0.10"
 thiserror.workspace = true
