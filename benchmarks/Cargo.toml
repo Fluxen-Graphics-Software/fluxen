@@ -7,4 +7,4 @@ license.workspace = true
 repository.workspace = true
 
 [dependencies]
-motionforge = { workspace = true, features = ["onnx"] }
+motionforge = { workspace = true, features = ["onnx", "scientific"] }

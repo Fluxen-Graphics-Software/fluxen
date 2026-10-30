@@ -130,7 +130,7 @@ fn benchmark_case(
     let jump_rounds = (u32::BITS - (edge_count as u32 - 1).leading_zeros()).max(1);
     let declared_passes = 8 + usize::try_from(jump_rounds).unwrap_or(usize::MAX) * 2;
     let fixed_readback_bytes = output.byte_len;
-    let estimated_storage_bytes = edge_count * 40;
+    let estimated_storage_bytes = edge_count * 36;
     let graph_build_start = Instant::now();
     let mut session = GraphSession::new_buffer_output(
         graph,

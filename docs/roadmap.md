@@ -8,6 +8,14 @@ multipart/deep EXR transport and packet-level VFR encoding are now implemented b
 facade. The supported EXR matrix includes flat/deep scanline and one-level tiled parts with
 half/float channels and portable metadata.
 
+The 0.1 readiness/performance pass converted scientific Euclidean distance to exact O(P) CPU work,
+reduced nine-source unordered Panorama registration about 15.8x through per-source GPU feature
+reuse, and reduced default-budget full-HD Object Marker latency about 6x with tile-local component
+propagation and parallel status checks. `make ci` and strict-GPU workspace tests pass, but
+crates.io packaging currently requires unpublished sibling crates and no hosted CI workflow is
+configured. The detailed release plan and remaining gates are in
+`docs/plans/release-readiness-0.1.md`; this is not a published-release readiness claim.
+
 This roadmap describes the implementation path from the current GPU video library to a
 reusable engine for professional ImageJ/Nuke-like applications. MotionForge remains an engine
 and library, not a GUI application or a scene-based game engine.
@@ -111,30 +119,27 @@ and visual review.
 
 ### Semantic graph-node APIs
 
-Continue the same configured `GraphNode`/`RenderGraph::attach` model after Multifocus:
+The semantic nodes for Object Marker, Multifocus, and Panorama use the same
+`GraphNode`/`RenderGraph::attach` model. Object Marker uses `ObjectMarkerNode::new(input)` or
+`ObjectMarkerNode::with_config(input, config)` and returns graph-local label/status and optional
+contour resources. Readback and ring decoding remain explicit through `GraphSession`. Multifocus
+accepts owned RGBA8 images and performs CPU registration/crop preparation before declaring GPU
+warps and fusion. Panorama accepts graph-local textures in arbitrary order and registers all pairs
+on GPU. Each capability's accepted inputs, failure results, and non-goals are documented in
+`docs/public-api.md` and its verification report.
 
-1. `ObjectMarkerNode::autosplit` as a bounded semantic operation returning typed graph-local label,
-   status, and optional contour resources. Readback and output decoding remain caller-managed via
-   `GraphSession`.
-2. `PanoramaNode::new(Vec<TextureId>)` provides an ordered, arbitrary-source-count fixed-canvas
-   path. It runs adjacent registrations and weighted source accumulation through one GPU graph;
-   exact-minimal-canvas output remains an explicit staged advanced workflow.
+### Panorama foundation (superseded by the unordered implementation)
 
-The low-level algorithm builders remain usable for applications that need custom compositions.
-
-### Panorama foundation
-
-The public graph API supports GPU integer-translation registration between same-size RGBA8 frames,
-two-image stitching, a staged exact-union workflow, and `PanoramaNode::new(Vec<TextureId>)` for a
-fixed caller-selected canvas. The semantic node registers adjacent captures and accumulates weighted
-RGBA from any runtime input count in one graph submission. A storage-buffer layout/status record is
-available for explicit readback. Seven reproducible synthetic inputs are compared pixel-by-pixel
-with an independent CPU weighted-accumulation reference. Inputs must be power-of-two with at least
-30% overlap per adjacent registered edge. General image registration,
-general-photo SIFT/RANSAC matching, subpixel or projective alignment, panorama-wide optimization,
-parallax handling, Graph Cut, and multiband blending remain open. See
-`docs/audits/2026-10-29/api-unification/panorama/` and
-`docs/audits/2026-10-28/panorama-grid/` for the decision and evidence.
+The original adjacent-capture description and seven-input fixture are historical. The current
+`PanoramaNode` performs unordered all-pairs registration, GPU pose solving, redundant-edge checks,
+and weighted accumulation for arbitrary runtime source counts in one graph submission. Its
+acceptance fixture contains nine shuffled 512×512 crops and checks every caller-order placement,
+output pixels, exclusive markers, and all six joins. Inputs must be same-size RGBA8 images with
+power-of-two dimensions of at least 8×8, a connected overlap graph, distinct translation matches,
+and at least 30% common area for accepted pairs. The caller supplies fixed canvas bounds; pair
+registration is O(N²). Rotation, scale, perspective, general-photo SIFT/RANSAC, parallax handling,
+exposure correction, Graph Cut, and multiband blending remain outside this slice. See
+`docs/audits/2026-10-29/panorama-unordered/verification.md`.
 
 ## Phase 1 — Spatial dispatch contract
 
@@ -448,9 +453,10 @@ tracking, Dice/IoU/boundary-F1/Hausdorff metrics with explicit empty and spacing
 real 3D 6/18/26 connected components with calibrated volume measurements. The
 `scientific-workflow` example verifies thresholding, segmentation metrics, tracking, registration,
 and 3D measurements through JSON/CSV artifacts. It explicitly labels ONNX as an external staging
-boundary rather than a graph node. GPU lowering, affine/deformable registration, 3D morphology,
-watershed, distance transforms, deconvolution, surface extraction, Arrow/Parquet, and Python
-bindings remain follow-up work.
+boundary rather than a graph node. A CPU Euclidean distance transform is implemented; its
+scalability optimization is tracked in `docs/plans/release-readiness-0.1.md`. GPU lowering,
+affine/deformable registration, 3D morphology and watershed, deconvolution, surface extraction,
+Arrow/Parquet, and Python bindings remain follow-up work.
 
 Goal: turn the primitives into useful, benchmarked workflows rather than a list of algorithms.
 
@@ -490,11 +496,11 @@ microscopy, industrial inspection, and temporal video workflows.
 
 #### S5 — First-class graph construction
 
-Status: in progress. `OnnxModel::inference` now provides a model-bound builder that creates named
-graph outputs and an `ExternalInferencePass` through the public `motionforge` facade. Applications
-do not assemble the internal pass vocabulary or import `motionforge-gpu`/`motionforge-onnx` to
-describe a model. The old `InferenceNode` path remains adapter-internal while the remaining direct
-execution and image-effect integration are migrated.
+Status: complete for model-bound graph construction. `OnnxModel::inference` provides a builder
+that creates named graph outputs and an `ExternalInferencePass` through the public `motionforge`
+facade. Applications do not assemble the internal pass vocabulary or import
+`motionforge-gpu`/`motionforge-onnx` to describe a model. Host-staged execution remains explicit;
+provider-native device execution and zero-copy are not implied.
 
 Exit criteria:
 

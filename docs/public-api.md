@@ -79,6 +79,9 @@ parameters; it does not add an intermediate image or a graph pass. Host-buffer r
 extent, validated `[x, y]` spacing, and row-major distance values. Read pixels through `values()`;
 use `into_values()` to move the existing allocation into an API that accepts a `Vec<f64>`.
 Spacing retains the caller's units, and distances are reported in those same units.
+The exact anisotropic Euclidean transform uses a separable O(P) CPU algorithm and preserves
+positive infinity when the mask has no background pixels. The calculation is a host algorithm;
+there is no implicit graph upload or GPU submission.
 
 This is a pre-1.0 migration from `Vec<f64>`: use `distance.values()` instead of iterating the
 returned value directly. `distance_transform_with_config` returns the same typed image.

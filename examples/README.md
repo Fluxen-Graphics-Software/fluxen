@@ -24,10 +24,11 @@ ownership; those are integration contracts, not a third recommended processing m
   ordered history commit, and discontinuity reset;
 - `blend/main.rs` — decode two owned image sequences and compose them with a Photoshop-style blend mode and a generated alpha mask;
 - `exr/main.rs` — write and round-trip flat, tiled, multipart, deep-scanline, and deep-tiled EXR;
-- `scientific_chunked/main.rs` — open OME-Zarr metadata without loading pixels, threshold one chunk at a time, and preserve calibration under a bounded row-major executor;
+- `scientific_chunked/main.rs` — open local, one-scale, uncompressed U16 OME-Zarr data without loading a full image, threshold chunks, and preserve calibration under a bounded row-major executor;
 - `temporal_effects/main.rs` — write temporal blend, denoise, interpolation, and rolling-shutter outputs;
 - `descriptors/main.rs` — validate semantic image metadata, memory budgets, ROI selection, and tile lowering;
-- `vfr/main.rs` — write exact irregular packet timestamps through the public VFR writer;
+- `vfr/main.rs` — write irregular frame timestamps with the packet-level VFR writer and inspect
+  encoded packet PTS;
 - `runtime/main.rs` — open an image sequence with `FrameRateSpec::Auto`, report progress, and
   stop cooperatively through `CancellationToken`;
 - `video_pipeline/main.rs` — decode a real video file, process its frames through `GraphSession`,
@@ -38,9 +39,10 @@ ownership; those are integration contracts, not a third recommended processing m
   closing, gradient, top-hat, and black-hat transforms and write GPU outputs;
 - `object_marker/main.rs` — run GPU HSL segmentation on a tracked 640x360 showcase image,
   with separate tiny fixtures for autosplit, hole filling, and bounded polygon tracing;
-- `panorama/main.rs` — estimate four horizontal and vertical pairwise translations on the GPU,
-  read four compact control texels, validate a 2×2 cycle, and feather the union canvas in a second
-  graph;
+- `multifocus/main.rs` — register and fuse the checked-in 15-frame focus stack with one
+  `MultifocusNode`, then write the image and registration report;
+- `panorama/main.rs` — shuffle nine overlapping captures, estimate all image-pair translations,
+  solve placements, and blend them in one `PanoramaNode` graph submission;
 - `gpu_storage/main.rs` — execute a texture-input/storage-buffer-output graph through
   `GraphSession`, submit two frames without recompilation, and verify ordered typed readback;
 - `allocation_plan/main.rs` — inspect the neutral `RenderPlan::allocation_plan` contract,
@@ -51,7 +53,8 @@ ownership; those are integration contracts, not a third recommended processing m
 - `color_management/input/` — tracked HDR/profile conversion fixture;
 - `post_correction/input/` — tracked post-correction source fixture;
 - `object_marker/input/showcase-001.png` — tracked 640x360 deterministic segmentation scene;
-- `panorama/input/` — tracked synthetic 512x512 RGBA8 panorama crops for a 2×2 grid;
+- `panorama/input/` — nine tracked synthetic 512x512 RGBA8 crops from a 3×3 scene, supplied in a
+  shuffled order to exercise arbitrary-order registration;
 - `object_marker/input/` — tiny edge fixtures remain dedicated to GPU boundary and polygon tests;
 - `volume/input/` — documents the procedural volume source;
 - `lut/input/` — contains the tracked `.cube` LUT source;

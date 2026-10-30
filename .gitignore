@@ -11,6 +11,16 @@ result-*
 /docs/audits/2026-10-29/*
 !/docs/audits/2026-10-29/api-unification/
 !/docs/audits/2026-10-29/api-unification/**
+!/docs/audits/2026-10-30/
+/docs/audits/2026-10-30/*
+!/docs/audits/2026-10-30/panorama-coarse-ncc-layout/
+!/docs/audits/2026-10-30/panorama-coarse-ncc-layout/**
+!/docs/audits/2026-10-30/multifocus-exact-scoring/
+!/docs/audits/2026-10-30/multifocus-exact-scoring/**
+!/docs/audits/2026-10-30/performance-max/
+!/docs/audits/2026-10-30/performance-max/**
+!/docs/audits/2026-10-30/object-marker-theoretical-performance/
+!/docs/audits/2026-10-30/object-marker-theoretical-performance/**
 /docs/decisions/
 /vendor/
 **/output/*

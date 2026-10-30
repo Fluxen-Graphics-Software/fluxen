@@ -1,5 +1,289 @@
 # MotionForge Status
 
+This file is a chronological implementation log. The latest dated entries at the top describe the
+current implementation; older `Current state`, `Active slice`, and `Next actions` sections are
+historical snapshots and may be superseded by later entries. The current release-readiness work is
+tracked in `docs/plans/release-readiness-0.1.md`.
+
+## 2026-10-30 Object Marker watershed convergence bound
+
+The high-level `ObjectMarkerNode` uses executor-driven runtime continuation through `GraphSession`
+while preserving the existing node/config/session call shapes. Its configured watershed budget sets
+the initial chunk; later GPU chunks repeat while the status word is 1. The low-level fixed-budget
+graph helper remains unchanged. A strict Metal 320x320 disk converges with an initial budget of 1,
+and a 4097-pixel single-marker corridor matches the independent CPU recurrence beyond the former
+4096-round ceiling. A retained frame-resource lease keeps ping-pong buffers alive across submissions.
+`poll_outputs_completed` now advances at most one asynchronous GPU submission per call and never
+waits synchronously for convergence. Up to four repeated chunks share one four-byte status readback;
+the 4097-pixel adversarial case uses at most six submissions instead of 18 and passes for two
+in-flight frames. A three-sample release benchmark on four 640x360 and 1920x1080 sparse/grid scenes
+showed mixed latency versus the 256-round default, so no speedup is claimed and the default remains
+256. The initial outputs are still copied before continuation status is known, then copied again at
+completion; this redundant work remains a performance opportunity. Details and the matched
+performance study are in
+`docs/audits/2026-10-30/object-marker-theoretical-performance/runtime-convergence-design.md`.
+
+The synchronous four-neighbor watershed has a universal `F`-round bound for a mask with `F`
+foreground pixels and at least one marker: each changing round permanently labels at least one
+previously-zero pixel, and one final unchanged round observes convergence. The bound is sharp for a
+single-marker serpentine. A strict Metal test confirms the 17x17, 161-pixel snake exhausts at 160
+rounds and converges at 161, matching the independent CPU recurrence exactly. The extent-only safe
+bound is `W * H`; the tighter foreground count is not host-available before execution. The earlier
+4096-round cap and eagerly expanded static render plan prevented a practical universal guarantee on
+larger images. Raising the cap would create an impractically large plan; the executor/session
+continuation now supplies the needed control flow without expanding the static plan. Research and
+exact proof are in
+`docs/audits/2026-10-30/object-marker-theoretical-performance/watershed-universal-bound.md`.
+
+## 2026-10-30 ONNX legacy graph host-copy reduction
+
+The legacy `OnnxExternalExecutor` now borrows aligned F32 input bytes and moves the runtime output
+buffer into its graph payload, removing two MotionForge-side full-tensor clones per call. The graph
+contract verifies exact Add+ReLU values, zero temporary input materialization, and unchanged
+HostStaging copy counts. Required ONNX Runtime tests pass (28 tests). A local 640x360 synthetic
+CPU-provider A/B measured median-of-run-medians of 0.879 ms before and 0.712 ms after, with matching
+checksums; this is fixture-specific timing, not an end-to-end GPU or general model speedup. GPU
+staging remains unchanged. A subsequent strict release run measured 0.664 ms provider-only,
+0.691 ms through the legacy graph adapter, and 5.218 ms end-to-end with two GPU submissions and
+11.06 MB of readback/upload traffic; the full-path timing is unpaired and not attributed to this
+change. See
+`docs/audits/2026-10-30/performance-max/onnx-legacy-host-copy.md`.
+
+## 2026-10-30 Multifocus GPU control-stage boundary
+
+The largest remaining known non-marker workload is Multifocus registration: its public node runs
+the 14 CPU adjacent-pair registrations before graph compilation because output-to-input transforms,
+confidence checks, and the automatic crop determine the static warp graph. `RenderPlan` cannot
+currently resume construction from a GPU-produced control buffer. The next GPU attempt therefore
+needs a measured graph/session control stage: GPU registration, compact control readback, validated
+crop planning, then the existing fusion graph. No disconnected kernel or fake GPU acceleration was
+added. Exact required evidence and scope are recorded in
+`docs/audits/2026-10-30/performance-max/multifocus-gpu-control-boundary.md`.
+
+## 2026-10-30 Panorama direct-control and Multifocus scheduling follow-up
+
+Object Marker was explicitly skipped for this continuation. Multifocus thread-count sweeps at one,
+four, and eight Rayon threads kept identical registration fingerprints; complete node preparation
+medians were 651/639/620 ms and pair-batch medians were 649/654/610 ms. The small, fixture-specific
+spread did not justify changing nested pair/scorer scheduling. Panorama was tested for removing
+one RGBA8 control-pack pass and intermediate texture per unordered pair. Although the candidate
+passed the strict 25-test Metal node suite, `make examples-quality`, and visual review, alternating
+11-sample full-path benchmarks did not show a repeatable speedup: the stable second baseline was
+faster than both candidate runs for N=2/4/6/9 and at 1024² N=9. The production change and its
+proposal-only graph assertion were removed. Measurements, test-first failure, pixel and visual
+evidence, and the rejection reason are in
+`docs/audits/2026-10-30/performance-max/panorama-direct-control-decision.md`.
+
+## 2026-10-30 Panorama, ONNX, Object Marker, and Multifocus performance pass
+
+An opt-in `ObjectMarkerComponentSolver::PointerJumping` now performs direct 8-neighbor minimum
+propagation plus parent-pointer jumps, with the configured budget and the existing checked status
+contract. It preserves canonical row-major labels when converged; the synchronous finite-round
+solver remains default and unchanged. The CPU recurrence oracle exhaustively checks all 65,536 4x4
+masks. Strict Metal fixtures cover empty/full/diagonal/checkerboard and fragmented masks, one-tile
+and cross-tile serpents, partial workgroups, and an exhausted 24-round cross-tile case. A 48-round
+run converged the 33x33 snake.
+The 640x360 touching-disk example exhausted at 32 rounds and succeeded at 64; the example's
+pointer-jump default is therefore 64, with an environment override for other masks.
+The complete 11-sample Object Marker benchmark at 24 component rounds produced bitwise-identical
+labels to the synchronous 256-round reference on all four sparse/grid fixtures at 640x360 and
+1920x1080. It reduced labels-only medians from 56.4/87.4/248.7/668.7 ms to 20.2/20.1/56.4/71.5
+ms respectively, with candidate p95 values 25.1/21.4/59.1/75.1 ms. The plan shrank from 793 to
+329 passes without contours and from 840–846 to 376–382 with contours. Separate contour runs also
+showed lower candidate medians, but GPU timing varied substantially between runs; this is a
+device-specific candidate, not an interleaved A/B or universal speed guarantee. Full evidence and
+the adversarial round-count limitation are in
+`docs/audits/2026-10-30/object-marker-theoretical-performance/pointer-jump-design.md` and
+`verification.md`.
+
+The Object Marker theoretical-performance/configurability audit confirms exact O(P) distance
+transform work and records the current Metal full-pipeline baseline. `ObjectMarkerConfig` now has
+independent component and watershed iteration budgets (default 256 each), plus explicit luminance
+versus red-channel threshold source and ellipse versus rectangle cleanup shape. Defaults preserve
+the previous output. A Metal smoke
+benchmark with 256/128 rounds showed 128 watershed rounds exhaust on the Full HD sparse fixture;
+the 256/256 run completed all four workloads. No lower default is claimed. At 1920x1080, the
+11-sample labels-only medians are 223.4–233.0 ms and contour medians 291.2–301.7 ms across
+sparse/grid fixtures. Strict Metal Object Marker suites (45 tests total), full `make ci`, and
+`make examples-quality` pass, including the external facade consumer. The API remains bounded to
+RGBA8 2D, fixed connectivity/smoothing, radius <=250, budget <=4096, and contour capacity 2,796,202
+pixels. A Q=2 watershed batching attempt was slower end-to-end and was rejected. Replacing the
+dominant fixed-budget component/watershed passes requires a separately specified convergence contract; evidence and limits are in
+`docs/audits/2026-10-30/object-marker-theoretical-performance/`.
+
+The tile-activity CCL candidate was removed after a matched Metal A/B. It preserved exact
+finite-budget labels/status on multi-tile fixtures and accelerated fragmented-grid masks, but
+regressed the isolated CCL stage by 6–8% and complete sparse-object workloads by 17–20%. The
+complete grid workload improved, so the behavior depends strongly on topology; it is not a safe
+unconditional route. A multi-tile budget oracle remains for the next CCL candidate. Full matched
+results are in `docs/audits/2026-10-30/performance-max/object-marker-tile-activity.md`.
+
+A local boundary guard also passed exact label/status tests and improved the isolated stage by
+9–11%, but repeated complete-pipeline samples did not confirm a whole-node win and several outputs
+regressed. The shader change was reverted; see
+`docs/audits/2026-10-30/performance-max/object-marker-boundary-guard.md`.
+
+The exact Object Marker distance transform reduced full graph plus readback medians by 3.9–5.9%
+at 640x360 and 14.3–27.2% at 1920x1080; the node also shares one Gaussian blur. A Q=2 exact tiled
+watershed prototype preserved labels/status but slowed every tested full workload by 11.7–26.7%;
+production code was reverted. A proposed 8-connected local-round cap was rejected after a
+counterexample showed a 16×16 foreground serpentine whose path exceeds 30 steps. The new exact GPU
+oracle covers that case and finite-budget status. A larger tile-component equivalence algorithm is
+the remaining candidate and needs separate design/test work.
+An isolated GPU stage profile now measures components at 35.2 ms (640x360) and 121.9 ms
+(1920x1080), while watershed with precomputed inputs measures 27.3 ms and 44.9 ms. These are
+diagnostic runs with noisy tails, not additive full-pipeline attribution. The watershed fixture
+does not use upstream Object Marker outputs.
+The profile now includes the exact FH distance stage: 5.5 ms at 640x360 and 13.8 ms at 1920x1080,
+including 3.69/33.18 MB RGBA32Float readback. A second run measured components at 21.1/109.6 ms
+and watershed at 13.2/32.2 ms. This points first at CCL, not a PBA+ distance-transform port; the
+CCL's finite-budget semantics and long-serpentine counterexample remain hard constraints.
+
+Object Marker contour ping-pong buffers now use three `u32` words per edge slot by packing edge
+state into the successor index. The two intermediate storage bindings shrink from 128 MiB to 96 MiB
+at the previous 2,097,152-pixel cap, raising the typed contour capacity to 2,796,202 pixels while
+keeping the final wire format unchanged. Required Metal GPU oracles pass for compact masks and the
+previously rejected 2,100,225-pixel fixture, with exact per-slot agreement against the CPU cycle
+oracle. This remains a bounded GPU capacity, not an unbounded image promise.
+
+Object Marker distance now always uses the exact separable O(P) transform. Its row and column axes
+are batched into graph passes around one reusable scratch buffer of at most 128 MiB, eliminating the
+quadratic scan fallback. Required Metal tests compared all 16,781,312 pixels and channels at
+4096x4097 against an independent analytic reference with zero mismatches. An 11-sample GPU run
+measured 85.984 ms median and 106.412 ms p95 including two validation dispatches and a four-byte
+readback; it is not a paired speedup claim. Full RGBA32Float readback above 256 MiB still exceeds
+the available adapter's buffer limit. Components/watershed and contour storage remain separate open
+limits; see `docs/audits/2026-10-30/object-marker-tiled-distance/verification.md`.
+
+The Panorama reducer now finds peak and runner-up with a deterministic 256-lane GPU workgroup.
+The matched Metal benchmark improved median latency by 16.7–29.5% at 512² with 2–6 sources, 26.9%
+at 512²/9 sources, and 62.6% at 1024²/9 sources. Raw reducer values match a CPU oracle bit-for-bit;
+all 25 strict Panorama tests and `make examples-quality` passed. The benchmark reads placement
+metadata but not final panorama pixels; decoded-pixel/seam checks and visual inspection passed.
+
+ONNX aligned F32 input now avoids a temporary 3.69 MB MotionForge materialization per 640x360
+call; the isolated output serializer improved 9.4%. Strict ONNX Runtime and wgpu HostStaging tests
+pass. A new full staged wall-time measurement was not paired with old code, so no end-to-end time
+gain is claimed; representative model/provider and true provider interop remain open.
+
+Exact parallel Multifocus candidate scoring accelerates the 14-pair registration batch in one
+comparison, but a later sequential run found no full-node median win (0.760 s with one Rayon thread
+versus 0.775 s with four). An affine-coefficient cache also failed to show a repeatable full-node
+gain in paired runs and was reverted; its exact-order contract test remains. The exhaustive
+fallback evaluates about 301,401 transform candidates and 1,200 proxy samples each on hard pairs.
+Log-polar phase proposals remain a larger quality-gated follow-up.
+
+An exact affine sample-basis cache now removes repeated per-sample rotation/scale multiply-adds
+from that exhaustive fallback. Every score bit and candidate ordering matches the original scorer
+in a deterministic contract test. Two release runs measured 0.716/0.721 s for the 14-pair batch
+and 0.713/0.723 s for `MultifocusNode`, versus a pre-change 1.918/1.706 s; fingerprints are
+identical. The baseline p95 was noisy and the comparison is pre/post rather than interleaved, so
+the measured gain is fixture-specific. See
+`docs/audits/2026-10-30/performance-max/multifocus-affine-sample-basis.md`.
+
+Strict Metal Object Marker/Panorama suites, strict ONNX host-adapter execution, workspace
+warnings-denied Clippy, formatting, and `make examples-quality` passed. The visual review found no
+new segmentation/contour defects or panorama seams. Full measurements, rejected candidates,
+literature, and visual evidence are in `docs/audits/2026-10-30/performance-max/` and linked audits.
+This remains an active optimization effort, not proof of a global maximum; the follow-up candidates
+are being tested against exact output contracts and complete-pipeline timings.
+
+## 2026-10-30 algorithm-efficiency and GPU-residency implementation
+
+The algorithm-efficiency and GPU-residency plans are consolidated in
+`docs/plans/algorithm-efficiency-and-gpu-residency.md`. The first bounded optimization is the
+scientific Hausdorff path: sparse sets use pairwise scans, while denser sets use the existing exact
+anisotropic CPU EDT above a conservative measured threshold. Boundary F1 uses an exact row-indexed
+candidate search with pairwise fallback for small sets and near-maximum radii. Extreme spacing uses
+a robust `hypot` path; ordinary spacing retains the prior fast `mul_add`/`sqrt` calculation.
+
+The latest 256×256 density sweep measured Hausdorff at 5.477 ms direct versus 2.436 ms hybrid at
+1/32 density (2.25× faster), while 1/64 remained effectively even (1.515/1.516 ms). The latest
+512×512 sparse 1/4096 run measured direct/hybrid at 0.342/0.344 ms; dense 50% masks measured 2.736
+ms at 256×256 and 12.728 ms at 512×512 with reference comparison explicitly skipped above its
+runtime cap. A 64×64 checkerboard was about 70× faster with EDT. Results are host-specific and the
+threshold is intentionally conservative. Science tests (38), the public facade scientific workflow
+test, warnings-denied science Clippy, formatting, and both release benchmark binaries passed.
+Detailed contracts and raw samples are in
+`docs/audits/2026-10-29/algorithm-efficiency/verification.md`. The repository-wide capability audit
+and further implementation slices remain open; no public API changed. Dense CPU Lucas–Kanade uses a
+separable row-ring accumulation at radius 5 and above, improving release medians 28× at 320×240 and
+29× at 640×360. GPU dense flow now uses a three-pass separable moment sum for radii >=5 while
+retaining the direct one-pass shader at r1/r3. Strict Metal tests cover radii 1/3/5/9/16, flat and
+low-contrast fields, exact borders, and a near-cutoff singularity case. Eleven-sample paired GPU
+benchmarks show the separable path faster at all tested r>=5 cases: 640×360 r5/r9/r16 submit-to-ready
+2.203/1.306, 5.204/1.776, and 11.089/1.932 ms; Full HD r5/r9/r16 15.266/7.677, 40.822/11.021, and
+113.524/13.105 ms (direct/separable). The two full-size RGBA32Float maps use 63.3 MiB at 1920×1080;
+measured results include both input uploads and apply to the tested M1 Pro Metal adapter. The
+one-pass workgroup cache was benchmarked and removed after losing to direct at all tested radii.
+Detailed numeric tolerances, GPU/CPU timings, scratch cost, and required-GPU evidence are in
+`docs/audits/2026-10-30/algorithm-efficiency/dense-optical-flow-verification.md` and
+`benchmarks/README.md`.
+Boundary F1 now uses an exact row-indexed candidate search for dense/local-radius workloads, with a
+measured pairwise fallback for small sets and near-maximum radii. A dense random 256×256 case fell
+from about 1.30 s to 8.31 ms; 128×128 checkerboard fell from about 91 ms to 0.82 ms. Tests cover
+quotient rounding, overflow, image edges, and thresholds around the image diagonal. Full details are
+in `docs/audits/2026-10-29/algorithm-efficiency/boundary-f1-range-lookup-verification.md`.
+
+## 2026-10-29 release-readiness performance continuation
+
+The readiness plan is a living audit, not a release declaration. This pass removed the
+per-label O(KP) scan from 2D/3D region tables (up to 233x/178x on dense-label fixtures), removed a
+3.69 MB temporary F32 input materialization from aligned model-bound ONNX graph calls, and removed
+per-cell neighbor-vector allocations from CPU connected components (1.7–2.5x in three 2D fixtures,
+1.17x in one 3D fixture). Exact facade oracles cover sparse labels, aligned/unaligned ONNX tensor
+bits, and 2D/3D connectivity modes.
+
+`CARGO_NET_OFFLINE=true nix develop --command make ci` passed formatting, warnings-denied Clippy,
+all workspace/all-target tests, 67 wgpu backend tests, every registered example and decoded-pixel
+oracle, and a fresh external facade consumer. A separate `MOTIONFORGE_REQUIRE_GPU=1` workspace run
+passed before the final CPU connected-component change; the integrated `make ci` after that change
+also executed and passed the GPU backend tests. ONNX and region-table benchmark methodology and
+remaining Multifocus/provider/package/hosted-CI work are tracked in
+`docs/plans/release-readiness-0.1.md`.
+
+## 2026-10-29 performance profile and compact contours
+
+Object Marker contour output now uses two `u32` words per edge slot. The decoder reconstructs the
+same signed doubled area from its ordered grid corners, so cycle IDs, rank order, labels, winding,
+and returned rings remain unchanged. This removes the redundant GPU area buffer/pass and cuts fixed
+contour readback by one third: 7,372,800 bytes at 640x360 and 66,355,200 bytes at 1920x1080. The
+complete Object Marker readback is 8,294,404 / 74,649,604 bytes. Strict GPU tests passed: 26 Object
+Marker, 8 node, and 3 contour integration tests. Repeated full-HD timings overlapped the prior run;
+the verified improvement is transfer volume, not a claimed stable latency increase. Visual review
+of the refreshed autosplit images found intact disk boundaries and contours.
+
+The nine-source Panorama layout was exercised at 1024x1024 with a shuffled input order; placements
+exactly doubled from 512x512, status was Ready, and execution used 72 MiB of per-source feature
+buffers. A coarse-luminance cache candidate was tested and reverted after failing to produce a
+reliable end-to-end win at both resolutions. Multifocus profiling found four slow registration
+pairs at 0.505–0.632 s each; GPU registration remains an architectural follow-up because graph crop
+and warp extents are fixed before execution. The remaining release blockers are representative
+ONNX/provider evidence, hosted CI, and dependency distribution. See the readiness plan for full
+measurements and verification commands.
+
+## 2026-10-29 release readiness and GPU performance follow-up
+
+The exact scientific Euclidean distance transform is now separable O(P) CPU work and retains its
+anisotropic units and edge semantics. Panorama computes luminance/high-pass features once per source
+on GPU and reuses them across pair checks; the warmed nine-source release case fell from 12.616 s
+to 0.800 s (about 15.8x) with the same one-submission layout and pixel oracle. Object Marker now
+uses tile-local GPU component propagation and parallel component/watershed status reductions; its
+default-budget 1920x1080 sparse/grid cases complete in 0.377/0.570 s, about 6x faster than the
+earlier 512-round baseline, with status, labels, rings, and readback size preserved.
+
+Integrated `make ci` passed formatting, workspace Clippy, all workspace/all-target tests,
+`make examples-quality`, and a fresh external facade consumer. The full workspace test suite also
+passed with `MOTIONFORGE_REQUIRE_GPU=1` on the available Metal GPU. Visual review found no new
+Panorama seams or Object Marker segmentation/contour defects.
+
+MotionForge remains experimental and unpublished. Release packaging is not ready: a facade-only
+`cargo package --no-verify` dry run fails because its sibling dependency `motionforge-algorithms`
+is not published. Internal crates need an ordered registry release or the project must adopt a
+Git/workspace distribution route; no hosted CI workflow is configured. Multifocus and ONNX have
+only synthetic/current fixture benchmarks, so broader representative workload evidence remains
+open. See `docs/plans/release-readiness-0.1.md` for the gates and exact evidence.
+
 ## 2026-10-29 order-independent GPU panorama
 
 The panorama follow-up removes dependence on input order while preserving `PanoramaNode` and the
@@ -10,9 +294,9 @@ pair content is checked with luminance and local high-pass correlation. GPU pose
 accepted edges by full-resolution content score, and weaker contradictory redundant edges are
 rejected while stronger contradictions remain typed failures. The required-GPU panorama suite
 passes 21/21, including a strong inconsistent-cycle case, the 512×512 off-grid case, and a
-nine-source shuffled fixture with exact
-caller-order placements. The nine-source example completes in one submission with 229 graph
-passes, 20 allocation slots, 18 peak live resources, and a 12.0-second measured execution on the
+nine-source shuffled fixture with exact caller-order placements. The nine-source example completes
+in one submission with 229 graph passes, 20 allocation slots, 18 peak live resources, and a
+12.0-second measured execution on the
 current device. `verify-examples` passes and the visual oracle found all four markers and six joins
 continuous, without visible gaps or doubled edges. Full audit evidence is in
 `docs/audits/2026-10-29/panorama-unordered/verification.md`.
@@ -968,7 +1252,7 @@ explicit flat-only EXR feature policy, HDR-safe output behavior for standard col
 bounded ordered `GraphSession`, and a release benchmark harness under `benchmarks/`.
 The detailed handoff is in `docs/audits/2026-10-25-roadmap-1-6/`.
 
-## Current state
+## Current state (historical snapshot)
 
 `GraphSession` caches the validated render-plan topology for graphs whose input descriptor remains
 unchanged. Each frame replaces only the upload payload and reuses its allocation; backend frame
@@ -1202,7 +1486,7 @@ alpha/luminance matte selection, Naga validation, facade contracts, and real wgp
 covered. Matte and confidence inputs are intentionally mutually exclusive so the graph has one
 unambiguous visibility policy per flare effect.
 
-## Active slice
+## Active slice (historical snapshot)
 
 The graph-first runtime now has unified typed outputs, ordered tensor-conversion steps, real
 host-staged ONNX execution, logical/resource-handle allocation reports, semantic pointwise fusion,
@@ -1290,7 +1574,7 @@ encoding. They remain tracked in `docs/audits/2026-10-25-roadmap-1-7/implementat
 - Full workspace tests require the repository Nix devShell because `ffmpeg-sys-next` needs FFmpeg
   headers, libraries, and pkg-config metadata.
 
-## Next actions
+## Next actions (historical snapshot; see the current release-readiness plan)
 
 1. Integrate `ImageDocument` into the planned `FramePayload` envelope, keeping packed video as the
    zero-overhead fast path and making document flattening explicit and lossy.

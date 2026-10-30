@@ -19,8 +19,9 @@
 
 </div>
 
-> **Status: experimental / pre-0.1.** MotionForge is usable for experiments, demos, research
-> and early integrations. The public API may change before the first stable release.
+> **Status: experimental 0.1.0 development; no release has been published.** MotionForge is
+> usable for experiments, demos, research and early integrations. The public API may change before
+> the first stable release.
 
 ## Overview
 
@@ -42,8 +43,8 @@ feature matches, remains on the CPU where it is more appropriate.
 
 ## Quick start
 
-MotionForge is not published as a stable crates.io release yet. Use the repository dependency while
-the project is pre-0.1:
+MotionForge 0.1.0 is under experimental development and has not been published to crates.io. Use
+the repository dependency until a release is available:
 
 ```sh
 cargo add motionforge --git https://codeberg.org/sacrilegewastaken/motionforge
@@ -147,16 +148,18 @@ or execution API.
 | Compositing | Photoshop-style blend modes, opacity, alpha modes, masks and layer-oriented graph operations |
 | Optical effects | Procedural multi-source optical flares, occlusion, confidence maps and animation |
 | Inference | Optional ONNX Runtime graph operations with named tensors and explicit host-staged provider boundaries |
-| Scientific processing | GPU segmentation and distance fields, measurements, tracking, registration, volumes, and OME-TIFF/OME-Zarr data |
+| Scientific processing | CPU Euclidean distance transforms, calibrated metrics, registration, tracking and volumes; local uncompressed U16 grayscale OME-TIFF and one-scale OME-Zarr adapters |
 | Formats | RGBA8, RGBA16, RGBA16Float, RGBA32Float, 3D textures and custom WGSL resources |
-| Professional IO | Flat/tiled/multipart/deep EXR, named channels, metadata, packet-level VFR and FFmpeg transport |
+| Professional IO | Flat/tiled/multipart/deep EXR, named channels, metadata, packet-level VFR writing and FFmpeg transport |
 | Backends | wgpu by default, native Metal on macOS, backend-neutral graph contracts for future runtimes |
 
-Multi-image nodes are attached to the same `RenderGraph` as other operations. For example,
-`PanoramaNode::new(images)` accepts captures in arbitrary order and performs pair matching, pose
-solving, validation, and weighted stitching on the GPU. It requires a connected overlap graph and a
-caller-selected output canvas; see the [panorama example](examples/panorama/README.md) and the
-[public API guide](docs/public-api.md#gpu-translation-panorama) for its limits and configuration.
+Multi-image nodes are attached to the same `RenderGraph` as other operations. `PanoramaNode::new`
+accepts captures in arbitrary order and performs pair matching, pose solving, validation, and
+weighted stitching on the GPU. Its current contract is translation-only with same-size power-of-two
+inputs, a connected overlap graph, and a caller-selected output canvas. `MultifocusNode` accepts
+owned RGBA8 frames; registration and crop preparation run synchronously on the CPU before GPU
+warping and fusion. See the [panorama example](examples/panorama/README.md) and
+[public API guide](docs/public-api.md#gpu-translation-panorama) for details and limits.
 
 Custom effects can be declared through the public `ShaderEffect` API:
 
@@ -184,8 +187,9 @@ resources, output formats, graph metadata or temporal requirements.
 ## Benchmarks
 
 The repository contains reproducible benchmarks for the nine-effect frame pipeline, Object Marker
-contours, and ONNX host-staged inference. Run the frame-pipeline benchmark in the Nix development
-shell:
+contours and full segmentation, unordered Panorama source-count scaling, CPU Multifocus registration,
+scientific distance transforms, and ONNX host-staged inference. Run the frame-pipeline benchmark in
+the Nix development shell:
 
 ```sh
 MOTIONFORGE_BENCH_ITERATIONS=128 \
@@ -220,6 +224,33 @@ development GPU. The packed output transfers 11.06 MB per mask, 25% less than th
 the benchmark has not shown a consistent overall time reduction. Set
 `MOTIONFORGE_CONTOUR_BENCH_FULL_HD=1` for a `1920x1080` stress run. Current full-HD rectangle
 timing is about 502 ms, so this path is not presented as real-time processing.
+
+### Object Marker complete segmentation
+
+The graph-native Object Marker benchmark includes thresholding, distance/marker generation,
+connected components, watershed, contour generation, readback, and ring decoding:
+
+```sh
+make bench-object-marker
+```
+
+At the default 256-round budget on an Apple M1 Pro, release medians were 62/86 ms for sparse/grid
+masks at 640x360 and 377/570 ms at 1920x1080. All cases converged with the same label/ring counts;
+Full HD uses 107.8 MB readback. The Full HD timings are about 6x below the earlier 512-round
+baseline; see [benchmark methodology and limitations](benchmarks/README.md).
+
+### Panorama source-count scaling
+
+The shuffled unordered panorama benchmark covers 2–9 same-size 512x512 inputs:
+
+```sh
+make bench-panorama-scaling
+```
+
+The nine-source Apple M1 Pro release median is 0.800 s for registration, pose solving, blending
+dispatches, and layout readback, down from 12.616 s after source feature reuse. The graph remains
+one submission; it uses 18 MiB of transient per-source feature buffers. Final stitched pixels are
+checked separately by `make examples-quality`.
 
 ### ONNX host-staged inference
 
@@ -301,8 +332,8 @@ integration tests, example verification and visual-oracle review for image-proce
 
 ## Project status and roadmap
 
-The project is currently pre-0.1. The first public milestone focuses on a fast, composable 2D
-video/image library with a stable high-level facade and an extensible graph underneath.
+The project is in experimental 0.1.0 development. The initial scope is a composable 2D video/image
+library with a graph-first facade; the public API can evolve before the first stable release.
 
 Planned follow-up work includes broader kernel specialization, more automatic graph scheduling,
 decoder-to-GPU transport improvements, expanded backend coverage, and a future WASM target. The
