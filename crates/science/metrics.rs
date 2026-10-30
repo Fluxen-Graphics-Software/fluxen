@@ -1,7 +1,10 @@
 //! Deterministic segmentation validation metrics with physical-distance semantics.
 
-use crate::BinaryMask;
+use crate::{BinaryMask, distance_transform};
 use motionforge_core::Unit;
+
+const HAUSDORFF_PAIRWISE_COMPARISONS_PER_PIXEL_LIMIT: u128 = 24;
+const BOUNDARY_RANGE_INDEX_MIN_COMPARISONS: u128 = 4_096;
 
 /// Errors returned by segmentation metric evaluation.
 #[derive(Clone, Debug, PartialEq)]
@@ -160,6 +163,7 @@ pub fn boundary_f1(
     config: MetricConfig,
 ) -> Result<f64, MetricError> {
     ensure_extent(reference, prediction)?;
+    let robust_norm = robust_norm_required(config.spacing);
     let reference_boundary = boundary_points(reference);
     let prediction_boundary = boundary_points(prediction);
     match (
@@ -170,17 +174,31 @@ pub fn boundary_f1(
         (true, false) | (false, true) => return Ok(0.0),
         (false, false) => {}
     }
+    let maximum_distance = maximum_image_distance(
+        [reference.width(), reference.height()],
+        config.spacing,
+        robust_norm,
+    );
+    if config.boundary_tolerance >= maximum_distance {
+        return Ok(1.0);
+    }
     let recall = fraction_within(
         &reference_boundary,
         &prediction_boundary,
+        [reference.width(), reference.height()],
+        maximum_distance,
         config.spacing,
         config.boundary_tolerance,
+        robust_norm,
     );
     let precision = fraction_within(
         &prediction_boundary,
         &reference_boundary,
+        [reference.width(), reference.height()],
+        maximum_distance,
         config.spacing,
         config.boundary_tolerance,
+        robust_norm,
     );
     Ok(if precision + recall == 0.0 {
         0.0
@@ -200,12 +218,23 @@ pub fn hausdorff(
     config: MetricConfig,
 ) -> Result<HausdorffDistance, MetricError> {
     ensure_extent(reference, prediction)?;
+    let robust_norm = robust_norm_required(config.spacing);
     let reference_points = foreground_points(reference);
     let prediction_points = foreground_points(prediction);
-    let reference_to_prediction =
-        directed_hausdorff(&reference_points, &prediction_points, config.spacing);
-    let prediction_to_reference =
-        directed_hausdorff(&prediction_points, &reference_points, config.spacing);
+    let reference_to_prediction = directed_hausdorff(
+        &reference_points,
+        &prediction_points,
+        prediction,
+        config.spacing,
+        robust_norm,
+    )?;
+    let prediction_to_reference = directed_hausdorff(
+        &prediction_points,
+        &reference_points,
+        reference,
+        config.spacing,
+        robust_norm,
+    )?;
     Ok(HausdorffDistance {
         reference_to_prediction,
         prediction_to_reference,
@@ -279,39 +308,276 @@ fn boundary_points(mask: &BinaryMask) -> Vec<[u32; 2]> {
         .collect()
 }
 
+struct BoundaryRowIndex<'a> {
+    points: &'a [[u32; 2]],
+    row_offsets: Vec<usize>,
+}
+
+impl<'a> BoundaryRowIndex<'a> {
+    fn new(points: &'a [[u32; 2]], height: u32) -> Option<Self> {
+        let row_count = usize::try_from(height).ok()?.checked_add(1)?;
+        let mut row_offsets = Vec::new();
+        row_offsets.try_reserve_exact(row_count).ok()?;
+        row_offsets.resize(row_count, 0);
+
+        let mut point_index = 0;
+        for row in 0..height {
+            row_offsets[row as usize] = point_index;
+            while points.get(point_index).is_some_and(|point| point[1] == row) {
+                point_index += 1;
+            }
+        }
+        if point_index != points.len() {
+            return None;
+        }
+        row_offsets[height as usize] = points.len();
+        Some(Self {
+            points,
+            row_offsets,
+        })
+    }
+
+    fn row_range(&self, row: u32, min_x: u32, max_x: u32) -> &[[u32; 2]] {
+        let row_index = row as usize;
+        let row_start = self.row_offsets[row_index];
+        let row_end = self.row_offsets[row_index + 1];
+        let row_points = &self.points[row_start..row_end];
+        let start = row_points.partition_point(|point| point[0] < min_x);
+        let end = row_points.partition_point(|point| point[0] <= max_x);
+        &row_points[start..end]
+    }
+
+    fn has_match<F>(
+        &self,
+        point: [u32; 2],
+        image_extent: [u32; 2],
+        radius: [u32; 2],
+        spacing: [f64; 2],
+        tolerance: f64,
+        distance: F,
+    ) -> bool
+    where
+        F: Fn([u32; 2], [u32; 2], [f64; 2]) -> f64 + Copy,
+    {
+        let [width, height] = image_extent;
+        let min_x = point[0].saturating_sub(radius[0]);
+        let max_x = point[0].saturating_add(radius[0]).min(width - 1);
+        let min_y = point[1].saturating_sub(radius[1]);
+        let max_y = point[1].saturating_add(radius[1]).min(height - 1);
+        (min_y..=max_y).any(|row| {
+            self.row_range(row, min_x, max_x)
+                .iter()
+                .any(|&candidate| distance(point, candidate, spacing) <= tolerance)
+        })
+    }
+}
+
 fn fraction_within(
+    source: &[[u32; 2]],
+    target: &[[u32; 2]],
+    image_extent: [u32; 2],
+    maximum_distance: f64,
+    spacing: [f64; 2],
+    tolerance: f64,
+    robust_norm: bool,
+) -> f64 {
+    let radius = [
+        conservative_radius(tolerance, spacing[0], image_extent[0]),
+        conservative_radius(tolerance, spacing[1], image_extent[1]),
+    ];
+    let pairwise_comparisons = source.len() as u128 * target.len() as u128;
+    let [width, height] = image_extent;
+    let query_area = candidate_span(radius[0], width) * candidate_span(radius[1], height);
+    let pixel_count = width as u128 * height as u128;
+    let covers_image = query_area == pixel_count;
+    let near_maximum_distance = tolerance >= maximum_distance * 0.9;
+    let prefer_pairwise = pairwise_comparisons <= BOUNDARY_RANGE_INDEX_MIN_COMPARISONS
+        || (covers_image && near_maximum_distance);
+
+    if !prefer_pairwise && let Some(index) = BoundaryRowIndex::new(target, height) {
+        return if robust_norm {
+            fraction_with_index(
+                source,
+                &index,
+                image_extent,
+                radius,
+                spacing,
+                tolerance,
+                physical_distance_robust,
+            )
+        } else {
+            fraction_with_index(
+                source,
+                &index,
+                image_extent,
+                radius,
+                spacing,
+                tolerance,
+                physical_distance_fast,
+            )
+        };
+    }
+
+    if robust_norm {
+        fraction_within_pairwise(source, target, spacing, tolerance, physical_distance_robust)
+    } else {
+        fraction_within_pairwise(source, target, spacing, tolerance, physical_distance_fast)
+    }
+}
+
+fn conservative_radius(tolerance: f64, spacing: f64, extent: u32) -> u32 {
+    let maximum_radius = extent - 1;
+    let quotient = tolerance / spacing;
+    if !quotient.is_finite() || quotient >= maximum_radius as f64 {
+        return maximum_radius;
+    }
+    let guarded_radius = quotient.ceil() + 1.0;
+    if !guarded_radius.is_finite() || guarded_radius >= maximum_radius as f64 {
+        maximum_radius
+    } else {
+        guarded_radius as u32
+    }
+}
+
+fn candidate_span(radius: u32, extent: u32) -> u128 {
+    (2 * radius as u128 + 1).min(extent as u128)
+}
+
+fn maximum_image_distance(image_extent: [u32; 2], spacing: [f64; 2], robust_norm: bool) -> f64 {
+    let far_corner = [image_extent[0] - 1, image_extent[1] - 1];
+    if robust_norm {
+        physical_distance_robust([0, 0], far_corner, spacing)
+    } else {
+        physical_distance_fast([0, 0], far_corner, spacing)
+    }
+}
+
+fn fraction_within_pairwise<F>(
     source: &[[u32; 2]],
     target: &[[u32; 2]],
     spacing: [f64; 2],
     tolerance: f64,
-) -> f64 {
+    distance: F,
+) -> f64
+where
+    F: Fn([u32; 2], [u32; 2], [f64; 2]) -> f64 + Copy,
+{
     let matched = source
         .iter()
-        .filter(|&&point| nearest_distance(point, target, spacing) <= tolerance)
+        .filter(|&&point| {
+            target
+                .iter()
+                .any(|&candidate| distance(point, candidate, spacing) <= tolerance)
+        })
         .count();
     matched as f64 / source.len() as f64
 }
 
-fn directed_hausdorff(source: &[[u32; 2]], target: &[[u32; 2]], spacing: [f64; 2]) -> f64 {
-    match (source.is_empty(), target.is_empty()) {
-        (true, _) => 0.0,
-        (false, true) => f64::INFINITY,
-        (false, false) => source
-            .iter()
-            .map(|&point| nearest_distance(point, target, spacing))
-            .fold(0.0, f64::max),
-    }
+fn fraction_with_index<F>(
+    source: &[[u32; 2]],
+    index: &BoundaryRowIndex<'_>,
+    image_extent: [u32; 2],
+    radius: [u32; 2],
+    spacing: [f64; 2],
+    tolerance: f64,
+    distance: F,
+) -> f64
+where
+    F: Fn([u32; 2], [u32; 2], [f64; 2]) -> f64 + Copy,
+{
+    let matched = source
+        .iter()
+        .filter(|&&point| {
+            index.has_match(point, image_extent, radius, spacing, tolerance, distance)
+        })
+        .count();
+    matched as f64 / source.len() as f64
 }
 
-fn nearest_distance(point: [u32; 2], target: &[[u32; 2]], spacing: [f64; 2]) -> f64 {
+fn directed_hausdorff(
+    source: &[[u32; 2]],
+    target_points: &[[u32; 2]],
+    target: &BinaryMask,
+    spacing: [f64; 2],
+    robust_norm: bool,
+) -> Result<f64, MetricError> {
+    if source.is_empty() {
+        return Ok(0.0);
+    }
+    if target_points.is_empty() {
+        return Ok(f64::INFINITY);
+    }
+    let comparisons = source.len() as u128 * target_points.len() as u128;
+    let pairwise_limit =
+        target.values().len() as u128 * HAUSDORFF_PAIRWISE_COMPARISONS_PER_PIXEL_LIMIT;
+    if comparisons <= pairwise_limit {
+        let directed = if robust_norm {
+            source
+                .iter()
+                .map(|&point| nearest_distance_robust(point, target_points, spacing))
+                .fold(0.0, f64::max)
+        } else {
+            source
+                .iter()
+                .map(|&point| nearest_distance_fast(point, target_points, spacing))
+                .fold(0.0, f64::max)
+        };
+        return Ok(directed);
+    }
+    let distances = distance_to_foreground(target, spacing)?;
+    Ok(source
+        .iter()
+        .map(|&[x, y]| distances.values()[(y * target.width() + x) as usize])
+        .fold(0.0, f64::max))
+}
+
+fn nearest_distance_fast(point: [u32; 2], target: &[[u32; 2]], spacing: [f64; 2]) -> f64 {
     target
         .iter()
-        .map(|&candidate| physical_distance(point, candidate, spacing))
+        .map(|&candidate| physical_distance_fast(point, candidate, spacing))
         .fold(f64::INFINITY, f64::min)
 }
 
-fn physical_distance(first: [u32; 2], second: [u32; 2], spacing: [f64; 2]) -> f64 {
+fn nearest_distance_robust(point: [u32; 2], target: &[[u32; 2]], spacing: [f64; 2]) -> f64 {
+    target
+        .iter()
+        .map(|&candidate| physical_distance_robust(point, candidate, spacing))
+        .fold(f64::INFINITY, f64::min)
+}
+
+fn physical_distance_fast(first: [u32; 2], second: [u32; 2], spacing: [f64; 2]) -> f64 {
     let dx = (first[0] as f64 - second[0] as f64) * spacing[0];
     let dy = (first[1] as f64 - second[1] as f64) * spacing[1];
     dx.mul_add(dx, dy * dy).sqrt()
+}
+
+fn physical_distance_robust(first: [u32; 2], second: [u32; 2], spacing: [f64; 2]) -> f64 {
+    let dx = (first[0] as f64 - second[0] as f64) * spacing[0];
+    let dy = (first[1] as f64 - second[1] as f64) * spacing[1];
+    dx.hypot(dy)
+}
+
+fn robust_norm_required(spacing: [f64; 2]) -> bool {
+    let min_safe_spacing = f64::MIN_POSITIVE.sqrt() * 2.0;
+    let max_safe_spacing = (f64::MAX.sqrt() * 0.5) / u32::MAX as f64;
+    spacing
+        .iter()
+        .any(|&value| value < min_safe_spacing || value > max_safe_spacing)
+}
+
+fn distance_to_foreground(
+    target: &BinaryMask,
+    spacing: [f64; 2],
+) -> Result<crate::DistanceImage2d, MetricError> {
+    let complement = BinaryMask::new(
+        target.width(),
+        target.height(),
+        target
+            .values()
+            .iter()
+            .map(|&value| u8::from(value == 0))
+            .collect(),
+    )
+    .expect("a binary mask complement retains its validated extent and value count");
+    distance_transform(&complement, spacing).map_err(|_| MetricError::InvalidSpacing)
 }

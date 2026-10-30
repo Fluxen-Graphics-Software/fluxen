@@ -1,6 +1,7 @@
 //! Backend-neutral scientific imaging primitives.
 
 use motionforge_core::{PhysicalCalibration, Unit};
+use std::collections::HashMap;
 
 mod contours;
 mod dataset;
@@ -416,13 +417,13 @@ pub fn connected_components(
         while let Some(current) = queue.pop_front() {
             let x = current as u32 % mask.width;
             let y = current as u32 / mask.width;
-            for (nx, ny) in neighbors(x, y, mask.width, mask.height, connectivity) {
+            for_each_neighbor(x, y, mask.width, mask.height, connectivity, |nx, ny| {
                 let neighbor = (ny * mask.width + nx) as usize;
                 if mask.values[neighbor] != 0 && labels[neighbor] == 0 {
                     labels[neighbor] = next;
                     queue.push_back(neighbor);
                 }
-            }
+            });
         }
         next = next.checked_add(1).ok_or(ScienceError::InvalidLabel)?;
     }
@@ -456,25 +457,42 @@ fn distance_transform_configured(
     {
         return Err(ScienceError::InvalidSpacing);
     }
+
     let mut output = vec![0.0; mask.values.len()];
-    for (index, value) in output.iter_mut().enumerate() {
-        if mask.values[index] == 0 {
-            continue;
-        }
-        let x = index as u32 % mask.width;
-        let y = index as u32 / mask.width;
-        let mut best = f64::INFINITY;
-        for other in 0..mask.values.len() {
-            if mask.values[other] != 0 {
-                continue;
-            }
-            let ox = other as u32 % mask.width;
-            let oy = other as u32 / mask.width;
-            let dx = (x as f64 - ox as f64) * spacing[0];
-            let dy = (y as f64 - oy as f64) * spacing[1];
-            best = best.min(dx.mul_add(dx, dy * dy).sqrt());
-        }
-        *value = best;
+    if mask.values.iter().all(|value| *value == 0) {
+        return Ok(DistanceImage2d::new(
+            mask.width,
+            mask.height,
+            spacing,
+            config.unit,
+            output,
+        ));
+    }
+    if mask.values.iter().all(|value| *value != 0) {
+        output.fill(f64::INFINITY);
+        return Ok(DistanceImage2d::new(
+            mask.width,
+            mask.height,
+            spacing,
+            config.unit,
+            output,
+        ));
+    }
+
+    let scale = spacing[0].max(spacing[1]);
+    let normalized_x = spacing[0] / scale;
+    let normalized_y = spacing[1] / scale;
+    let weight_x = normalized_x * normalized_x;
+    let weight_y = normalized_y * normalized_y;
+    if weight_x < f64::MIN_POSITIVE || weight_y < f64::MIN_POSITIVE {
+        distance_transform_extreme_anisotropy(
+            mask,
+            spacing,
+            weight_x < f64::MIN_POSITIVE,
+            &mut output,
+        );
+    } else {
+        distance_transform_separable(mask, scale, weight_x, weight_y, &mut output);
     }
     Ok(DistanceImage2d::new(
         mask.width,
@@ -483,6 +501,236 @@ fn distance_transform_configured(
         config.unit,
         output,
     ))
+}
+
+fn distance_transform_separable(
+    mask: &BinaryMask,
+    scale: f64,
+    weight_x: f64,
+    weight_y: f64,
+    output: &mut [f64],
+) {
+    let width = mask.width as usize;
+    let height = mask.height as usize;
+    let line_len = width.max(height);
+    let mut input_line = vec![f64::INFINITY; line_len];
+    let mut output_line = vec![f64::INFINITY; line_len];
+    let mut sites = vec![0_usize; line_len];
+    let mut boundaries = vec![0.0; line_len + 1];
+
+    for y in 0..height {
+        let row_start = y * width;
+        for (x, input_value) in input_line[..width].iter_mut().enumerate() {
+            *input_value = if mask.values[row_start + x] == 0 {
+                0.0
+            } else {
+                f64::INFINITY
+            };
+        }
+        squared_distance_transform_1d(
+            &input_line[..width],
+            weight_x,
+            &mut output_line[..width],
+            &mut sites[..width],
+            &mut boundaries[..=width],
+        );
+        output[row_start..row_start + width].copy_from_slice(&output_line[..width]);
+    }
+
+    for x in 0..width {
+        for y in 0..height {
+            input_line[y] = output[y * width + x];
+        }
+        squared_distance_transform_1d(
+            &input_line[..height],
+            weight_y,
+            &mut output_line[..height],
+            &mut sites[..height],
+            &mut boundaries[..=height],
+        );
+        for (y, &distance_squared) in output_line[..height].iter().enumerate() {
+            let index = y * width + x;
+            output[index] = if mask.values[index] == 0 {
+                0.0
+            } else {
+                distance_squared.sqrt() * scale
+            };
+        }
+    }
+}
+
+fn squared_distance_transform_1d(
+    input: &[f64],
+    weight: f64,
+    output: &mut [f64],
+    sites: &mut [usize],
+    boundaries: &mut [f64],
+) {
+    let Some(first_site) = input.iter().position(|value| value.is_finite()) else {
+        output.fill(f64::INFINITY);
+        return;
+    };
+
+    let mut last_site = 0;
+    sites[0] = first_site;
+    boundaries[0] = f64::NEG_INFINITY;
+    boundaries[1] = f64::INFINITY;
+
+    for candidate in first_site + 1..input.len() {
+        if !input[candidate].is_finite() {
+            continue;
+        }
+        let mut intersection = parabola_intersection(input, candidate, sites[last_site], weight);
+        while intersection <= boundaries[last_site] {
+            last_site -= 1;
+            intersection = parabola_intersection(input, candidate, sites[last_site], weight);
+        }
+        last_site += 1;
+        sites[last_site] = candidate;
+        boundaries[last_site] = intersection;
+        boundaries[last_site + 1] = f64::INFINITY;
+    }
+
+    let mut active_site = 0;
+    for (position, value) in output.iter_mut().enumerate() {
+        while boundaries[active_site + 1] < position as f64 {
+            active_site += 1;
+        }
+        let site = sites[active_site];
+        let delta = position as f64 - site as f64;
+        *value = input[site] + weight * delta * delta;
+    }
+}
+
+fn parabola_intersection(input: &[f64], left: usize, right: usize, weight: f64) -> f64 {
+    let left_position = left as f64;
+    let right_position = right as f64;
+    (input[left] - input[right]
+        + weight * (left_position * left_position - right_position * right_position))
+        / (2.0 * weight * (left_position - right_position))
+}
+
+fn distance_transform_extreme_anisotropy(
+    mask: &BinaryMask,
+    spacing: [f64; 2],
+    y_axis_dominates: bool,
+    output: &mut [f64],
+) {
+    let width = mask.width as usize;
+    let height = mask.height as usize;
+    let line_len = width.max(height);
+    let mut input_line = vec![f64::INFINITY; line_len];
+    let mut output_line = vec![f64::INFINITY; line_len];
+    let mut sites = vec![0_usize; line_len];
+    let mut boundaries = vec![0.0; line_len + 1];
+    let mut nearest_axis_distances = vec![f64::INFINITY; mask.values.len()];
+
+    let active_lines = if y_axis_dominates {
+        let mut active_rows = vec![false; height];
+        for (y, active_row) in active_rows.iter_mut().enumerate() {
+            let row_start = y * width;
+            for (x, input_value) in input_line[..width].iter_mut().enumerate() {
+                *input_value = if mask.values[row_start + x] == 0 {
+                    0.0
+                } else {
+                    f64::INFINITY
+                };
+            }
+            *active_row = input_line[..width].iter().any(|value| value.is_finite());
+            squared_distance_transform_1d(
+                &input_line[..width],
+                1.0,
+                &mut output_line[..width],
+                &mut sites[..width],
+                &mut boundaries[..=width],
+            );
+            nearest_axis_distances[row_start..row_start + width]
+                .copy_from_slice(&output_line[..width]);
+        }
+        active_rows
+    } else {
+        let mut active_columns = vec![false; width];
+        for (x, active_column) in active_columns.iter_mut().enumerate() {
+            for (y, input_value) in input_line[..height].iter_mut().enumerate() {
+                *input_value = if mask.values[y * width + x] == 0 {
+                    0.0
+                } else {
+                    f64::INFINITY
+                };
+            }
+            *active_column = input_line[..height].iter().any(|value| value.is_finite());
+            squared_distance_transform_1d(
+                &input_line[..height],
+                1.0,
+                &mut output_line[..height],
+                &mut sites[..height],
+                &mut boundaries[..=height],
+            );
+            for y in 0..height {
+                nearest_axis_distances[y * width + x] = output_line[y];
+            }
+        }
+        active_columns
+    };
+    let (previous_line, next_line) = nearest_active_lines(&active_lines);
+
+    for y in 0..height {
+        for x in 0..width {
+            let (line, position, small_spacing, large_spacing) = if y_axis_dominates {
+                (&previous_line, y, spacing[0], spacing[1])
+            } else {
+                (&previous_line, x, spacing[1], spacing[0])
+            };
+            let next_position = if y_axis_dominates { y } else { x };
+            let candidates = [line[position], next_line[next_position]];
+            let nearest_offset = candidates
+                .iter()
+                .filter(|candidate| **candidate != usize::MAX)
+                .map(|candidate| candidate.abs_diff(position))
+                .min()
+                .unwrap_or(usize::MAX);
+            let mut best = f64::INFINITY;
+            for candidate in candidates {
+                if candidate == usize::MAX || candidate.abs_diff(position) != nearest_offset {
+                    continue;
+                }
+                let (index, axis_distance) = if y_axis_dominates {
+                    (
+                        candidate * width + x,
+                        (y.abs_diff(candidate) as f64) * large_spacing,
+                    )
+                } else {
+                    (
+                        y * width + candidate,
+                        (x.abs_diff(candidate) as f64) * large_spacing,
+                    )
+                };
+                let other_distance = nearest_axis_distances[index].sqrt() * small_spacing;
+                best = best.min(axis_distance.hypot(other_distance));
+            }
+            output[y * width + x] = best;
+        }
+    }
+}
+
+fn nearest_active_lines(active: &[bool]) -> (Vec<usize>, Vec<usize>) {
+    let mut previous = vec![usize::MAX; active.len()];
+    let mut next = vec![usize::MAX; active.len()];
+    let mut nearest = usize::MAX;
+    for (index, is_active) in active.iter().copied().enumerate() {
+        if is_active {
+            nearest = index;
+        }
+        previous[index] = nearest;
+    }
+    nearest = usize::MAX;
+    for index in (0..active.len()).rev() {
+        if active[index] {
+            nearest = index;
+        }
+        next[index] = nearest;
+    }
+    (previous, next)
 }
 
 /// Computes a distance transform from an explicit configuration.
@@ -518,6 +766,29 @@ fn neighbors(
         }
     }
     result
+}
+
+#[inline]
+fn for_each_neighbor(
+    x: u32,
+    y: u32,
+    width: u32,
+    height: u32,
+    connectivity: Connectivity,
+    mut visit: impl FnMut(u32, u32),
+) {
+    for dy in -1_i32..=1 {
+        for dx in -1_i32..=1 {
+            if (dx == 0 && dy == 0) || (connectivity == Connectivity::Four && dx != 0 && dy != 0) {
+                continue;
+            }
+            let nx = x as i32 + dx;
+            let ny = y as i32 + dy;
+            if nx >= 0 && ny >= 0 && nx < width as i32 && ny < height as i32 {
+                visit(nx as u32, ny as u32);
+            }
+        }
+    }
 }
 fn checked_len(width: u32, height: u32) -> Result<usize, ScienceError> {
     if width == 0 || height == 0 {
@@ -618,54 +889,81 @@ pub struct RegionTable {
 impl RegionTable {
     /// Measures canonical labels using optional physical calibration.
     pub fn from_labels(labels: &LabelImage, calibration: Option<PhysicalCalibration>) -> Self {
+        let max_label = labels.labels.iter().copied().max().unwrap_or(0);
         let mut records = Vec::new();
-        let max = labels.labels.iter().copied().max().unwrap_or(0);
-        for id in 1..=max {
-            let mut count = 0u64;
-            let mut sx = 0.0;
-            let mut sy = 0.0;
-            let mut min_x = labels.width;
-            let mut min_y = labels.height;
-            let mut max_x = 0;
-            let mut max_y = 0;
-            let mut perimeter = 0.0;
-            for index in 0..labels.labels.len() {
-                if labels.labels[index] != id {
-                    continue;
-                }
+        macro_rules! add_pixel {
+            ($aggregate:expr, $index:expr, $id:expr) => {{
+                let index = $index;
+                let id = $id;
                 let x = index as u32 % labels.width;
                 let y = index as u32 / labels.width;
-                count += 1;
-                sx += x as f64;
-                sy += y as f64;
-                min_x = min_x.min(x);
-                min_y = min_y.min(y);
-                max_x = max_x.max(x);
-                max_y = max_y.max(y);
-                let same_label_neighbors =
-                    neighbors(x, y, labels.width, labels.height, Connectivity::Four)
-                        .into_iter()
-                        .filter(|&(nx, ny)| labels.get(nx, ny) == id)
-                        .count();
-                perimeter += (4 - same_label_neighbors) as f64;
-            }
-            if count == 0 {
-                continue;
-            }
-            let physical_area = calibration
-                .map(|calibration| count as f64 * calibration.spacing[0] * calibration.spacing[1]);
-            let circularity = (perimeter > 0.0)
-                .then(|| 4.0 * std::f64::consts::PI * count as f64 / (perimeter * perimeter));
-            records.push(RegionRecord {
-                id,
-                pixel_area: count,
-                physical_area,
-                centroid: [sx / count as f64, sy / count as f64],
-                bounds: [min_x, min_y, max_x + 1, max_y + 1],
-                perimeter,
-                circularity,
-            });
+                let aggregate = $aggregate;
+                aggregate.count += 1;
+                aggregate.sum_x += x as f64;
+                aggregate.sum_y += y as f64;
+                aggregate.min_x = aggregate.min_x.min(x);
+                aggregate.min_y = aggregate.min_y.min(y);
+                aggregate.max_x = aggregate.max_x.max(x);
+                aggregate.max_y = aggregate.max_y.max(y);
+                aggregate.perimeter += u64::from(x == 0 || labels.labels[index - 1] != id)
+                    + u64::from(x + 1 == labels.width || labels.labels[index + 1] != id)
+                    + u64::from(y == 0 || labels.labels[index - labels.width as usize] != id)
+                    + u64::from(
+                        y + 1 == labels.height
+                            || labels.labels[index + labels.width as usize] != id,
+                    );
+            }};
         }
+        if max_label == 1 {
+            let mut aggregate = RegionAggregate::new();
+            for (index, &id) in labels.labels.iter().enumerate() {
+                if id == 1 {
+                    add_pixel!(&mut aggregate, index, id);
+                }
+            }
+            if aggregate.count > 0 {
+                records.push(region_record(1, aggregate, calibration));
+            }
+        } else if dense_region_labels_fit(
+            max_label,
+            labels.labels.len(),
+            std::mem::size_of::<RegionAggregate>(),
+        ) {
+            let mut values: Vec<_> = std::iter::repeat_with(RegionAggregate::new)
+                .take(max_label as usize + 1)
+                .collect();
+            for (index, &id) in labels.labels.iter().enumerate() {
+                if id != 0 {
+                    add_pixel!(&mut values[id as usize], index, id);
+                }
+            }
+            records.extend(
+                values
+                    .into_iter()
+                    .enumerate()
+                    .filter_map(|(id, aggregate)| {
+                        (aggregate.count > 0)
+                            .then(|| region_record(id as u32, aggregate, calibration))
+                    }),
+            );
+        } else {
+            let mut values = HashMap::<u32, RegionAggregate>::new();
+            for (index, &id) in labels.labels.iter().enumerate() {
+                if id != 0 {
+                    add_pixel!(
+                        values.entry(id).or_insert_with(RegionAggregate::new),
+                        index,
+                        id
+                    );
+                }
+            }
+            records.extend(
+                values
+                    .into_iter()
+                    .map(|(id, aggregate)| region_record(id, aggregate, calibration)),
+            );
+        }
+        records.sort_unstable_by_key(|record| record.id);
         Self {
             records,
             calibration,
@@ -712,6 +1010,70 @@ impl RegionTable {
     /// Returns the immutable standard schema used by CSV serialization.
     pub fn schema(&self) -> RegionTableSchema {
         RegionTableSchema::standard()
+    }
+}
+
+const DENSE_REGION_AGGREGATE_BUDGET_BYTES: usize = 32 * 1024 * 1024;
+
+fn dense_region_labels_fit(max_label: u32, pixel_count: usize, aggregate_size: usize) -> bool {
+    let slot_count = max_label as usize + 1;
+    slot_count <= pixel_count.saturating_add(1)
+        && slot_count.saturating_mul(aggregate_size) <= DENSE_REGION_AGGREGATE_BUDGET_BYTES
+}
+
+struct RegionAggregate {
+    count: u64,
+    sum_x: f64,
+    sum_y: f64,
+    min_x: u32,
+    min_y: u32,
+    max_x: u32,
+    max_y: u32,
+    perimeter: u64,
+}
+
+impl RegionAggregate {
+    fn new() -> Self {
+        Self {
+            count: 0,
+            sum_x: 0.0,
+            sum_y: 0.0,
+            min_x: u32::MAX,
+            min_y: u32::MAX,
+            max_x: 0,
+            max_y: 0,
+            perimeter: 0,
+        }
+    }
+}
+
+fn region_record(
+    id: u32,
+    aggregate: RegionAggregate,
+    calibration: Option<PhysicalCalibration>,
+) -> RegionRecord {
+    let physical_area = calibration.map(|calibration| {
+        aggregate.count as f64 * calibration.spacing[0] * calibration.spacing[1]
+    });
+    let perimeter = aggregate.perimeter as f64;
+    let circularity = (perimeter > 0.0)
+        .then(|| 4.0 * std::f64::consts::PI * aggregate.count as f64 / (perimeter * perimeter));
+    RegionRecord {
+        id,
+        pixel_area: aggregate.count,
+        physical_area,
+        centroid: [
+            aggregate.sum_x / aggregate.count as f64,
+            aggregate.sum_y / aggregate.count as f64,
+        ],
+        bounds: [
+            aggregate.min_x,
+            aggregate.min_y,
+            aggregate.max_x + 1,
+            aggregate.max_y + 1,
+        ],
+        perimeter,
+        circularity,
     }
 }
 

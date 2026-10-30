@@ -1,6 +1,7 @@
 //! Bounded host-side three-dimensional connected-component foundations.
 
 use motionforge_core::PhysicalCalibration;
+use std::collections::HashMap;
 
 /// Errors returned by three-dimensional mask and measurement operations.
 #[derive(Clone, Debug, PartialEq)]
@@ -147,15 +148,18 @@ pub fn connected_components_3d(
         labels[start] = next_label;
         while let Some(current) = queue.pop_front() {
             let (x, y, z) = coordinates(current, mask.width, mask.height);
-            for (nx, ny, nz) in
-                neighbors(x, y, z, mask.width, mask.height, mask.depth, connectivity)
-            {
-                let neighbor = index(nx, ny, nz, mask.width, mask.height);
-                if mask.values[neighbor] != 0 && labels[neighbor] == 0 {
-                    labels[neighbor] = next_label;
-                    queue.push_back(neighbor);
-                }
-            }
+            for_each_neighbor(
+                (x, y, z),
+                (mask.width, mask.height, mask.depth),
+                connectivity,
+                |nx, ny, nz| {
+                    let neighbor = index(nx, ny, nz, mask.width, mask.height);
+                    if mask.values[neighbor] != 0 && labels[neighbor] == 0 {
+                        labels[neighbor] = next_label;
+                        queue.push_back(neighbor);
+                    }
+                },
+            );
         }
         next_label = next_label.checked_add(1).ok_or(VolumeError::InvalidLabel)?;
     }
@@ -194,64 +198,71 @@ impl VolumeRegionTable {
     ) -> Self {
         let max_label = labels.labels.iter().copied().max().unwrap_or(0);
         let mut records = Vec::new();
-        for id in 1..=max_label {
-            let mut count = 0u64;
-            let mut sums = [0.0; 3];
-            let mut minimum = [labels.width, labels.height, labels.depth];
-            let mut maximum = [0; 3];
-            for (flat_index, &label) in labels.labels.iter().enumerate() {
-                if label != id {
-                    continue;
-                }
-                let (x, y, z) = coordinates(flat_index, labels.width, labels.height);
-                count += 1;
-                sums[0] += x as f64;
-                sums[1] += y as f64;
-                sums[2] += z as f64;
-                minimum[0] = minimum[0].min(x);
-                minimum[1] = minimum[1].min(y);
-                minimum[2] = minimum[2].min(z);
-                maximum[0] = maximum[0].max(x);
-                maximum[1] = maximum[1].max(y);
-                maximum[2] = maximum[2].max(z);
-            }
-            if count == 0 {
-                continue;
-            }
-            let centroid = [
-                sums[0] / count as f64,
-                sums[1] / count as f64,
-                sums[2] / count as f64,
-            ];
-            let physical_volume = calibration.map(|calibration| {
-                count as f64
-                    * calibration.spacing[0]
-                    * calibration.spacing[1]
-                    * calibration.spacing[2]
-            });
-            let physical_centroid = calibration.map(|calibration| {
-                [
-                    calibration.origin[0] + centroid[0] * calibration.spacing[0],
-                    calibration.origin[1] + centroid[1] * calibration.spacing[1],
-                    calibration.origin[2] + centroid[2] * calibration.spacing[2],
-                ]
-            });
-            records.push(VolumeRegionRecord {
-                id,
-                voxel_count: count,
-                physical_volume,
-                centroid,
-                physical_centroid,
-                bounds: [
-                    minimum[0],
-                    minimum[1],
-                    minimum[2],
-                    maximum[0] + 1,
-                    maximum[1] + 1,
-                    maximum[2] + 1,
-                ],
-            });
+        macro_rules! add_voxel {
+            ($aggregate:expr, $flat_index:expr) => {{
+                let (x, y, z) = coordinates($flat_index, labels.width, labels.height);
+                let aggregate = $aggregate;
+                aggregate.count += 1;
+                aggregate.sums[0] += x as f64;
+                aggregate.sums[1] += y as f64;
+                aggregate.sums[2] += z as f64;
+                aggregate.minimum[0] = aggregate.minimum[0].min(x);
+                aggregate.minimum[1] = aggregate.minimum[1].min(y);
+                aggregate.minimum[2] = aggregate.minimum[2].min(z);
+                aggregate.maximum[0] = aggregate.maximum[0].max(x);
+                aggregate.maximum[1] = aggregate.maximum[1].max(y);
+                aggregate.maximum[2] = aggregate.maximum[2].max(z);
+            }};
         }
+        if max_label == 1 {
+            let mut aggregate = VolumeRegionAggregate::new();
+            for (index, &id) in labels.labels.iter().enumerate() {
+                if id == 1 {
+                    add_voxel!(&mut aggregate, index);
+                }
+            }
+            if aggregate.count > 0 {
+                records.push(volume_region_record(1, aggregate, calibration));
+            }
+        } else if dense_region_labels_fit(
+            max_label,
+            labels.labels.len(),
+            std::mem::size_of::<VolumeRegionAggregate>(),
+        ) {
+            let mut values: Vec<_> = std::iter::repeat_with(VolumeRegionAggregate::new)
+                .take(max_label as usize + 1)
+                .collect();
+            for (index, &id) in labels.labels.iter().enumerate() {
+                if id != 0 {
+                    add_voxel!(&mut values[id as usize], index);
+                }
+            }
+            records.extend(
+                values
+                    .into_iter()
+                    .enumerate()
+                    .filter_map(|(id, aggregate)| {
+                        (aggregate.count > 0)
+                            .then(|| volume_region_record(id as u32, aggregate, calibration))
+                    }),
+            );
+        } else {
+            let mut values = HashMap::<u32, VolumeRegionAggregate>::new();
+            for (index, &id) in labels.labels.iter().enumerate() {
+                if id != 0 {
+                    add_voxel!(
+                        values.entry(id).or_insert_with(VolumeRegionAggregate::new),
+                        index
+                    );
+                }
+            }
+            records.extend(
+                values
+                    .into_iter()
+                    .map(|(id, aggregate)| volume_region_record(id, aggregate, calibration)),
+            );
+        }
+        records.sort_unstable_by_key(|record| record.id);
         Self {
             records,
             calibration,
@@ -266,6 +277,70 @@ impl VolumeRegionTable {
     /// Returns optional calibration attached during measurement.
     pub fn calibration(&self) -> Option<PhysicalCalibration> {
         self.calibration
+    }
+}
+
+const DENSE_REGION_AGGREGATE_BUDGET_BYTES: usize = 32 * 1024 * 1024;
+
+fn dense_region_labels_fit(max_label: u32, voxel_count: usize, aggregate_size: usize) -> bool {
+    let slot_count = max_label as usize + 1;
+    slot_count <= voxel_count.saturating_add(1)
+        && slot_count.saturating_mul(aggregate_size) <= DENSE_REGION_AGGREGATE_BUDGET_BYTES
+}
+
+struct VolumeRegionAggregate {
+    count: u64,
+    sums: [f64; 3],
+    minimum: [u32; 3],
+    maximum: [u32; 3],
+}
+
+impl VolumeRegionAggregate {
+    fn new() -> Self {
+        Self {
+            count: 0,
+            sums: [0.0; 3],
+            minimum: [u32::MAX; 3],
+            maximum: [0; 3],
+        }
+    }
+}
+
+fn volume_region_record(
+    id: u32,
+    aggregate: VolumeRegionAggregate,
+    calibration: Option<PhysicalCalibration>,
+) -> VolumeRegionRecord {
+    let count = aggregate.count;
+    let centroid = [
+        aggregate.sums[0] / count as f64,
+        aggregate.sums[1] / count as f64,
+        aggregate.sums[2] / count as f64,
+    ];
+    let physical_volume = calibration.map(|calibration| {
+        count as f64 * calibration.spacing[0] * calibration.spacing[1] * calibration.spacing[2]
+    });
+    let physical_centroid = calibration.map(|calibration| {
+        [
+            calibration.origin[0] + centroid[0] * calibration.spacing[0],
+            calibration.origin[1] + centroid[1] * calibration.spacing[1],
+            calibration.origin[2] + centroid[2] * calibration.spacing[2],
+        ]
+    });
+    VolumeRegionRecord {
+        id,
+        voxel_count: count,
+        physical_volume,
+        centroid,
+        physical_centroid,
+        bounds: [
+            aggregate.minimum[0],
+            aggregate.minimum[1],
+            aggregate.minimum[2],
+            aggregate.maximum[0] + 1,
+            aggregate.maximum[1] + 1,
+            aggregate.maximum[2] + 1,
+        ],
     }
 }
 
@@ -292,19 +367,16 @@ fn coordinates(index: usize, width: u32, height: u32) -> (u32, u32, u32) {
     (x as u32, y as u32, z as u32)
 }
 
-fn neighbors(
-    x: u32,
-    y: u32,
-    z: u32,
-    width: u32,
-    height: u32,
-    depth: u32,
+#[inline]
+fn for_each_neighbor(
+    (x, y, z): (u32, u32, u32),
+    (width, height, depth): (u32, u32, u32),
     connectivity: VolumeConnectivity,
-) -> Vec<(u32, u32, u32)> {
-    let mut output = Vec::with_capacity(26);
-    for dz in -1i32..=1 {
-        for dy in -1i32..=1 {
-            for dx in -1i32..=1 {
+    mut visit: impl FnMut(u32, u32, u32),
+) {
+    for dz in -1_i32..=1 {
+        for dy in -1_i32..=1 {
+            for dx in -1_i32..=1 {
                 let changed_axes = u8::from(dx != 0) + u8::from(dy != 0) + u8::from(dz != 0);
                 if changed_axes == 0
                     || matches!(connectivity, VolumeConnectivity::Six) && changed_axes != 1
@@ -322,10 +394,9 @@ fn neighbors(
                     && ny < height as i32
                     && nz < depth as i32
                 {
-                    output.push((nx as u32, ny as u32, nz as u32));
+                    visit(nx as u32, ny as u32, nz as u32);
                 }
             }
         }
     }
-    output
 }
