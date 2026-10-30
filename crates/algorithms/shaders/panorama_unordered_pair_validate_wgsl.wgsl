@@ -9,11 +9,11 @@ struct Params {
     search_radius: u32,
 };
 
-@group(0) @binding(0) var left_image: texture_2d<f32>;
+@group(0) @binding(0) var registration: texture_2d<f32>;
 @group(0) @binding(1) var pair_record_output: texture_storage_2d<rgba32float, write>;
-@group(0) @binding(2) var<uniform> params: Params;
-@group(0) @binding(3) var right_image: texture_2d<f32>;
-@group(0) @binding(4) var registration: texture_2d<f32>;
+@group(0) @binding(2) var<storage, read> left_features: array<f32>;
+@group(0) @binding(3) var<storage, read> right_features: array<f32>;
+@group(0) @binding(4) var<uniform> params: Params;
 
 const SAMPLE_SIDE: u32 = 16u;
 const MINIMUM_CONTENT_CORRELATION: f32 = 0.70;
@@ -23,34 +23,15 @@ fn store_pair(dx: i32, dy: i32, score: f32, outcome: u32) {
         vec4<f32>(f32(dx), f32(dy), score, f32(outcome)));
 }
 
+fn feature_index(position: vec2<i32>) -> u32 {
+    return (u32(position.y) * params.width + u32(position.x)) * 2u;
+}
+
 fn decode_word(pixel: vec4<f32>) -> u32 {
     return (u32(round(pixel.r * 255.0)) << 24u) |
         (u32(round(pixel.g * 255.0)) << 16u) |
         (u32(round(pixel.b * 255.0)) << 8u) |
         u32(round(pixel.a * 255.0));
-}
-
-fn luminance(pixel: vec4<f32>) -> f32 {
-    return dot(pixel.rgb, vec3<f32>(0.2126, 0.7152, 0.0722));
-}
-
-fn luminance_high_pass(image: texture_2d<f32>, position: vec2<i32>) -> f32 {
-    let center = luminance(textureLoad(image, position, 0));
-    var neighborhood = 0.0;
-    for (var offset_y = -1; offset_y <= 1; offset_y++) {
-        for (var offset_x = -1; offset_x <= 1; offset_x++) {
-            if (offset_x == 0 && offset_y == 0) {
-                continue;
-            }
-            let neighbor = clamp(
-                position + vec2<i32>(offset_x, offset_y),
-                vec2<i32>(0),
-                vec2<i32>(i32(params.width) - 1, i32(params.height) - 1),
-            );
-            neighborhood += luminance(textureLoad(image, neighbor, 0));
-        }
-    }
-    return center - neighborhood / 8.0;
 }
 
 fn candidate_similarity(dx: i32, dy: i32) -> f32 {
@@ -81,15 +62,17 @@ fn candidate_similarity(dx: i32, dy: i32) -> f32 {
             let reference_position = vec2<i32>(
                 i32(reference_start_x + local_x), i32(reference_start_y + local_y));
             let current_position = reference_position + vec2<i32>(dx, dy);
-            let left_luma = luminance(textureLoad(left_image, reference_position, 0));
-            let right_luma = luminance(textureLoad(right_image, current_position, 0));
+            let left_feature = feature_index(reference_position);
+            let right_feature = feature_index(current_position);
+            let left_luma = left_features[left_feature];
+            let right_luma = right_features[right_feature];
             sum_left += left_luma;
             sum_right += right_luma;
             sum_left_squared += left_luma * left_luma;
             sum_right_squared += right_luma * right_luma;
             sum_product += left_luma * right_luma;
-            let left_high_pass = luminance_high_pass(left_image, reference_position);
-            let right_high_pass = luminance_high_pass(right_image, current_position);
+            let left_high_pass = left_features[left_feature + 1u];
+            let right_high_pass = right_features[right_feature + 1u];
             sum_left_high_pass += left_high_pass;
             sum_right_high_pass += right_high_pass;
             sum_left_high_pass_squared += left_high_pass * left_high_pass;

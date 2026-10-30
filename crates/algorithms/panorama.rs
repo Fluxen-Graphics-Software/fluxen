@@ -12,6 +12,7 @@ const UNORDERED_INIT_SHADER: &str = "motionforge.panorama.unordered-init";
 const PAIR_VALIDATE_SHADER: &str = "motionforge.panorama.unordered-pair-validate";
 const PAIR_PACK_SHADER: &str = "motionforge.panorama.unordered-pair-pack";
 const PAIR_CONTROL_PACK_SHADER: &str = "motionforge.panorama.unordered-control-pack";
+const SOURCE_FEATURES_SHADER: &str = "motionforge.panorama.unordered-source-features";
 const DOWNSAMPLE_SHADER: &str = "motionforge.panorama.unordered-downsample";
 const COARSE_NCC_SHADER: &str = "motionforge.panorama.unordered-coarse-ncc";
 const COARSE_REDUCE_SHADER: &str = "motionforge.panorama.unordered-coarse-reduce";
@@ -135,6 +136,10 @@ impl PanoramaRegistration {
         let pair_matrix_bytes = pair_matrix_entries
             .checked_mul(16)
             .ok_or(PanoramaError::CanvasOverflow)?;
+        let source_feature_bytes = u64::from(self.width)
+            .checked_mul(u64::from(self.height))
+            .and_then(|pixels| pixels.checked_mul(8))
+            .ok_or(PanoramaError::CanvasOverflow)?;
         let maximum_path_translation = source_count_u64
             .checked_mul(u64::from(self.width.max(self.height) / 2))
             .ok_or(PanoramaError::CanvasOverflow)?;
@@ -189,6 +194,7 @@ impl PanoramaRegistration {
             layout_bytes,
             pair_matrix_bytes,
             pose_state_bytes,
+            source_feature_bytes,
         ] {
             if buffer_size > MAX_STORAGE_BUFFER_BINDING_SIZE {
                 return Err(PanoramaError::StorageBufferTooLarge {
@@ -287,6 +293,26 @@ impl PanoramaRegistration {
             ShaderId::new(PAIR_CONTROL_PACK_SHADER),
             include_str!("shaders/panorama_unordered_control_pack_wgsl.wgsl"),
         )?;
+        graph.register_wgsl(
+            ShaderId::new(SOURCE_FEATURES_SHADER),
+            include_str!("shaders/panorama_unordered_source_features_wgsl.wgsl"),
+        )?;
+        let mut source_features = Vec::with_capacity(sources.len());
+        for (index, source) in sources.iter().copied().enumerate() {
+            let features = graph.create_buffer(BufferDesc::storage(source_feature_bytes))?;
+            graph.add_mixed_compute_pass(MixedComputePass {
+                label: format!("panorama compute source {index} luminance and high-pass features"),
+                shader: ShaderId::new(SOURCE_FEATURES_SHADER),
+                reads: vec![source],
+                writes: vec![],
+                buffer_bindings: vec![BufferBinding::storage(1, features, Access::Write)],
+                buffer_reads: vec![],
+                buffer_writes: vec![features],
+                workgroups: workgroups(self.width, self.height),
+                parameters: dimensions(self.width, self.height, 0, 0),
+            })?;
+            source_features.push(features);
+        }
         let mut pair_index = 0_u32;
         // Large inputs use one bounded GPU thumbnail per source for pair registration. Keeping
         // the established 64px phase-correlation path unchanged preserves its known behavior.
@@ -418,11 +444,17 @@ impl PanoramaRegistration {
                 } else {
                     (self.width, self.height, 1, 0)
                 };
-                graph.add_compute_pass(ComputePass {
+                graph.add_mixed_compute_pass(MixedComputePass {
                     label: "panorama validate unordered image pair content".into(),
                     shader: ShaderId::new(PAIR_VALIDATE_SHADER),
-                    reads: vec![sources[left], sources[right], packed_control],
+                    reads: vec![packed_control],
                     writes: vec![pair_record],
+                    buffer_bindings: vec![
+                        BufferBinding::storage(2, source_features[left], Access::Read),
+                        BufferBinding::storage(3, source_features[right], Access::Read),
+                    ],
+                    buffer_reads: vec![source_features[left], source_features[right]],
+                    buffer_writes: vec![],
                     workgroups: [1, 1, 1],
                     parameters: [
                         search_width,

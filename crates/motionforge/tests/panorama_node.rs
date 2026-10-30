@@ -73,6 +73,62 @@ fn large_scene_crop(left: i32, top: i32) -> Vec<u8> {
     pixels
 }
 
+fn large_repetitive_frame() -> Vec<u8> {
+    let mut pixels = vec![0_u8; 512 * 512 * 4];
+    for y in 0..512_usize {
+        for x in 0..512_usize {
+            let value = (((x / 8) % 4) * 49 + ((y / 8) % 4) * 37) as u8;
+            let offset = (y * 512 + x) * 4;
+            pixels[offset..offset + 4].copy_from_slice(&[value, value, value, 255]);
+        }
+    }
+    pixels
+}
+
+fn large_panorama_diagnostic(
+    backend: &mut WgpuBackend,
+    inputs: &[Vec<u8>],
+    canvas: Extent,
+) -> PanoramaReadback {
+    let mut graph = RenderGraph::new();
+    let sources = (0..inputs.len())
+        .map(|_| graph.import_texture(large_descriptor()).unwrap())
+        .collect::<Vec<_>>();
+    for (&source, pixels) in sources.iter().zip(inputs) {
+        graph.add_upload(source, pixels.clone()).unwrap();
+    }
+    let output = graph
+        .attach(
+            PanoramaNode::new(sources.clone()).canvas(PanoramaCanvas::new(canvas, (0, 0)).unwrap()),
+        )
+        .unwrap();
+    let plan = graph.finish().unwrap();
+    let frame = FrameDesc {
+        image: large_descriptor(),
+        color: ColorMetadata {
+            color_space: ColorSpace::Srgb,
+            alpha_mode: AlphaMode::Opaque,
+        },
+        timestamp: Timestamp(0.0),
+        index: 0,
+    };
+    let request = [motionforge::wgpu::OutputReadbackRequest::Buffer {
+        buffer: output.layout,
+        range: 0..(16 + sources.len() as u64 * 8),
+    }];
+    let (_submission, mut tickets) = backend
+        .execute_with_output_readbacks(&frame, &plan, &request)
+        .unwrap();
+    loop {
+        if let Some(motionforge::wgpu::OutputReadback::Buffer(buffer)) =
+            backend.poll_output_readback(&mut tickets[0]).unwrap()
+        {
+            return PanoramaReadback::decode_buffer(buffer.as_bytes(), sources.len()).unwrap();
+        }
+        std::thread::yield_now();
+    }
+}
+
 fn inconsistent_cycle_sources() -> [Vec<u8>; 3] {
     const SIDE: usize = 64;
     let mut parent = (0..3 * SIDE * SIDE).collect::<Vec<_>>();
@@ -218,6 +274,278 @@ fn arbitrary_source_counts_compile_as_linear_storage_buffer_graphs() {
             assert_eq!(pass.workgroups.len(), 3);
         }
     }
+}
+
+#[test]
+fn unordered_pair_validation_reuses_per_source_full_resolution_features() {
+    const FEATURE_SHADER: &str = "motionforge.panorama.unordered-source-features";
+    const PAIR_VALIDATE_SHADER: &str = "motionforge.panorama.unordered-pair-validate";
+
+    let mut graph = RenderGraph::new();
+    let sources = (0..2)
+        .map(|_| graph.import_texture(large_descriptor()).unwrap())
+        .collect::<Vec<_>>();
+    let canvas = PanoramaCanvas::new(Extent::new_2d(896, 896), (0, 0)).unwrap();
+    let output = graph
+        .attach(PanoramaNode::new(sources.clone()).canvas(canvas))
+        .unwrap();
+    let plan = graph.finish().unwrap();
+
+    assert_eq!(output.source_count, sources.len());
+    assert_eq!(output.extent, Extent::new_2d(896, 896));
+    assert_eq!(output.origin, (0, 0));
+    assert_eq!(
+        plan.buffers()
+            .iter()
+            .find(|buffer| buffer.id == output.layout)
+            .expect("panorama layout remains readable")
+            .desc
+            .size,
+        32,
+        "layout keeps the existing header and one placement per source"
+    );
+    assert_eq!(
+        plan.segments().len(),
+        1,
+        "panorama remains one GPU submission"
+    );
+
+    let feature_passes = plan
+        .passes()
+        .iter()
+        .filter_map(|pass| match pass {
+            motionforge::Pass::MixedCompute(pass) if pass.shader.as_str() == FEATURE_SHADER => {
+                Some(pass)
+            }
+            _ => None,
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(
+        feature_passes.len(),
+        sources.len(),
+        "each source must produce exactly one reusable feature buffer"
+    );
+
+    let mut feature_sources = std::collections::HashSet::new();
+    let feature_buffers = feature_passes
+        .iter()
+        .map(|pass| {
+            assert_eq!(pass.reads.len(), 1, "features are derived from one source");
+            assert!(pass.writes.is_empty(), "features are stored in a buffer");
+            let source = pass.reads[0];
+            assert!(sources.contains(&source));
+            feature_sources.insert(source);
+            assert_eq!(pass.buffer_writes.len(), 1);
+            assert_eq!(pass.buffer_reads.len(), 0);
+            assert_eq!(pass.buffer_bindings.len(), 1);
+            let feature = pass.buffer_writes[0];
+            assert_eq!(pass.buffer_bindings[0].buffer, feature);
+            assert_eq!(pass.buffer_bindings[0].access, motionforge::Access::Write);
+            assert_eq!(pass.workgroups, [32, 32, 1]);
+            let resource = plan
+                .buffers()
+                .iter()
+                .find(|resource| resource.id == feature)
+                .expect("feature buffer is declared in the plan");
+            assert_eq!(resource.desc.size, 512 * 512 * 8);
+            feature
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(
+        feature_buffers.len(),
+        sources.len(),
+        "features are source-local and cannot be shared across inputs"
+    );
+    assert_eq!(
+        feature_buffers
+            .iter()
+            .copied()
+            .collect::<std::collections::HashSet<_>>()
+            .len(),
+        sources.len(),
+        "every source owns a distinct reusable feature resource"
+    );
+    assert_eq!(
+        feature_sources,
+        sources.iter().copied().collect(),
+        "each input source must have exactly one corresponding feature pass"
+    );
+
+    let pair_validation = plan
+        .passes()
+        .iter()
+        .find_map(|pass| match pass {
+            motionforge::Pass::MixedCompute(pass)
+                if pass.shader.as_str() == PAIR_VALIDATE_SHADER =>
+            {
+                Some(pass)
+            }
+            _ => None,
+        })
+        .expect("one unordered source pair is validated");
+    assert_eq!(pair_validation.workgroups, [1, 1, 1]);
+    assert_eq!(pair_validation.buffer_reads.len(), sources.len());
+    assert!(pair_validation.buffer_writes.is_empty());
+    assert_eq!(pair_validation.buffer_bindings.len(), sources.len());
+    for feature in &feature_buffers {
+        assert!(
+            pair_validation.buffer_reads.contains(feature),
+            "pair validation must read the precomputed feature for each source"
+        );
+        assert!(pair_validation.buffer_bindings.iter().any(|binding| {
+            binding.buffer == *feature && binding.access == motionforge::Access::Read
+        }));
+    }
+    assert_eq!(
+        pair_validation
+            .buffer_reads
+            .iter()
+            .copied()
+            .collect::<std::collections::HashSet<_>>(),
+        feature_buffers.iter().copied().collect(),
+        "pair validation reads exactly the two corresponding source feature buffers"
+    );
+    assert_eq!(
+        pair_validation
+            .buffer_bindings
+            .iter()
+            .map(|binding| binding.slot)
+            .collect::<Vec<_>>(),
+        [2, 3],
+        "feature buffers follow the registration and pair-record texture bindings"
+    );
+
+    let validation_source = plan
+        .shader_source(&motionforge::ShaderId::new(PAIR_VALIDATE_SHADER))
+        .expect("pair validation shader is registered");
+    assert!(
+        !validation_source.contains("luminance_high_pass"),
+        "pair validation must use precomputed high-pass values instead of rebuilding 3x3 neighborhoods"
+    );
+}
+
+#[test]
+fn coarse_panorama_ncc_preserves_original_candidate_layout() {
+    const COARSE_NCC_SHADER: &str = "motionforge.panorama.unordered-coarse-ncc";
+
+    let mut graph = RenderGraph::new();
+    let sources = (0..2)
+        .map(|_| graph.import_texture(large_descriptor()).unwrap())
+        .collect::<Vec<_>>();
+    graph
+        .attach(
+            PanoramaNode::new(sources)
+                .canvas(PanoramaCanvas::new(Extent::new_2d(1024, 512), (0, 0)).unwrap()),
+        )
+        .expect("large panorama attaches");
+    let plan = graph.finish().unwrap();
+
+    let pass = plan
+        .passes()
+        .iter()
+        .find_map(|pass| match pass {
+            motionforge::Pass::Compute(pass) if pass.shader.as_str() == COARSE_NCC_SHADER => {
+                Some(pass)
+            }
+            _ => None,
+        })
+        .expect("large panoramas declare coarse NCC registration");
+
+    assert_eq!(
+        pass.workgroups,
+        [16, 16, 1],
+        "each workgroup retains the original 8x8 candidate tile"
+    );
+    assert_eq!(
+        pass.reads.len(),
+        2,
+        "each score compares two source thumbnails"
+    );
+    assert_eq!(
+        pass.writes.len(),
+        1,
+        "the score surface remains a single GPU resource"
+    );
+    assert_eq!(
+        plan.textures()
+            .iter()
+            .find(|texture| texture.id == pass.writes[0])
+            .expect("the NCC score surface is declared")
+            .desc,
+        TextureDesc::rgba32_float_2d(128, 128, TextureUsage::SAMPLED | TextureUsage::STORAGE,),
+        "all 128x128 shift candidates retain one score texel each"
+    );
+    assert_eq!(
+        pass.parameters,
+        [64_u32, 64, 128, 128]
+            .into_iter()
+            .flat_map(u32::to_le_bytes)
+            .collect::<Vec<_>>(),
+        "the kernel receives unchanged thumbnail and search extents"
+    );
+    let shader = plan
+        .shader_source(&motionforge::ShaderId::new(COARSE_NCC_SHADER))
+        .expect("coarse NCC shader is registered");
+    assert!(
+        shader.contains("@workgroup_size(8, 8, 1)"),
+        "each candidate keeps the original sequential 16x16 sample accumulation"
+    );
+    assert!(shader.contains("const SAMPLE_SIDE: u32 = 16u;"));
+}
+
+#[test]
+fn gpu_coarse_panorama_keeps_flat_and_repetitive_pairs_ambiguous() {
+    let mut backend = match WgpuBackend::new() {
+        Ok(backend) => backend,
+        Err(error) => {
+            if std::env::var_os("MOTIONFORGE_REQUIRE_GPU").is_some() {
+                panic!(
+                    "required coarse-NCC ambiguity GPU test could not initialize adapter: {error}"
+                );
+            }
+            eprintln!("skipping coarse-NCC ambiguity GPU test: {error}");
+            return;
+        }
+    };
+    let flat = vec![42_u8; 512 * 512 * 4];
+    let repetitive = large_repetitive_frame();
+
+    for (case, pair) in [
+        ("flat", vec![flat.clone(), flat.clone()]),
+        ("periodic", vec![repetitive.clone(), repetitive]),
+    ] {
+        let diagnostic = large_panorama_diagnostic(&mut backend, &pair, Extent::new_2d(1024, 512));
+        assert_eq!(
+            diagnostic.status,
+            PanoramaDiagnostics::AmbiguousRegistration { edge: 0 },
+            "{case} thumbnails must not create a false confident edge; placements={:?}",
+            diagnostic.placements
+        );
+    }
+}
+
+#[test]
+fn gpu_coarse_panorama_accepts_overlap_just_above_thirty_percent() {
+    let mut backend = match WgpuBackend::new() {
+        Ok(backend) => backend,
+        Err(error) => {
+            if std::env::var_os("MOTIONFORGE_REQUIRE_GPU").is_some() {
+                panic!(
+                    "required coarse-NCC overlap GPU test could not initialize adapter: {error}"
+                );
+            }
+            eprintln!("skipping coarse-NCC overlap GPU test: {error}");
+            return;
+        }
+    };
+    let diagnostic = large_panorama_diagnostic(
+        &mut backend,
+        &[large_scene_crop(0, 0), large_scene_crop(352, 0)],
+        Extent::new_2d(864, 512),
+    );
+
+    assert_eq!(diagnostic.status, PanoramaDiagnostics::Ready);
+    assert_eq!(diagnostic.placements, Some(vec![(0, 0), (352, 0)]));
 }
 
 #[test]
