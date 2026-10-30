@@ -20,10 +20,9 @@ fn main(@builtin(global_invocation_id) id: vec3<u32>) {
         )[direction];
         let is_edge = center && !foreground(i32(id.x) + delta.x, i32(id.y) + delta.y, size);
         let slot = pixel * 4u + direction;
-        let base = slot * 4u;
-        edges[base] = select(0u, 1u, is_edge);
+        let base = slot * 3u;
+        edges[base] = select(slot, slot | 0x40000000u, is_edge);
         edges[base + 1u] = slot;
-        edges[base + 2u] = slot;
-        edges[base + 3u] = 0u;
+        edges[base + 2u] = 0u;
     }
 }

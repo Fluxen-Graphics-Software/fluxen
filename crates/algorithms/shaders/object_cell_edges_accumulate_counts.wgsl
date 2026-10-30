@@ -4,7 +4,7 @@
 
 @compute @workgroup_size(256)
 fn main(@builtin(global_invocation_id) id: vec3<u32>) {
-    if (id.x >= arrayLength(&edges) / 4u) { return; }
-    let base = id.x * 4u;
-    if (edges[base] == 1u) { atomicAdd(&counts[edges[base + 2u]], 1u); }
+    if (id.x >= arrayLength(&edges) / 3u) { return; }
+    let base = id.x * 3u;
+    if ((edges[base] >> 30u) == 1u) { atomicAdd(&counts[edges[base + 1u]], 1u); }
 }

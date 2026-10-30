@@ -29,10 +29,9 @@ fn main(@builtin(global_invocation_id) id: vec3<u32>) {
         if (neighbor) { neighbor_label = labels[u32(ny) * size.x + u32(nx)]; }
         let is_edge = center && neighbor_label != center_label;
         let slot = pixel * 4u + direction;
-        let base = slot * 4u;
-        edges[base] = select(0u, 1u, is_edge);
+        let base = slot * 3u;
+        edges[base] = select(slot, slot | 0x40000000u, is_edge);
         edges[base + 1u] = slot;
-        edges[base + 2u] = slot;
-        edges[base + 3u] = 0u;
+        edges[base + 2u] = 0u;
     }
 }

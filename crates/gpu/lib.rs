@@ -534,6 +534,25 @@ impl PlanStep {
     }
 }
 
+/// A runtime-controlled region that is replayed while a GPU-written word is non-zero.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RuntimeRepeatRegion {
+    /// Passes that initialize the first status and label snapshot before any continuation.
+    pub initial_passes: Vec<PassId>,
+    /// Ordered pass identities that form one repeatable chunk.
+    pub passes: Vec<PassId>,
+    /// Buffer containing the continuation word.
+    pub condition_buffer: BufferId,
+    /// Byte offset of the four-byte continuation word.
+    pub condition_offset: u64,
+    /// Number of algorithm rounds represented by one chunk.
+    pub rounds_per_chunk: u32,
+    /// Maximum repeat chunks encoded in one submission before checking the condition word.
+    pub chunks_per_submission: u32,
+    /// Maximum additional chunks after the initial graph execution.
+    pub maximum_repeats: u64,
+}
+
 /// Selects one logical graph resource as an execution output.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub enum OutputResource {
@@ -1614,6 +1633,7 @@ pub struct RenderPlan {
     pointwise_semantics: Vec<(ShaderId, PointwiseSemantics)>,
     fused_operations: Vec<(ShaderId, Vec<PointwiseOperation>)>,
     history_textures: Vec<TextureId>,
+    runtime_repeat_regions: Vec<RuntimeRepeatRegion>,
 }
 
 /// Conservative logical lifetime of one graph resource in an immutable render plan.
@@ -2344,6 +2364,11 @@ impl RenderPlan {
     /// Returns the canonical ordered execution steps, including tensor conversions.
     pub fn steps(&self) -> &[PlanStep] {
         &self.steps
+    }
+
+    /// Returns runtime repeat regions whose initial chunk is present in this plan.
+    pub fn runtime_repeat_regions(&self) -> &[RuntimeRepeatRegion] {
+        &self.runtime_repeat_regions
     }
 
     /// Resolves and validates one conversion step into the backend-neutral execution ABI.
@@ -3128,6 +3153,43 @@ impl RenderPlan {
 
         let mut keep_pass_ids = HashSet::new();
         let mut keep_step_ids = HashSet::new();
+        let forced_initial_passes: HashSet<_> = self
+            .runtime_repeat_regions
+            .iter()
+            .flat_map(|region| region.initial_passes.iter().copied())
+            .collect();
+        for pass_id in self
+            .runtime_repeat_regions
+            .iter()
+            .flat_map(|region| &region.initial_passes)
+        {
+            if let Some(pass) = self.steps.iter().find_map(|step| match step {
+                PlanStep::Pass {
+                    pass_id: candidate,
+                    pass,
+                    ..
+                } if candidate == pass_id => Some(pass),
+                _ => None,
+            }) {
+                match pass {
+                    Pass::Compute(compute) => live_textures.extend(compute.writes.iter().copied()),
+                    Pass::MixedCompute(compute) => {
+                        live_textures.extend(compute.writes.iter().copied());
+                        live_buffers.extend(compute.buffer_writes.iter().copied());
+                    }
+                    Pass::BufferCompute(compute) => {
+                        live_buffers.extend(compute.writes.iter().copied())
+                    }
+                    Pass::Upload { texture, .. } => {
+                        live_textures.insert(*texture);
+                    }
+                    Pass::BufferUpload { buffer, .. } => {
+                        live_buffers.insert(*buffer);
+                    }
+                    Pass::ExternalInference(_) => {}
+                }
+            }
+        }
         for step in self.steps.iter().rev() {
             match step {
                 PlanStep::TensorConversion { id, conversion } => {
@@ -3154,34 +3216,15 @@ impl RenderPlan {
                     }
                 }
                 PlanStep::Pass { id, pass_id, pass } => {
-                    let keep = match pass {
-                        Pass::Upload { texture, .. } => live_textures.contains(texture),
-                        Pass::BufferUpload { buffer, .. } => live_buffers.contains(buffer),
-                        Pass::Compute(compute) => {
-                            if compute
-                                .writes
-                                .iter()
-                                .any(|texture| live_textures.contains(texture))
-                            {
+                    let keep = if forced_initial_passes.contains(pass_id) {
+                        match pass {
+                            Pass::Compute(compute) => {
                                 for texture in &compute.writes {
                                     live_textures.remove(texture);
                                 }
                                 live_textures.extend(compute.reads.iter().copied());
-                                true
-                            } else {
-                                false
                             }
-                        }
-                        Pass::MixedCompute(compute) => {
-                            let contributes_texture = compute
-                                .writes
-                                .iter()
-                                .any(|texture| live_textures.contains(texture));
-                            let contributes_buffer = compute
-                                .buffer_writes
-                                .iter()
-                                .any(|buffer| live_buffers.contains(buffer));
-                            if contributes_texture || contributes_buffer {
+                            Pass::MixedCompute(compute) => {
                                 for texture in &compute.writes {
                                     live_textures.remove(texture);
                                 }
@@ -3190,40 +3233,98 @@ impl RenderPlan {
                                     live_buffers.remove(buffer);
                                 }
                                 live_buffers.extend(compute.buffer_reads.iter().copied());
-                                true
-                            } else {
-                                false
                             }
-                        }
-                        Pass::BufferCompute(compute) => {
-                            if compute
-                                .writes
-                                .iter()
-                                .any(|buffer| live_buffers.contains(buffer))
-                            {
+                            Pass::BufferCompute(compute) => {
                                 for buffer in &compute.writes {
                                     live_buffers.remove(buffer);
                                 }
                                 live_buffers.extend(compute.reads.iter().copied());
-                                true
-                            } else {
-                                false
                             }
-                        }
-                        Pass::ExternalInference(inference) => {
-                            if inference
-                                .outputs
-                                .iter()
-                                .any(|binding| live_tensors.contains(&binding.tensor))
-                            {
-                                for binding in &inference.outputs {
-                                    live_tensors.remove(&binding.tensor);
-                                }
+                            Pass::Upload { texture, .. } => {
+                                live_textures.insert(*texture);
+                            }
+                            Pass::BufferUpload { buffer, .. } => {
+                                live_buffers.insert(*buffer);
+                            }
+                            Pass::ExternalInference(inference) => {
                                 live_tensors
                                     .extend(inference.inputs.iter().map(|binding| binding.tensor));
-                                true
-                            } else {
-                                false
+                            }
+                        }
+                        true
+                    } else {
+                        match pass {
+                            Pass::Upload { texture, .. } => live_textures.contains(texture),
+                            Pass::BufferUpload { buffer, .. } => live_buffers.contains(buffer),
+                            Pass::Compute(compute) => {
+                                if compute
+                                    .writes
+                                    .iter()
+                                    .any(|texture| live_textures.contains(texture))
+                                {
+                                    for texture in &compute.writes {
+                                        live_textures.remove(texture);
+                                    }
+                                    live_textures.extend(compute.reads.iter().copied());
+                                    true
+                                } else {
+                                    false
+                                }
+                            }
+                            Pass::MixedCompute(compute) => {
+                                let contributes_texture = compute
+                                    .writes
+                                    .iter()
+                                    .any(|texture| live_textures.contains(texture));
+                                let contributes_buffer = compute
+                                    .buffer_writes
+                                    .iter()
+                                    .any(|buffer| live_buffers.contains(buffer));
+                                if contributes_texture || contributes_buffer {
+                                    for texture in &compute.writes {
+                                        live_textures.remove(texture);
+                                    }
+                                    live_textures.extend(compute.reads.iter().copied());
+                                    for buffer in &compute.buffer_writes {
+                                        live_buffers.remove(buffer);
+                                    }
+                                    live_buffers.extend(compute.buffer_reads.iter().copied());
+                                    true
+                                } else {
+                                    false
+                                }
+                            }
+                            Pass::BufferCompute(compute) => {
+                                if compute
+                                    .writes
+                                    .iter()
+                                    .any(|buffer| live_buffers.contains(buffer))
+                                {
+                                    for buffer in &compute.writes {
+                                        live_buffers.remove(buffer);
+                                    }
+                                    live_buffers.extend(compute.reads.iter().copied());
+                                    true
+                                } else {
+                                    false
+                                }
+                            }
+                            Pass::ExternalInference(inference) => {
+                                if inference
+                                    .outputs
+                                    .iter()
+                                    .any(|binding| live_tensors.contains(&binding.tensor))
+                                {
+                                    for binding in &inference.outputs {
+                                        live_tensors.remove(&binding.tensor);
+                                    }
+                                    live_tensors.extend(
+                                        inference.inputs.iter().map(|binding| binding.tensor),
+                                    );
+                                    true
+                                } else {
+                                    false
+                                }
                             }
                         }
                     };
@@ -3245,6 +3346,12 @@ impl RenderPlan {
         self.passes = passes;
         self.pass_ids = pass_ids;
         self.steps.retain(|step| keep_step_ids.contains(&step.id()));
+        self.runtime_repeat_regions.retain(|region| {
+            region
+                .passes
+                .iter()
+                .all(|pass_id| keep_pass_ids.contains(pass_id))
+        });
         self.refresh_pass_steps();
         Ok((
             self,
@@ -4890,6 +4997,7 @@ pub struct RenderGraph {
     shader_sources: Vec<(ShaderId, String)>,
     pointwise_semantics: Vec<(ShaderId, PointwiseSemantics)>,
     history_textures: Vec<TextureId>,
+    runtime_repeat_regions: Vec<RuntimeRepeatRegion>,
 }
 
 // Every public RenderGraph mutator appends to one or more of these collections. Keeping their
@@ -4906,6 +5014,7 @@ struct GraphCheckpoint {
     shader_source_count: usize,
     pointwise_semantics_count: usize,
     history_texture_count: usize,
+    runtime_repeat_region_count: usize,
 }
 
 impl GraphCheckpoint {
@@ -4921,6 +5030,7 @@ impl GraphCheckpoint {
             shader_source_count: graph.shader_sources.len(),
             pointwise_semantics_count: graph.pointwise_semantics.len(),
             history_texture_count: graph.history_textures.len(),
+            runtime_repeat_region_count: graph.runtime_repeat_regions.len(),
         }
     }
 
@@ -4939,6 +5049,9 @@ impl GraphCheckpoint {
             .pointwise_semantics
             .truncate(self.pointwise_semantics_count);
         graph.history_textures.truncate(self.history_texture_count);
+        graph
+            .runtime_repeat_regions
+            .truncate(self.runtime_repeat_region_count);
     }
 }
 
@@ -4956,7 +5069,54 @@ impl RenderGraph {
             shader_sources: Vec::new(),
             pointwise_semantics: Vec::new(),
             history_textures: Vec::new(),
+            runtime_repeat_regions: Vec::new(),
         }
+    }
+
+    /// Registers a validated compute region for executor-controlled repetition.
+    pub fn register_runtime_repeat_region(
+        &mut self,
+        region: RuntimeRepeatRegion,
+    ) -> Result<(), GraphError> {
+        if region.initial_passes.is_empty()
+            || region.passes.is_empty()
+            || region.rounds_per_chunk == 0
+            || region.chunks_per_submission == 0
+            || region.maximum_repeats == 0
+            || self
+                .runtime_repeat_regions
+                .iter()
+                .any(|existing| existing.condition_buffer == region.condition_buffer)
+        {
+            return Err(GraphError::InvalidRuntimeRepeatRegion);
+        }
+        let condition = self
+            .buffers
+            .get(region.condition_buffer.index() as usize)
+            .filter(|buffer| buffer.id == region.condition_buffer)
+            .ok_or(GraphError::UnknownBuffer {
+                buffer: region.condition_buffer,
+            })?;
+        if region
+            .condition_offset
+            .checked_add(4)
+            .is_none_or(|end| end > condition.desc.size)
+        {
+            return Err(GraphError::InvalidRuntimeRepeatRegion);
+        }
+        if region
+            .initial_passes
+            .iter()
+            .chain(&region.passes)
+            .any(|pass_id| {
+                pass_id.graph_id != self.ensure_graph_id()
+                    || pass_id.index as usize >= self.passes.len()
+            })
+        {
+            return Err(GraphError::InvalidRuntimeRepeatRegion);
+        }
+        self.runtime_repeat_regions.push(region);
+        Ok(())
     }
 
     /// Validates and attaches a configured graph operation.
@@ -5974,6 +6134,7 @@ impl RenderGraph {
             pointwise_semantics: self.pointwise_semantics,
             fused_operations: Vec::new(),
             history_textures: self.history_textures,
+            runtime_repeat_regions: self.runtime_repeat_regions,
         })
     }
 
@@ -6247,6 +6408,8 @@ pub enum GraphError {
         /// Usage required by the graph operation.
         required: TextureUsage,
     },
+    /// A runtime repeat region has invalid pass identities, bounds, or status range.
+    InvalidRuntimeRepeatRegion,
     /// A logical shader ID was registered with two different sources.
     ShaderSourceConflict { shader: ShaderId },
     /// A logical shader ID was registered with conflicting pointwise semantics.
@@ -6289,6 +6452,9 @@ impl fmt::Display for GraphError {
             Self::EmptyTensorLabel => formatter.write_str("tensor label must not be empty"),
             Self::EmptyTensorConversionLabel => {
                 formatter.write_str("tensor conversion label must not be empty")
+            }
+            Self::InvalidRuntimeRepeatRegion => {
+                formatter.write_str("runtime repeat region has an invalid contract")
             }
             Self::InvalidTensorConversionPlacement { label } => write!(
                 formatter,

@@ -8,15 +8,16 @@ use motionforge_algorithms::{
     DenseOpticalFlow, EqualizationConfig, Fft2d, FftError, FlareSourceSet, FocusStack,
     FocusStackGraphError, GaussianBlur, GpuObjectContourEdges, GpuStatisticsGraphBuilder,
     GpuStatisticsPlan, GpuWatershedConfig, LuminanceSourceExtraction,
-    MAX_GPU_OBJECT_CONTOUR_EDGE_PIXELS, MAX_OBJECT_GRAPH_ITERATIONS, MorphologyRadius,
-    MorphologyTransform, MotionError, PanoramaCanvas, PanoramaError, PanoramaRegistration,
-    PhaseCorrelation, RegisteredPanoramaSequenceOutput, ResizeFilter, RollingShutterCorrection,
-    Sharpen, SimilarityRegistration, SimilarityRegistrationConfig, SimilarityRegistrationError,
-    SimilarityTransform, SourceConfidenceReduction, StabilizationTransform, StatisticsGpuError,
-    StatisticsGraphError, TrackingError, add_object_components_to_graph,
+    MAX_GPU_OBJECT_CONTOUR_EDGE_PIXELS, MAX_OBJECT_GRAPH_ITERATIONS, MorphologyChannelPolicy,
+    MorphologyRadius, MorphologyTransform, MotionError, PanoramaCanvas, PanoramaError,
+    PanoramaRegistration, PhaseCorrelation, RegisteredPanoramaSequenceOutput, ResizeFilter,
+    RollingShutterCorrection, Sharpen, SimilarityRegistration, SimilarityRegistrationConfig,
+    SimilarityRegistrationError, SimilarityTransform, SourceConfidenceReduction,
+    StabilizationTransform, StatisticsGpuError, StatisticsGraphError, TrackingError,
+    add_object_components_pointer_jump_to_graph, add_object_components_to_graph,
     add_object_distance_to_graph, add_object_label_contour_edges_to_graph,
-    add_object_marker_fallback_to_graph, add_object_peaks_to_graph, add_object_watershed_to_graph,
-    resize_rgba8,
+    add_object_marker_fallback_to_graph, add_object_peaks_from_blurred_distance_to_graph,
+    add_object_watershed_to_graph_until_converged, resize_rgba8,
 };
 pub use motionforge_algorithms::{
     GpuEqualizationGraphOutput, GpuHistogramGraphOutput, WatershedOutput,
@@ -32,17 +33,55 @@ use std::time::{Duration, Instant};
 
 use crate::compositing::{SharpenNode, TemporalNode};
 
+/// Selects the input channel used to turn pixels into a foreground mask.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ObjectMarkerMaskSource {
+    /// Threshold Rec. 709-like encoded luminance. This preserves the previous default behavior.
+    Luminance,
+    /// Threshold only the encoded red channel.
+    RedChannel,
+}
+
+/// Selects the structuring element used by the cleanup opening.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ObjectMarkerCleanupShape {
+    /// Rounded elliptical neighborhood. This preserves the previous default behavior.
+    Ellipse,
+    /// Full rectangular neighborhood.
+    Rectangle,
+}
+
+/// Selects the algorithm used to label foreground components.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ObjectMarkerComponentSolver {
+    /// Preserve exact finite-round synchronous propagation behavior.
+    Synchronous,
+    /// Use direct-neighbor propagation with parent-pointer jumps. Intermediate labels differ;
+    /// status remains authoritative and must be zero before labels are consumed.
+    PointerJumping,
+}
+
 /// Validated settings for GPU marker-based object splitting.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct ObjectMarkerConfig {
-    /// Binary mask threshold in the encoded red channel, in 0..=255.
+    /// Binary mask threshold in the selected input channel, in 0..=255.
     pub threshold: u8,
-    /// Square morphology radius used by the opening cleanup.
+    /// Input channel policy for the binary mask.
+    pub mask_source: ObjectMarkerMaskSource,
+    /// Structuring-element shape used by the opening cleanup.
+    pub cleanup_shape: ObjectMarkerCleanupShape,
+    /// Connected-component labeling algorithm.
+    pub component_solver: ObjectMarkerComponentSolver,
+    /// Morphology radius used by the opening cleanup.
     pub cleanup_radius: u32,
     /// Local distance-maximum neighborhood radius used to seed markers.
     pub peak_radius: u32,
-    /// Fixed propagation budget for component and watershed labeling.
-    pub iteration_budget: u32,
+    /// Fixed propagation budget used by foreground and marker component labeling.
+    pub component_iteration_budget: u32,
+    /// Initial propagation rounds for watershed label propagation.
+    ///
+    /// `GraphSession` continues bounded GPU chunks while the status reports active propagation.
+    pub watershed_iteration_budget: u32,
     /// Whether to declare label-separated contour records in the graph.
     pub include_contours: bool,
 }
@@ -51,9 +90,13 @@ impl Default for ObjectMarkerConfig {
     fn default() -> Self {
         Self {
             threshold: 128,
+            mask_source: ObjectMarkerMaskSource::Luminance,
+            cleanup_shape: ObjectMarkerCleanupShape::Ellipse,
+            component_solver: ObjectMarkerComponentSolver::Synchronous,
             cleanup_radius: 1,
             peak_radius: 2,
-            iteration_budget: 256,
+            component_iteration_budget: 256,
+            watershed_iteration_budget: 256,
             include_contours: true,
         }
     }
@@ -228,9 +271,14 @@ impl GraphNode for ObjectMarkerNode {
                 setting: "peak_radius",
             });
         }
-        if !(1..=MAX_OBJECT_GRAPH_ITERATIONS).contains(&config.iteration_budget) {
+        if !(1..=MAX_OBJECT_GRAPH_ITERATIONS).contains(&config.component_iteration_budget) {
             return Err(ObjectMarkerError::InvalidSetting {
-                setting: "iteration_budget",
+                setting: "component_iteration_budget",
+            });
+        }
+        if !(1..=MAX_OBJECT_GRAPH_ITERATIONS).contains(&config.watershed_iteration_budget) {
+            return Err(ObjectMarkerError::InvalidSetting {
+                setting: "watershed_iteration_budget",
             });
         }
         let desc = graph.texture_desc(self.input).ok_or({
@@ -255,36 +303,63 @@ impl GraphNode for ObjectMarkerNode {
             });
         }
 
-        let foreground = BinaryMorphologyConfig::new(
+        let mut cleanup = BinaryMorphologyConfig::new(
             config.threshold,
             MorphologyRadius::square(config.cleanup_radius).map_err(|_| {
                 ObjectMarkerError::InvalidSetting {
                     setting: "cleanup_radius",
                 }
             })?,
-        )
-        .add_elliptical_to_graph(graph, self.input, MorphologyTransform::Opening)
+        );
+        cleanup.channels = match config.mask_source {
+            ObjectMarkerMaskSource::Luminance => MorphologyChannelPolicy::Luminance,
+            ObjectMarkerMaskSource::RedChannel => MorphologyChannelPolicy::PerChannel,
+        };
+        let foreground = match config.cleanup_shape {
+            ObjectMarkerCleanupShape::Ellipse => {
+                cleanup.add_elliptical_to_graph(graph, self.input, MorphologyTransform::Opening)
+            }
+            ObjectMarkerCleanupShape::Rectangle => {
+                cleanup.add_transform_to_graph(graph, self.input, MorphologyTransform::Opening)
+            }
+        }
         .map_err(ObjectMarkerError::Morphology)?;
         let distance = add_object_distance_to_graph(graph, foreground)
-            .map_err(ObjectMarkerError::Algorithm)?;
-        let peaks = add_object_peaks_to_graph(graph, distance, config.peak_radius)
             .map_err(ObjectMarkerError::Algorithm)?;
         let smoothed = GaussianBlur::new(4, 1.0)
             .expect("fixed Gaussian configuration is valid")
             .add_to_graph(graph, distance)
             .map_err(ObjectMarkerError::Graph)?;
-        let components = add_object_components_to_graph(graph, foreground, config.iteration_budget)
-            .map_err(ObjectMarkerError::Algorithm)?;
+        let peaks = add_object_peaks_from_blurred_distance_to_graph(
+            graph,
+            distance,
+            smoothed,
+            config.peak_radius,
+        )
+        .map_err(ObjectMarkerError::Algorithm)?;
+        let label_components = |graph: &mut RenderGraph, mask| match config.component_solver {
+            ObjectMarkerComponentSolver::Synchronous => {
+                add_object_components_to_graph(graph, mask, config.component_iteration_budget)
+            }
+            ObjectMarkerComponentSolver::PointerJumping => {
+                add_object_components_pointer_jump_to_graph(
+                    graph,
+                    mask,
+                    config.component_iteration_budget,
+                )
+            }
+        };
+        let components =
+            label_components(graph, foreground).map_err(ObjectMarkerError::Algorithm)?;
         let peaks = add_object_marker_fallback_to_graph(graph, smoothed, peaks, components)
             .map_err(ObjectMarkerError::Algorithm)?;
-        let markers = add_object_components_to_graph(graph, peaks, config.iteration_budget)
-            .map_err(ObjectMarkerError::Algorithm)?;
-        let labels = add_object_watershed_to_graph(
+        let markers = label_components(graph, peaks).map_err(ObjectMarkerError::Algorithm)?;
+        let labels = add_object_watershed_to_graph_until_converged(
             graph,
             foreground,
             markers,
             components,
-            config.iteration_budget,
+            config.watershed_iteration_budget,
         )
         .map_err(ObjectMarkerError::Algorithm)?;
         let contours = config

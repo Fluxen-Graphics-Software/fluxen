@@ -772,6 +772,10 @@ impl WgpuBackend {
             tracks_graph_allocations: false,
             pinned_readback_textures: Default::default(),
             allow_transient_texture_aliasing: false,
+            skip_runtime_repeat_regions: false,
+            preserve_existing_buffers: false,
+            pass_filter: None,
+            retains_runtime_slot: false,
         }
     }
 

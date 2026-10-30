@@ -8,6 +8,8 @@ use motionforge_gpu::{
 };
 use std::collections::BTreeMap;
 
+const MAX_OBJECT_DISTANCE_STORAGE_BUFFER_BYTES: u64 = 128 * 1024 * 1024;
+
 /// Inclusive HSL selection ranges. Hue is in degrees; saturation and lightness are normalized.
 /// A hue range whose start exceeds its end wraps around zero. Output is an opaque binary RGBA8 mask.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -193,13 +195,13 @@ impl GaussianAdaptiveThreshold {
     }
 }
 
-/// Declares a two-pass exact Euclidean distance transform for a binary RGBA8 mask.
+/// Declares an exact Euclidean distance transform for a binary RGBA8 mask.
 ///
-/// Pixels with red channel below 0.5 are background. The returned RGBA32Float texture
-/// stores distance in red, zero in green/blue and the input foreground mask in alpha. A mask with
-/// no background yields positive infinity. Each pixel scans its row and then its column;
-/// the implementation is exact in floating-point precision but does not match OpenCV's
-/// chamfer approximation bit-for-bit. Both passes execute in the graph without host readback.
+/// Pixels with red channel below 0.5 are background. The returned RGBA32Float texture stores
+/// distance in red, zero in green/blue and the input foreground mask in alpha. A mask with no
+/// background yields positive infinity. The exact separable transform batches rows and columns so
+/// its reusable scratch buffer fits WebGPU's guaranteed 128 MiB storage-buffer binding size. All
+/// passes remain inside the graph and perform no host readback.
 pub fn add_object_distance_to_graph(
     graph: &mut RenderGraph,
     input: TextureId,
@@ -210,46 +212,104 @@ pub fn add_object_distance_to_graph(
     if desc.dimension != ResourceDimension::D2 || desc.format != PixelFormat::Rgba8 {
         return Err(ObjectThresholdError::UnsupportedInput);
     }
+    if desc.extent.width == 0 || desc.extent.height == 0 {
+        return Err(ObjectThresholdError::InvalidRange);
+    }
+    let pixel_count = u64::from(desc.extent.width) * u64::from(desc.extent.height);
+    if pixel_count > u64::from(u32::MAX) {
+        return Err(ObjectThresholdError::InvalidRange);
+    }
+    add_object_distance_linear_to_graph(graph, input, desc)
+}
+
+fn add_object_distance_linear_to_graph(
+    graph: &mut RenderGraph,
+    input: TextureId,
+    desc: TextureDesc,
+) -> Result<TextureId, ObjectThresholdError> {
+    let width = desc.extent.width;
+    let height = desc.extent.height;
+    let storage_limit = MAX_OBJECT_DISTANCE_STORAGE_BUFFER_BYTES;
+    let row_bytes_per_row = u64::from(width) * std::mem::size_of::<f32>() as u64;
+    let column_bytes_per_column = u64::from(height) * 2 * std::mem::size_of::<f32>() as u64;
+    let max_rows_per_batch = storage_limit / row_bytes_per_row;
+    let max_columns_per_batch = storage_limit / column_bytes_per_column;
+    if max_rows_per_batch == 0 || max_columns_per_batch == 0 {
+        return Err(ObjectThresholdError::InvalidRange);
+    }
+    let row_batch_height = u64::from(height).min(max_rows_per_batch) as u32;
+    let column_batch_width = u64::from(width).min(max_columns_per_batch) as u32;
+    let row_scratch_bytes = row_bytes_per_row * u64::from(row_batch_height);
+    let column_scratch_bytes = column_bytes_per_column * u64::from(column_batch_width);
+    let scratch = graph.create_buffer(BufferDesc::new(
+        row_scratch_bytes.max(column_scratch_bytes),
+        BufferUsage::STORAGE,
+    ))?;
     let intermediate = graph.create_texture(TextureDesc::rgba32_float_2d(
-        desc.extent.width,
-        desc.extent.height,
+        width,
+        height,
         TextureUsage::SAMPLED | TextureUsage::STORAGE,
     ))?;
     let output = graph.create_texture(TextureDesc::rgba32_float_2d(
-        desc.extent.width,
-        desc.extent.height,
+        width,
+        height,
         TextureUsage::SAMPLED | TextureUsage::STORAGE | TextureUsage::COPY_SRC,
     ))?;
-    for (label, shader_name, source, read, write) in [
-        (
-            "object distance rows",
-            "motionforge.object_distance_rows",
-            include_str!("shaders/object_distance_rows.wgsl"),
-            input,
-            intermediate,
-        ),
-        (
-            "object distance columns",
-            "motionforge.object_distance_columns",
-            include_str!("shaders/object_distance_columns.wgsl"),
-            intermediate,
-            output,
-        ),
-    ] {
-        let shader = ShaderId::new(shader_name);
-        graph.register_wgsl(shader.clone(), source)?;
-        graph.add_compute_pass(ComputePass {
-            label: label.into(),
-            shader,
-            reads: vec![read],
-            writes: vec![write],
-            workgroups: [
-                desc.extent.width.div_ceil(16),
-                desc.extent.height.div_ceil(16),
-                1,
-            ],
-            parameters: Vec::new(),
+    let rows_shader = ShaderId::new("motionforge.object_distance_linear_rows");
+    graph.register_wgsl(
+        rows_shader.clone(),
+        include_str!("shaders/object_distance_linear_rows.wgsl"),
+    )?;
+    let mut row_start = 0;
+    while row_start < height {
+        let rows = row_batch_height.min(height - row_start);
+        let parameters = [width, height, row_start, rows]
+            .into_iter()
+            .flat_map(u32::to_le_bytes)
+            .collect::<Vec<_>>();
+        graph.add_mixed_compute_pass(MixedComputePass {
+            label: format!(
+                "object distance separable horizontal rows {row_start}..{}",
+                row_start + rows
+            ),
+            shader: rows_shader.clone(),
+            reads: vec![input],
+            writes: vec![intermediate],
+            buffer_bindings: vec![BufferBinding::storage(2, scratch, Access::ReadWrite)],
+            buffer_reads: vec![scratch],
+            buffer_writes: vec![scratch],
+            workgroups: [1, rows, 1],
+            parameters,
         })?;
+        row_start += rows;
+    }
+    let columns_shader = ShaderId::new("motionforge.object_distance_linear_columns");
+    graph.register_wgsl(
+        columns_shader.clone(),
+        include_str!("shaders/object_distance_linear_columns.wgsl"),
+    )?;
+    let mut column_start = 0;
+    while column_start < width {
+        let columns = column_batch_width.min(width - column_start);
+        let parameters = [width, height, column_start, columns]
+            .into_iter()
+            .flat_map(u32::to_le_bytes)
+            .collect::<Vec<_>>();
+        graph.add_mixed_compute_pass(MixedComputePass {
+            label: format!(
+                "object distance separable vertical columns {column_start}..{}",
+                column_start + columns
+            ),
+            shader: columns_shader.clone(),
+            reads: vec![intermediate],
+            writes: vec![output],
+            buffer_bindings: vec![BufferBinding::storage(2, scratch, Access::ReadWrite)],
+            buffer_reads: vec![scratch],
+            buffer_writes: vec![scratch],
+            workgroups: [columns.div_ceil(8), 1, 1],
+            parameters,
+        })?;
+        column_start += columns;
     }
     Ok(output)
 }
@@ -268,17 +328,39 @@ pub fn add_object_peaks_to_graph(
     if !(1..=250).contains(&radius) {
         return Err(ObjectThresholdError::InvalidRange);
     }
-    let distance_desc = graph
-        .texture_desc(distance)
-        .ok_or(GraphError::UnknownTexture { texture: distance })?;
-    if distance_desc.dimension != ResourceDimension::D2
-        || distance_desc.format != PixelFormat::Rgba32Float
-    {
-        return Err(ObjectThresholdError::UnsupportedInput);
-    }
+    validate_object_distance_texture(graph, distance)?;
     let blurred = crate::GaussianBlur::new(4, 1.0)
         .expect("fixed Gaussian is valid")
         .add_to_graph(graph, distance)?;
+    add_object_peaks_from_blurred_distance_to_graph(graph, distance, blurred, radius)
+}
+
+/// Declares object peak extraction using an already blurred distance texture.
+///
+/// This is an implementation hook for compound library nodes that share the same blur with
+/// another graph operation. The original distance texture is still read for foreground masking.
+#[doc(hidden)]
+pub fn add_object_peaks_from_blurred_distance_to_graph(
+    graph: &mut RenderGraph,
+    distance: TextureId,
+    blurred_distance: TextureId,
+    radius: u32,
+) -> Result<TextureId, ObjectThresholdError> {
+    if !(1..=250).contains(&radius) {
+        return Err(ObjectThresholdError::InvalidRange);
+    }
+    let distance_desc = validate_object_distance_texture(graph, distance)?;
+    let blurred_desc = graph
+        .texture_desc(blurred_distance)
+        .ok_or(GraphError::UnknownTexture {
+            texture: blurred_distance,
+        })?;
+    if blurred_desc.dimension != distance_desc.dimension
+        || blurred_desc.format != distance_desc.format
+        || blurred_desc.extent != distance_desc.extent
+    {
+        return Err(ObjectThresholdError::UnsupportedInput);
+    }
     let output = graph.create_texture(TextureDesc::rgba8_2d(
         distance_desc.extent.width,
         distance_desc.extent.height,
@@ -294,7 +376,7 @@ pub fn add_object_peaks_to_graph(
     graph.add_compute_pass(ComputePass {
         label: "object distance peaks".into(),
         shader,
-        reads: vec![blurred, distance],
+        reads: vec![blurred_distance, distance],
         writes: vec![output],
         workgroups: [
             distance_desc.extent.width.div_ceil(16),
@@ -304,6 +386,19 @@ pub fn add_object_peaks_to_graph(
         parameters,
     })?;
     Ok(output)
+}
+
+fn validate_object_distance_texture(
+    graph: &RenderGraph,
+    distance: TextureId,
+) -> Result<TextureDesc, ObjectThresholdError> {
+    let desc = graph
+        .texture_desc(distance)
+        .ok_or(GraphError::UnknownTexture { texture: distance })?;
+    if desc.dimension != ResourceDimension::D2 || desc.format != PixelFormat::Rgba32Float {
+        return Err(ObjectThresholdError::UnsupportedInput);
+    }
+    Ok(desc)
 }
 
 /// Declares bounded eight-connected component labeling of an RGBA8 binary mask on the GPU.
@@ -318,7 +413,23 @@ pub fn add_object_components_to_graph(
     mask: TextureId,
     iterations: u32,
 ) -> Result<motionforge_gpu::BufferId, ObjectThresholdError> {
-    add_object_components_with_connectivity(graph, mask, iterations, 8)
+    add_object_components_with_connectivity(graph, mask, iterations, 8, false)
+}
+
+/// Declares bounded pointer-jump labeling of eight-connected components on the GPU.
+///
+/// The result uses the same canonical one-based row-major labels and appended status word as
+/// [`add_object_components_to_graph`]. Each round propagates direct-neighbor minima and jumps
+/// through the current parent labels. Status is zero only when the final round made no changes;
+/// nonzero status means the configured budget was insufficient and the labels are incomplete.
+/// Intermediate labels intentionally differ from the synchronous recurrence in
+/// [`add_object_components_to_graph`]. No host round-trip occurs between graph passes.
+pub fn add_object_components_pointer_jump_to_graph(
+    graph: &mut RenderGraph,
+    mask: TextureId,
+    max_rounds: u32,
+) -> Result<motionforge_gpu::BufferId, ObjectThresholdError> {
+    add_object_components_with_connectivity(graph, mask, max_rounds, 8, true)
 }
 
 fn add_object_components_with_connectivity(
@@ -326,6 +437,7 @@ fn add_object_components_with_connectivity(
     mask: TextureId,
     iterations: u32,
     connectivity: u32,
+    pointer_jump: bool,
 ) -> Result<motionforge_gpu::BufferId, ObjectThresholdError> {
     use motionforge_core::{BufferDesc, BufferUsage};
     use motionforge_gpu::{Access, BufferBinding, BufferComputePass, MixedComputePass};
@@ -383,10 +495,18 @@ fn add_object_components_with_connectivity(
         workgroups: groups,
         parameters: vec![0; 16],
     })?;
-    let propagate = ShaderId::new("motionforge.object_components_propagate");
+    let propagate = if pointer_jump {
+        ShaderId::new("motionforge.object_components_pointer_jump")
+    } else {
+        ShaderId::new("motionforge.object_components_propagate")
+    };
     graph.register_wgsl(
         propagate.clone(),
-        include_str!("shaders/object_components_propagate.wgsl"),
+        if pointer_jump {
+            include_str!("shaders/object_components_pointer_jump.wgsl")
+        } else {
+            include_str!("shaders/object_components_propagate.wgsl")
+        },
     )?;
     for iteration in 0..iterations {
         graph.add_buffer_compute_pass(BufferComputePass {
@@ -405,6 +525,9 @@ fn add_object_components_with_connectivity(
         std::mem::swap(&mut previous, &mut next);
     }
     let output = graph.create_buffer(BufferDesc::new(u64::from(count) * 4, usage))?;
+    let group_count = u64::from(groups[0]) * u64::from(groups[1]);
+    let check_flags =
+        graph.create_buffer(BufferDesc::new(group_count * 4, BufferUsage::STORAGE))?;
     let check = ShaderId::new("motionforge.object_components_check");
     graph.register_wgsl(
         check.clone(),
@@ -414,12 +537,30 @@ fn add_object_components_with_connectivity(
         label: "check object component convergence".into(),
         shader: check,
         reads: vec![previous, next, dimensions],
-        writes: vec![output],
+        writes: vec![output, check_flags],
         bindings: vec![
             BufferBinding::storage(0, previous, Access::Read),
             BufferBinding::storage(1, next, Access::Read),
             BufferBinding::storage(2, output, Access::Write),
             BufferBinding::storage(3, dimensions, Access::Read),
+            BufferBinding::storage(4, check_flags, Access::Write),
+        ],
+        workgroups: groups,
+        parameters: vec![],
+    })?;
+    let reduce = ShaderId::new("motionforge.object_components_check_reduce");
+    graph.register_wgsl(
+        reduce.clone(),
+        include_str!("shaders/object_components_check_reduce.wgsl"),
+    )?;
+    graph.add_buffer_compute_pass(BufferComputePass {
+        label: "reduce object component convergence flags".into(),
+        shader: reduce,
+        reads: vec![check_flags],
+        writes: vec![output],
+        bindings: vec![
+            BufferBinding::storage(0, check_flags, Access::Read),
+            BufferBinding::storage(1, output, Access::Write),
         ],
         workgroups: [1, 1, 1],
         parameters: vec![],
@@ -573,6 +714,40 @@ pub fn add_object_watershed_to_graph(
     components: motionforge_gpu::BufferId,
     iterations: u32,
 ) -> Result<motionforge_gpu::BufferId, ObjectThresholdError> {
+    add_object_watershed_internal(graph, foreground, markers, components, iterations, false)
+}
+
+/// Declares an Object Marker watershed that a graph session continues until its status is stable.
+///
+/// `chunk_iterations` controls the initial synchronous work and remains bounded by the same
+/// low-level limit as [`add_object_watershed_to_graph`]. A `GraphSession` recognizes the registered
+/// repeat region and schedules further chunks only when the returned status is 1. Direct executor
+/// users still execute the graph's declared chunks once and must inspect the status.
+pub fn add_object_watershed_to_graph_until_converged(
+    graph: &mut RenderGraph,
+    foreground: TextureId,
+    markers: motionforge_gpu::BufferId,
+    components: motionforge_gpu::BufferId,
+    chunk_iterations: u32,
+) -> Result<motionforge_gpu::BufferId, ObjectThresholdError> {
+    add_object_watershed_internal(
+        graph,
+        foreground,
+        markers,
+        components,
+        chunk_iterations,
+        true,
+    )
+}
+
+fn add_object_watershed_internal(
+    graph: &mut RenderGraph,
+    foreground: TextureId,
+    markers: motionforge_gpu::BufferId,
+    components: motionforge_gpu::BufferId,
+    iterations: u32,
+    runtime_convergence: bool,
+) -> Result<motionforge_gpu::BufferId, ObjectThresholdError> {
     use motionforge_core::{BufferDesc, BufferUsage};
     use motionforge_gpu::{Access, BufferBinding, BufferComputePass, MixedComputePass};
     if !(1..=MAX_OBJECT_GRAPH_ITERATIONS).contains(&iterations) {
@@ -654,33 +829,121 @@ pub fn add_object_watershed_to_graph(
         propagate.clone(),
         include_str!("shaders/object_watershed_propagate.wgsl"),
     )?;
+    let add_round = |graph: &mut RenderGraph,
+                     current: motionforge_gpu::BufferId,
+                     previous: motionforge_gpu::BufferId,
+                     iteration: u32|
+     -> Result<_, ObjectThresholdError> {
+        graph
+            .add_buffer_compute_pass(BufferComputePass {
+                label: format!("object watershed iteration {iteration}"),
+                shader: propagate.clone(),
+                reads: vec![current, dimensions],
+                writes: vec![previous],
+                bindings: vec![
+                    BufferBinding::storage(0, current, Access::Read),
+                    BufferBinding::storage(1, previous, Access::Write),
+                    BufferBinding::storage(2, dimensions, Access::Read),
+                ],
+                workgroups: groups,
+                parameters: vec![],
+            })
+            .map_err(ObjectThresholdError::from)
+    };
     for iteration in 0..iterations {
-        graph.add_buffer_compute_pass(BufferComputePass {
-            label: format!("object watershed iteration {iteration}"),
-            shader: propagate.clone(),
-            reads: vec![current, dimensions],
-            writes: vec![previous],
-            bindings: vec![
-                BufferBinding::storage(0, current, Access::Read),
-                BufferBinding::storage(1, previous, Access::Write),
-                BufferBinding::storage(2, dimensions, Access::Read),
-            ],
-            workgroups: groups,
-            parameters: vec![],
-        })?;
+        add_round(graph, current, previous, iteration)?;
         std::mem::swap(&mut current, &mut previous);
     }
+    let rounds_per_chunk = if runtime_convergence {
+        let chunk = iterations.clamp(64, 256);
+        chunk + (chunk % 2)
+    } else {
+        0
+    };
     let output = graph.create_buffer(BufferDesc::new(u64::from(count) * 4, usage))?;
     let check = ShaderId::new("motionforge.object_watershed_check");
     graph.register_wgsl(
         check.clone(),
         include_str!("shaders/object_watershed_check.wgsl"),
     )?;
-    graph.add_buffer_compute_pass(BufferComputePass {
-        label: "check object watershed convergence".into(),
-        shader: check,
+    let reduce = ShaderId::new("motionforge.object_watershed_check_reduce");
+    graph.register_wgsl(
+        reduce.clone(),
+        include_str!("shaders/object_watershed_check_reduce.wgsl"),
+    )?;
+    let check_flags = graph.create_buffer(BufferDesc::new(
+        u64::from(groups[0]) * u64::from(groups[1]) * 4,
+        BufferUsage::STORAGE,
+    ))?;
+    let initial_status_passes = add_object_watershed_status_passes(
+        graph,
+        current,
+        previous,
+        markers,
+        components,
+        dimensions,
+        output,
+        check_flags,
+        groups,
+        &check,
+        &reduce,
+        "initial",
+    )?;
+    let mut repeat_passes = Vec::new();
+    for iteration in 0..rounds_per_chunk {
+        repeat_passes.push(add_round(graph, current, previous, iterations + iteration)?);
+        std::mem::swap(&mut current, &mut previous);
+    }
+    if runtime_convergence {
+        let repeated_status_passes = add_object_watershed_status_passes(
+            graph,
+            current,
+            previous,
+            markers,
+            components,
+            dimensions,
+            output,
+            check_flags,
+            groups,
+            &check,
+            &reduce,
+            "repeat",
+        )?;
+        repeat_passes.extend(repeated_status_passes);
+        let pixel_count = u64::from(count - 1);
+        graph.register_runtime_repeat_region(motionforge_gpu::RuntimeRepeatRegion {
+            initial_passes: initial_status_passes.to_vec(),
+            passes: repeat_passes,
+            condition_buffer: output,
+            condition_offset: pixel_count * 4,
+            rounds_per_chunk,
+            chunks_per_submission: 4,
+            maximum_repeats: pixel_count.div_ceil(u64::from(rounds_per_chunk)) + 1,
+        })?;
+    }
+    Ok(output)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn add_object_watershed_status_passes(
+    graph: &mut RenderGraph,
+    current: BufferId,
+    previous: BufferId,
+    markers: BufferId,
+    components: BufferId,
+    dimensions: BufferId,
+    output: BufferId,
+    check_flags: BufferId,
+    groups: [u32; 3],
+    check: &ShaderId,
+    reduce: &ShaderId,
+    phase: &str,
+) -> Result<[motionforge_gpu::PassId; 2], ObjectThresholdError> {
+    let check_pass = graph.add_buffer_compute_pass(BufferComputePass {
+        label: format!("{phase} object watershed convergence check"),
+        shader: check.clone(),
         reads: vec![current, previous, markers, dimensions, components],
-        writes: vec![output],
+        writes: vec![output, check_flags],
         bindings: vec![
             BufferBinding::storage(0, current, Access::Read),
             BufferBinding::storage(1, previous, Access::Read),
@@ -688,11 +951,26 @@ pub fn add_object_watershed_to_graph(
             BufferBinding::storage(3, output, Access::Write),
             BufferBinding::storage(4, dimensions, Access::Read),
             BufferBinding::storage(5, components, Access::Read),
+            BufferBinding::storage(6, check_flags, Access::Write),
+        ],
+        workgroups: groups,
+        parameters: vec![],
+    })?;
+    let reduce_pass = graph.add_buffer_compute_pass(BufferComputePass {
+        label: format!("{phase} object watershed status reduction"),
+        shader: reduce.clone(),
+        reads: vec![check_flags, markers, components],
+        writes: vec![output],
+        bindings: vec![
+            BufferBinding::storage(0, check_flags, Access::Read),
+            BufferBinding::storage(1, markers, Access::Read),
+            BufferBinding::storage(2, components, Access::Read),
+            BufferBinding::storage(3, output, Access::Write),
         ],
         workgroups: [1, 1, 1],
         parameters: vec![],
     })?;
-    Ok(output)
+    Ok([check_pass, reduce_pass])
 }
 
 /// Adds a GPU hole fill using four-connected background and a bounded component budget.
@@ -747,7 +1025,7 @@ pub fn add_object_fill_holes_to_graph(
         workgroups: groups,
         parameters: vec![],
     })?;
-    let labels = add_object_components_with_connectivity(graph, inverted, iterations, 4)?;
+    let labels = add_object_components_with_connectivity(graph, inverted, iterations, 4, false)?;
     let flags = graph.create_buffer(BufferDesc::new(u64::from(count) * 4, BufferUsage::STORAGE))?;
     let init = ShaderId::new("motionforge.object_hole_flags_init");
     graph.register_wgsl(
@@ -845,14 +1123,14 @@ pub fn add_object_boundary_to_graph(
 
 /// GPU edge records for deterministic cell-boundary cycles.
 ///
-/// The readback contains three `u32` words per pixel-side slot in row-major order:
-/// `(cycle_id, active_and_rank, signed_area2)`. The high rank bit marks an active corner; inactive
-/// slots use zero and nonzero low-bit values encode pipeline errors. Each foreground pixel
-/// contributes at most four directed cell edges. The GPU computes cycle identity, rank, area, and corner compaction; host
-/// code only groups records by cycle and rank when materializing rings.
+/// The readback contains two `u32` words per pixel-side slot in row-major order:
+/// `(cycle_id, active_and_rank)`. The high rank bit marks an active corner; inactive slots use zero
+/// and nonzero low-bit values encode pipeline errors. Each foreground pixel contributes at most
+/// four directed cell edges. The GPU computes cycle identity, rank, and corner compaction; host
+/// code groups records by cycle and rank, then computes exact signed area from integer corners.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct GpuObjectContourEdges {
-    /// Storage buffer containing a packed three-word record per possible pixel-side edge.
+    /// Storage buffer containing a packed two-word record per possible pixel-side edge.
     pub buffer: BufferId,
     /// Number of bytes to read back from the edge record buffer.
     pub byte_len: u64,
@@ -981,8 +1259,15 @@ impl GpuObjectContourEdges {
             });
         }
         let pixel_count = self.width as usize * self.height as usize;
-        let mut rings = BTreeMap::<u32, Vec<(u32, GpuContourPoint, i32, Option<u32>)>>::new();
-        for (slot, record) in words.as_chunks::<3>().0.iter().enumerate() {
+        let expected_words = pixel_count.saturating_mul(8);
+        if words.len() != expected_words {
+            return Err(GpuContourDecodeError::WordCount {
+                expected: expected_words,
+                actual: words.len(),
+            });
+        }
+        let mut rings = BTreeMap::<u32, Vec<(u32, GpuContourPoint, Option<u32>)>>::new();
+        for (slot, record) in words.as_chunks::<2>().0.iter().enumerate() {
             if record[1] == 0 {
                 continue;
             }
@@ -994,7 +1279,7 @@ impl GpuObjectContourEdges {
             }
             if slot >= pixel_count * 4 {
                 return Err(GpuContourDecodeError::WordCount {
-                    expected: pixel_count * 12,
+                    expected: expected_words,
                     actual: words.len(),
                 });
             }
@@ -1013,33 +1298,43 @@ impl GpuObjectContourEdges {
                     cycle_id: record[0],
                 });
             }
-            rings.entry(record[0]).or_default().push((
-                record[1] & 0x7fff_ffff,
-                point,
-                record[2] as i32,
-                label,
-            ));
+            rings
+                .entry(record[0])
+                .or_default()
+                .push((record[1] & 0x7fff_ffff, point, label));
         }
         let mut output = Vec::with_capacity(rings.len());
-        for (cycle_id, mut vertices) in rings {
-            vertices.sort_by_key(|(rank, _, _, _)| *rank);
-            let Some((_, _, signed_area2, label)) = vertices.first().copied() else {
+        for (cycle_id, mut records) in rings {
+            records.sort_by_key(|(rank, _, _)| *rank);
+            let Some((_, _, label)) = records.first().copied() else {
                 continue;
             };
-            if vertices
+            if records
                 .iter()
                 .enumerate()
-                .any(|(index, (rank, _, area, edge_label))| {
-                    *area != signed_area2
-                        || *edge_label != label
-                        || (index > 0 && *rank == vertices[index - 1].0)
+                .any(|(index, (rank, _, edge_label))| {
+                    *edge_label != label || (index > 0 && *rank == records[index - 1].0)
                 })
             {
                 return Err(GpuContourDecodeError::InvalidRing { cycle_id });
             }
+            let vertices = records
+                .into_iter()
+                .map(|(_, point, _)| point)
+                .collect::<Vec<_>>();
+            let signed_area2 = vertices
+                .iter()
+                .zip(vertices.iter().cycle().skip(1))
+                .take(vertices.len())
+                .map(|(left, right)| {
+                    i64::from(left.x) * i64::from(right.y) - i64::from(right.x) * i64::from(left.y)
+                })
+                .sum::<i64>();
+            let signed_area2 = i32::try_from(signed_area2)
+                .map_err(|_| GpuContourDecodeError::InvalidRing { cycle_id })?;
             output.push(GpuContourRing {
                 cycle_id,
-                vertices: vertices.into_iter().map(|(_, point, _, _)| point).collect(),
+                vertices,
                 signed_area2,
                 label,
             });
@@ -1048,8 +1343,9 @@ impl GpuObjectContourEdges {
     }
 }
 
-/// Maximum pixel count for four 16-byte edge records to fit a 128 MiB storage binding.
-pub const MAX_GPU_OBJECT_CONTOUR_EDGE_PIXELS: u32 = 2_097_152;
+/// Maximum pixel count for four 16-byte intermediate edge records to fit a 128 MiB storage binding.
+/// Maximum image pixels supported by the GPU contour graph's bounded scratch buffers.
+pub const MAX_GPU_OBJECT_CONTOUR_EDGE_PIXELS: u32 = 2_796_202;
 
 /// Declares parallel edge emission and cycle ordering for a binary RGBA8 image.
 ///
@@ -1128,10 +1424,10 @@ fn add_object_contour_edges_impl(
         .checked_mul(4)
         .ok_or(ObjectThresholdError::InvalidRange)?;
     let intermediate_byte_len = u64::from(edge_count)
-        .checked_mul(16)
+        .checked_mul(12)
         .ok_or(ObjectThresholdError::InvalidRange)?;
     let byte_len = u64::from(edge_count)
-        .checked_mul(12)
+        .checked_mul(8)
         .ok_or(ObjectThresholdError::InvalidRange)?;
     let first = graph.create_buffer(BufferDesc::new(
         intermediate_byte_len,
@@ -1254,10 +1550,6 @@ fn add_object_contour_edges_impl(
         u64::from(edge_count) * 4,
         BufferUsage::STORAGE,
     ))?;
-    let area_buffer = graph.create_buffer(BufferDesc::new(
-        u64::from(edge_count) * 4,
-        BufferUsage::STORAGE | BufferUsage::COPY_SRC,
-    ))?;
     let accumulators_init = ShaderId::new("motionforge.object_cell_edges.accumulators_init");
     graph.register_wgsl(
         accumulators_init.clone(),
@@ -1267,11 +1559,8 @@ fn add_object_contour_edges_impl(
         label: "initialize contour cycle measurements".into(),
         shader: accumulators_init,
         reads: vec![],
-        writes: vec![count_buffer, area_buffer],
-        bindings: vec![
-            BufferBinding::storage(0, count_buffer, Access::Write),
-            BufferBinding::storage(1, area_buffer, Access::Write),
-        ],
+        writes: vec![count_buffer],
+        bindings: vec![BufferBinding::storage(0, count_buffer, Access::Write)],
         workgroups: [edge_count.div_ceil(256), 1, 1],
         parameters: vec![],
     })?;
@@ -1294,26 +1583,6 @@ fn add_object_contour_edges_impl(
         buffer_writes: vec![count_buffer],
         workgroups: [edge_count.div_ceil(256), 1, 1],
         parameters: vec![],
-    })?;
-
-    let area_shader = ShaderId::new("motionforge.object_cell_edges.accumulate_area");
-    graph.register_wgsl(
-        area_shader.clone(),
-        include_str!("shaders/object_cell_edges_accumulate_area.wgsl"),
-    )?;
-    graph.add_mixed_compute_pass(MixedComputePass {
-        label: "measure contour cycle areas".into(),
-        shader: area_shader,
-        reads: vec![input],
-        writes: vec![],
-        buffer_bindings: vec![
-            BufferBinding::storage(1, current, Access::Read),
-            BufferBinding::storage(2, area_buffer, Access::ReadWrite),
-        ],
-        buffer_reads: vec![current, area_buffer],
-        buffer_writes: vec![area_buffer],
-        workgroups: [edge_count.div_ceil(256), 1, 1],
-        parameters: dimensions.clone(),
     })?;
 
     let rank_init = ShaderId::new("motionforge.object_cell_edges.rank_init");
@@ -1389,10 +1658,9 @@ fn add_object_contour_edges_impl(
         buffer_bindings: vec![
             BufferBinding::storage(1, current, Access::Read),
             BufferBinding::storage(2, count_buffer, Access::Read),
-            BufferBinding::storage(3, area_buffer, Access::Read),
-            BufferBinding::storage(4, spare, Access::Write),
+            BufferBinding::storage(3, spare, Access::Write),
         ],
-        buffer_reads: vec![current, count_buffer, area_buffer],
+        buffer_reads: vec![current, count_buffer],
         buffer_writes: vec![spare],
         workgroups: [edge_count.div_ceil(256), 1, 1],
         parameters: vec![],

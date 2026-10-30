@@ -303,7 +303,8 @@ fn main() -> Result<()> {
     }
     {
         use motionforge::graph::{
-            GraphOutputs, ObjectMarkerConfig, ObjectMarkerNode, OutputBinding, OutputResource,
+            GraphOutputs, ObjectMarkerComponentSolver, ObjectMarkerConfig, ObjectMarkerNode,
+            OutputBinding, OutputResource,
         };
         let (w, h) = (640, 360);
         let mut source = [0, 0, 0, 255].repeat((w * h) as usize);
@@ -327,11 +328,40 @@ fn main() -> Result<()> {
         graph
             .add_upload(input, source.clone())
             .map_err(|e| Error::InvalidArgument(e.to_string()))?;
+        let component_solver =
+            match std::env::var("MOTIONFORGE_OBJECT_MARKER_COMPONENT_SOLVER").as_deref() {
+                Ok("synchronous") | Err(std::env::VarError::NotPresent) => {
+                    ObjectMarkerComponentSolver::Synchronous
+                }
+                Ok("pointer-jump") => ObjectMarkerComponentSolver::PointerJumping,
+                Ok(value) => {
+                    return Err(Error::InvalidArgument(format!(
+                        "unsupported Object Marker component solver: {value}"
+                    )));
+                }
+                Err(error) => return Err(Error::InvalidArgument(error.to_string())),
+            };
+        let default_component_budget = match component_solver {
+            ObjectMarkerComponentSolver::Synchronous => 256,
+            ObjectMarkerComponentSolver::PointerJumping => 64,
+        };
+        let component_iteration_budget = std::env::var(
+            "MOTIONFORGE_OBJECT_MARKER_COMPONENT_ITERATIONS",
+        )
+        .map_or(Ok(default_component_budget), |value| {
+            value.parse::<u32>().map_err(|error| {
+                Error::InvalidArgument(format!(
+                    "invalid Object Marker component iteration budget: {error}"
+                ))
+            })
+        })?;
         let marker_output = graph
             .attach(ObjectMarkerNode::with_config(
                 input,
                 ObjectMarkerConfig {
-                    iteration_budget: 256,
+                    component_solver,
+                    component_iteration_budget,
+                    watershed_iteration_budget: 256,
                     ..ObjectMarkerConfig::default()
                 },
             ))

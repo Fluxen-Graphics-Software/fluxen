@@ -44,6 +44,8 @@ pub enum WgpuBackendError {
     InvalidMaxInFlight,
     /// A graph pass requires an operation not supported by this initial backend slice.
     UnsupportedPass { label: String },
+    /// A runtime repeat region remained active after its proven execution bound.
+    RuntimeRepeatLimitExceeded,
     /// A tensor conversion requires an explicit host boundary not owned by this backend slice.
     UnsupportedTensorConversion {
         /// Conversion label.
@@ -167,6 +169,9 @@ impl fmt::Display for WgpuBackendError {
                 formatter.write_str("maximum in-flight frame count must be positive")
             }
             Self::UnsupportedPass { label } => write!(formatter, "unsupported pass: {label}"),
+            Self::RuntimeRepeatLimitExceeded => {
+                formatter.write_str("runtime repeat region exceeded its proven work bound")
+            }
             Self::UnsupportedTensorConversion {
                 label,
                 kind,

@@ -18,7 +18,7 @@ struct OracleEdge {
     direction: u32,
 }
 
-fn cpu_edge_oracle(width: usize, height: usize, mask: &[bool]) -> Vec<[u32; 3]> {
+fn cpu_edge_oracle(width: usize, height: usize, mask: &[bool]) -> Vec<[u32; 2]> {
     let foreground = |x: i32, y: i32| {
         x >= 0
             && y >= 0
@@ -27,7 +27,7 @@ fn cpu_edge_oracle(width: usize, height: usize, mask: &[bool]) -> Vec<[u32; 3]> 
             && mask[y as usize * width + x as usize]
     };
     let mut edges = Vec::new();
-    let mut expected: Vec<_> = (0..width * height * 4).map(|_| [0, 0, 0]).collect();
+    let mut expected: Vec<_> = (0..width * height * 4).map(|_| [0, 0]).collect();
     for y in 0..height as i32 {
         for x in 0..width as i32 {
             if !foreground(x, y) {
@@ -49,7 +49,7 @@ fn cpu_edge_oracle(width: usize, height: usize, mask: &[bool]) -> Vec<[u32; 3]> 
                     end,
                     direction: direction as u32,
                 });
-                expected[slot] = [0, 0, 0];
+                expected[slot] = [0, 0];
             }
         }
     }
@@ -103,26 +103,19 @@ fn cpu_edge_oracle(width: usize, height: usize, mask: &[bool]) -> Vec<[u32; 3]> 
             .position(|&edge_index| edges[edge_index].slot == anchor)
             .unwrap();
         cycle.rotate_left(anchor_position);
-        let area: i32 = cycle
-            .iter()
-            .map(|&edge_index| {
-                let edge = edges[edge_index];
-                edge.start.0 * edge.end.1 - edge.end.0 * edge.start.1
-            })
-            .sum();
         for (position, &edge_index) in cycle.iter().enumerate() {
             let slot = edges[edge_index].slot;
             let rank = position as u32;
             let previous = edges[cycle[(position + cycle.len() - 1) % cycle.len()]].direction;
             if previous != edges[edge_index].direction {
-                expected[slot] = [anchor as u32, 0x8000_0000 | rank, area as u32];
+                expected[slot] = [anchor as u32, 0x8000_0000 | rank];
             }
         }
     }
     expected
 }
 
-fn gpu_edge_records(width: u32, height: u32, mask: &[bool]) -> Vec<[u32; 3]> {
+fn gpu_edge_records(width: u32, height: u32, mask: &[bool]) -> Vec<[u32; 2]> {
     let mut pixels = Vec::with_capacity(mask.len() * 4);
     for &foreground in mask {
         let value = if foreground { 255 } else { 0 };
@@ -169,7 +162,7 @@ fn gpu_edge_records(width: u32, height: u32, mask: &[bool]) -> Vec<[u32; 3]> {
         .unwrap();
     loop {
         if let Some((_, readback)) = session.poll_buffer_completed().unwrap() {
-            return readback.into_u32s().unwrap().as_chunks::<3>().0.to_vec();
+            return readback.into_u32s().unwrap().as_chunks::<2>().0.to_vec();
         }
         std::thread::yield_now();
     }
@@ -222,6 +215,28 @@ fn gpu_cell_edge_cycles_match_independent_pixel_cell_oracle() {
             continue;
         }
         assert_eq!(actual, expected, "cell-edge contract for {width}x{height}");
+    }
+}
+
+#[test]
+fn gpu_cell_edge_cycles_match_independent_oracle_above_previous_capacity() {
+    let (width, height) = (2049_usize, 1025_usize);
+    let mut mask = vec![false; width * height];
+    let (left, right, top, bottom) = (1018, 1030, 506, 518);
+    for y in top..=bottom {
+        for x in left..=right {
+            let is_outer_edge = x == left || x == right || y == top || y == bottom;
+            let is_hole = (1020..=1028).contains(&x) && (508..=516).contains(&y);
+            mask[y * width + x] = is_outer_edge && !is_hole;
+        }
+    }
+
+    let expected = cpu_edge_oracle(width, height, &mask);
+    let actual = gpu_edge_records(width as u32, height as u32, &mask);
+
+    assert_eq!(actual.len(), expected.len(), "full contour record length");
+    for (slot, (actual, expected)) in actual.iter().zip(&expected).enumerate() {
+        assert_eq!(actual, expected, "contour edge slot {slot}");
     }
 }
 

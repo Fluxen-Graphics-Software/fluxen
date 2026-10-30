@@ -15,3 +15,16 @@ GPU-computed geometry, colorizes the label map, and writes a two-color contour o
 examples-quality` verifies decoded mask pixels and the contour area, winding, label separation,
 overlay extent, and vertex count. The former pixel-center
 polygon API was removed in this pre-1.0 migration; see the public API guide and contour audit.
+
+The example defaults to synchronous component propagation. To exercise the opt-in pointer-jump
+solver, set `MOTIONFORGE_OBJECT_MARKER_COMPONENT_SOLVER=pointer-jump`; its example budget defaults
+to 64 rounds and can be set with `MOTIONFORGE_OBJECT_MARKER_COMPONENT_ITERATIONS`. Check the
+returned status before using labels; an exhausted round budget is reported and does not represent
+complete components.
+
+The high-level `ObjectMarkerNode` keeps its watershed propagation in bounded graph chunks and
+continues those chunks through `GraphSession` until the GPU status is stable. Its
+`watershed_iteration_budget` configures the initial work; it no longer acts as a total watershed
+cap. Continuation adds a small status readback per chunk and can make `poll_outputs_completed`
+wait for the remaining chunks on difficult masks. The low-level `add_object_watershed_to_graph`
+builder still provides finite-budget execution.

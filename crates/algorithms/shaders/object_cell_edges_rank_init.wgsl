@@ -3,7 +3,7 @@
 @group(0) @binding(2) var<storage, read_write> output: array<u32>;
 @group(0) @binding(3) var<uniform> params: vec4<u32>;
 
-fn edge_is_active(slot: u32) -> bool { return cycles[slot * 4u] == 1u; }
+fn edge_is_active(slot: u32) -> bool { return (cycles[slot * 3u] >> 30u) == 1u; }
 fn direction(slot: u32) -> u32 { return slot % 4u; }
 fn successor(slot: u32, size: vec2<u32>) -> u32 {
     let pixel = slot / 4u;
@@ -40,15 +40,18 @@ fn successor(slot: u32, size: vec2<u32>) -> u32 {
 @compute @workgroup_size(256)
 fn main(@builtin(global_invocation_id) id: vec3<u32>) {
     if (id.x >= params.z) { return; }
-    let base = id.x * 4u;
-    let is_active = cycles[base] == 1u;
-    output[base] = cycles[base];
-    output[base + 2u] = cycles[base + 2u];
-    output[base + 3u] = select(0u, 1u, is_active);
-    output[base + 1u] = 0xffffffffu;
+    let base = id.x * 3u;
+    let packed = cycles[base];
+    let is_active = (packed >> 30u) == 1u;
+    output[base] = packed;
+    output[base + 1u] = cycles[base + 1u];
+    output[base + 2u] = select(0u, 1u, is_active);
     if (!is_active) { return; }
-    if (cycles[base + 2u] == id.x) { output[base + 3u] = 0u; return; }
+    if (cycles[base + 1u] == id.x) {
+        output[base] = 0x7fffffffu;
+        output[base + 2u] = 0u;
+        return;
+    }
     let next = successor(id.x, textureDimensions(mask));
-    if (next == 0xffffffffu) { output[base] = 2u; return; }
-    output[base + 1u] = next;
+    output[base] = select(next | 0x40000000u, 0x80000000u, next == 0xffffffffu);
 }

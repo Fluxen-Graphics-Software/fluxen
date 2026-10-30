@@ -65,6 +65,9 @@ struct PendingOutputBatch {
     values: Vec<Option<GraphOutputValue>>,
     report: ExecutionReport,
     submission_ready: bool,
+    runtime_region_index: Option<usize>,
+    runtime_repeats_remaining: u64,
+    runtime_slot_leased: bool,
 }
 
 enum PendingOutputReadback {
@@ -75,6 +78,9 @@ enum PendingOutputReadback {
     },
     Buffer {
         binding: OutputBinding,
+        ticket: OutputReadbackTicket,
+    },
+    RuntimeStatus {
         ticket: OutputReadbackTicket,
     },
 }
@@ -153,6 +159,8 @@ pub enum SessionCapability {
     TemporalHistory,
     /// A graph pass produces more than one output resource.
     MultiOutput,
+    /// The graph contains more than one runtime repeat region.
+    MultipleRuntimeRepeatRegions,
     /// The selected buffer output cannot be read back by this wgpu session contract.
     BufferReadback,
     /// The graph input is not a two-dimensional texture.
@@ -1062,8 +1070,8 @@ impl GraphSession {
 
     /// Creates a bounded session for an ordered set of texture and storage-buffer outputs.
     ///
-    /// Every call to [`Self::submit_outputs`] records one graph execution and one GPU submission.
-    /// Readbacks are polled together and returned in the declaration order of `outputs`.
+    /// Each call to [`Self::submit_outputs`] starts one graph execution. Plans with a runtime repeat
+    /// region may submit additional GPU chunks while polling. Readbacks are returned in output order.
     pub fn new_outputs(
         graph: RenderGraph,
         input: motionforge_gpu::TextureId,
@@ -1267,7 +1275,92 @@ impl GraphSession {
         self.compiled_plan.output_desc
     }
 
-    /// Submits one frame for every configured output and records exactly one GPU submission.
+    fn output_readback_requests(
+        &self,
+    ) -> Result<Vec<OutputReadbackRequest>, ProcessingSessionError> {
+        self.output_bindings
+            .bindings()
+            .iter()
+            .zip(self.output_ranges.iter())
+            .map(|(binding, range)| match binding.resource {
+                OutputResource::Texture(texture) => {
+                    let descriptor = self
+                        .compiled_plan
+                        .plan
+                        .textures()
+                        .iter()
+                        .find(|resource| resource.id == texture)
+                        .ok_or(GraphError::UnknownTexture { texture })?
+                        .desc;
+                    Ok(OutputReadbackRequest::Texture {
+                        texture,
+                        width: descriptor.extent.width,
+                        height: descriptor.extent.height,
+                    })
+                }
+                OutputResource::Buffer(buffer) => {
+                    let range = range.ok_or(ProcessingSessionError::UnsupportedCapability {
+                        capability: SessionCapability::BufferReadback,
+                    })?;
+                    Ok(OutputReadbackRequest::Buffer {
+                        buffer,
+                        range: range.offset..range.offset + range.size,
+                    })
+                }
+                OutputResource::Tensor(_) | OutputResource::External(_) => {
+                    Err(ProcessingSessionError::UnsupportedCapability {
+                        capability: SessionCapability::Tensors,
+                    })
+                }
+            })
+            .collect()
+    }
+
+    fn pending_output_readbacks(
+        output_bindings: &GraphOutputs,
+        plan: &motionforge_gpu::RenderPlan,
+        tickets: Vec<OutputReadbackTicket>,
+    ) -> Result<Vec<PendingOutputReadback>, ProcessingSessionError> {
+        if tickets.len() != output_bindings.bindings().len() {
+            return Err(ProcessingSessionError::UnsupportedCapability {
+                capability: SessionCapability::MultiOutput,
+            });
+        }
+        output_bindings
+            .bindings()
+            .iter()
+            .cloned()
+            .zip(tickets)
+            .map(
+                |(binding, ticket)| match (binding.resource.clone(), ticket) {
+                    (OutputResource::Texture(texture), OutputReadbackTicket::Texture(ticket)) => {
+                        let descriptor = plan
+                            .textures()
+                            .iter()
+                            .find(|resource| resource.id == texture)
+                            .ok_or(GraphError::UnknownTexture { texture })?
+                            .desc;
+                        Ok(PendingOutputReadback::Texture {
+                            binding,
+                            descriptor,
+                            ticket: OutputReadbackTicket::Texture(ticket),
+                        })
+                    }
+                    (OutputResource::Buffer(_), OutputReadbackTicket::Buffer(ticket)) => {
+                        Ok(PendingOutputReadback::Buffer {
+                            binding,
+                            ticket: OutputReadbackTicket::Buffer(ticket),
+                        })
+                    }
+                    _ => Err(ProcessingSessionError::UnsupportedCapability {
+                        capability: SessionCapability::Buffers,
+                    }),
+                },
+            )
+            .collect()
+    }
+
+    /// Starts one frame execution for every configured output with an asynchronous GPU submission.
     pub fn submit_outputs(
         &mut self,
         descriptor: FrameDesc,
@@ -1306,7 +1399,18 @@ impl GraphSession {
             .replace_upload(self.compiled_plan.input, pixels.clone())?;
         self.input_pool.push(previous_pixels);
 
-        let mut requests = Vec::with_capacity(self.output_bindings.bindings().len());
+        let runtime_region_index = match self.compiled_plan.plan.runtime_repeat_regions().len() {
+            0 => None,
+            1 => Some(0),
+            _ => {
+                return Err(ProcessingSessionError::UnsupportedCapability {
+                    capability: SessionCapability::MultipleRuntimeRepeatRegions,
+                });
+            }
+        };
+        let mut requests = Vec::with_capacity(
+            self.output_bindings.bindings().len() + usize::from(runtime_region_index.is_some()),
+        );
         for (binding, range) in self
             .output_bindings
             .bindings()
@@ -1342,6 +1446,13 @@ impl GraphSession {
                 }
             }
         }
+        if let Some(index) = runtime_region_index {
+            let region = &self.compiled_plan.plan.runtime_repeat_regions()[index];
+            requests.push(OutputReadbackRequest::Buffer {
+                buffer: region.condition_buffer,
+                range: region.condition_offset..region.condition_offset + 4,
+            });
+        }
         let (submission, tickets) = self.executor.backend_mut().execute_with_output_readbacks(
             &descriptor,
             &self.compiled_plan.plan,
@@ -1349,7 +1460,24 @@ impl GraphSession {
         )?;
         let mut readbacks = Vec::with_capacity(tickets.len());
         let mut output_bytes = 0u64;
-        for (binding, ticket) in self.output_bindings.bindings().iter().zip(tickets) {
+        for (index, ticket) in tickets.into_iter().enumerate() {
+            if index == self.output_bindings.bindings().len() {
+                output_bytes = output_bytes.saturating_add(4);
+                readbacks.push(PendingOutputReadback::RuntimeStatus {
+                    ticket: match ticket {
+                        OutputReadbackTicket::Buffer(ticket) => {
+                            OutputReadbackTicket::Buffer(ticket)
+                        }
+                        OutputReadbackTicket::Texture(_) => {
+                            return Err(ProcessingSessionError::UnsupportedCapability {
+                                capability: SessionCapability::Buffers,
+                            });
+                        }
+                    },
+                });
+                continue;
+            }
+            let binding = &self.output_bindings.bindings()[index];
             match (&binding.resource, ticket) {
                 (OutputResource::Texture(texture), OutputReadbackTicket::Texture(ticket)) => {
                     let texture_descriptor = self
@@ -1401,6 +1529,9 @@ impl GraphSession {
         report.host_input_bytes = ReportValue::Available(pixels.len() as u64);
         report.host_output_bytes = ReportValue::Available(output_bytes);
         report.gpu_copy_count = ReportValue::Available(readbacks.len());
+        let runtime_repeats_remaining = runtime_region_index
+            .map(|index| self.compiled_plan.plan.runtime_repeat_regions()[index].maximum_repeats)
+            .unwrap_or(0);
         self.pending_output_batches.push_back(PendingOutputBatch {
             descriptor,
             submission,
@@ -1408,14 +1539,24 @@ impl GraphSession {
             readbacks,
             report,
             submission_ready: false,
+            runtime_region_index,
+            runtime_repeats_remaining,
+            runtime_slot_leased: runtime_region_index.is_some(),
         });
         Ok(())
     }
 
-    /// Polls the oldest unified output batch without blocking.
+    /// Polls the oldest unified output batch.
+    ///
+    /// This returns immediately while readbacks are pending. Runtime repeat regions advance one
+    /// bounded GPU submission per poll and never wait synchronously for convergence.
     pub fn poll_outputs_completed(
         &mut self,
     ) -> Result<Option<GraphOutputBatch>, ProcessingSessionError> {
+        if self.pending_output_batches.is_empty() {
+            return Ok(None);
+        }
+        let runtime_requests = self.output_readback_requests()?;
         let Some(front) = self.pending_output_batches.front_mut() else {
             return Ok(None);
         };
@@ -1429,7 +1570,8 @@ impl GraphSession {
             }
             let result = match &mut front.readbacks[index] {
                 PendingOutputReadback::Texture { ticket, .. }
-                | PendingOutputReadback::Buffer { ticket, .. } => {
+                | PendingOutputReadback::Buffer { ticket, .. }
+                | PendingOutputReadback::RuntimeStatus { ticket } => {
                     self.executor.backend_mut().poll_output_readback(ticket)
                 }
             }?;
@@ -1438,7 +1580,8 @@ impl GraphSession {
                     OutputReadback::Texture(pixels) => GraphOutputValue::Texture {
                         descriptor: match &front.readbacks[index] {
                             PendingOutputReadback::Texture { descriptor, .. } => *descriptor,
-                            PendingOutputReadback::Buffer { .. } => unreachable!(),
+                            PendingOutputReadback::Buffer { .. }
+                            | PendingOutputReadback::RuntimeStatus { .. } => unreachable!(),
                         },
                         pixels,
                     },
@@ -1449,26 +1592,125 @@ impl GraphSession {
         if !front.submission_ready || front.values.iter().any(Option::is_none) {
             return Ok(None);
         }
-        let completed = self
+        if let Some(region_index) = front.runtime_region_index {
+            let status_index = front.readbacks.len() - 1;
+            let status = match front.values[status_index]
+                .as_ref()
+                .expect("completed runtime status exists")
+            {
+                GraphOutputValue::Buffer(readback) => {
+                    let bytes = readback.as_bytes();
+                    u32::from_ne_bytes(bytes[..4].try_into().expect("four-byte status word"))
+                }
+                GraphOutputValue::Texture { .. } => unreachable!("runtime status is a buffer"),
+            };
+            if status == 1 {
+                if front.runtime_repeats_remaining == 0 {
+                    self.executor
+                        .backend_mut()
+                        .release_runtime_slot(&front.submission);
+                    self.pending_output_batches.pop_front();
+                    return Err(WgpuBackendError::RuntimeRepeatLimitExceeded.into());
+                }
+                let region = &self.compiled_plan.plan.runtime_repeat_regions()[region_index];
+                let chunks = u64::from(region.chunks_per_submission)
+                    .min(front.runtime_repeats_remaining) as u32;
+                let (submission, ticket) =
+                    self.executor.backend_mut().submit_runtime_repeat_group(
+                        &front.descriptor,
+                        &self.compiled_plan.plan,
+                        region_index,
+                        &front.submission,
+                        chunks,
+                    )?;
+                front.runtime_repeats_remaining -= u64::from(chunks);
+                front.submission = submission;
+                front.submission_ready = false;
+                front.readbacks = vec![PendingOutputReadback::RuntimeStatus { ticket }];
+                front.values = vec![None];
+                if let ReportValue::Available(submissions) = front.report.submissions {
+                    front.report.submissions =
+                        ReportValue::Available(submissions.saturating_add(1));
+                }
+                if let ReportValue::Available(copies) = front.report.gpu_copy_count {
+                    front.report.gpu_copy_count = ReportValue::Available(copies.saturating_add(1));
+                }
+                return Ok(None);
+            } else {
+                let status_only = front.readbacks.len() == 1
+                    && matches!(
+                        front.readbacks[0],
+                        PendingOutputReadback::RuntimeStatus { .. }
+                    );
+                if status_only {
+                    let (submission, tickets) =
+                        self.executor.backend_mut().submit_runtime_repeat_suffix(
+                            &front.descriptor,
+                            &self.compiled_plan.plan,
+                            region_index,
+                            &front.submission,
+                            &runtime_requests,
+                        )?;
+                    front.submission = submission;
+                    front.submission_ready = false;
+                    front.readbacks = Self::pending_output_readbacks(
+                        &self.output_bindings,
+                        &self.compiled_plan.plan,
+                        tickets,
+                    )?;
+                    front.values = (0..front.readbacks.len()).map(|_| None).collect();
+                    front.runtime_region_index = None;
+                    if let ReportValue::Available(submissions) = front.report.submissions {
+                        front.report.submissions =
+                            ReportValue::Available(submissions.saturating_add(1));
+                    }
+                    if let ReportValue::Available(copies) = front.report.gpu_copy_count {
+                        front.report.gpu_copy_count =
+                            ReportValue::Available(copies.saturating_add(runtime_requests.len()));
+                    }
+                    return Ok(None);
+                }
+                self.executor
+                    .backend_mut()
+                    .release_runtime_slot(&front.submission);
+                front.runtime_slot_leased = false;
+            }
+            if !front.runtime_slot_leased {
+                front.runtime_region_index = None;
+            }
+        } else if front.runtime_slot_leased {
+            self.executor
+                .backend_mut()
+                .release_runtime_slot(&front.submission);
+            front.runtime_slot_leased = false;
+        }
+        let mut completed = self
             .pending_output_batches
             .pop_front()
             .expect("front output batch exists");
         let outputs = completed
             .readbacks
             .into_iter()
-            .zip(completed.values)
-            .map(|(readback, value)| {
+            .enumerate()
+            .filter_map(|(index, readback)| {
+                if matches!(readback, PendingOutputReadback::RuntimeStatus { .. }) {
+                    return None;
+                }
+                let value = completed.values[index]
+                    .take()
+                    .expect("completed output value exists");
                 let (name, resource) = match readback {
                     PendingOutputReadback::Texture { binding, .. }
                     | PendingOutputReadback::Buffer { binding, .. } => {
                         (binding.name, binding.resource)
                     }
+                    PendingOutputReadback::RuntimeStatus { .. } => unreachable!(),
                 };
-                GraphOutput {
+                Some(GraphOutput {
                     name,
                     resource,
-                    value: value.expect("completed output value exists"),
-                }
+                    value,
+                })
             })
             .collect();
         Ok(Some(GraphOutputBatch {

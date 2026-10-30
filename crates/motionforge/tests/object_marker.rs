@@ -40,7 +40,7 @@ fn gpu_contour_decoder_rejects_incomplete_or_invalid_gpu_records() {
         .import_texture(TextureDesc::rgba8_2d(1, 1, TextureUsage::SAMPLED))
         .unwrap();
     let output = add_object_contour_edges_to_graph(&mut graph, input).unwrap();
-    assert_eq!(output.byte_len, 3 * 4 * 4);
+    assert_eq!(output.byte_len, 2 * 4 * 4);
     assert!(matches!(
         output.decode(&[], Some(&[])),
         Err(GpuContourDecodeError::UnexpectedLabels)
@@ -48,19 +48,19 @@ fn gpu_contour_decoder_rejects_incomplete_or_invalid_gpu_records() {
     assert!(matches!(
         output.decode(&[], None),
         Err(GpuContourDecodeError::WordCount {
-            expected: 12,
+            expected: 8,
             actual: 0
         })
     ));
-    let mut failed = vec![0; 12];
+    let mut failed = vec![0; 8];
     failed[1] = 2;
     assert!(matches!(
         output.decode(&failed, None),
         Err(GpuContourDecodeError::InvalidEdgeState { slot: 0, state: 2 })
     ));
-    let mut duplicate_rank = vec![0; 12];
-    duplicate_rank[0..3].copy_from_slice(&[4, 0x8000_0000, 2]);
-    duplicate_rank[3..6].copy_from_slice(&[4, 0x8000_0000, 2]);
+    let mut duplicate_rank = vec![0; 8];
+    duplicate_rank[0..2].copy_from_slice(&[4, 0x8000_0000]);
+    duplicate_rank[2..4].copy_from_slice(&[4, 0x8000_0000]);
     assert!(matches!(
         output.decode(&duplicate_rank, None),
         Err(GpuContourDecodeError::InvalidRing { cycle_id: 4 })
@@ -148,33 +148,346 @@ fn external_contours_are_available_through_the_facade() {
 }
 
 #[test]
-fn gpu_distance_declares_two_graph_stages() {
+fn gpu_distance_uses_the_exact_linear_path_with_storage_bounded_full_hd_resources() {
     use motionforge::algorithms::add_object_distance_to_graph;
+    use motionforge::graph::{Access, Pass};
     let mut graph = RenderGraph::new();
     let input = graph
         .import_texture(TextureDesc::rgba8_2d(17, 3, TextureUsage::SAMPLED))
         .unwrap();
     let output = add_object_distance_to_graph(&mut graph, input).unwrap();
     let plan = graph.finish().unwrap();
-    let motionforge::graph::Pass::Compute(first) = &plan.passes()[0] else {
-        panic!("expected row stage")
+    let Pass::MixedCompute(first) = &plan.passes()[0] else {
+        panic!("expected horizontal mixed compute stage")
     };
-    let motionforge::graph::Pass::Compute(second) = &plan.passes()[1] else {
-        panic!("expected column stage")
+    let Pass::MixedCompute(second) = &plan.passes()[1] else {
+        panic!("expected vertical mixed compute stage")
     };
     assert_eq!(first.reads, [input]);
+    assert_eq!(first.writes.len(), 1);
     assert_eq!(second.reads, first.writes);
     assert_eq!(second.writes, [output]);
-    assert_eq!(first.workgroups, [2, 1, 1]);
-    assert_eq!(second.workgroups, [2, 1, 1]);
+    assert_eq!(first.workgroups, [1, 3, 1]);
+    assert_eq!(second.workgroups, [3, 1, 1]);
     assert_eq!(
         first.shader,
-        motionforge::graph::ShaderId::new("motionforge.object_distance_rows")
+        motionforge::graph::ShaderId::new("motionforge.object_distance_linear_rows")
     );
     assert_eq!(
         second.shader,
-        motionforge::graph::ShaderId::new("motionforge.object_distance_columns")
+        motionforge::graph::ShaderId::new("motionforge.object_distance_linear_columns")
     );
+    assert_eq!(
+        first.parameters,
+        [17_u32, 3, 0, 3].map(u32::to_le_bytes).concat()
+    );
+    assert_eq!(
+        second.parameters,
+        [17_u32, 3, 0, 17].map(u32::to_le_bytes).concat()
+    );
+    assert_eq!(first.buffer_bindings.len(), 1);
+    assert_eq!(second.buffer_bindings.len(), 1);
+    assert_eq!(first.buffer_bindings[0].slot, 2);
+    assert_eq!(first.buffer_bindings[0].access, Access::ReadWrite);
+    assert_eq!(second.buffer_bindings[0].slot, 2);
+    assert_eq!(second.buffer_bindings[0].access, Access::ReadWrite);
+    let row_buffer = plan
+        .buffers()
+        .iter()
+        .find(|resource| resource.id == first.buffer_bindings[0].buffer)
+        .unwrap();
+    let envelope_buffer = plan
+        .buffers()
+        .iter()
+        .find(|resource| resource.id == second.buffer_bindings[0].buffer)
+        .unwrap();
+    assert_eq!(
+        first.buffer_bindings[0].buffer,
+        second.buffer_bindings[0].buffer
+    );
+    assert_eq!(row_buffer.desc.size, 17 * 3 * 8);
+    assert_eq!(envelope_buffer.desc.size, 17 * 3 * 8);
+    assert_eq!(plan.textures().len(), 3);
+    assert_eq!(plan.passes().len(), 2);
+    assert!(matches!(plan.passes()[0], Pass::MixedCompute(_)));
+    assert!(matches!(plan.passes()[1], Pass::MixedCompute(_)));
+
+    let mut over_previous_threshold_graph = RenderGraph::new();
+    let over_previous_threshold_input = over_previous_threshold_graph
+        .import_texture(TextureDesc::rgba8_2d(2049, 1, TextureUsage::SAMPLED))
+        .unwrap();
+    let over_previous_threshold_output = add_object_distance_to_graph(
+        &mut over_previous_threshold_graph,
+        over_previous_threshold_input,
+    )
+    .unwrap();
+    let over_previous_threshold_plan = over_previous_threshold_graph.finish().unwrap();
+    assert_eq!(over_previous_threshold_plan.passes().len(), 2);
+    let Pass::MixedCompute(rows) = &over_previous_threshold_plan.passes()[0] else {
+        panic!("2049x1 distance transform must use the exact linear row pass")
+    };
+    let Pass::MixedCompute(columns) = &over_previous_threshold_plan.passes()[1] else {
+        panic!("2049x1 distance transform must use the exact linear column pass")
+    };
+    assert_eq!(
+        rows.shader,
+        motionforge::graph::ShaderId::new("motionforge.object_distance_linear_rows")
+    );
+    assert_eq!(
+        columns.shader,
+        motionforge::graph::ShaderId::new("motionforge.object_distance_linear_columns")
+    );
+    assert_eq!(rows.reads, [over_previous_threshold_input]);
+    assert_eq!(rows.writes.len(), 1);
+    assert_eq!(columns.reads, rows.writes);
+    assert_eq!(columns.writes, [over_previous_threshold_output]);
+    assert_eq!(rows.workgroups, [1, 1, 1]);
+    assert_eq!(columns.workgroups, [257, 1, 1]);
+    assert_eq!(
+        rows.parameters,
+        [2049_u32, 1, 0, 1].map(u32::to_le_bytes).concat()
+    );
+    assert_eq!(
+        columns.parameters,
+        [2049_u32, 1, 0, 2049].map(u32::to_le_bytes).concat()
+    );
+
+    let mut full_hd_graph = RenderGraph::new();
+    let full_hd_input = full_hd_graph
+        .import_texture(TextureDesc::rgba8_2d(3840, 2160, TextureUsage::SAMPLED))
+        .unwrap();
+    let full_hd_output = add_object_distance_to_graph(&mut full_hd_graph, full_hd_input).unwrap();
+    let full_hd_plan = full_hd_graph.finish().unwrap();
+    assert_eq!(full_hd_plan.passes().len(), 2);
+    let Pass::MixedCompute(rows) = &full_hd_plan.passes()[0] else {
+        panic!("3840x2160 distance transform must use the exact linear row pass")
+    };
+    let Pass::MixedCompute(columns) = &full_hd_plan.passes()[1] else {
+        panic!("3840x2160 distance transform must use the exact linear column pass")
+    };
+    assert_eq!(
+        rows.shader,
+        motionforge::graph::ShaderId::new("motionforge.object_distance_linear_rows")
+    );
+    assert_eq!(
+        columns.shader,
+        motionforge::graph::ShaderId::new("motionforge.object_distance_linear_columns")
+    );
+    assert_eq!(rows.reads, [full_hd_input]);
+    assert_eq!(rows.writes.len(), 1);
+    assert_eq!(columns.reads, rows.writes);
+    assert_eq!(columns.writes, [full_hd_output]);
+    assert_eq!(rows.workgroups, [1, 2160, 1]);
+    assert_eq!(columns.workgroups, [480, 1, 1]);
+    assert_eq!(
+        rows.parameters,
+        [3840_u32, 2160, 0, 2160].map(u32::to_le_bytes).concat()
+    );
+    assert_eq!(
+        columns.parameters,
+        [3840_u32, 2160, 0, 3840].map(u32::to_le_bytes).concat()
+    );
+
+    let row_buffer = full_hd_plan
+        .buffers()
+        .iter()
+        .find(|resource| resource.id == rows.buffer_bindings[0].buffer)
+        .unwrap();
+    let envelope_buffer = full_hd_plan
+        .buffers()
+        .iter()
+        .find(|resource| resource.id == columns.buffer_bindings[0].buffer)
+        .unwrap();
+    let guaranteed_storage_binding_limit = 128 * 1024 * 1024;
+    assert_eq!(
+        rows.buffer_bindings[0].buffer,
+        columns.buffer_bindings[0].buffer
+    );
+    assert_eq!(row_buffer.desc.size, 3840_u64 * 2160 * 8);
+    assert_eq!(envelope_buffer.desc.size, 3840_u64 * 2160 * 8);
+    assert!(row_buffer.desc.size <= guaranteed_storage_binding_limit);
+    assert!(envelope_buffer.desc.size <= guaranteed_storage_binding_limit);
+    assert_eq!(full_hd_plan.textures().len(), 3);
+    assert!(matches!(full_hd_plan.passes()[0], Pass::MixedCompute(_)));
+    assert!(matches!(full_hd_plan.passes()[1], Pass::MixedCompute(_)));
+
+    let mut over_binding_limit_graph = RenderGraph::new();
+    let over_binding_limit_input = over_binding_limit_graph
+        .import_texture(TextureDesc::rgba8_2d(4096, 4097, TextureUsage::SAMPLED))
+        .unwrap();
+    let over_binding_limit_output =
+        add_object_distance_to_graph(&mut over_binding_limit_graph, over_binding_limit_input)
+            .unwrap();
+    let over_binding_limit_plan = over_binding_limit_graph.finish().unwrap();
+    let [
+        Pass::MixedCompute(rows),
+        Pass::MixedCompute(columns_first),
+        Pass::MixedCompute(columns_last),
+    ] = over_binding_limit_plan.passes()
+    else {
+        panic!("4096x4097 must use exact chunked separable distance passes")
+    };
+    assert_eq!(
+        rows.shader,
+        motionforge::graph::ShaderId::new("motionforge.object_distance_linear_rows")
+    );
+    assert_eq!(rows.reads, [over_binding_limit_input]);
+    assert_eq!(rows.writes.len(), 1);
+    assert_eq!(
+        rows.parameters,
+        [4096_u32, 4097, 0, 4097].map(u32::to_le_bytes).concat()
+    );
+    for columns in [columns_first, columns_last] {
+        assert_eq!(
+            columns.shader,
+            motionforge::graph::ShaderId::new("motionforge.object_distance_linear_columns")
+        );
+        assert_eq!(columns.reads, rows.writes);
+        assert_eq!(columns.writes, [over_binding_limit_output]);
+        assert_eq!(
+            columns.buffer_bindings[0].buffer,
+            rows.buffer_bindings[0].buffer
+        );
+    }
+    assert_eq!(
+        columns_first.parameters,
+        [4096_u32, 4097, 0, 4095].map(u32::to_le_bytes).concat()
+    );
+    assert_eq!(
+        columns_last.parameters,
+        [4096_u32, 4097, 4095, 1].map(u32::to_le_bytes).concat()
+    );
+}
+
+#[cfg(feature = "wgpu")]
+#[test]
+fn object_distance_gpu_preserves_all_channels_for_edge_and_partial_extents() {
+    use motionforge::algorithms::add_object_distance_to_graph;
+    use motionforge::graph::{GraphOutputs, OutputBinding, OutputResource};
+    use motionforge::{
+        AlphaMode, ColorMetadata, ColorSpace, FrameDesc, GraphOutputValue, GraphSession, Timestamp,
+    };
+
+    let fixtures = [
+        (1, 1, vec![0_u8, 17, 33, 255]),
+        (1, 1, vec![255_u8, 17, 33, 255]),
+        (13, 9, distance_fixture(13, 9, |_, _| true)),
+        (13, 9, distance_fixture(13, 9, |_, _| false)),
+        (5, 1, distance_fixture(5, 1, |x, _| x == 0 || x == 4)),
+        (1, 17, distance_fixture(1, 17, |_, y| y == 0 || y == 16)),
+        (17, 3, distance_fixture(17, 3, |x, y| (x, y) == (8, 1))),
+        (31, 7, distance_fixture(31, 7, |x, y| (x + 2 * y) % 13 == 0)),
+        (32, 9, distance_fixture(32, 9, |x, y| (x, y) == (16, 4))),
+        (
+            33,
+            11,
+            distance_fixture(33, 11, |x, y| (x * 7 + y * 11) % 17 < 3),
+        ),
+        (
+            2048,
+            1,
+            distance_fixture(2048, 1, |x, _| x == 0 || x == 2047),
+        ),
+        (
+            2049,
+            1,
+            distance_fixture(2049, 1, |x, _| x == 0 || x == 2048),
+        ),
+    ];
+
+    for (width, height, pixels) in fixtures {
+        let mut graph = RenderGraph::new();
+        let descriptor = TextureDesc::rgba8_2d(
+            width,
+            height,
+            TextureUsage::SAMPLED | TextureUsage::COPY_DST,
+        );
+        let input = graph.import_texture(descriptor).unwrap();
+        graph.add_upload(input, pixels.clone()).unwrap();
+        let distance = add_object_distance_to_graph(&mut graph, input).unwrap();
+        let outputs = GraphOutputs::try_new(vec![OutputBinding::new(
+            "distance",
+            OutputResource::Texture(distance),
+        )])
+        .unwrap();
+        let mut session = match GraphSession::new_outputs(graph, input, outputs, 1) {
+            Ok(session) => session,
+            Err(error) => {
+                if std::env::var("MOTIONFORGE_REQUIRE_GPU").as_deref() == Ok("1") {
+                    panic!("GPU required: {error}");
+                }
+                eprintln!("skipping Object Marker distance GPU contract: {error}");
+                return;
+            }
+        };
+        let frame = FrameDesc {
+            image: descriptor,
+            color: ColorMetadata {
+                color_space: ColorSpace::Srgb,
+                alpha_mode: AlphaMode::Opaque,
+            },
+            timestamp: Timestamp(0.0),
+            index: 0,
+        };
+        session.submit_outputs(frame, pixels.clone()).unwrap();
+        let batch = loop {
+            if let Some(batch) = session.poll_outputs_completed().unwrap() {
+                break batch;
+            }
+            std::thread::yield_now();
+        };
+        let GraphOutputValue::Texture { pixels: actual, .. } = &batch.outputs[0].value else {
+            panic!("expected distance texture readback");
+        };
+        assert_eq!(actual.len(), (width * height * 16) as usize);
+        let background = (0..pixels.len())
+            .step_by(4)
+            .filter_map(|offset| (pixels[offset] < 128).then_some((offset / 4) as u32))
+            .collect::<Vec<_>>();
+        for index in 0..(width * height) as usize {
+            let x = index as u32 % width;
+            let y = index as u32 / width;
+            let expected_distance = background
+                .iter()
+                .map(|site| {
+                    let dx = x as i64 - (*site % width) as i64;
+                    let dy = y as i64 - (*site / width) as i64;
+                    (dx * dx + dy * dy) as f32
+                })
+                .min_by(f32::total_cmp)
+                .map(f32::sqrt)
+                .unwrap_or(f32::INFINITY);
+            let channel = |component: usize| {
+                let offset = index * 16 + component * 4;
+                f32::from_ne_bytes(actual[offset..offset + 4].try_into().unwrap())
+            };
+            let actual_distance = channel(0);
+            let distance_tolerance = 2.0 * f32::EPSILON * expected_distance.abs().max(1.0);
+            assert!(
+                (actual_distance == expected_distance)
+                    || (actual_distance - expected_distance).abs() <= distance_tolerance,
+                "distance mismatch at ({x},{y}) in {width}x{height}: {actual_distance} != {expected_distance}"
+            );
+            assert_eq!(channel(1), 0.0, "green channel at ({x},{y})");
+            assert_eq!(channel(2), 0.0, "blue channel at ({x},{y})");
+            assert_eq!(
+                channel(3),
+                if pixels[index * 4] >= 128 { 1.0 } else { 0.0 },
+                "foreground alpha at ({x},{y})"
+            );
+        }
+    }
+}
+
+fn distance_fixture(width: u32, height: u32, is_background: impl Fn(u32, u32) -> bool) -> Vec<u8> {
+    let mut pixels = Vec::with_capacity((width * height * 4) as usize);
+    for y in 0..height {
+        for x in 0..width {
+            let value = if is_background(x, y) { 127 } else { 128 };
+            pixels.extend_from_slice(&[value, 17, 33, 255]);
+        }
+    }
+    pixels
 }
 
 #[cfg(feature = "wgpu")]
@@ -1091,18 +1404,54 @@ fn gpu_contours_reject_oversized_inputs_without_partial_graph() {
     };
     let mut graph = RenderGraph::new();
     let input = graph
-        .import_texture(TextureDesc::rgba8_2d(2048, 1025, TextureUsage::SAMPLED))
+        .import_texture(TextureDesc::rgba8_2d(2048, 1366, TextureUsage::SAMPLED))
         .unwrap();
     assert!(matches!(
         add_object_contour_edges_to_graph(&mut graph, input),
         Err(ObjectThresholdError::ContourExtentTooLarge {
-            pixels: 2_099_200,
+            pixels: 2_797_568,
             maximum: MAX_GPU_OBJECT_CONTOUR_EDGE_PIXELS
         })
     ));
     assert!(
         graph.finish().unwrap().passes().is_empty(),
         "oversized contour must not leave partial graph passes"
+    );
+}
+
+#[test]
+fn gpu_contours_pack_internal_edges_within_the_portable_storage_limit() {
+    use motionforge::algorithms::{
+        MAX_GPU_OBJECT_CONTOUR_EDGE_PIXELS, add_object_contour_edges_to_graph,
+    };
+
+    let mut graph = RenderGraph::new();
+    let input = graph
+        .import_texture(TextureDesc::rgba8_2d(
+            MAX_GPU_OBJECT_CONTOUR_EDGE_PIXELS,
+            1,
+            TextureUsage::SAMPLED,
+        ))
+        .unwrap();
+    let contours = add_object_contour_edges_to_graph(&mut graph, input).unwrap();
+    assert_eq!(
+        contours.byte_len,
+        u64::from(MAX_GPU_OBJECT_CONTOUR_EDGE_PIXELS) * 32
+    );
+
+    let plan = graph.finish().unwrap();
+    assert!(
+        plan.buffers()
+            .iter()
+            .all(|buffer| { buffer.desc.size <= 128 * 1024 * 1024 })
+    );
+    assert_eq!(
+        plan.buffers()
+            .iter()
+            .filter(|buffer| buffer.desc.size == u64::from(MAX_GPU_OBJECT_CONTOUR_EDGE_PIXELS) * 48)
+            .count(),
+        2,
+        "both ping-pong edge buffers use three words per edge slot"
     );
 }
 
@@ -1171,7 +1520,7 @@ fn gpu_contours_accept_a_640_by_360_showcase_extent() {
     };
     let elapsed = start.elapsed();
     let active: Vec<_> = words
-        .as_chunks::<3>()
+        .as_chunks::<2>()
         .0
         .iter()
         .filter(|r| r[1] & 0x8000_0000 != 0)
@@ -1323,8 +1672,13 @@ fn gpu_cell_edge_cycles_are_ordered_and_resolve_diagonal_saddles() {
         }
         std::thread::yield_now();
     };
-    assert_eq!(words.len(), 48, "three u32 fields per edge slot");
-    let records = words.as_chunks::<3>().0;
+    assert_eq!(
+        words.len(),
+        32,
+        "two u32 fields per edge slot; declared byte range is {}",
+        output.byte_len
+    );
+    let records = words.as_chunks::<2>().0;
     let first: Vec<_> = records[..4]
         .iter()
         .filter(|record| record[1] & 0x8000_0000 != 0)

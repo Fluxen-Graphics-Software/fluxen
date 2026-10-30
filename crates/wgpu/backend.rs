@@ -12,7 +12,7 @@ use motionforge_core::{
 };
 use motionforge_gpu::{
     Access, AllocationCapabilities, AllocationReport, AllocationSlotId, Backend, BufferId,
-    HostTensorBridge, HostTensorPayload, MixedComputePass, Pass, PlanStep, RenderPlan,
+    HostTensorBridge, HostTensorPayload, MixedComputePass, Pass, PassId, PlanStep, RenderPlan,
     ReportUnavailable, ReportValue, ShaderId, SubmissionStatus, TensorConversionExecution,
     TensorConversionKind, TensorId, TensorLayout, TextureId, TextureResource, TileExecutionPlan,
     TilePassCompatibility,
@@ -108,6 +108,10 @@ pub struct WgpuEncoder {
     pub(crate) tracks_graph_allocations: bool,
     pub(crate) pinned_readback_textures: HashSet<TextureId>,
     pub(crate) allow_transient_texture_aliasing: bool,
+    pub(crate) skip_runtime_repeat_regions: bool,
+    pub(crate) preserve_existing_buffers: bool,
+    pub(crate) pass_filter: Option<HashSet<PassId>>,
+    pub(crate) retains_runtime_slot: bool,
 }
 
 /// A typed readback request appended to one graph command submission.
@@ -379,6 +383,7 @@ pub(crate) struct FrameResources {
     parameter_buffers: Vec<(usize, wgpu::Buffer)>,
     readback_leases: Arc<AtomicUsize>,
     completed: bool,
+    runtime_leases: usize,
 }
 
 /// An in-flight packed texture readback.
@@ -1240,6 +1245,10 @@ impl WgpuBackend {
     ) -> Result<(WgpuSubmission, Vec<OutputReadbackTicket>), WgpuBackendError> {
         let mut encoder = <Self as Backend>::begin_frame(self, frame)?;
         encoder.allow_transient_texture_aliasing = true;
+        if !plan.runtime_repeat_regions().is_empty() {
+            encoder.skip_runtime_repeat_regions = true;
+            encoder.retains_runtime_slot = true;
+        }
         for request in requests {
             if let OutputReadbackRequest::Texture { texture, .. } = request {
                 encoder.pinned_readback_textures.insert(*texture);
@@ -1313,6 +1322,156 @@ impl WgpuBackend {
             }
         }
         Ok((submission, tickets))
+    }
+
+    /// Releases a retained runtime-loop frame when its initial status is already terminal.
+    pub fn release_runtime_slot(&mut self, submission: &WgpuSubmission) {
+        if let Some(resources) = self.frames.get_mut(&submission.slot_id) {
+            resources.runtime_leases = resources.runtime_leases.saturating_sub(1);
+        }
+        self.recycle_slot(submission.slot_id);
+    }
+
+    /// Submits one bounded repeat group and asynchronously reads its continuation status.
+    pub fn submit_runtime_repeat_group(
+        &mut self,
+        frame: &FrameDesc,
+        plan: &RenderPlan,
+        region_index: usize,
+        previous: &WgpuSubmission,
+        chunks: u32,
+    ) -> Result<(WgpuSubmission, OutputReadbackTicket), WgpuBackendError> {
+        let region = plan
+            .runtime_repeat_regions()
+            .get(region_index)
+            .ok_or_else(|| WgpuBackendError::UnsupportedPass {
+                label: "runtime repeat region index is outside the plan".into(),
+            })?;
+        let mut encoder = self.begin_runtime_encoder(frame, previous.slot_id)?;
+        encoder.pass_filter = Some(region.passes.iter().copied().collect());
+        for _ in 0..chunks {
+            self.execute_plan(plan, &mut encoder)?;
+        }
+        let mut ticket = OutputReadbackTicket::Buffer(self.append_graph_buffer_readback(
+            &mut encoder,
+            region.condition_buffer,
+            region.condition_offset..region.condition_offset + 4,
+        )?);
+        let submission = self.submit(encoder)?;
+        match &mut ticket {
+            OutputReadbackTicket::Texture(ticket) => self.arm_readback(ticket),
+            OutputReadbackTicket::Buffer(ticket) => self.arm_buffer_readback(ticket),
+        }
+        Ok((submission, ticket))
+    }
+
+    /// Submits the passes after a converged repeat region and asynchronously reads outputs.
+    pub fn submit_runtime_repeat_suffix(
+        &mut self,
+        frame: &FrameDesc,
+        plan: &RenderPlan,
+        region_index: usize,
+        previous: &WgpuSubmission,
+        requests: &[OutputReadbackRequest],
+    ) -> Result<(WgpuSubmission, Vec<OutputReadbackTicket>), WgpuBackendError> {
+        let region = plan
+            .runtime_repeat_regions()
+            .get(region_index)
+            .ok_or_else(|| WgpuBackendError::UnsupportedPass {
+                label: "runtime repeat region index is outside the plan".into(),
+            })?;
+        let suffix_start = region
+            .passes
+            .iter()
+            .filter_map(|pass_id| {
+                plan.pass_ids()
+                    .iter()
+                    .position(|candidate| candidate == pass_id)
+            })
+            .max()
+            .map_or(plan.pass_ids().len(), |index| index + 1);
+        let mut encoder = self.begin_runtime_encoder(frame, previous.slot_id)?;
+        encoder.pass_filter = Some(plan.pass_ids()[suffix_start..].iter().copied().collect());
+        for request in requests {
+            if let OutputReadbackRequest::Texture { texture, .. } = request {
+                encoder.pinned_readback_textures.insert(*texture);
+            }
+        }
+        self.execute_plan(plan, &mut encoder)?;
+        let mut tickets = Vec::with_capacity(requests.len());
+        for request in requests {
+            let ticket = match request {
+                OutputReadbackRequest::Texture {
+                    texture,
+                    width,
+                    height,
+                } => {
+                    let (ticket, layout) = self.prepare_readback_for_slot(
+                        previous.slot_id,
+                        *texture,
+                        *width,
+                        *height,
+                        1,
+                    )?;
+                    self.append_readback_copy(
+                        &mut encoder,
+                        *texture,
+                        wgpu::Extent3d {
+                            width: *width,
+                            height: *height,
+                            depth_or_array_layers: 1,
+                        },
+                        layout,
+                        &ticket,
+                    )?;
+                    OutputReadbackTicket::Texture(ticket)
+                }
+                OutputReadbackRequest::Buffer { buffer, range } => OutputReadbackTicket::Buffer(
+                    self.append_graph_buffer_readback(&mut encoder, *buffer, range.clone())?,
+                ),
+            };
+            tickets.push(ticket);
+        }
+        let submission = self.submit(encoder)?;
+        for ticket in &mut tickets {
+            match ticket {
+                OutputReadbackTicket::Texture(ticket) => self.arm_readback(ticket),
+                OutputReadbackTicket::Buffer(ticket) => self.arm_buffer_readback(ticket),
+            }
+        }
+        Ok((submission, tickets))
+    }
+
+    fn begin_runtime_encoder(
+        &mut self,
+        frame: &FrameDesc,
+        slot_id: u64,
+    ) -> Result<WgpuEncoder, WgpuBackendError> {
+        frame.validate().map_err(WgpuBackendError::InvalidFrame)?;
+        let resources = self
+            .frames
+            .get_mut(&slot_id)
+            .ok_or(WgpuBackendError::NoActiveFrame)?;
+        resources.completed = false;
+        self.active_slot_id = Some(slot_id);
+        Ok(WgpuEncoder {
+            slot_id,
+            command: Some(self.context.device().create_command_encoder(
+                &wgpu::CommandEncoderDescriptor {
+                    label: Some("motionforge.runtime-repeat.encoder"),
+                },
+            )),
+            upload_buffers: Vec::new(),
+            allocation_logical_slot_reuse: 0,
+            allocation_resource_handle_reuse: 0,
+            tracks_graph_allocations: true,
+            pinned_readback_textures: HashSet::new(),
+            allow_transient_texture_aliasing: true,
+            skip_runtime_repeat_regions: false,
+            preserve_existing_buffers: true,
+            pass_filter: None,
+            retains_runtime_slot: false,
+        })
     }
 
     /// Polls one typed output ticket without blocking.
@@ -2035,7 +2194,10 @@ impl WgpuBackend {
         let Some(resources) = self.frames.get(&slot_id) else {
             return;
         };
-        if !resources.completed || resources.readback_leases.load(Ordering::Acquire) != 0 {
+        if !resources.completed
+            || resources.runtime_leases != 0
+            || resources.readback_leases.load(Ordering::Acquire) != 0
+        {
             return;
         }
         let Some(mut resources) = self.frames.remove(&slot_id) else {
@@ -2198,6 +2360,7 @@ impl Backend for WgpuBackend {
             parameter_buffers: Vec::new(),
             readback_leases: Arc::new(AtomicUsize::new(0)),
             completed: false,
+            runtime_leases: 0,
         });
         self.frames.insert(slot_id, resources);
         self.active_slot_id = Some(slot_id);
@@ -2214,6 +2377,10 @@ impl Backend for WgpuBackend {
             tracks_graph_allocations: true,
             pinned_readback_textures: HashSet::new(),
             allow_transient_texture_aliasing: false,
+            skip_runtime_repeat_regions: false,
+            preserve_existing_buffers: false,
+            pass_filter: None,
+            retains_runtime_slot: false,
         })
     }
 
@@ -2342,6 +2509,14 @@ impl Backend for WgpuBackend {
         }
 
         for resource in plan.buffers() {
+            if encoder.preserve_existing_buffers
+                && self.frames.get(&slot_id).is_some_and(|resources| {
+                    resources.buffers.contains_key(&resource.id)
+                        && resources.buffer_descs.get(&resource.id) == Some(&resource.desc)
+                })
+            {
+                continue;
+            }
             let (buffer, reused) = self.create_graph_buffer(resource.desc)?;
             resource_handle_reuse += usize::from(reused);
             let resources = self
@@ -2360,68 +2535,45 @@ impl Backend for WgpuBackend {
                         .map_err(WgpuBackendError::InvalidTensorConversion)?;
                     self.execute_tensor_conversion(&operation, encoder)?;
                 }
-                PlanStep::Pass { pass, .. } => match pass {
-                    Pass::Upload { texture, data } => {
-                        let target = self
-                            .frames
-                            .get(&slot_id)
-                            .and_then(|resources| resources.textures.get(texture))
-                            .ok_or(WgpuBackendError::UnknownTexture { texture: *texture })?;
-                        let desc = plan_texture(plan, *texture)?.desc;
-                        self.context.queue().write_texture(
-                            wgpu::TexelCopyTextureInfo {
-                                texture: target,
-                                mip_level: 0,
-                                origin: wgpu::Origin3d::ZERO,
-                                aspect: wgpu::TextureAspect::All,
-                            },
-                            data,
-                            wgpu::TexelCopyBufferLayout {
-                                offset: 0,
-                                bytes_per_row: Some(
-                                    desc.extent.width * desc.format.bytes_per_texel() as u32,
-                                ),
-                                rows_per_image: Some(desc.extent.height),
-                            },
-                            wgpu::Extent3d {
-                                width: desc.extent.width,
-                                height: desc.extent.height,
-                                depth_or_array_layers: desc.extent.depth,
-                            },
-                        );
-                        if let Some(seed) = self
-                            .pending_history_seed
-                            .as_ref()
-                            .filter(|seed| seed.source == *texture)
-                        {
-                            let desc = plan_texture(plan, *texture)?.desc;
-                            if desc != plan_texture(plan, seed.history_texture)?.desc {
-                                return Err(WgpuBackendError::HistoryDescriptorMismatch {
-                                    expected: plan_texture(plan, seed.history_texture)?.desc,
-                                    actual: desc,
-                                });
-                            }
-                            let source = self
+                PlanStep::Pass {
+                    id: _,
+                    pass_id,
+                    pass,
+                } => {
+                    if encoder
+                        .pass_filter
+                        .as_ref()
+                        .is_some_and(|filter| !filter.contains(pass_id))
+                        || (encoder.skip_runtime_repeat_regions
+                            && plan
+                                .runtime_repeat_regions()
+                                .iter()
+                                .any(|region| region.passes.contains(pass_id)))
+                    {
+                        continue;
+                    }
+                    match pass {
+                        Pass::Upload { texture, data } => {
+                            let target = self
                                 .frames
                                 .get(&slot_id)
                                 .and_then(|resources| resources.textures.get(texture))
                                 .ok_or(WgpuBackendError::UnknownTexture { texture: *texture })?;
-                            let command = encoder
-                                .command
-                                .as_mut()
-                                .ok_or(WgpuBackendError::NoActiveFrame)?;
-                            command.copy_texture_to_texture(
+                            let desc = plan_texture(plan, *texture)?.desc;
+                            self.context.queue().write_texture(
                                 wgpu::TexelCopyTextureInfo {
-                                    texture: source,
+                                    texture: target,
                                     mip_level: 0,
                                     origin: wgpu::Origin3d::ZERO,
                                     aspect: wgpu::TextureAspect::All,
                                 },
-                                wgpu::TexelCopyTextureInfo {
-                                    texture: &seed.destination,
-                                    mip_level: 0,
-                                    origin: wgpu::Origin3d::ZERO,
-                                    aspect: wgpu::TextureAspect::All,
+                                data,
+                                wgpu::TexelCopyBufferLayout {
+                                    offset: 0,
+                                    bytes_per_row: Some(
+                                        desc.extent.width * desc.format.bytes_per_texel() as u32,
+                                    ),
+                                    rows_per_image: Some(desc.extent.height),
                                 },
                                 wgpu::Extent3d {
                                     width: desc.extent.width,
@@ -2429,159 +2581,199 @@ impl Backend for WgpuBackend {
                                     depth_or_array_layers: desc.extent.depth,
                                 },
                             );
-                        }
-                    }
-                    Pass::Compute(compute) => {
-                        if compute.reads.is_empty()
-                            || compute.reads.len() > 5
-                            || compute.writes.len() != 1
-                        {
-                            return Err(WgpuBackendError::UnsupportedPass {
-                                label: compute.label.clone(),
-                            });
-                        }
-                        let (input_view, output_view) = self
-                            .frames
-                            .get(&slot_id)
-                            .and_then(|resources| {
-                                Some((
-                                    resources.views.get(&compute.reads[0])?.clone(),
-                                    resources.views.get(&compute.writes[0])?.clone(),
-                                ))
-                            })
-                            .ok_or(WgpuBackendError::UnknownTexture {
-                                texture: compute.reads[0],
-                            })?;
-                        let input_desc = plan_texture(plan, compute.reads[0])?.desc;
-                        let output_desc = plan_texture(plan, compute.writes[0])?.desc;
-                        if input_desc.dimension != output_desc.dimension {
-                            return Err(WgpuBackendError::UnsupportedPass {
-                                label: compute.label.clone(),
-                            });
-                        }
-                        let extra_descriptors = compute
-                            .reads
-                            .iter()
-                            .skip(1)
-                            .map(|texture| plan_texture(plan, *texture))
-                            .collect::<Result<Vec<_>, _>>()?;
-                        let extra_dimensions = extra_descriptors
-                            .iter()
-                            .map(|resource| resource.desc.dimension)
-                            .collect::<Vec<_>>();
-                        if extra_descriptors
-                            .iter()
-                            .any(|resource| resource.desc.format != input_desc.format)
-                        {
-                            return Err(WgpuBackendError::UnsupportedPass {
-                                label: compute.label.clone(),
-                            });
-                        }
-                        let supported_extra_layout = match input_desc.dimension {
-                            ResourceDimension::D2 if extra_dimensions.is_empty() => true,
-                            ResourceDimension::D3 if extra_dimensions.is_empty() => true,
-                            ResourceDimension::D2
-                                if extra_dimensions.len() == 1
-                                    && matches!(
-                                        extra_dimensions[0],
-                                        ResourceDimension::D2 | ResourceDimension::D3
-                                    ) =>
+                            if let Some(seed) = self
+                                .pending_history_seed
+                                .as_ref()
+                                .filter(|seed| seed.source == *texture)
                             {
-                                true
-                            }
-                            ResourceDimension::D2
-                                if !extra_dimensions.is_empty()
-                                    && extra_dimensions.len() <= 4
-                                    && extra_dimensions
-                                        .iter()
-                                        .all(|dimension| *dimension == ResourceDimension::D2) =>
-                            {
-                                true
-                            }
-                            _ => false,
-                        };
-                        if !supported_extra_layout {
-                            return Err(WgpuBackendError::UnsupportedPass {
-                                label: compute.label.clone(),
-                            });
-                        }
-                        let plan_source = plan.shader_source(&compute.shader);
-                        let pipeline = self
-                            .ensure_pipeline(
-                                &compute.shader,
-                                plan_source,
-                                input_desc.dimension,
-                                input_desc.format,
-                                output_desc.format,
-                                &extra_dimensions,
-                            )?
-                            .clone();
-                        let parameter_size = aligned_uniform_size(compute.parameters.len());
-                        let parameters = self
-                            .parameter_pool
-                            .get_mut(&parameter_size)
-                            .and_then(Vec::pop)
-                            .unwrap_or_else(|| {
-                                self.context
-                                    .device()
-                                    .create_buffer(&wgpu::BufferDescriptor {
-                                        label: Some("motionforge.plan.parameters"),
-                                        size: parameter_size as u64,
-                                        usage: wgpu::BufferUsages::UNIFORM
-                                            | wgpu::BufferUsages::COPY_DST,
-                                        mapped_at_creation: false,
-                                    })
-                            });
-                        self.context
-                            .queue()
-                            .write_buffer(&parameters, 0, &compute.parameters);
-                        self.frames
-                            .get_mut(&slot_id)
-                            .expect("frame slot validated before parameter allocation")
-                            .parameter_buffers
-                            .push((parameter_size, parameters));
-                        let parameters = self
-                            .frames
-                            .get(&slot_id)
-                            .and_then(|resources| resources.parameter_buffers.last())
-                            .map(|(_, buffer)| buffer)
-                            .expect("parameter buffer was retained for the frame");
-                        let extra_views = compute
-                            .reads
-                            .iter()
-                            .skip(1)
-                            .map(|texture| {
-                                self.frames
+                                let desc = plan_texture(plan, *texture)?.desc;
+                                if desc != plan_texture(plan, seed.history_texture)?.desc {
+                                    return Err(WgpuBackendError::HistoryDescriptorMismatch {
+                                        expected: plan_texture(plan, seed.history_texture)?.desc,
+                                        actual: desc,
+                                    });
+                                }
+                                let source = self
+                                    .frames
                                     .get(&slot_id)
-                                    .and_then(|resources| resources.views.get(texture))
-                                    .cloned()
-                                    .expect("validated extra texture")
-                            })
-                            .collect::<Vec<_>>();
-                        let mut binding_entries = vec![
-                            wgpu::BindGroupEntry {
-                                binding: 0,
-                                resource: wgpu::BindingResource::TextureView(&input_view),
-                            },
-                            wgpu::BindGroupEntry {
-                                binding: 1,
-                                resource: wgpu::BindingResource::TextureView(&output_view),
-                            },
-                            wgpu::BindGroupEntry {
-                                binding: 2,
-                                resource: parameters.as_entire_binding(),
-                            },
-                        ];
-                        binding_entries.extend(extra_views.iter().enumerate().map(
-                            |(index, view)| wgpu::BindGroupEntry {
-                                binding: 3 + index as u32,
-                                resource: wgpu::BindingResource::TextureView(view),
-                            },
-                        ));
-                        let bindings =
+                                    .and_then(|resources| resources.textures.get(texture))
+                                    .ok_or(WgpuBackendError::UnknownTexture {
+                                        texture: *texture,
+                                    })?;
+                                let command = encoder
+                                    .command
+                                    .as_mut()
+                                    .ok_or(WgpuBackendError::NoActiveFrame)?;
+                                command.copy_texture_to_texture(
+                                    wgpu::TexelCopyTextureInfo {
+                                        texture: source,
+                                        mip_level: 0,
+                                        origin: wgpu::Origin3d::ZERO,
+                                        aspect: wgpu::TextureAspect::All,
+                                    },
+                                    wgpu::TexelCopyTextureInfo {
+                                        texture: &seed.destination,
+                                        mip_level: 0,
+                                        origin: wgpu::Origin3d::ZERO,
+                                        aspect: wgpu::TextureAspect::All,
+                                    },
+                                    wgpu::Extent3d {
+                                        width: desc.extent.width,
+                                        height: desc.extent.height,
+                                        depth_or_array_layers: desc.extent.depth,
+                                    },
+                                );
+                            }
+                        }
+                        Pass::Compute(compute) => {
+                            if compute.reads.is_empty()
+                                || compute.reads.len() > 5
+                                || compute.writes.len() != 1
+                            {
+                                return Err(WgpuBackendError::UnsupportedPass {
+                                    label: compute.label.clone(),
+                                });
+                            }
+                            let (input_view, output_view) = self
+                                .frames
+                                .get(&slot_id)
+                                .and_then(|resources| {
+                                    Some((
+                                        resources.views.get(&compute.reads[0])?.clone(),
+                                        resources.views.get(&compute.writes[0])?.clone(),
+                                    ))
+                                })
+                                .ok_or(WgpuBackendError::UnknownTexture {
+                                    texture: compute.reads[0],
+                                })?;
+                            let input_desc = plan_texture(plan, compute.reads[0])?.desc;
+                            let output_desc = plan_texture(plan, compute.writes[0])?.desc;
+                            if input_desc.dimension != output_desc.dimension {
+                                return Err(WgpuBackendError::UnsupportedPass {
+                                    label: compute.label.clone(),
+                                });
+                            }
+                            let extra_descriptors = compute
+                                .reads
+                                .iter()
+                                .skip(1)
+                                .map(|texture| plan_texture(plan, *texture))
+                                .collect::<Result<Vec<_>, _>>()?;
+                            let extra_dimensions = extra_descriptors
+                                .iter()
+                                .map(|resource| resource.desc.dimension)
+                                .collect::<Vec<_>>();
+                            if extra_descriptors
+                                .iter()
+                                .any(|resource| resource.desc.format != input_desc.format)
+                            {
+                                return Err(WgpuBackendError::UnsupportedPass {
+                                    label: compute.label.clone(),
+                                });
+                            }
+                            let supported_extra_layout = match input_desc.dimension {
+                                ResourceDimension::D2 if extra_dimensions.is_empty() => true,
+                                ResourceDimension::D3 if extra_dimensions.is_empty() => true,
+                                ResourceDimension::D2
+                                    if extra_dimensions.len() == 1
+                                        && matches!(
+                                            extra_dimensions[0],
+                                            ResourceDimension::D2 | ResourceDimension::D3
+                                        ) =>
+                                {
+                                    true
+                                }
+                                ResourceDimension::D2
+                                    if !extra_dimensions.is_empty()
+                                        && extra_dimensions.len() <= 4
+                                        && extra_dimensions.iter().all(|dimension| {
+                                            *dimension == ResourceDimension::D2
+                                        }) =>
+                                {
+                                    true
+                                }
+                                _ => false,
+                            };
+                            if !supported_extra_layout {
+                                return Err(WgpuBackendError::UnsupportedPass {
+                                    label: compute.label.clone(),
+                                });
+                            }
+                            let plan_source = plan.shader_source(&compute.shader);
+                            let pipeline = self
+                                .ensure_pipeline(
+                                    &compute.shader,
+                                    plan_source,
+                                    input_desc.dimension,
+                                    input_desc.format,
+                                    output_desc.format,
+                                    &extra_dimensions,
+                                )?
+                                .clone();
+                            let parameter_size = aligned_uniform_size(compute.parameters.len());
+                            let parameters = self
+                                .parameter_pool
+                                .get_mut(&parameter_size)
+                                .and_then(Vec::pop)
+                                .unwrap_or_else(|| {
+                                    self.context
+                                        .device()
+                                        .create_buffer(&wgpu::BufferDescriptor {
+                                            label: Some("motionforge.plan.parameters"),
+                                            size: parameter_size as u64,
+                                            usage: wgpu::BufferUsages::UNIFORM
+                                                | wgpu::BufferUsages::COPY_DST,
+                                            mapped_at_creation: false,
+                                        })
+                                });
                             self.context
-                                .device()
-                                .create_bind_group(&wgpu::BindGroupDescriptor {
+                                .queue()
+                                .write_buffer(&parameters, 0, &compute.parameters);
+                            self.frames
+                                .get_mut(&slot_id)
+                                .expect("frame slot validated before parameter allocation")
+                                .parameter_buffers
+                                .push((parameter_size, parameters));
+                            let parameters = self
+                                .frames
+                                .get(&slot_id)
+                                .and_then(|resources| resources.parameter_buffers.last())
+                                .map(|(_, buffer)| buffer)
+                                .expect("parameter buffer was retained for the frame");
+                            let extra_views = compute
+                                .reads
+                                .iter()
+                                .skip(1)
+                                .map(|texture| {
+                                    self.frames
+                                        .get(&slot_id)
+                                        .and_then(|resources| resources.views.get(texture))
+                                        .cloned()
+                                        .expect("validated extra texture")
+                                })
+                                .collect::<Vec<_>>();
+                            let mut binding_entries = vec![
+                                wgpu::BindGroupEntry {
+                                    binding: 0,
+                                    resource: wgpu::BindingResource::TextureView(&input_view),
+                                },
+                                wgpu::BindGroupEntry {
+                                    binding: 1,
+                                    resource: wgpu::BindingResource::TextureView(&output_view),
+                                },
+                                wgpu::BindGroupEntry {
+                                    binding: 2,
+                                    resource: parameters.as_entire_binding(),
+                                },
+                            ];
+                            binding_entries.extend(extra_views.iter().enumerate().map(
+                                |(index, view)| wgpu::BindGroupEntry {
+                                    binding: 3 + index as u32,
+                                    resource: wgpu::BindingResource::TextureView(view),
+                                },
+                            ));
+                            let bindings = self.context.device().create_bind_group(
+                                &wgpu::BindGroupDescriptor {
                                     label: Some(&compute.label),
                                     layout: self
                                         .bind_group_layouts
@@ -2596,78 +2788,86 @@ impl Backend for WgpuBackend {
                                             format: output_desc.format,
                                         })?,
                                     entries: &binding_entries,
+                                },
+                            );
+                            let command = encoder
+                                .command
+                                .as_mut()
+                                .ok_or(WgpuBackendError::NoActiveFrame)?;
+                            let mut compute_pass =
+                                command.begin_compute_pass(&wgpu::ComputePassDescriptor {
+                                    label: Some(&compute.label),
+                                    timestamp_writes: None,
                                 });
-                        let command = encoder
-                            .command
-                            .as_mut()
-                            .ok_or(WgpuBackendError::NoActiveFrame)?;
-                        let mut compute_pass =
-                            command.begin_compute_pass(&wgpu::ComputePassDescriptor {
-                                label: Some(&compute.label),
-                                timestamp_writes: None,
+                            compute_pass.set_pipeline(&pipeline);
+                            compute_pass.set_bind_group(0, &bindings, &[]);
+                            compute_pass.dispatch_workgroups(
+                                compute.workgroups[0],
+                                compute.workgroups[1],
+                                compute.workgroups[2],
+                            );
+                        }
+                        Pass::MixedCompute(compute) => {
+                            let source = plan
+                                .shader_source(&compute.shader)
+                                .map(str::to_owned)
+                                .or_else(|| {
+                                    self.shader_sources.get(compute.shader.as_str()).cloned()
+                                })
+                                .ok_or_else(|| {
+                                    WgpuBackendError::UnknownShader(
+                                        compute.shader.as_str().to_owned(),
+                                    )
+                                })?;
+                            let resources = self
+                                .frames
+                                .get(&slot_id)
+                                .ok_or(WgpuBackendError::NoActiveFrame)?
+                                .clone();
+                            self.encode_graph_mixed_compute(encoder, compute, &source, &resources)?;
+                        }
+                        Pass::BufferUpload { .. } => {
+                            let (buffer, data) = match pass {
+                                Pass::BufferUpload { buffer, data } => (*buffer, data),
+                                _ => unreachable!(),
+                            };
+                            let target = self
+                                .frames
+                                .get(&slot_id)
+                                .and_then(|resources| resources.buffers.get(&buffer))
+                                .ok_or(WgpuBackendError::UnknownBuffer { buffer })?;
+                            self.context.queue().write_buffer(target, 0, data);
+                        }
+                        Pass::BufferCompute(compute) => {
+                            let buffers = self
+                                .frames
+                                .get(&slot_id)
+                                .ok_or(WgpuBackendError::NoActiveFrame)?
+                                .buffers
+                                .clone();
+                            let source = plan
+                                .shader_source(&compute.shader)
+                                .map(str::to_owned)
+                                .or_else(|| {
+                                    self.shader_sources.get(compute.shader.as_str()).cloned()
+                                });
+                            self.encode_graph_buffer_compute(
+                                encoder,
+                                compute,
+                                source.as_deref(),
+                                &buffers,
+                            )?;
+                        }
+                        Pass::ExternalInference(inference) => {
+                            return Err(WgpuBackendError::UnsupportedPass {
+                                label: format!(
+                                    "external inference {} requires G1 segmented execution",
+                                    inference.label
+                                ),
                             });
-                        compute_pass.set_pipeline(&pipeline);
-                        compute_pass.set_bind_group(0, &bindings, &[]);
-                        compute_pass.dispatch_workgroups(
-                            compute.workgroups[0],
-                            compute.workgroups[1],
-                            compute.workgroups[2],
-                        );
+                        }
                     }
-                    Pass::MixedCompute(compute) => {
-                        let source = plan
-                            .shader_source(&compute.shader)
-                            .map(str::to_owned)
-                            .or_else(|| self.shader_sources.get(compute.shader.as_str()).cloned())
-                            .ok_or_else(|| {
-                                WgpuBackendError::UnknownShader(compute.shader.as_str().to_owned())
-                            })?;
-                        let resources = self
-                            .frames
-                            .get(&slot_id)
-                            .ok_or(WgpuBackendError::NoActiveFrame)?
-                            .clone();
-                        self.encode_graph_mixed_compute(encoder, compute, &source, &resources)?;
-                    }
-                    Pass::BufferUpload { .. } => {
-                        let (buffer, data) = match pass {
-                            Pass::BufferUpload { buffer, data } => (*buffer, data),
-                            _ => unreachable!(),
-                        };
-                        let target = self
-                            .frames
-                            .get(&slot_id)
-                            .and_then(|resources| resources.buffers.get(&buffer))
-                            .ok_or(WgpuBackendError::UnknownBuffer { buffer })?;
-                        self.context.queue().write_buffer(target, 0, data);
-                    }
-                    Pass::BufferCompute(compute) => {
-                        let buffers = self
-                            .frames
-                            .get(&slot_id)
-                            .ok_or(WgpuBackendError::NoActiveFrame)?
-                            .buffers
-                            .clone();
-                        let source = plan
-                            .shader_source(&compute.shader)
-                            .map(str::to_owned)
-                            .or_else(|| self.shader_sources.get(compute.shader.as_str()).cloned());
-                        self.encode_graph_buffer_compute(
-                            encoder,
-                            compute,
-                            source.as_deref(),
-                            &buffers,
-                        )?;
-                    }
-                    Pass::ExternalInference(inference) => {
-                        return Err(WgpuBackendError::UnsupportedPass {
-                            label: format!(
-                                "external inference {} requires G1 segmented execution",
-                                inference.label
-                            ),
-                        });
-                    }
-                },
+                }
             }
         }
         encoder.allocation_logical_slot_reuse = plan.allocation_plan().logical_reuse_count();
@@ -2991,9 +3191,16 @@ impl Backend for WgpuBackend {
             allocation_logical_slot_reuse,
             allocation_resource_handle_reuse,
             tracks_graph_allocations,
+            retains_runtime_slot,
             ..
         } = encoder;
         let command = command.take().ok_or(WgpuBackendError::NoActiveFrame)?;
+        if retains_runtime_slot {
+            self.frames
+                .get_mut(&slot_id)
+                .ok_or(WgpuBackendError::NoActiveFrame)?
+                .runtime_leases += 1;
+        }
         self.context.queue().submit([command.finish()]);
         if tracks_graph_allocations {
             self.last_allocation_report = AllocationReport::observed(
