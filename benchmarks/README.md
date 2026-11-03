@@ -246,7 +246,7 @@ construction in the operation. With one warmup and three samples on the current 
 256×256 Boundary F1 fell from 1,302 ms to 8.37 ms; 128×128 checkerboard fell from 91.4 ms to
 0.82 ms. The measured direct/index floor is 4,096 pair comparisons per direction. Near the image
 diagonal, pairwise early-exit becomes cheaper; full-image tolerance returns the exact score directly.
-The thresholds are host-specific, and full methodology/raw samples are recorded in the audit report.
+The thresholds are host-specific; reproduce the measurement with the command shown above.
 
 ## Scientific region-table scaling
 
@@ -360,8 +360,10 @@ page is the full 640×360 image, so this isolates the scratch-generation lifecyc
 splitting: paged median/p95 was 188.816/218.942 ms versus 60.228/71.587 ms whole-frame (3.14×
 slower by median). A 1920×1080 one-pair smoke also matched labels and measured 4,329.721 ms paged
 versus 280.844 ms whole-frame; this is a smoke, not a stable performance estimate. Historical
-129×97 runs with 16×16 and 64×64 square pages remain in the raw report. The current measurements
-show storage/barrier overhead, not a prediction for other images or filesystems. ### Full out-of-core session comparison
+129×97 runs with 16×16 and 64×64 square pages are not included in these measurements. The current
+results show storage/barrier overhead, not a prediction for other images or filesystems.
+
+### Full out-of-core session comparison
 
 Compare the ordinary whole-frame node with the session-owned raw-RGBA out-of-core route:
 
@@ -556,7 +558,7 @@ This changes only how many 64-round Jacobi chunks run before the convergence sta
 The balanced release sweep showed a strong group-1 dense/fragmented win at 640x360 but not a
 universal win at 256x256. Keep this control for candidate research; it does not select the candidate
 in the production constructor. The 640x360 `long_path` fixture was near break-even for group 1 and
-slower for groups 2/4. The contract and complete raw group matrix are in the audit above.
+slower for groups 2/4. These measurements do not identify one group as a universal default.
 
 To reduce between-process drift, set `MOTIONFORGE_OBJECT_MARKER_OOC_RESIDENT_GROUP_SWEEP=1`.
 This runs paged plus resident groups 1/2/4 in one process, rotating four counterbalanced orderings
