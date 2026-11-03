@@ -219,6 +219,8 @@ impl BufferUsage {
     pub const MAP_READ: Self = Self(1 << 3);
     /// The buffer can be bound as uniform data.
     pub const UNIFORM: Self = Self(1 << 4);
+    /// The buffer can provide GPU-generated compute dispatch arguments.
+    pub const INDIRECT: Self = Self(1 << 5);
 
     /// Returns whether this set contains every flag in `required`.
     pub const fn contains(self, required: Self) -> bool {

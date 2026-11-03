@@ -534,14 +534,16 @@ impl PlanStep {
     }
 }
 
-/// A runtime-controlled region that is replayed while a GPU-written word is non-zero.
+/// A runtime-controlled region that is replayed while its GPU-written status word equals one.
+/// Zero indicates successful convergence; values greater than one are terminal algorithm errors
+/// surfaced by `GraphSession` as a typed runtime-status error.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct RuntimeRepeatRegion {
     /// Passes that initialize the first status and label snapshot before any continuation.
     pub initial_passes: Vec<PassId>,
     /// Ordered pass identities that form one repeatable chunk.
     pub passes: Vec<PassId>,
-    /// Buffer containing the continuation word.
+    /// Buffer containing the four-byte status word (`0` success, `1` continue, `>1` failure).
     pub condition_buffer: BufferId,
     /// Byte offset of the four-byte continuation word.
     pub condition_offset: u64,
@@ -1268,6 +1270,42 @@ pub struct BufferComputePass {
     pub parameters: Vec<u8>,
 }
 
+/// A GPU-generated compute dispatch stored as three little-endian `u32` workgroup counts.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct IndirectDispatch {
+    /// Logical buffer containing the 12-byte dispatch argument record.
+    pub buffer: BufferId,
+    /// Byte offset of the first workgroup count.
+    pub offset: u64,
+}
+
+fn has_single_readwrite_binding(bindings: &[BufferBinding], buffer: BufferId) -> bool {
+    let mut matching = bindings.iter().filter(|binding| binding.buffer == buffer);
+    matching
+        .next()
+        .is_some_and(|binding| binding.access == Access::ReadWrite)
+        && matching.next().is_none()
+}
+
+/// A storage-buffer compute pass dispatched from GPU-generated workgroup counts.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct IndirectBufferComputePass {
+    /// Human-readable label for diagnostics.
+    pub label: String,
+    /// Shader entry identity.
+    pub shader: ShaderId,
+    /// Buffers read by the pass.
+    pub reads: Vec<BufferId>,
+    /// Buffers written by the pass.
+    pub writes: Vec<BufferId>,
+    /// Storage-buffer binding ABI used by the shader.
+    pub bindings: Vec<BufferBinding>,
+    /// GPU-generated dispatch source and byte range.
+    pub dispatch: IndirectDispatch,
+    /// Backend-neutral uniform or push-constant payload for the pass.
+    pub parameters: Vec<u8>,
+}
+
 /// A neutral operation in a render plan.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Pass {
@@ -1291,6 +1329,8 @@ pub enum Pass {
     MixedCompute(MixedComputePass),
     /// A storage-buffer compute dispatch.
     BufferCompute(BufferComputePass),
+    /// A storage-buffer compute dispatch driven by GPU-generated workgroup counts.
+    IndirectBufferCompute(IndirectBufferComputePass),
     /// A validated external inference boundary lowered by a future segmented executor.
     ExternalInference(ExternalInferencePass),
 }
@@ -1861,6 +1901,110 @@ pub struct AllocationPlan {
     peak_live_resources: usize,
 }
 
+/// Logical payload totals derived from immutable graph descriptors.
+///
+/// Texture slots are counted once, imported/history/unused textures are counted individually, and
+/// every buffer descriptor is counted separately. This estimate does not describe native texture
+/// layout, allocator overhead, physical aliasing, or driver memory use.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct KnownPayloadEstimate {
+    /// Packed payload of transient texture allocation-plan slots.
+    pub transient_texture_slot_bytes: u64,
+    /// Packed payload of textures without a transient allocation-plan slot.
+    pub non_slotted_texture_bytes: u64,
+    /// Packed payload of persistent history textures, counted once per session.
+    pub history_texture_bytes: u64,
+    /// Sum of every declared graph buffer descriptor, without assuming buffer aliasing.
+    pub buffer_bytes: u64,
+    /// Payload of separately allocated uniform buffers used by plan compute passes.
+    pub uniform_buffer_bytes: u64,
+    /// Checked sum of all five reported categories.
+    pub total_bytes: u64,
+}
+
+/// Failure while summing descriptor payloads into a [`KnownPayloadEstimate`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum KnownPayloadEstimateError {
+    /// One texture descriptor's packed texel payload exceeds the `u64` domain.
+    TextureSizeOverflow,
+    /// A pinned output texture does not belong to this render plan.
+    UnknownPinnedTexture { texture: TextureId },
+    /// A runtime-repeat pass does not belong to this render plan.
+    UnknownRuntimeRepeatPass { pass: PassId },
+    /// Aligned uniform parameter payload exceeds the `u64` domain.
+    UniformSizeOverflow,
+    /// The sum of otherwise representable descriptor payloads exceeds the `u64` domain.
+    TotalOverflow,
+}
+
+impl fmt::Display for KnownPayloadEstimateError {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::TextureSizeOverflow => formatter.write_str("texture payload exceeds u64"),
+            Self::UnknownPinnedTexture { texture } => {
+                write!(
+                    formatter,
+                    "pinned texture {texture:?} is not in this render plan"
+                )
+            }
+            Self::UnknownRuntimeRepeatPass { pass } => {
+                write!(
+                    formatter,
+                    "runtime-repeat pass {pass:?} is not in this render plan"
+                )
+            }
+            Self::UniformSizeOverflow => formatter.write_str("uniform payload exceeds u64"),
+            Self::TotalOverflow => formatter.write_str("known payload total exceeds u64"),
+        }
+    }
+}
+
+impl Error for KnownPayloadEstimateError {}
+
+fn texture_payload_bytes(desc: TextureDesc) -> Result<u64, KnownPayloadEstimateError> {
+    let mut width = u64::from(desc.extent.width);
+    let mut height = u64::from(desc.extent.height);
+    let mut depth = u64::from(desc.extent.depth);
+    let mut texels = 0_u64;
+    for _ in 0..desc.mip_levels {
+        let mip_texels = width
+            .checked_mul(height)
+            .and_then(|size| size.checked_mul(depth))
+            .ok_or(KnownPayloadEstimateError::TextureSizeOverflow)?;
+        texels = texels
+            .checked_add(mip_texels)
+            .ok_or(KnownPayloadEstimateError::TextureSizeOverflow)?;
+        width = (width / 2).max(1);
+        height = (height / 2).max(1);
+        depth = (depth / 2).max(1);
+    }
+    let bytes_per_texel = u64::try_from(desc.format.bytes_per_texel())
+        .map_err(|_| KnownPayloadEstimateError::TextureSizeOverflow)?;
+    texels
+        .checked_mul(u64::from(desc.array_layers))
+        .and_then(|size| size.checked_mul(bytes_per_texel))
+        .ok_or(KnownPayloadEstimateError::TextureSizeOverflow)
+}
+
+fn aligned_uniform_payload_bytes(size: usize) -> Result<u64, KnownPayloadEstimateError> {
+    let aligned = size
+        .max(16)
+        .checked_add(15)
+        .map(|size| size / 16 * 16)
+        .ok_or(KnownPayloadEstimateError::UniformSizeOverflow)?;
+    u64::try_from(aligned).map_err(|_| KnownPayloadEstimateError::UniformSizeOverflow)
+}
+
+fn pass_uniform_payload_bytes(pass: &Pass) -> Result<u64, KnownPayloadEstimateError> {
+    match pass {
+        Pass::Compute(compute) => aligned_uniform_payload_bytes(compute.parameters.len()),
+        Pass::MixedCompute(compute) if !compute.parameters.is_empty() => {
+            aligned_uniform_payload_bytes(compute.parameters.len())
+        }
+        _ => Ok(0),
+    }
+}
+
 impl AllocationPlan {
     /// Returns resource records in stable texture-then-buffer declaration order.
     pub fn resources(&self) -> &[ResourceAllocation] {
@@ -2236,6 +2380,164 @@ impl RenderPlan {
             slots: slot_states.into_iter().map(|state| state.slot).collect(),
             peak_live_resources,
         }
+    }
+
+    /// Estimates known packed payload from the plan's texture allocation slots and descriptors.
+    ///
+    /// Transient texture slots are counted once. External and unused textures have no slot and are
+    /// counted individually; persistent history textures are reported separately and counted once.
+    /// Every buffer is counted from its descriptor because the
+    /// current executor retains each graph buffer independently. This is deterministic logical
+    /// payload, not a prediction of driver or allocator residency.
+    pub fn known_payload_estimate(
+        &self,
+    ) -> Result<KnownPayloadEstimate, KnownPayloadEstimateError> {
+        let allocation = self.allocation_plan();
+        let mut estimate = KnownPayloadEstimate::default();
+
+        for slot in allocation.slots() {
+            if let AllocationClass::Texture(desc) = slot.class {
+                estimate.transient_texture_slot_bytes = estimate
+                    .transient_texture_slot_bytes
+                    .checked_add(texture_payload_bytes(desc)?)
+                    .ok_or(KnownPayloadEstimateError::TotalOverflow)?;
+            }
+        }
+
+        for texture in &self.textures {
+            let resource = allocation
+                .resource(AllocationResource::Texture(texture.id))
+                .expect("every declared texture has an allocation record");
+            if resource.slot.is_none() {
+                let total = if resource.history {
+                    &mut estimate.history_texture_bytes
+                } else {
+                    &mut estimate.non_slotted_texture_bytes
+                };
+                *total = total
+                    .checked_add(texture_payload_bytes(texture.desc)?)
+                    .ok_or(KnownPayloadEstimateError::TotalOverflow)?;
+            }
+        }
+
+        for buffer in &self.buffers {
+            estimate.buffer_bytes = estimate
+                .buffer_bytes
+                .checked_add(buffer.desc.size)
+                .ok_or(KnownPayloadEstimateError::TotalOverflow)?;
+        }
+
+        estimate.total_bytes = estimate
+            .transient_texture_slot_bytes
+            .checked_add(estimate.non_slotted_texture_bytes)
+            .and_then(|total| total.checked_add(estimate.history_texture_bytes))
+            .and_then(|total| total.checked_add(estimate.buffer_bytes))
+            .ok_or(KnownPayloadEstimateError::TotalOverflow)?;
+        Ok(estimate)
+    }
+
+    /// Estimates known payload for one execution of this plan with selected texture outputs.
+    ///
+    /// Selected textures assigned to a transient slot need separate allocations when readback
+    /// pinning prevents the remaining slot members from sharing their allocation. The estimate
+    /// adds exactly the additional handles needed for the selected set. It also includes the
+    /// aligned uniform buffers retained for every plan pass and the maximum additional replay of
+    /// runtime-repeat bodies. It is a conservative logical payload estimate; it excludes upload
+    /// and readback staging, temporal-history allocations, host payloads, allocator overhead, and
+    /// driver-private residency.
+    pub fn known_execution_payload_estimate(
+        &self,
+        pinned_textures: &[TextureId],
+    ) -> Result<KnownPayloadEstimate, KnownPayloadEstimateError> {
+        let allocation = self.allocation_plan();
+        let mut estimate = self.known_payload_estimate()?;
+        let mut unique_pinned = Vec::with_capacity(pinned_textures.len());
+
+        for texture in pinned_textures.iter().copied() {
+            if unique_pinned.contains(&texture) {
+                continue;
+            }
+            self.textures
+                .iter()
+                .find(|resource| resource.id == texture)
+                .ok_or(KnownPayloadEstimateError::UnknownPinnedTexture { texture })?;
+            unique_pinned.push(texture);
+        }
+
+        for slot in allocation.slots() {
+            let AllocationClass::Texture(desc) = slot.class else {
+                continue;
+            };
+            let members = allocation
+                .resources()
+                .iter()
+                .filter(|resource| resource.slot == Some(slot.id))
+                .collect::<Vec<_>>();
+            let pinned_members = members
+                .iter()
+                .filter(|resource| {
+                    matches!(resource.resource, AllocationResource::Texture(texture) if unique_pinned.contains(&texture))
+                })
+                .count();
+            let additional_handles = if pinned_members == members.len() {
+                pinned_members.saturating_sub(1)
+            } else {
+                pinned_members
+            };
+            if additional_handles != 0 {
+                let bytes = texture_payload_bytes(desc)?
+                    .checked_mul(
+                        u64::try_from(additional_handles)
+                            .map_err(|_| KnownPayloadEstimateError::TotalOverflow)?,
+                    )
+                    .ok_or(KnownPayloadEstimateError::TotalOverflow)?;
+                estimate.transient_texture_slot_bytes = estimate
+                    .transient_texture_slot_bytes
+                    .checked_add(bytes)
+                    .ok_or(KnownPayloadEstimateError::TotalOverflow)?;
+            }
+        }
+
+        let pass_uniform_bytes = self
+            .passes
+            .iter()
+            .map(pass_uniform_payload_bytes)
+            .collect::<Result<Vec<_>, _>>()?;
+        let mut uniform_bytes = pass_uniform_bytes.iter().try_fold(0_u64, |total, bytes| {
+            total
+                .checked_add(*bytes)
+                .ok_or(KnownPayloadEstimateError::TotalOverflow)
+        })?;
+
+        for region in &self.runtime_repeat_regions {
+            let repeated_bytes = region.passes.iter().try_fold(0_u64, |total, pass_id| {
+                let index = self.pass_ids.iter().position(|id| id == pass_id).ok_or(
+                    KnownPayloadEstimateError::UnknownRuntimeRepeatPass { pass: *pass_id },
+                )?;
+                let bytes = pass_uniform_bytes.get(index).ok_or(
+                    KnownPayloadEstimateError::UnknownRuntimeRepeatPass { pass: *pass_id },
+                )?;
+                total
+                    .checked_add(*bytes)
+                    .ok_or(KnownPayloadEstimateError::TotalOverflow)
+            })?;
+            let repeated_bytes = repeated_bytes
+                .checked_mul(region.maximum_repeats)
+                .ok_or(KnownPayloadEstimateError::TotalOverflow)?;
+            uniform_bytes = uniform_bytes
+                .checked_add(repeated_bytes)
+                .ok_or(KnownPayloadEstimateError::TotalOverflow)?;
+        }
+
+        estimate.uniform_buffer_bytes = uniform_bytes;
+        estimate.total_bytes = estimate
+            .transient_texture_slot_bytes
+            .checked_add(estimate.non_slotted_texture_bytes)
+            .and_then(|total| total.checked_add(estimate.history_texture_bytes))
+            .and_then(|total| total.checked_add(estimate.buffer_bytes))
+            .and_then(|total| total.checked_add(estimate.uniform_buffer_bytes))
+            .ok_or(KnownPayloadEstimateError::TotalOverflow)?;
+        Ok(estimate)
     }
 
     fn allocation_class(&self, resource: AllocationResource) -> AllocationClass {
@@ -2679,6 +2981,10 @@ impl RenderPlan {
                 ..
             } => pass.label.clone(),
             PlanStep::Pass {
+                pass: Pass::IndirectBufferCompute(pass),
+                ..
+            } => pass.label.clone(),
+            PlanStep::Pass {
                 pass: Pass::ExternalInference(pass),
                 ..
             } => pass.label.clone(),
@@ -2749,7 +3055,9 @@ impl RenderPlan {
             .filter_map(|pass| match pass {
                 Pass::BufferCompute(pass) => Some(pass),
                 Pass::Upload { .. } | Pass::BufferUpload { .. } | Pass::Compute(_) => None,
-                Pass::MixedCompute(_) | Pass::ExternalInference(_) => None,
+                Pass::MixedCompute(_)
+                | Pass::IndirectBufferCompute(_)
+                | Pass::ExternalInference(_) => None,
             })
             .collect()
     }
@@ -2788,6 +3096,7 @@ impl RenderPlan {
                 Pass::Compute(_)
                 | Pass::MixedCompute(_)
                 | Pass::BufferCompute(_)
+                | Pass::IndirectBufferCompute(_)
                 | Pass::ExternalInference(_) => None,
                 Pass::Upload { .. } => None,
                 Pass::BufferUpload { .. } => None,
@@ -3001,7 +3310,9 @@ impl RenderPlan {
                         tile_rejection_for_shader(compute.shader.as_str())
                     }
                 }
-                Pass::MixedCompute(_) | Pass::BufferCompute(_) => Some(TilePassRejection::Global),
+                Pass::MixedCompute(_) | Pass::BufferCompute(_) | Pass::IndirectBufferCompute(_) => {
+                    Some(TilePassRejection::Global)
+                }
                 Pass::ExternalInference(_) => Some(TilePassRejection::Barrier),
             };
             if let Some(reason) = rejection {
@@ -3121,8 +3432,52 @@ impl RenderPlan {
     /// chain for every selected resource. The existing [`Self::optimize_for`] method is a thin
     /// single-texture wrapper around this contract.
     pub fn optimize_for_outputs(
+        self,
+        outputs: &[OutputResource],
+    ) -> Result<(Self, OptimizationReport), GraphError> {
+        let (unforced_plan, _) = self
+            .clone()
+            .optimize_for_outputs_with_forced_runtime_passes(
+                outputs,
+                &HashSet::new(),
+                &HashSet::new(),
+            )?;
+        let retained_pass_ids = unforced_plan
+            .pass_ids
+            .iter()
+            .copied()
+            .collect::<HashSet<_>>();
+        let retained_runtime_regions = self
+            .runtime_repeat_regions
+            .iter()
+            .filter(|region| {
+                region
+                    .initial_passes
+                    .iter()
+                    .chain(&region.passes)
+                    .any(|pass_id| retained_pass_ids.contains(pass_id))
+            })
+            .collect::<Vec<_>>();
+        let forced_runtime_passes = retained_runtime_regions
+            .iter()
+            .flat_map(|region| region.initial_passes.iter().chain(&region.passes).copied())
+            .collect::<HashSet<_>>();
+        let forced_runtime_conditions = retained_runtime_regions
+            .iter()
+            .map(|region| region.condition_buffer)
+            .collect::<HashSet<_>>();
+        self.optimize_for_outputs_with_forced_runtime_passes(
+            outputs,
+            &forced_runtime_passes,
+            &forced_runtime_conditions,
+        )
+    }
+
+    fn optimize_for_outputs_with_forced_runtime_passes(
         mut self,
         outputs: &[OutputResource],
+        forced_runtime_passes: &HashSet<PassId>,
+        forced_runtime_conditions: &HashSet<BufferId>,
     ) -> Result<(Self, OptimizationReport), GraphError> {
         if outputs.is_empty() {
             return Err(GraphError::EmptyOutputSelection);
@@ -3151,18 +3506,11 @@ impl RenderPlan {
             }
         }
 
+        live_buffers.extend(forced_runtime_conditions.iter().copied());
+
         let mut keep_pass_ids = HashSet::new();
         let mut keep_step_ids = HashSet::new();
-        let forced_initial_passes: HashSet<_> = self
-            .runtime_repeat_regions
-            .iter()
-            .flat_map(|region| region.initial_passes.iter().copied())
-            .collect();
-        for pass_id in self
-            .runtime_repeat_regions
-            .iter()
-            .flat_map(|region| &region.initial_passes)
-        {
+        for pass_id in forced_runtime_passes {
             if let Some(pass) = self.steps.iter().find_map(|step| match step {
                 PlanStep::Pass {
                     pass_id: candidate,
@@ -3179,6 +3527,10 @@ impl RenderPlan {
                     }
                     Pass::BufferCompute(compute) => {
                         live_buffers.extend(compute.writes.iter().copied())
+                    }
+                    Pass::IndirectBufferCompute(compute) => {
+                        live_buffers.extend(compute.writes.iter().copied());
+                        live_buffers.insert(compute.dispatch.buffer);
                     }
                     Pass::Upload { texture, .. } => {
                         live_textures.insert(*texture);
@@ -3216,7 +3568,7 @@ impl RenderPlan {
                     }
                 }
                 PlanStep::Pass { id, pass_id, pass } => {
-                    let keep = if forced_initial_passes.contains(pass_id) {
+                    let keep = if forced_runtime_passes.contains(pass_id) {
                         match pass {
                             Pass::Compute(compute) => {
                                 for texture in &compute.writes {
@@ -3239,6 +3591,13 @@ impl RenderPlan {
                                     live_buffers.remove(buffer);
                                 }
                                 live_buffers.extend(compute.reads.iter().copied());
+                            }
+                            Pass::IndirectBufferCompute(compute) => {
+                                for buffer in &compute.writes {
+                                    live_buffers.remove(buffer);
+                                }
+                                live_buffers.extend(compute.reads.iter().copied());
+                                live_buffers.insert(compute.dispatch.buffer);
                             }
                             Pass::Upload { texture, .. } => {
                                 live_textures.insert(*texture);
@@ -3304,6 +3663,22 @@ impl RenderPlan {
                                         live_buffers.remove(buffer);
                                     }
                                     live_buffers.extend(compute.reads.iter().copied());
+                                    true
+                                } else {
+                                    false
+                                }
+                            }
+                            Pass::IndirectBufferCompute(compute) => {
+                                if compute
+                                    .writes
+                                    .iter()
+                                    .any(|buffer| live_buffers.contains(buffer))
+                                {
+                                    for buffer in &compute.writes {
+                                        live_buffers.remove(buffer);
+                                    }
+                                    live_buffers.extend(compute.reads.iter().copied());
+                                    live_buffers.insert(compute.dispatch.buffer);
                                     true
                                 } else {
                                     false
@@ -3481,9 +3856,10 @@ impl RenderPlan {
             } => *written == texture,
             Pass::Compute(compute) => compute.writes.contains(&texture),
             Pass::MixedCompute(compute) => compute.writes.contains(&texture),
-            Pass::BufferUpload { .. } | Pass::BufferCompute(_) | Pass::ExternalInference(_) => {
-                false
-            }
+            Pass::BufferUpload { .. }
+            | Pass::BufferCompute(_)
+            | Pass::IndirectBufferCompute(_)
+            | Pass::ExternalInference(_) => false,
         }) || self.tensor_conversions.iter().any(|conversion| {
             conversion.kind == TensorConversionKind::TensorToImage && conversion.texture == texture
         })
@@ -3496,6 +3872,7 @@ impl RenderPlan {
             } => *written == buffer,
             Pass::MixedCompute(compute) => compute.buffer_writes.contains(&buffer),
             Pass::BufferCompute(compute) => compute.writes.contains(&buffer),
+            Pass::IndirectBufferCompute(compute) => compute.writes.contains(&buffer),
             Pass::Upload { .. } | Pass::Compute(_) | Pass::ExternalInference(_) => false,
         })
     }
@@ -3649,6 +4026,16 @@ impl RenderPlan {
                     compute.workgroups.hash(&mut hasher);
                     compute.parameters.hash(&mut hasher);
                 }
+                Pass::IndirectBufferCompute(compute) => {
+                    6_u8.hash(&mut hasher);
+                    compute.label.hash(&mut hasher);
+                    compute.shader.hash(&mut hasher);
+                    compute.reads.hash(&mut hasher);
+                    compute.writes.hash(&mut hasher);
+                    compute.bindings.hash(&mut hasher);
+                    compute.dispatch.hash(&mut hasher);
+                    compute.parameters.hash(&mut hasher);
+                }
                 Pass::ExternalInference(inference) => {
                     5_u8.hash(&mut hasher);
                     inference.hash(&mut hasher);
@@ -3723,6 +4110,7 @@ fn pass_shader(pass: &Pass) -> Option<&ShaderId> {
         | Pass::BufferUpload { .. }
         | Pass::MixedCompute(_)
         | Pass::BufferCompute(_)
+        | Pass::IndirectBufferCompute(_)
         | Pass::ExternalInference(_) => None,
     }
 }
@@ -3734,6 +4122,7 @@ fn pass_parameter_len(pass: &Pass) -> usize {
         | Pass::BufferUpload { .. }
         | Pass::MixedCompute(_)
         | Pass::BufferCompute(_)
+        | Pass::IndirectBufferCompute(_)
         | Pass::ExternalInference(_) => 0,
     }
 }
@@ -4695,6 +5084,7 @@ impl TileExecutionPlan {
                 Pass::Compute(_)
                 | Pass::MixedCompute(_)
                 | Pass::BufferCompute(_)
+                | Pass::IndirectBufferCompute(_)
                 | Pass::ExternalInference(_) => {
                     return Err(TilePlanError::NonTileablePass { pass_index });
                 }
@@ -5113,6 +5503,38 @@ impl RenderGraph {
                     || pass_id.index as usize >= self.passes.len()
             })
         {
+            return Err(GraphError::InvalidRuntimeRepeatRegion);
+        }
+        let initial_indices = region
+            .initial_passes
+            .iter()
+            .map(|pass| pass.index as usize)
+            .collect::<Vec<_>>();
+        let repeat_indices = region
+            .passes
+            .iter()
+            .map(|pass| pass.index as usize)
+            .collect::<Vec<_>>();
+        if !initial_indices.windows(2).all(|pair| pair[0] < pair[1])
+            || !repeat_indices.windows(2).all(|pair| pair[0] < pair[1])
+        {
+            return Err(GraphError::InvalidRuntimeRepeatRegion);
+        }
+        let initial_end = *initial_indices.last().expect("nonempty initial pass list");
+        let repeat_start = *repeat_indices.first().expect("nonempty repeat pass list");
+        if initial_end.checked_add(1) != Some(repeat_start) {
+            return Err(GraphError::InvalidRuntimeRepeatRegion);
+        }
+        if self.runtime_repeat_regions.last().is_some_and(|previous| {
+            let previous_repeat_end = previous
+                .passes
+                .iter()
+                .map(|pass| pass.index as usize)
+                .max()
+                .expect("registered runtime region has repeat passes");
+            let next_initial_start = initial_indices[0];
+            previous_repeat_end >= next_initial_start
+        }) {
             return Err(GraphError::InvalidRuntimeRepeatRegion);
         }
         self.runtime_repeat_regions.push(region);
@@ -5536,7 +5958,10 @@ impl RenderGraph {
                 return Err(GraphError::UnknownBuffer { buffer: *buffer });
             }
         }
-        if pass.writes.iter().any(|buffer| pass.reads.contains(buffer)) {
+        let has_undeclared_readwrite_alias = pass.reads.iter().any(|buffer| {
+            pass.writes.contains(buffer) && !has_single_readwrite_binding(&pass.bindings, *buffer)
+        });
+        if has_undeclared_readwrite_alias {
             return Err(GraphError::ReadWriteBufferAlias { label: pass.label });
         }
 
@@ -5584,6 +6009,100 @@ impl RenderGraph {
         }
 
         Ok(self.push_pass(Pass::BufferCompute(pass)))
+    }
+
+    /// Adds a storage-buffer pass dispatched from a validated GPU-generated argument record.
+    pub fn add_indirect_buffer_compute_pass(
+        &mut self,
+        pass: IndirectBufferComputePass,
+    ) -> Result<PassId, GraphError> {
+        for buffer in pass.reads.iter().chain(pass.writes.iter()) {
+            if !self.has_buffer(*buffer) {
+                return Err(GraphError::UnknownBuffer { buffer: *buffer });
+            }
+        }
+        let has_undeclared_readwrite_alias = pass.reads.iter().any(|buffer| {
+            pass.writes.contains(buffer) && !has_single_readwrite_binding(&pass.bindings, *buffer)
+        });
+        if has_undeclared_readwrite_alias || pass.writes.contains(&pass.dispatch.buffer) {
+            return Err(GraphError::ReadWriteBufferAlias { label: pass.label });
+        }
+
+        let dispatch_resource =
+            self.buffer_resource(pass.dispatch.buffer)
+                .ok_or(GraphError::UnknownBuffer {
+                    buffer: pass.dispatch.buffer,
+                })?;
+        if !dispatch_resource.desc.usage.contains(BufferUsage::INDIRECT) {
+            return Err(GraphError::MissingBufferUsage {
+                buffer: pass.dispatch.buffer,
+                required: BufferUsage::INDIRECT,
+            });
+        }
+        if !pass.dispatch.offset.is_multiple_of(4) {
+            return Err(GraphError::MisalignedIndirectDispatch {
+                label: pass.label,
+                offset: pass.dispatch.offset,
+            });
+        }
+        if pass
+            .dispatch
+            .offset
+            .checked_add(12)
+            .is_none_or(|end| end > dispatch_resource.desc.size)
+        {
+            return Err(GraphError::IndirectDispatchOutOfRange {
+                label: pass.label,
+                buffer: pass.dispatch.buffer,
+                offset: pass.dispatch.offset,
+                size: dispatch_resource.desc.size,
+            });
+        }
+
+        let mut slots = HashSet::new();
+        for binding in &pass.bindings {
+            if binding.buffer == pass.dispatch.buffer && binding.access != Access::Read {
+                return Err(GraphError::ReadWriteBufferAlias { label: pass.label });
+            }
+            if !slots.insert(binding.slot) {
+                return Err(GraphError::DuplicateBindingSlot {
+                    label: pass.label,
+                    slot: binding.slot,
+                });
+            }
+            let resource =
+                self.buffer_resource(binding.buffer)
+                    .ok_or(GraphError::UnknownBuffer {
+                        buffer: binding.buffer,
+                    })?;
+            if !resource.desc.usage.contains(BufferUsage::STORAGE) {
+                return Err(GraphError::MissingBufferUsage {
+                    buffer: binding.buffer,
+                    required: BufferUsage::STORAGE,
+                });
+            }
+            if let Some(range) = binding.range {
+                range
+                    .validate(resource.desc)
+                    .map_err(GraphError::InvalidBufferRange)?;
+            }
+            let declared = match binding.access {
+                Access::Read => pass.reads.contains(&binding.buffer),
+                Access::Write => pass.writes.contains(&binding.buffer),
+                Access::ReadWrite => {
+                    pass.reads.contains(&binding.buffer) && pass.writes.contains(&binding.buffer)
+                }
+            };
+            if !declared {
+                return Err(GraphError::BindingAccessMismatch {
+                    label: pass.label,
+                    buffer: binding.buffer,
+                    access: binding.access,
+                });
+            }
+        }
+
+        Ok(self.push_pass(Pass::IndirectBufferCompute(pass)))
     }
 
     /// Adds a mixed texture/storage-buffer compute pass after validating every binding.
@@ -5815,6 +6334,11 @@ impl RenderGraph {
                         buffer_writers.entry(*buffer).or_default().push(index);
                     }
                 }
+                Pass::IndirectBufferCompute(compute) => {
+                    for buffer in &compute.writes {
+                        buffer_writers.entry(*buffer).or_default().push(index);
+                    }
+                }
                 Pass::ExternalInference(inference) => {
                     for binding in &inference.outputs {
                         tensor_writers
@@ -6016,6 +6540,22 @@ impl RenderGraph {
                         }
                     }
                 }
+                Pass::IndirectBufferCompute(compute) => {
+                    for buffer in compute
+                        .reads
+                        .iter()
+                        .copied()
+                        .chain(std::iter::once(compute.dispatch.buffer))
+                    {
+                        let imported = self
+                            .buffers
+                            .get(buffer.index() as usize)
+                            .is_some_and(|resource| resource.external);
+                        if !imported && !buffer_writers.contains_key(&buffer) {
+                            return Err(GraphError::ReadBeforeWriteBuffer { buffer });
+                        }
+                    }
+                }
                 Pass::ExternalInference(inference) => {
                     for binding in &inference.inputs {
                         let imported = self
@@ -6180,6 +6720,7 @@ fn pass_reads(pass: &Pass, texture: TextureId) -> bool {
         Pass::Upload { .. }
         | Pass::BufferUpload { .. }
         | Pass::BufferCompute(_)
+        | Pass::IndirectBufferCompute(_)
         | Pass::ExternalInference(_) => false,
         Pass::Compute(compute) => compute.reads.contains(&texture),
         Pass::MixedCompute(compute) => compute.reads.contains(&texture),
@@ -6195,9 +6736,10 @@ fn pass_textures(pass: &Pass) -> impl Iterator<Item = TextureId> + '_ {
         Pass::MixedCompute(compute) => {
             EitherTextureIter::Many(compute.reads.iter().chain(compute.writes.iter()).copied())
         }
-        Pass::BufferUpload { .. } | Pass::BufferCompute(_) | Pass::ExternalInference(_) => {
-            EitherTextureIter::Empty
-        }
+        Pass::BufferUpload { .. }
+        | Pass::BufferCompute(_)
+        | Pass::IndirectBufferCompute(_)
+        | Pass::ExternalInference(_) => EitherTextureIter::Empty,
     }
 }
 
@@ -6222,6 +6764,14 @@ fn pass_buffers(pass: &Pass) -> Vec<BufferId> {
             .chain(&compute.writes)
             .chain(compute.bindings.iter().map(|binding| &binding.buffer))
             .copied()
+            .collect(),
+        Pass::IndirectBufferCompute(compute) => compute
+            .reads
+            .iter()
+            .chain(&compute.writes)
+            .chain(compute.bindings.iter().map(|binding| &binding.buffer))
+            .copied()
+            .chain(std::iter::once(compute.dispatch.buffer))
             .collect(),
         Pass::Upload { .. } | Pass::Compute(_) | Pass::ExternalInference(_) => Vec::new(),
     }
@@ -6252,6 +6802,9 @@ where
 fn pass_reads_buffer(pass: &Pass, buffer: BufferId) -> bool {
     match pass {
         Pass::BufferCompute(compute) => compute.reads.contains(&buffer),
+        Pass::IndirectBufferCompute(compute) => {
+            compute.reads.contains(&buffer) || compute.dispatch.buffer == buffer
+        }
         Pass::MixedCompute(compute) => compute.buffer_reads.contains(&buffer),
         Pass::Upload { .. }
         | Pass::BufferUpload { .. }
@@ -6349,6 +6902,15 @@ pub enum GraphError {
     ExternalTensorAlias { label: String, tensor: TensorId },
     /// A compute pass has a zero workgroup dimension.
     ZeroDispatch { label: String },
+    /// The byte offset of an indirect dispatch record is not four-byte aligned.
+    MisalignedIndirectDispatch { label: String, offset: u64 },
+    /// The 12-byte indirect dispatch record is outside its buffer declaration.
+    IndirectDispatchOutOfRange {
+        label: String,
+        buffer: BufferId,
+        offset: u64,
+        size: u64,
+    },
     /// A mixed pass supports at most one input and one output texture.
     MixedTextureArity { label: String },
     /// Mixed storage bindings must start at slot 2 and remain contiguous.
@@ -6501,6 +7063,19 @@ impl fmt::Display for GraphError {
             Self::ZeroDispatch { label } => {
                 write!(formatter, "pass {label:?} has a zero dispatch dimension")
             }
+            Self::MisalignedIndirectDispatch { label, offset } => write!(
+                formatter,
+                "pass {label:?} has an unaligned indirect dispatch offset {offset}"
+            ),
+            Self::IndirectDispatchOutOfRange {
+                label,
+                buffer,
+                offset,
+                size,
+            } => write!(
+                formatter,
+                "pass {label:?} indirect dispatch {buffer:?} at {offset} exceeds {size} bytes"
+            ),
             Self::MixedTextureArity { label } => write!(
                 formatter,
                 "mixed pass {label:?} must have at most one input and one output texture"

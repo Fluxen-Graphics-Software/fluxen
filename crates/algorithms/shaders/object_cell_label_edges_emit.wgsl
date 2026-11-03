@@ -1,7 +1,10 @@
 @group(0) @binding(0) var mask: texture_2d<f32>;
 @group(0) @binding(1) var<storage, read> labels: array<u32>;
-@group(0) @binding(2) var<storage, read_write> edges: array<u32>;
-@group(0) @binding(3) var<uniform> params: vec4<u32>;
+@group(0) @binding(2) var<storage, read_write> successors: array<u32>;
+@group(0) @binding(3) var<storage, read_write> cycles: array<u32>;
+@group(0) @binding(4) var<uniform> params: vec4<u32>;
+
+const INACTIVE: u32 = 0xffffffffu;
 
 fn foreground(x: i32, y: i32, size: vec2<u32>) -> bool {
     if (x < 0 || y < 0 || x >= i32(size.x) || y >= i32(size.y)) { return false; }
@@ -29,9 +32,7 @@ fn main(@builtin(global_invocation_id) id: vec3<u32>) {
         if (neighbor) { neighbor_label = labels[u32(ny) * size.x + u32(nx)]; }
         let is_edge = center && neighbor_label != center_label;
         let slot = pixel * 4u + direction;
-        let base = slot * 3u;
-        edges[base] = select(slot, slot | 0x40000000u, is_edge);
-        edges[base + 1u] = slot;
-        edges[base + 2u] = 0u;
+        successors[slot] = select(INACTIVE, slot, is_edge);
+        cycles[slot] = slot;
     }
 }

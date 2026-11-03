@@ -166,6 +166,11 @@ pub mod frame {
 pub mod algorithms {
     pub use motionforge_algorithms::*;
 
+    #[cfg(feature = "internal-candidate-tests")]
+    pub use crate::watershed_page_session::{
+        ObjectWatershedPagedSession, ObjectWatershedPagedSessionError,
+    };
+
     /// Checked-in WGSL sources for custom effects and backend validation.
     pub mod shaders {
         pub use motionforge_algorithms::{
@@ -318,17 +323,31 @@ pub mod metal {
 
 mod algorithm_nodes;
 mod compositing;
+#[cfg(all(test, feature = "wgpu", feature = "internal-candidate-tests"))]
+mod tiled_ccl_candidate_tests;
+#[cfg(feature = "wgpu")]
+mod watershed_page_session;
 pub use compositing::{
     FrameInterpolationNode, ImageToTensorNode, TemporalNode, TensorConversionError,
     TensorToImageNode,
 };
 #[cfg(feature = "wgpu")]
+#[expect(
+    dead_code,
+    reason = "private preprocessing slice is exercised directly until worker integration lands"
+)]
+mod object_marker_out_of_core_pipeline;
+#[cfg(feature = "wgpu")]
+mod object_marker_out_of_core_session;
+#[cfg(feature = "wgpu")]
 mod session;
 #[cfg(feature = "wgpu")]
 pub use session::{
-    GraphOutput, GraphOutputBatch, GraphOutputValue, GraphSession, GraphSessionOutput,
-    HostStagedProcessingError, ProcessedFrame, ProcessingSessionError, SessionCapability,
-    TemporalConfigurationError, TemporalFrameReport,
+    BufferOutputPage, BufferOutputStreamEvent, GraphOutput, GraphOutputBatch, GraphOutputValue,
+    GraphSession, GraphSessionOutput, HostStagedProcessingError, KnownPayloadBudget,
+    KnownPayloadBudgetCategory, KnownSessionPayloadEstimate, ObjectMarkerPagedOptions,
+    ObjectMarkerPagedProgress, ProcessedFrame, ProcessingSessionError, SessionCapability,
+    TemporalConfigurationError, TemporalFrameReport, TemporalSessionOptions,
 };
 
 /// Advanced graph types that remain available without exposing implementation crate names.
@@ -341,9 +360,10 @@ pub mod graph {
         GpuHistogramGraphOutput, HistogramNode, MultifocusError, MultifocusNode, MultifocusOutput,
         MultifocusRegistration, ObjectMarkerCleanupShape, ObjectMarkerComponentSolver,
         ObjectMarkerConfig, ObjectMarkerError, ObjectMarkerMaskSource, ObjectMarkerNode,
-        ObjectMarkerOutput, PanoramaNode, PanoramaNodeOutput, PhaseCorrelationNode,
-        RollingShutterNode, StabilizationNode, TemporalBlendNode, TemporalDenoiseNode,
-        UnaryAlgorithmNode, UnaryGraphOperation, WatershedNode, WatershedOutput,
+        ObjectMarkerOutput, ObjectMarkerWatershedInputs, PanoramaNode, PanoramaNodeOutput,
+        PhaseCorrelationNode, RollingShutterNode, StabilizationNode, TemporalBlendNode,
+        TemporalDenoiseNode, UnaryAlgorithmNode, UnaryGraphOperation, WatershedNode,
+        WatershedOutput,
     };
     pub use crate::compositing::{
         AffineWarpNode, BilinearWarpNode, BlendNode, BlurNode, BrightnessContrastNode,
@@ -354,17 +374,34 @@ pub mod graph {
         TensorConversionError, TensorToImageNode, UnaryEffectNode, UnaryNode, VibranceNode,
         WarpNode, WhiteBalanceNode,
     };
+    #[cfg(feature = "wgpu")]
+    pub use crate::object_marker_out_of_core_session::{
+        ObjectMarkerOutOfCoreBudgetKind, ObjectMarkerOutOfCoreEvent, ObjectMarkerOutOfCoreOptions,
+        ObjectMarkerOutOfCorePageSource, ObjectMarkerOutOfCorePayloadEstimate,
+        ObjectMarkerOutOfCorePhase, ObjectMarkerOutOfCoreResourceBudget,
+        ObjectMarkerOutOfCoreResultSink, ObjectMarkerOutOfCoreSessionError,
+        ObjectMarkerWatershedPageShape,
+    };
+    #[cfg(feature = "wgpu")]
+    pub use crate::session::{
+        KnownPayloadBudget, KnownPayloadBudgetCategory, KnownSessionPayloadEstimate,
+        ObjectMarkerPagedOptions, ObjectMarkerPagedProgress, TemporalSessionOptions,
+    };
+    #[cfg(feature = "wgpu")]
+    pub use crate::watershed_page_session::ObjectWatershedPagedSessionError;
     pub use motionforge_algorithms::{StatisticsGpuError, StatisticsGraphError};
     pub use motionforge_gpu::{
         Access, AllocationClass, AllocationInspection, AllocationPlan, AllocationReport,
         AllocationResource, AllocationReuseLevel, AllocationSlot, AllocationSlotId, AutoTilePolicy,
-        AutoTilePolicyError, Backend, BorderPolicy, ComputePass, ExecutionReport, ExecutionSegment,
-        ExecutionSelection, ExecutionSelectionError, Executor, ExternalExecutionState,
-        ExternalInferencePass, ExternalOperationIdentity, ExternalPassExecutor,
-        ExternalResourceLease, ExternalTensorBinding, FusionBarrier, FusionCandidate,
-        FusionExecutionReport, FusionExplanation, FusionReport, GraphBindingError, GraphError,
-        GraphInputs, GraphNode, GraphOutputs, HostStagedExecution, HostTensorPayload,
-        HostTensorPayloadError, InferencePlacement, InputBinding, InputResource, MixedComputePass,
+        AutoTilePolicyError, Backend, BorderPolicy, BufferBinding, BufferComputePass, BufferDesc,
+        BufferUsage, ComputePass, ExecutionReport, ExecutionSegment, ExecutionSelection,
+        ExecutionSelectionError, Executor, ExternalExecutionState, ExternalInferencePass,
+        ExternalOperationIdentity, ExternalPassExecutor, ExternalResourceLease,
+        ExternalTensorBinding, FusionBarrier, FusionCandidate, FusionExecutionReport,
+        FusionExplanation, FusionReport, GraphBindingError, GraphError, GraphInputs, GraphNode,
+        GraphOutputs, HostStagedExecution, HostTensorPayload, HostTensorPayloadError,
+        IndirectBufferComputePass, IndirectDispatch, InferencePlacement, InputBinding,
+        InputResource, KnownPayloadEstimate, KnownPayloadEstimateError, MixedComputePass,
         OptimizationReport, OutputBinding, OutputBindingError, OutputResource, Pass, PassId,
         PlanStep, PointwiseAlphaBehavior, PointwiseEvaluationError, PointwiseFusionError,
         PointwiseNumericDomain, PointwiseOperation, PointwisePrecision, PointwiseSemantics,

@@ -1,6 +1,2551 @@
 use super::*;
 use motionforge_gpu::Pass;
 
+#[cfg(feature = "internal-candidate-tests")]
+#[test]
+fn certified_tile_watershed_rejects_invalid_extent_mask_marker_status_and_seams() {
+    use ObjectWatershedTileCertificateError as CertificateError;
+
+    assert_eq!(
+        certify_independent_watershed_tiles(0, 1, &[], &[0]),
+        Err(CertificateError::InvalidExtent)
+    );
+    assert_eq!(
+        certify_independent_watershed_tiles(u32::MAX, 2, &[], &[0]),
+        Err(CertificateError::InvalidExtent)
+    );
+    assert_eq!(
+        certify_independent_watershed_tiles(2, 2, &[true; 3], &[0; 5]),
+        Err(CertificateError::InvalidInputLength)
+    );
+    assert_eq!(
+        certify_independent_watershed_tiles(2, 2, &[true; 4], &[0; 4]),
+        Err(CertificateError::InvalidInputLength)
+    );
+    assert_eq!(
+        certify_independent_watershed_tiles(2, 2, &[true; 4], &[0, 0, 0, 0, 1]),
+        Err(CertificateError::UpstreamFailure)
+    );
+    assert_eq!(
+        certify_independent_watershed_tiles(2, 2, &[true; 4], &[0; 5]),
+        Err(CertificateError::UnseededForegroundComponent)
+    );
+
+    let mut horizontal = vec![false; 32 * 16];
+    horizontal[7 * 32 + 15] = true;
+    horizontal[7 * 32 + 16] = true;
+    assert!(matches!(
+        certify_independent_watershed_tiles(32, 16, &horizontal, &[0; 32 * 16 + 1]),
+        Err(CertificateError::TileBoundaryCrossing { position: [15, 7] })
+    ));
+
+    let mut vertical = vec![false; 16 * 32];
+    vertical[15 * 16 + 7] = true;
+    vertical[16 * 16 + 7] = true;
+    assert!(matches!(
+        certify_independent_watershed_tiles(16, 32, &vertical, &[0; 16 * 32 + 1]),
+        Err(CertificateError::TileBoundaryCrossing { position: [7, 15] })
+    ));
+}
+
+#[cfg(feature = "internal-candidate-tests")]
+#[test]
+fn certified_tile_watershed_graph_declares_exact_shader_resources_and_partial_dispatch() {
+    let width = 17;
+    let height = 19;
+    let pixel_count = width * height;
+    let foreground = vec![false; pixel_count as usize];
+    let markers = vec![0; pixel_count as usize + 1];
+    let certificate = certify_independent_watershed_tiles(width, height, &foreground, &markers)
+        .expect("empty foreground has no cross-tile components to merge");
+
+    let mut graph = RenderGraph::new();
+    let image = graph
+        .import_texture(TextureDesc::rgba8_2d(width, height, TextureUsage::SAMPLED))
+        .unwrap();
+    let marker_buffer = graph
+        .create_buffer(BufferDesc::new(
+            u64::from(pixel_count + 1) * 4,
+            BufferUsage::STORAGE | BufferUsage::COPY_DST,
+        ))
+        .unwrap();
+    graph
+        .add_buffer_upload(marker_buffer, vec![0; (pixel_count as usize + 1) * 4])
+        .unwrap();
+    let output = add_object_watershed_to_graph_until_converged_for_independent_tiles(
+        &mut graph,
+        image,
+        marker_buffer,
+        certificate,
+    )
+    .unwrap();
+    let plan = graph.finish().unwrap();
+
+    assert_eq!(plan.passes().len(), 2);
+    assert!(matches!(
+        &plan.passes()[0],
+        Pass::BufferUpload { buffer, .. } if *buffer == marker_buffer
+    ));
+    let pass = plan
+        .passes()
+        .iter()
+        .find_map(|pass| match pass {
+            Pass::MixedCompute(pass) => Some(pass),
+            other => {
+                assert!(matches!(other, Pass::BufferUpload { .. }));
+                None
+            }
+        })
+        .expect("certified tile watershed declares one mixed compute pass");
+    assert_eq!(
+        pass.shader,
+        ShaderId::new("motionforge.object_watershed.tile_local_independent")
+    );
+    assert_eq!(pass.reads, [image]);
+    assert!(pass.writes.is_empty());
+    assert_eq!(pass.buffer_reads, [marker_buffer]);
+    assert_eq!(pass.buffer_writes, [output]);
+    assert_eq!(pass.workgroups, [2, 2, 1]);
+    assert!(pass.parameters.is_empty());
+    assert_eq!(
+        pass.buffer_bindings
+            .iter()
+            .map(|binding| (binding.slot, binding.buffer, binding.access))
+            .collect::<Vec<_>>(),
+        [(1, marker_buffer, Access::Read), (2, output, Access::Write)]
+    );
+    assert_eq!(
+        plan.shader_source(&pass.shader),
+        Some(include_str!("shaders/object_watershed_tile_local.wgsl"))
+    );
+    let output_resource = plan
+        .buffers()
+        .iter()
+        .find(|resource| resource.id == output)
+        .expect("output buffer is declared");
+    assert_eq!(output_resource.desc.size, u64::from(pixel_count + 1) * 4);
+    assert!(output_resource.desc.usage.contains(BufferUsage::COPY_SRC));
+}
+
+#[test]
+fn compact_contour_decode_restores_order_and_validates_header() {
+    let mut graph = motionforge_gpu::RenderGraph::new();
+    let buffer = graph
+        .create_buffer(motionforge_core::BufferDesc::new(
+            3 * 2 * 32,
+            motionforge_core::BufferUsage::STORAGE | motionforge_core::BufferUsage::COPY_SRC,
+        ))
+        .unwrap();
+    let contours = GpuObjectContourEdges {
+        buffer,
+        byte_len: 3 * 2 * 32,
+        width: 3,
+        height: 2,
+        label_buffer: Some(buffer),
+    };
+    let mut compact = vec![0xffff_fffc, 1, 4, 0, u32::MAX];
+    compact.extend_from_slice(&[22, 0, 2, 0, 0, 0, 15, 0, 3, 9, 0, 1]);
+    compact.resize(35, 0);
+    let labels = [2, 2, 2, 2, 2, 2, 0];
+
+    let rings = contours.decode(&compact, Some(&labels)).unwrap();
+
+    assert_eq!(rings.len(), 1);
+    assert_eq!(rings[0].cycle_id, 0);
+    assert_eq!(rings[0].label, Some(2));
+    assert_eq!(
+        rings[0].vertices,
+        [
+            GpuContourPoint { x: 0, y: 0 },
+            GpuContourPoint { x: 3, y: 0 },
+            GpuContourPoint { x: 3, y: 2 },
+            GpuContourPoint { x: 0, y: 2 },
+        ]
+    );
+    assert_eq!(rings[0].signed_area2, 12);
+
+    let mut failed = compact;
+    failed[3] = 3;
+    assert_eq!(
+        contours.decode(&failed, Some(&labels)),
+        Err(GpuContourDecodeError::InvalidEdgeState {
+            slot: u32::MAX as usize,
+            state: 3,
+        })
+    );
+}
+
+#[test]
+fn sparse_contour_builder_bounds_resources_and_declares_compact_index_passes() {
+    let mut graph = motionforge_gpu::RenderGraph::new();
+    let labels = graph
+        .create_buffer(motionforge_core::BufferDesc::new(
+            7 * 4,
+            motionforge_core::BufferUsage::STORAGE
+                | motionforge_core::BufferUsage::COPY_DST
+                | motionforge_core::BufferUsage::COPY_SRC,
+        ))
+        .unwrap();
+    graph.add_buffer_upload(labels, vec![0; 7 * 4]).unwrap();
+    let active_slots = [0, 3, 4, 23];
+    let contours = add_object_label_contour_edges_sparse_slots_to_graph(
+        &mut graph,
+        3,
+        2,
+        labels,
+        &active_slots,
+    )
+    .unwrap();
+    assert_eq!(contours.byte_len, 20 + 12 * active_slots.len() as u64);
+    assert_eq!(
+        graph.buffer_desc(contours.buffer).unwrap().size,
+        contours.byte_len
+    );
+    let mut invalid_graph = motionforge_gpu::RenderGraph::new();
+    let invalid_labels = invalid_graph
+        .create_buffer(motionforge_core::BufferDesc::new(
+            7 * 4,
+            motionforge_core::BufferUsage::STORAGE
+                | motionforge_core::BufferUsage::COPY_DST
+                | motionforge_core::BufferUsage::COPY_SRC,
+        ))
+        .unwrap();
+    invalid_graph
+        .add_buffer_upload(invalid_labels, vec![0; 7 * 4])
+        .unwrap();
+    assert!(matches!(
+        add_object_label_contour_edges_sparse_slots_to_graph(
+            &mut invalid_graph,
+            3,
+            2,
+            invalid_labels,
+            &[0, 4, 4],
+        ),
+        Err(ObjectThresholdError::InvalidRange)
+    ));
+    assert_eq!(invalid_graph.finish().unwrap().passes().len(), 1);
+    let plan = graph.finish().unwrap();
+
+    let sparse_link = plan
+        .passes()
+        .iter()
+        .find_map(|pass| match pass {
+            Pass::MixedCompute(pass)
+                if pass.shader.as_str() == "motionforge.object_cell_edges.sparse_link" =>
+            {
+                Some(pass)
+            }
+            _ => None,
+        })
+        .expect("sparse link shader is declared");
+    assert_eq!(sparse_link.workgroups, [1, 1, 1]);
+    assert_eq!(
+        sparse_link.parameters,
+        [3_u32, 2, 4, 0]
+            .into_iter()
+            .flat_map(u32::to_ne_bytes)
+            .collect::<Vec<_>>()
+    );
+    let bindings = &sparse_link.buffer_bindings;
+    assert_eq!(
+        bindings
+            .iter()
+            .map(|binding| binding.slot)
+            .collect::<Vec<_>>(),
+        [0, 1, 2]
+    );
+    assert_eq!(bindings[0].buffer, labels);
+    assert_eq!(
+        bindings
+            .iter()
+            .map(|binding| binding.access)
+            .collect::<Vec<_>>(),
+        [
+            motionforge_gpu::Access::Read,
+            motionforge_gpu::Access::Read,
+            motionforge_gpu::Access::Write,
+        ]
+    );
+    assert_ne!(bindings[1].buffer, bindings[0].buffer);
+    assert_ne!(bindings[2].buffer, bindings[0].buffer);
+    let jump_count = plan
+        .passes()
+        .iter()
+        .filter(|pass| {
+            matches!(pass, Pass::BufferCompute(pass) if pass.shader.as_str() == "motionforge.object_cell_edges.cycle_jump")
+        })
+        .count();
+    assert_eq!(jump_count, 2);
+}
+
+#[test]
+fn sparse_contour_builder_emits_empty_header_without_compute_passes() {
+    let mut graph = motionforge_gpu::RenderGraph::new();
+    let labels = graph
+        .create_buffer(motionforge_core::BufferDesc::new(
+            2 * 4,
+            motionforge_core::BufferUsage::STORAGE
+                | motionforge_core::BufferUsage::COPY_DST
+                | motionforge_core::BufferUsage::COPY_SRC,
+        ))
+        .unwrap();
+    graph
+        .add_buffer_upload(
+            labels,
+            [1_u32, 0].into_iter().flat_map(u32::to_ne_bytes).collect(),
+        )
+        .unwrap();
+    let contours =
+        add_object_label_contour_edges_sparse_slots_to_graph(&mut graph, 1, 1, labels, &[])
+            .unwrap();
+    assert_eq!(contours.byte_len, 20);
+    assert_eq!(graph.buffer_desc(contours.buffer).unwrap().size, 20);
+    let plan = graph.finish().unwrap();
+    assert!(
+        plan.passes()
+            .iter()
+            .all(|pass| !matches!(pass, Pass::BufferCompute(_) | Pass::MixedCompute(_)))
+    );
+}
+
+#[cfg(feature = "internal-candidate-tests")]
+#[test]
+fn compact_contour_builder_bounds_storage_and_declares_append_contract() {
+    let mut graph = motionforge_gpu::RenderGraph::new();
+    let labels = graph
+        .create_buffer(motionforge_core::BufferDesc::new(
+            7 * 4,
+            motionforge_core::BufferUsage::STORAGE
+                | motionforge_core::BufferUsage::COPY_DST
+                | motionforge_core::BufferUsage::COPY_SRC,
+        ))
+        .unwrap();
+    graph.add_buffer_upload(labels, vec![0; 7 * 4]).unwrap();
+    let contours = add_object_label_contour_edges_compacted_for_capacity_to_graph(
+        &mut graph, 3, 2, labels, 10,
+    )
+    .unwrap();
+    assert_eq!(contours.byte_len, 20 + 12 * 10);
+    assert_eq!(
+        graph.buffer_desc(contours.buffer).unwrap().size,
+        contours.byte_len
+    );
+    assert!(matches!(
+        add_object_label_contour_edges_compacted_for_capacity_to_graph(
+            &mut graph, 3, 2, labels, 15,
+        ),
+        Err(ObjectThresholdError::InvalidRange)
+    ));
+
+    let mut equal_capacity_graph = motionforge_gpu::RenderGraph::new();
+    let labels = equal_capacity_graph
+        .create_buffer(motionforge_core::BufferDesc::new(
+            5 * 4,
+            motionforge_core::BufferUsage::STORAGE
+                | motionforge_core::BufferUsage::COPY_DST
+                | motionforge_core::BufferUsage::COPY_SRC,
+        ))
+        .unwrap();
+    equal_capacity_graph
+        .add_buffer_upload(labels, vec![0; 5 * 4])
+        .unwrap();
+    assert!(matches!(
+        add_object_label_contour_edges_compacted_for_capacity_to_graph(
+            &mut equal_capacity_graph,
+            4,
+            1,
+            labels,
+            9,
+        ),
+        Err(ObjectThresholdError::InvalidRange)
+    ));
+
+    let plan = graph.finish().unwrap();
+    let append = plan
+        .passes()
+        .iter()
+        .find_map(|pass| match pass {
+            Pass::MixedCompute(pass)
+                if pass.shader.as_str() == "motionforge.object_cell_edges.compact_atomic" =>
+            {
+                Some(pass)
+            }
+            _ => None,
+        })
+        .expect("compact append shader is declared");
+    assert_eq!(append.workgroups, [1, 1, 1]);
+    assert_eq!(
+        append.parameters,
+        [3_u32, 2, 24, 0]
+            .into_iter()
+            .flat_map(u32::to_ne_bytes)
+            .collect::<Vec<_>>()
+    );
+    assert_eq!(
+        append
+            .buffer_bindings
+            .iter()
+            .find(|binding| binding.slot == 4)
+            .map(|binding| binding.access),
+        Some(motionforge_gpu::Access::ReadWrite)
+    );
+}
+
+#[cfg(test)]
+fn watershed_jacobi_reference(initial: &[u32], width: usize, height: usize) -> Vec<u32> {
+    let mut labels = initial.to_vec();
+    loop {
+        let mut next = labels.clone();
+        let mut changed = false;
+        for index in 0..labels.len() {
+            if labels[index] != 0 {
+                continue;
+            }
+            let mut owner = 0;
+            let mut conflict = false;
+            for_each_test_neighbor(index, width, height, |neighbor| {
+                let label = labels[neighbor];
+                if label <= 1 || label == u32::MAX {
+                    return;
+                }
+                if owner != 0 && owner != label {
+                    conflict = true;
+                } else {
+                    owner = label;
+                }
+            });
+            next[index] = if conflict { u32::MAX } else { owner };
+            changed |= next[index] != 0;
+        }
+        labels = next;
+        if !changed {
+            let before_check = labels.clone();
+            for index in 0..labels.len() {
+                let label = before_check[index];
+                if label <= 1 || label == u32::MAX {
+                    continue;
+                }
+                let mut lower_neighbor = false;
+                for_each_test_neighbor(index, width, height, |neighbor| {
+                    let other = before_check[neighbor];
+                    lower_neighbor |= other > 1 && other != u32::MAX && other < label;
+                });
+                if lower_neighbor {
+                    labels[index] = u32::MAX;
+                }
+            }
+            return labels;
+        }
+    }
+}
+
+#[cfg(test)]
+fn watershed_layer_worklist(initial: &[u32], width: usize, height: usize) -> (Vec<u32>, usize) {
+    let mut labels = initial.to_vec();
+    let mut active = labels
+        .iter()
+        .enumerate()
+        .filter_map(|(index, &label)| (label > 1 && label != u32::MAX).then_some(index))
+        .collect::<Vec<_>>();
+    let mut probes = 0;
+    while !active.is_empty() {
+        let mut proposals = vec![0; labels.len()];
+        let mut candidates = Vec::new();
+        for &index in &active {
+            let owner = labels[index];
+            for_each_test_neighbor(index, width, height, |neighbor| {
+                probes += 1;
+                if labels[neighbor] != 0 {
+                    return;
+                }
+                if proposals[neighbor] == 0 {
+                    proposals[neighbor] = owner;
+                    candidates.push(neighbor);
+                } else if proposals[neighbor] != owner {
+                    proposals[neighbor] = u32::MAX;
+                }
+            });
+        }
+        active.clear();
+        for index in candidates {
+            labels[index] = proposals[index];
+            if labels[index] > 1 && labels[index] != u32::MAX {
+                active.push(index);
+            }
+        }
+    }
+
+    let before_check = labels.clone();
+    for index in 0..labels.len() {
+        let label = before_check[index];
+        if label <= 1 || label == u32::MAX {
+            continue;
+        }
+        let mut lower_neighbor = false;
+        for_each_test_neighbor(index, width, height, |neighbor| {
+            let other = before_check[neighbor];
+            lower_neighbor |= other > 1 && other != u32::MAX && other < label;
+        });
+        if lower_neighbor {
+            labels[index] = u32::MAX;
+        }
+    }
+    (labels, probes)
+}
+
+#[cfg(test)]
+fn for_each_test_neighbor(index: usize, width: usize, height: usize, mut visit: impl FnMut(usize)) {
+    let x = index % width;
+    let y = index / width;
+    if x > 0 {
+        visit(index - 1);
+    }
+    if x + 1 < width {
+        visit(index + 1);
+    }
+    if y > 0 {
+        visit(index - width);
+    }
+    if y + 1 < height {
+        visit(index + width);
+    }
+}
+
+#[test]
+fn watershed_layer_worklist_matches_jacobi_exhaustively_and_has_linear_probe_bound() {
+    let (width, height) = (4, 2);
+    let pixel_count = width * height;
+    let mut checked = 0;
+    for mut encoding in 0..4_usize.pow(pixel_count as u32) {
+        let mut labels = vec![0; pixel_count];
+        let mut has_seed = false;
+        for label in &mut labels {
+            *label = match encoding % 4 {
+                0 => 0,
+                1 => 1,
+                2 => 2,
+                _ => 3,
+            };
+            has_seed |= *label > 1;
+            encoding /= 4;
+        }
+        if !has_seed {
+            continue;
+        }
+        let expected = watershed_jacobi_reference(&labels, width, height);
+        let (actual, probes) = watershed_layer_worklist(&labels, width, height);
+        assert_eq!(actual, expected, "initial labels {labels:?}");
+        assert!(
+            probes <= 4 * pixel_count,
+            "probe count {probes}: {labels:?}"
+        );
+        checked += 1;
+    }
+    assert!(
+        checked > 60_000,
+        "checked only {checked} seeded assignments"
+    );
+}
+
+#[test]
+fn watershed_layer_worklist_processes_a_long_corridor_once_per_basin_pixel() {
+    let width = 161;
+    let labels = std::iter::once(2)
+        .chain(std::iter::repeat_n(0, width - 1))
+        .collect::<Vec<_>>();
+    let expected = watershed_jacobi_reference(&labels, width, 1);
+    let (actual, probes) = watershed_layer_worklist(&labels, width, 1);
+
+    assert_eq!(actual, expected);
+    assert_eq!(probes, 2 * (width - 1));
+    assert!(probes <= 4 * width);
+}
+
+fn brute_force_object_component_tile_seam_pair_count(width: u32, height: u32) -> u64 {
+    use std::collections::BTreeSet;
+
+    assert!(
+        width <= 35 && height <= 35,
+        "reference fixture must stay bounded"
+    );
+    let mut edges = BTreeSet::new();
+    for y in 0..height {
+        for x in 0..width {
+            for dy in -1_i64..=1 {
+                for dx in -1_i64..=1 {
+                    if dx == 0 && dy == 0 {
+                        continue;
+                    }
+                    let neighbor_x = i64::from(x) + dx;
+                    let neighbor_y = i64::from(y) + dy;
+                    if neighbor_x < 0
+                        || neighbor_y < 0
+                        || neighbor_x >= i64::from(width)
+                        || neighbor_y >= i64::from(height)
+                    {
+                        continue;
+                    }
+                    let neighbor_x = neighbor_x as u32;
+                    let neighbor_y = neighbor_y as u32;
+                    if x / 16 == neighbor_x / 16 && y / 16 == neighbor_y / 16 {
+                        continue;
+                    }
+                    let first = u64::from(y) * u64::from(width) + u64::from(x);
+                    let second = u64::from(neighbor_y) * u64::from(width) + u64::from(neighbor_x);
+                    edges.insert((first.min(second), first.max(second)));
+                }
+            }
+        }
+    }
+    edges.len() as u64
+}
+
+#[test]
+fn object_component_tile_seam_pair_capacity_matches_brute_force_8_neighbor_edges() {
+    use super::object_marker::object_components_tile_seam_pair_capacity;
+
+    for (width, height, expected) in [
+        (1, 1, 0),
+        (16, 16, 0),
+        (17, 1, 1),
+        (1, 17, 1),
+        (17, 17, 96),
+        (33, 33, 380),
+    ] {
+        assert_eq!(
+            brute_force_object_component_tile_seam_pair_count(width, height),
+            expected,
+            "independent reference hand case {width}x{height}"
+        );
+        assert_eq!(
+            object_components_tile_seam_pair_capacity(width, height),
+            Some(expected),
+            "production capacity for {width}x{height}"
+        );
+    }
+
+    for height in 1..=35 {
+        for width in 1..=35 {
+            let expected = brute_force_object_component_tile_seam_pair_count(width, height);
+            assert_eq!(
+                object_components_tile_seam_pair_capacity(width, height),
+                Some(expected),
+                "all unique 8-neighbor seam edges for {width}x{height}"
+            );
+        }
+    }
+
+    assert_eq!(
+        object_components_tile_seam_pair_capacity(u32::MAX, u32::MAX),
+        None,
+        "unrepresentable global row-major labels must reject checked capacity arithmetic"
+    );
+}
+
+#[test]
+fn object_marker_out_of_core_scratch_plan_checks_all_external_storage_terms() {
+    use super::{ObjectMarkerOutOfCoreCclPlan, ObjectMarkerOutOfCoreError};
+
+    let plan = ObjectMarkerOutOfCoreCclPlan::new(33, 17, 16, 16).unwrap();
+    assert_eq!(plan.extent(), (33, 17));
+    assert_eq!(plan.page_count(), 6);
+    assert_eq!(plan.page_extent(), (16, 16));
+    assert_eq!(plan.maximum_page_pixels(), 256);
+    assert_eq!(plan.maximum_page_working_bytes(), 6_400);
+    assert_eq!(plan.canonical_label_count(), 561);
+    assert_eq!(plan.label_scratch_bytes(), 2_244);
+    assert_eq!(plan.parent_scratch_bytes(), 2_248);
+    assert_eq!(plan.seam_scratch_bytes(), 1_528);
+    assert_eq!(plan.scratch_bytes(), 6_020);
+    assert_eq!(plan.check_scratch_quota(6_020), Ok(()));
+    assert_eq!(
+        plan.check_scratch_quota(6_019),
+        Err(ObjectMarkerOutOfCoreError::ScratchQuotaExceeded {
+            required_bytes: 6_020,
+            maximum_bytes: 6_019,
+        })
+    );
+    assert_eq!(
+        ObjectMarkerOutOfCoreCclPlan::new(0, 17, 16, 16),
+        Err(ObjectMarkerOutOfCoreError::InvalidExtent)
+    );
+    assert_eq!(
+        ObjectMarkerOutOfCoreCclPlan::new(u32::MAX, u32::MAX, 16, 16),
+        Err(ObjectMarkerOutOfCoreError::ExtentOverflow)
+    );
+}
+
+fn reference_out_of_core_seam_edges(
+    width: u32,
+    height: u32,
+    page_width: u32,
+    page_height: u32,
+) -> u64 {
+    let mut count = 0;
+    for y in 0..height {
+        for x in 0..width {
+            for (dx, dy) in [(1_i64, 0_i64), (-1, 1), (0, 1), (1, 1)] {
+                let nx = i64::from(x) + dx;
+                let ny = i64::from(y) + dy;
+                if nx >= 0 && ny >= 0 && nx < i64::from(width) && ny < i64::from(height) {
+                    let nx = nx as u32;
+                    let ny = ny as u32;
+                    if x / page_width != nx / page_width || y / page_height != ny / page_height {
+                        count += 1;
+                    }
+                }
+            }
+        }
+    }
+    count
+}
+
+#[test]
+fn object_marker_out_of_core_seam_capacity_matches_exhaustive_8_neighbor_reference() {
+    use super::ObjectMarkerOutOfCoreCclPlan;
+
+    for height in 1..=17 {
+        for width in 1..=17 {
+            for page_height in 1..=6 {
+                for page_width in 1..=6 {
+                    let plan =
+                        ObjectMarkerOutOfCoreCclPlan::new(width, height, page_width, page_height)
+                            .unwrap();
+                    assert_eq!(
+                        plan.seam_scratch_bytes() / 8,
+                        reference_out_of_core_seam_edges(width, height, page_width, page_height),
+                        "{width}x{height}, pages {page_width}x{page_height}"
+                    );
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn out_of_core_ccl_uses_global_canonical_ids_and_respects_connectivity() {
+    use super::{
+        ObjectMarkerConnectivity, ObjectMarkerOutOfCoreCclOptions, ObjectMarkerOutOfCoreCclPlan,
+        ObjectMarkerOutOfCorePageOrder, ObjectMarkerOutOfCorePageSink,
+        ObjectMarkerOutOfCorePageSource,
+    };
+    use std::{io, time::SystemTime};
+
+    struct Source {
+        width: u32,
+        pixels: Vec<u8>,
+        reads: Vec<u64>,
+        fail_at: Option<u64>,
+        invalid_value: bool,
+    }
+    impl ObjectMarkerOutOfCorePageSource for Source {
+        fn read_page(
+            &mut self,
+            page_index: u64,
+            origin: [u32; 2],
+            extent: [u32; 2],
+            destination: &mut [u8],
+        ) -> io::Result<()> {
+            self.reads.push(page_index);
+            if self.fail_at == Some(page_index) {
+                return Err(io::Error::new(io::ErrorKind::BrokenPipe, "source failure"));
+            }
+            for y in 0..extent[1] {
+                for x in 0..extent[0] {
+                    let source_index = ((origin[1] + y) * self.width + origin[0] + x) as usize;
+                    destination[(y * extent[0] + x) as usize] = self.pixels[source_index];
+                }
+            }
+            if self.invalid_value && !destination.is_empty() {
+                destination[0] = 2;
+            }
+            Ok(())
+        }
+    }
+
+    type SinkPage = (u64, [u32; 2], [u32; 2], Vec<u32>);
+
+    #[derive(Default)]
+    struct Sink {
+        pages: Vec<SinkPage>,
+        committed: bool,
+        aborted: bool,
+        began: bool,
+        fail_begin: bool,
+        fail_write: bool,
+        fail_commit: bool,
+        fail_abort: bool,
+    }
+    impl ObjectMarkerOutOfCorePageSink for Sink {
+        fn begin(&mut self, _extent: [u32; 2], _page_count: u64) -> io::Result<()> {
+            if self.fail_begin {
+                return Err(io::Error::new(
+                    io::ErrorKind::BrokenPipe,
+                    "sink begin failure",
+                ));
+            }
+            self.began = true;
+            Ok(())
+        }
+        fn write_page(
+            &mut self,
+            page_index: u64,
+            origin: [u32; 2],
+            extent: [u32; 2],
+            labels: &[u32],
+        ) -> io::Result<()> {
+            if self.fail_write {
+                return Err(io::Error::new(
+                    io::ErrorKind::BrokenPipe,
+                    "sink write failure",
+                ));
+            }
+            self.pages
+                .push((page_index, origin, extent, labels.to_vec()));
+            Ok(())
+        }
+        fn commit(&mut self) -> io::Result<()> {
+            if self.fail_commit {
+                return Err(io::Error::new(
+                    io::ErrorKind::BrokenPipe,
+                    "sink commit failure",
+                ));
+            }
+            self.committed = true;
+            Ok(())
+        }
+        fn abort(&mut self) -> io::Result<()> {
+            if self.fail_abort {
+                return Err(io::Error::new(
+                    io::ErrorKind::BrokenPipe,
+                    "sink abort failure",
+                ));
+            }
+            self.aborted = true;
+            self.pages.clear();
+            Ok(())
+        }
+    }
+
+    let unique = SystemTime::now()
+        .duration_since(SystemTime::UNIX_EPOCH)
+        .unwrap()
+        .as_nanos();
+    let scratch = std::env::temp_dir().join(format!(
+        "motionforge-outcore-contract-{}-{unique}",
+        std::process::id()
+    ));
+    std::fs::create_dir(&scratch).unwrap();
+    let plan = ObjectMarkerOutOfCoreCclPlan::new(2, 2, 1, 1).unwrap();
+    let options = ObjectMarkerOutOfCoreCclOptions {
+        scratch_directory: scratch.clone(),
+        maximum_scratch_bytes: plan.scratch_bytes(),
+        maximum_page_working_bytes: plan.maximum_page_working_bytes(),
+        connectivity: ObjectMarkerConnectivity::Four,
+        page_order: ObjectMarkerOutOfCorePageOrder::RowMajor,
+    };
+    let mut source = Source {
+        width: 2,
+        pixels: vec![1, 0, 0, 1],
+        reads: Vec::new(),
+        fail_at: None,
+        invalid_value: false,
+    };
+    let mut sink = Sink::default();
+    let report = plan
+        .execute(&mut source, &mut sink, &options, |_| false)
+        .unwrap();
+    assert_eq!(report.component_count, 2);
+    assert_eq!(report.page_working_bytes, plan.maximum_page_working_bytes());
+    assert!(sink.committed);
+    assert!(!sink.aborted);
+    let labels = sink
+        .pages
+        .into_iter()
+        .flat_map(|page| page.3)
+        .collect::<Vec<_>>();
+    assert_eq!(labels, [1, 0, 0, 4]);
+
+    let options = ObjectMarkerOutOfCoreCclOptions {
+        connectivity: ObjectMarkerConnectivity::Eight,
+        ..options.clone()
+    };
+    let mut source = Source {
+        width: 2,
+        pixels: vec![1, 0, 0, 1],
+        reads: Vec::new(),
+        fail_at: None,
+        invalid_value: false,
+    };
+    let mut sink = Sink::default();
+    let report = plan
+        .execute(&mut source, &mut sink, &options, |_| false)
+        .unwrap();
+    assert_eq!(report.component_count, 1);
+    let labels = sink
+        .pages
+        .into_iter()
+        .flat_map(|page| page.3)
+        .collect::<Vec<_>>();
+    assert_eq!(labels, [1, 0, 0, 1]);
+
+    let reverse_options = ObjectMarkerOutOfCoreCclOptions {
+        page_order: ObjectMarkerOutOfCorePageOrder::Reverse,
+        ..options.clone()
+    };
+    let mut source = Source {
+        width: 2,
+        pixels: vec![1, 0, 0, 1],
+        reads: Vec::new(),
+        fail_at: None,
+        invalid_value: false,
+    };
+    let mut sink = Sink::default();
+    plan.execute(&mut source, &mut sink, &reverse_options, |_| false)
+        .unwrap();
+    assert_eq!(source.reads, [3, 2, 1, 0]);
+    let reverse_labels = sink
+        .pages
+        .into_iter()
+        .flat_map(|page| page.3)
+        .collect::<Vec<_>>();
+    assert_eq!(reverse_labels, labels);
+
+    let mut over_budget = options.clone();
+    over_budget.maximum_scratch_bytes -= 1;
+    let mut source = Source {
+        width: 2,
+        pixels: vec![1, 0, 0, 1],
+        reads: Vec::new(),
+        fail_at: None,
+        invalid_value: false,
+    };
+    let mut sink = Sink::default();
+    assert!(matches!(
+        plan.execute(&mut source, &mut sink, &over_budget, |_| false),
+        Err(super::ObjectMarkerOutOfCoreRunError::BudgetExceeded { .. })
+    ));
+    assert!(source.reads.is_empty());
+    assert!(!sink.began && !sink.committed && !sink.aborted);
+
+    let mut under_working_budget = options.clone();
+    under_working_budget.maximum_page_working_bytes -= 1;
+    let mut source = Source {
+        width: 2,
+        pixels: vec![1, 0, 0, 1],
+        reads: Vec::new(),
+        fail_at: None,
+        invalid_value: false,
+    };
+    let mut sink = Sink::default();
+    assert!(matches!(
+        plan.execute(&mut source, &mut sink, &under_working_budget, |_| false),
+        Err(super::ObjectMarkerOutOfCoreRunError::BudgetExceeded { .. })
+    ));
+    assert!(source.reads.is_empty() && !sink.began);
+
+    let mut source = Source {
+        width: 2,
+        pixels: vec![1, 0, 0, 1],
+        reads: Vec::new(),
+        fail_at: Some(1),
+        invalid_value: false,
+    };
+    let mut sink = Sink::default();
+    assert!(matches!(
+        plan.execute(&mut source, &mut sink, &options, |_| false),
+        Err(super::ObjectMarkerOutOfCoreRunError::Failed(
+            super::ObjectMarkerOutOfCoreFailure::SourceIo { page_index: 1, .. }
+        ))
+    ));
+    assert!(sink.aborted && !sink.committed && sink.pages.is_empty());
+
+    let mut source = Source {
+        width: 2,
+        pixels: vec![1, 0, 0, 1],
+        reads: Vec::new(),
+        fail_at: None,
+        invalid_value: true,
+    };
+    let mut sink = Sink::default();
+    assert!(matches!(
+        plan.execute(&mut source, &mut sink, &options, |_| false),
+        Err(super::ObjectMarkerOutOfCoreRunError::Failed(
+            super::ObjectMarkerOutOfCoreFailure::InvalidMaskValue { value: 2, .. }
+        ))
+    ));
+    assert!(sink.aborted && !sink.committed);
+
+    let mut source = Source {
+        width: 2,
+        pixels: vec![1, 0, 0, 1],
+        reads: Vec::new(),
+        fail_at: None,
+        invalid_value: false,
+    };
+    let mut sink = Sink::default();
+    assert!(matches!(
+        plan.execute(&mut source, &mut sink, &options, |phase| {
+            phase == super::ObjectMarkerOutOfCorePhase::Commit
+        }),
+        Err(super::ObjectMarkerOutOfCoreRunError::Failed(
+            super::ObjectMarkerOutOfCoreFailure::Cancelled {
+                phase: super::ObjectMarkerOutOfCorePhase::Commit
+            }
+        ))
+    ));
+    assert!(sink.aborted && !sink.committed && sink.pages.is_empty());
+
+    let mut source = Source {
+        width: 2,
+        pixels: vec![1, 0, 0, 1],
+        reads: Vec::new(),
+        fail_at: None,
+        invalid_value: false,
+    };
+    let mut sink = Sink {
+        fail_write: true,
+        ..Sink::default()
+    };
+    assert!(matches!(
+        plan.execute(&mut source, &mut sink, &options, |_| false),
+        Err(super::ObjectMarkerOutOfCoreRunError::Failed(
+            super::ObjectMarkerOutOfCoreFailure::SinkIo { .. }
+        ))
+    ));
+    assert!(sink.aborted && !sink.committed && sink.pages.is_empty());
+
+    let mut source = Source {
+        width: 2,
+        pixels: vec![1, 0, 0, 1],
+        reads: Vec::new(),
+        fail_at: None,
+        invalid_value: false,
+    };
+    let mut sink = Sink {
+        fail_commit: true,
+        ..Sink::default()
+    };
+    assert!(matches!(
+        plan.execute(&mut source, &mut sink, &options, |_| false),
+        Err(super::ObjectMarkerOutOfCoreRunError::Failed(
+            super::ObjectMarkerOutOfCoreFailure::SinkIo {
+                phase: super::ObjectMarkerOutOfCorePhase::Commit,
+                ..
+            }
+        ))
+    ));
+    assert!(sink.aborted && !sink.committed && sink.pages.is_empty());
+
+    let mut source = Source {
+        width: 2,
+        pixels: vec![1, 0, 0, 1],
+        reads: Vec::new(),
+        fail_at: None,
+        invalid_value: false,
+    };
+    let mut sink = Sink {
+        fail_write: true,
+        fail_abort: true,
+        ..Sink::default()
+    };
+    assert!(matches!(
+        plan.execute(&mut source, &mut sink, &options, |_| false),
+        Err(super::ObjectMarkerOutOfCoreRunError::AbortFailed { .. })
+    ));
+
+    let mut source = Source {
+        width: 2,
+        pixels: vec![1, 0, 0, 1],
+        reads: Vec::new(),
+        fail_at: None,
+        invalid_value: false,
+    };
+    let mut sink = Sink::default();
+    assert!(matches!(
+        plan.execute(&mut source, &mut sink, &options, |_| true),
+        Err(super::ObjectMarkerOutOfCoreRunError::Failed(
+            super::ObjectMarkerOutOfCoreFailure::Cancelled { .. }
+        ))
+    ));
+    assert!(source.reads.is_empty());
+    assert!(sink.aborted && !sink.committed);
+
+    let mut source = Source {
+        width: 2,
+        pixels: vec![1, 0, 0, 1],
+        reads: Vec::new(),
+        fail_at: None,
+        invalid_value: false,
+    };
+    let mut sink = Sink::default();
+    assert!(matches!(
+        plan.execute(&mut source, &mut sink, &options, |phase| {
+            phase == super::ObjectMarkerOutOfCorePhase::ResolveSeams
+        }),
+        Err(super::ObjectMarkerOutOfCoreRunError::Failed(
+            super::ObjectMarkerOutOfCoreFailure::Cancelled {
+                phase: super::ObjectMarkerOutOfCorePhase::ResolveSeams
+            }
+        ))
+    ));
+    assert!(sink.aborted && !sink.committed);
+
+    let mut source = Source {
+        width: 2,
+        pixels: vec![1, 0, 0, 1],
+        reads: Vec::new(),
+        fail_at: None,
+        invalid_value: false,
+    };
+    let mut sink = Sink {
+        fail_begin: true,
+        ..Sink::default()
+    };
+    assert!(matches!(
+        plan.execute(&mut source, &mut sink, &options, |_| false),
+        Err(super::ObjectMarkerOutOfCoreRunError::Begin(_))
+    ));
+    assert!(!sink.began && !sink.aborted && !sink.committed);
+    assert_eq!(std::fs::read_dir(&scratch).unwrap().count(), 0);
+    std::fs::remove_dir(scratch).unwrap();
+}
+
+#[test]
+fn out_of_core_ccl_matches_independent_cpu_oracle_on_fragmented_and_long_paths() {
+    use super::{
+        ObjectMarkerConnectivity, ObjectMarkerOutOfCoreCclOptions, ObjectMarkerOutOfCoreCclPlan,
+        ObjectMarkerOutOfCorePageOrder, ObjectMarkerOutOfCorePageSink,
+        ObjectMarkerOutOfCorePageSource,
+    };
+    use std::{collections::VecDeque, io, time::SystemTime};
+
+    struct Source {
+        width: u32,
+        pixels: Vec<u8>,
+    }
+    impl ObjectMarkerOutOfCorePageSource for Source {
+        fn read_page(
+            &mut self,
+            _page_index: u64,
+            origin: [u32; 2],
+            extent: [u32; 2],
+            destination: &mut [u8],
+        ) -> io::Result<()> {
+            for y in 0..extent[1] {
+                for x in 0..extent[0] {
+                    let source = ((origin[1] + y) * self.width + origin[0] + x) as usize;
+                    destination[(y * extent[0] + x) as usize] = self.pixels[source];
+                }
+            }
+            Ok(())
+        }
+    }
+
+    #[derive(Default)]
+    struct Sink {
+        width: u32,
+        height: u32,
+        labels: Vec<u32>,
+        committed: bool,
+    }
+    impl ObjectMarkerOutOfCorePageSink for Sink {
+        fn begin(&mut self, extent: [u32; 2], _page_count: u64) -> io::Result<()> {
+            self.width = extent[0];
+            self.height = extent[1];
+            self.labels = vec![u32::MAX; (extent[0] * extent[1]) as usize];
+            Ok(())
+        }
+        fn write_page(
+            &mut self,
+            _page_index: u64,
+            origin: [u32; 2],
+            extent: [u32; 2],
+            labels: &[u32],
+        ) -> io::Result<()> {
+            for y in 0..extent[1] {
+                for x in 0..extent[0] {
+                    let destination = ((origin[1] + y) * self.width + origin[0] + x) as usize;
+                    self.labels[destination] = labels[(y * extent[0] + x) as usize];
+                }
+            }
+            Ok(())
+        }
+        fn commit(&mut self) -> io::Result<()> {
+            self.committed = true;
+            Ok(())
+        }
+        fn abort(&mut self) -> io::Result<()> {
+            self.labels.clear();
+            self.committed = false;
+            Ok(())
+        }
+    }
+
+    fn cpu_reference(mask: &[u8], width: u32, height: u32, eight: bool) -> Vec<u32> {
+        let mut labels = vec![0; mask.len()];
+        let mut queue = VecDeque::new();
+        for start in 0..mask.len() {
+            if mask[start] == 0 || labels[start] != 0 {
+                continue;
+            }
+            let canonical = start as u32 + 1;
+            labels[start] = canonical;
+            queue.push_back(start);
+            while let Some(index) = queue.pop_front() {
+                let x = index as i64 % i64::from(width);
+                let y = index as i64 / i64::from(width);
+                for dy in -1_i64..=1 {
+                    for dx in -1_i64..=1 {
+                        if (dx == 0 && dy == 0) || (!eight && dx != 0 && dy != 0) {
+                            continue;
+                        }
+                        let nx = x + dx;
+                        let ny = y + dy;
+                        if nx < 0 || ny < 0 || nx >= i64::from(width) || ny >= i64::from(height) {
+                            continue;
+                        }
+                        let neighbor = ny as usize * width as usize + nx as usize;
+                        if mask[neighbor] != 0 && labels[neighbor] == 0 {
+                            labels[neighbor] = canonical;
+                            queue.push_back(neighbor);
+                        }
+                    }
+                }
+            }
+        }
+        labels
+    }
+
+    let unique = SystemTime::now()
+        .duration_since(SystemTime::UNIX_EPOCH)
+        .unwrap()
+        .as_nanos();
+    let scratch = std::env::temp_dir().join(format!(
+        "motionforge-outcore-oracle-{}-{unique}",
+        std::process::id()
+    ));
+    std::fs::create_dir(&scratch).unwrap();
+
+    let mut fixtures = vec![
+        (1_u32, 1_u32, vec![1]),
+        (1_u32, 11_u32, vec![0; 11]),
+        (11_u32, 1_u32, vec![1; 11]),
+        (
+            19_u32,
+            13_u32,
+            (0..19 * 13).map(|index| u8::from(index % 2 == 0)).collect(),
+        ),
+    ];
+    let (width, height) = (35_usize, 27_usize);
+    let mut snake = vec![0; width * height];
+    for y in (0..height).step_by(2) {
+        for x in 0..width {
+            snake[y * width + x] = 1;
+        }
+        if y + 1 < height {
+            let connector_x = if (y / 2) % 2 == 0 { width - 1 } else { 0 };
+            snake[(y + 1) * width + connector_x] = 1;
+        }
+    }
+    fixtures.push((width as u32, height as u32, snake));
+
+    for (width, height, mask) in fixtures {
+        for connectivity in [
+            ObjectMarkerConnectivity::Four,
+            ObjectMarkerConnectivity::Eight,
+        ] {
+            let expected = cpu_reference(
+                &mask,
+                width,
+                height,
+                connectivity == ObjectMarkerConnectivity::Eight,
+            );
+            for page_order in [
+                ObjectMarkerOutOfCorePageOrder::RowMajor,
+                ObjectMarkerOutOfCorePageOrder::Reverse,
+            ] {
+                let plan = ObjectMarkerOutOfCoreCclPlan::new(width, height, 7, 5).unwrap();
+                let options = ObjectMarkerOutOfCoreCclOptions {
+                    scratch_directory: scratch.clone(),
+                    maximum_scratch_bytes: plan.scratch_bytes(),
+                    maximum_page_working_bytes: plan.maximum_page_working_bytes(),
+                    connectivity,
+                    page_order,
+                };
+                let mut source = Source {
+                    width,
+                    pixels: mask.clone(),
+                };
+                let mut sink = Sink::default();
+                let report = plan
+                    .execute(&mut source, &mut sink, &options, |_| false)
+                    .unwrap();
+                assert!(
+                    sink.committed,
+                    "{width}x{height}, {connectivity:?}, {page_order:?}"
+                );
+                assert_eq!(
+                    sink.labels, expected,
+                    "{width}x{height}, {connectivity:?}, {page_order:?}"
+                );
+                assert_eq!(
+                    report.component_count,
+                    expected
+                        .iter()
+                        .copied()
+                        .filter(|label| *label != 0)
+                        .collect::<std::collections::BTreeSet<_>>()
+                        .len() as u64
+                );
+                assert_eq!(report.page_working_bytes, plan.maximum_page_working_bytes());
+                assert_eq!(std::fs::read_dir(&scratch).unwrap().count(), 0);
+            }
+        }
+    }
+    std::fs::remove_dir(scratch).unwrap();
+}
+
+#[test]
+fn out_of_core_marker_fallback_matches_global_statistics_oracle() {
+    use super::{
+        ObjectMarkerOutOfCoreFallbackOptions, ObjectMarkerOutOfCoreFallbackPlan,
+        ObjectMarkerOutOfCorePageOrder, ObjectMarkerOutOfCoreStatsPageSink,
+        ObjectMarkerOutOfCoreStatsPageSource,
+    };
+    use std::{io, time::SystemTime};
+
+    struct Source {
+        width: u32,
+        labels: Vec<u32>,
+        distance: Vec<f32>,
+        peaks: Vec<u8>,
+        reads: Vec<u64>,
+        fail_at: Option<u64>,
+        nonfinite_at: Option<usize>,
+        skip_global_at: Option<usize>,
+        invalid_label_at: Option<usize>,
+        invalid_peak_at: Option<usize>,
+    }
+    impl ObjectMarkerOutOfCoreStatsPageSource for Source {
+        fn read_page(
+            &mut self,
+            page_index: u64,
+            origin: [u32; 2],
+            extent: [u32; 2],
+            labels: &mut [u32],
+            distances: &mut [f32],
+            explicit_peaks: &mut [u8],
+        ) -> io::Result<()> {
+            self.reads.push(page_index);
+            if self.fail_at == Some(page_index) {
+                return Err(io::Error::new(
+                    io::ErrorKind::BrokenPipe,
+                    "statistics source failure",
+                ));
+            }
+            for y in 0..extent[1] {
+                for x in 0..extent[0] {
+                    let global = ((origin[1] + y) * self.width + origin[0] + x) as usize;
+                    let local = (y * extent[0] + x) as usize;
+                    if self.skip_global_at == Some(global) {
+                        continue;
+                    }
+                    labels[local] = self.labels[global];
+                    distances[local] = self.distance[global];
+                    explicit_peaks[local] = self.peaks[global];
+                    if self.invalid_label_at == Some(global) {
+                        labels[local] = u32::MAX;
+                    }
+                    if self.invalid_peak_at == Some(global) {
+                        explicit_peaks[local] = 2;
+                    }
+                    if self.nonfinite_at == Some(global) {
+                        distances[local] = f32::NAN;
+                    }
+                }
+            }
+            Ok(())
+        }
+    }
+
+    #[derive(Default)]
+    struct Sink {
+        width: u32,
+        output: Vec<u8>,
+        committed: bool,
+        aborted: bool,
+        began: bool,
+        fail_begin: bool,
+        fail_write: bool,
+        fail_commit: bool,
+        fail_abort: bool,
+    }
+    impl ObjectMarkerOutOfCoreStatsPageSink for Sink {
+        fn begin(&mut self, extent: [u32; 2], _page_count: u64) -> io::Result<()> {
+            if self.fail_begin {
+                return Err(io::Error::new(
+                    io::ErrorKind::BrokenPipe,
+                    "statistics begin failure",
+                ));
+            }
+            self.began = true;
+            self.width = extent[0];
+            self.output = vec![u8::MAX; (extent[0] * extent[1]) as usize];
+            Ok(())
+        }
+        fn write_page(
+            &mut self,
+            _page_index: u64,
+            origin: [u32; 2],
+            extent: [u32; 2],
+            markers: &[u8],
+        ) -> io::Result<()> {
+            if self.fail_write {
+                return Err(io::Error::new(
+                    io::ErrorKind::BrokenPipe,
+                    "statistics sink failure",
+                ));
+            }
+            for y in 0..extent[1] {
+                for x in 0..extent[0] {
+                    let destination = ((origin[1] + y) * self.width + origin[0] + x) as usize;
+                    self.output[destination] = markers[(y * extent[0] + x) as usize];
+                }
+            }
+            Ok(())
+        }
+        fn commit(&mut self) -> io::Result<()> {
+            if self.fail_commit {
+                return Err(io::Error::new(
+                    io::ErrorKind::BrokenPipe,
+                    "statistics commit failure",
+                ));
+            }
+            self.committed = true;
+            Ok(())
+        }
+        fn abort(&mut self) -> io::Result<()> {
+            self.output.clear();
+            self.aborted = true;
+            if self.fail_abort {
+                Err(io::Error::new(
+                    io::ErrorKind::BrokenPipe,
+                    "statistics abort failure",
+                ))
+            } else {
+                Ok(())
+            }
+        }
+    }
+
+    fn cpu_reference(labels: &[u32], distances: &[f32], peaks: &[u8]) -> Vec<u8> {
+        use std::collections::BTreeMap;
+        let mut by_component = BTreeMap::<u32, (bool, f32, usize)>::new();
+        for index in 0..labels.len() {
+            let label = labels[index];
+            if label == 0 {
+                continue;
+            }
+            let distance = if distances[index] < 0.0 {
+                0.0
+            } else {
+                distances[index]
+            };
+            let entry = by_component
+                .entry(label)
+                .or_insert((false, f32::NEG_INFINITY, usize::MAX));
+            entry.0 |= peaks[index] == 1;
+            if distance > entry.1 || (distance == entry.1 && index < entry.2) {
+                entry.1 = distance;
+                entry.2 = index;
+            }
+        }
+        labels
+            .iter()
+            .enumerate()
+            .map(|(index, label)| {
+                u8::from(
+                    *label != 0
+                        && (peaks[index] == 1
+                            || (!by_component[label].0 && by_component[label].2 == index)),
+                )
+            })
+            .collect()
+    }
+
+    let width = 5_u32;
+    let height = 3_u32;
+    let labels = vec![1, 1, 1, 0, 0, 6, 6, 6, 0, 0, 0, 0, 0, 0, 15];
+    let distances = vec![
+        4.0, 2.0, 9.0, 100.0, 0.0, 5.0, 7.0, 7.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, -4.0,
+    ];
+    let peaks = vec![1, 0, 1, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0];
+    let expected = cpu_reference(&labels, &distances, &peaks);
+    assert_eq!(expected[0], 1);
+    assert_eq!(expected[2], 1);
+    assert_eq!(
+        expected[6], 1,
+        "equal maxima across a page seam choose the earliest global pixel"
+    );
+    assert_eq!(expected[7], 0);
+    assert_eq!(expected[14], 1, "all-negative distances clamp to zero");
+    assert_eq!(expected[3], 0, "background peaks are ignored");
+
+    let unique = SystemTime::now()
+        .duration_since(SystemTime::UNIX_EPOCH)
+        .unwrap()
+        .as_nanos();
+    let scratch = std::env::temp_dir().join(format!(
+        "motionforge-outcore-stats-{}-{unique}",
+        std::process::id()
+    ));
+    std::fs::create_dir(&scratch).unwrap();
+    for order in [
+        ObjectMarkerOutOfCorePageOrder::RowMajor,
+        ObjectMarkerOutOfCorePageOrder::Reverse,
+    ] {
+        let plan = ObjectMarkerOutOfCoreFallbackPlan::new(width, height, 2, 2).unwrap();
+        assert_eq!(plan.scratch_bytes(), 255);
+        assert_eq!(plan.maximum_page_pixels(), 4);
+        assert_eq!(plan.maximum_page_working_bytes(), 4_196);
+        let options = ObjectMarkerOutOfCoreFallbackOptions {
+            scratch_directory: scratch.clone(),
+            maximum_scratch_bytes: plan.scratch_bytes(),
+            maximum_page_working_bytes: plan.maximum_page_working_bytes(),
+            page_order: order,
+            upstream_ccl_status: 0,
+        };
+        let mut source = Source {
+            width,
+            labels: labels.clone(),
+            distance: distances.clone(),
+            peaks: peaks.clone(),
+            reads: Vec::new(),
+            fail_at: None,
+            nonfinite_at: None,
+            skip_global_at: None,
+            invalid_label_at: None,
+            invalid_peak_at: None,
+        };
+        let mut sink = Sink::default();
+        let report = plan
+            .execute(&mut source, &mut sink, &options, |_| false)
+            .unwrap();
+        assert_eq!(sink.output, expected, "{order:?}");
+        assert!(sink.committed && !sink.aborted);
+        assert_eq!(report.seeded_component_count, 1);
+        assert_eq!(report.component_count, 3);
+        assert_eq!(report.fallback_component_count, 2);
+        assert_eq!(source.reads.len() as u64, plan.page_count());
+        assert_eq!(std::fs::read_dir(&scratch).unwrap().count(), 0);
+    }
+
+    let stress_width = 129_u32;
+    let stress_height = 97_u32;
+    let stress_pixels = (stress_width * stress_height) as usize;
+    let mut stress_labels = vec![0_u32; stress_pixels];
+    let mut stress_distances = vec![0.0_f32; stress_pixels];
+    let mut stress_peaks = vec![0_u8; stress_pixels];
+    for x in 0..stress_width {
+        let index = x as usize;
+        stress_labels[index] = 1;
+        stress_distances[index] = if x % 2 == 0 { f32::INFINITY } else { 3.0 };
+        stress_peaks[index] = u8::from(x == 64);
+    }
+    for y in (2..stress_height).step_by(2) {
+        for x in (0..stress_width).step_by(2) {
+            let index = (y * stress_width + x) as usize;
+            stress_labels[index] = index as u32 + 1;
+            stress_distances[index] = ((index * 37) % 101) as f32 - 25.0;
+            stress_peaks[index] = u8::from(index.is_multiple_of(17));
+        }
+    }
+    let stress_expected = cpu_reference(&stress_labels, &stress_distances, &stress_peaks);
+    for order in [
+        ObjectMarkerOutOfCorePageOrder::RowMajor,
+        ObjectMarkerOutOfCorePageOrder::Reverse,
+    ] {
+        let stress_plan =
+            ObjectMarkerOutOfCoreFallbackPlan::new(stress_width, stress_height, 64, 64).unwrap();
+        let stress_options = ObjectMarkerOutOfCoreFallbackOptions {
+            scratch_directory: scratch.clone(),
+            maximum_scratch_bytes: stress_plan.scratch_bytes(),
+            maximum_page_working_bytes: stress_plan.maximum_page_working_bytes(),
+            page_order: order,
+            upstream_ccl_status: 0,
+        };
+        let mut stress_source = Source {
+            width: stress_width,
+            labels: stress_labels.clone(),
+            distance: stress_distances.clone(),
+            peaks: stress_peaks.clone(),
+            reads: Vec::new(),
+            fail_at: None,
+            nonfinite_at: None,
+            skip_global_at: None,
+            invalid_label_at: None,
+            invalid_peak_at: None,
+        };
+        let mut stress_sink = Sink::default();
+        let stress_report = stress_plan
+            .execute(
+                &mut stress_source,
+                &mut stress_sink,
+                &stress_options,
+                |_| false,
+            )
+            .unwrap();
+        assert_eq!(stress_sink.output, stress_expected, "stress {order:?}");
+        let component_labels = stress_labels
+            .iter()
+            .copied()
+            .filter(|label| *label != 0)
+            .collect::<std::collections::BTreeSet<_>>();
+        let seeded_components = component_labels
+            .iter()
+            .filter(|label| {
+                stress_labels
+                    .iter()
+                    .zip(&stress_peaks)
+                    .any(|(pixel_label, peak)| pixel_label == *label && *peak == 1)
+            })
+            .count() as u64;
+        assert_eq!(stress_report.component_count, component_labels.len() as u64);
+        assert_eq!(stress_report.seeded_component_count, seeded_components);
+        assert_eq!(
+            stress_report.fallback_component_count,
+            component_labels.len() as u64 - seeded_components
+        );
+        assert_eq!(stress_source.reads.len() as u64, stress_plan.page_count());
+        assert!(stress_sink.committed && !stress_sink.aborted);
+        assert_eq!(std::fs::read_dir(&scratch).unwrap().count(), 0);
+    }
+
+    let dense_width = 64_u32;
+    let dense_height = 64_u32;
+    let dense_count = (dense_width * dense_height) as usize;
+    let dense_plan =
+        ObjectMarkerOutOfCoreFallbackPlan::new(dense_width, dense_height, 64, 64).unwrap();
+    let dense_options = ObjectMarkerOutOfCoreFallbackOptions {
+        scratch_directory: scratch.clone(),
+        maximum_scratch_bytes: dense_plan.scratch_bytes(),
+        maximum_page_working_bytes: dense_plan.maximum_page_working_bytes(),
+        page_order: ObjectMarkerOutOfCorePageOrder::RowMajor,
+        upstream_ccl_status: 0,
+    };
+    let dense_labels = vec![1; dense_count];
+    let dense_distances = (0..dense_count)
+        .map(|index| (index % 31) as f32)
+        .collect::<Vec<_>>();
+    let mut dense_peaks = vec![0; dense_count];
+    dense_peaks[13] = 1;
+    dense_peaks[17] = 1;
+    let dense_expected = cpu_reference(&dense_labels, &dense_distances, &dense_peaks);
+    let mut dense_source = Source {
+        width: dense_width,
+        labels: dense_labels,
+        distance: dense_distances,
+        peaks: dense_peaks,
+        reads: Vec::new(),
+        fail_at: None,
+        nonfinite_at: None,
+        skip_global_at: None,
+        invalid_label_at: None,
+        invalid_peak_at: None,
+    };
+    let mut dense_sink = Sink::default();
+    let dense_report = dense_plan
+        .execute(&mut dense_source, &mut dense_sink, &dense_options, |_| {
+            false
+        })
+        .unwrap();
+    assert_eq!(dense_sink.output, dense_expected);
+    assert_eq!(dense_report.component_count, 1);
+    assert_eq!(dense_report.seeded_component_count, 1);
+    assert_eq!(dense_report.fallback_component_count, 0);
+    assert!(dense_sink.committed && !dense_sink.aborted);
+    assert_eq!(std::fs::read_dir(&scratch).unwrap().count(), 0);
+
+    let infinite_peak_plan = ObjectMarkerOutOfCoreFallbackPlan::new(1, 1, 1, 1).unwrap();
+    let infinite_peak_options = ObjectMarkerOutOfCoreFallbackOptions {
+        scratch_directory: scratch.clone(),
+        maximum_scratch_bytes: infinite_peak_plan.scratch_bytes(),
+        maximum_page_working_bytes: infinite_peak_plan.maximum_page_working_bytes(),
+        page_order: ObjectMarkerOutOfCorePageOrder::RowMajor,
+        upstream_ccl_status: 0,
+    };
+    let mut infinite_peak_source = Source {
+        width: 1,
+        labels: vec![1],
+        distance: vec![f32::INFINITY],
+        peaks: vec![1],
+        reads: Vec::new(),
+        fail_at: None,
+        nonfinite_at: None,
+        skip_global_at: None,
+        invalid_label_at: None,
+        invalid_peak_at: None,
+    };
+    let mut infinite_peak_sink = Sink::default();
+    infinite_peak_plan
+        .execute(
+            &mut infinite_peak_source,
+            &mut infinite_peak_sink,
+            &infinite_peak_options,
+            |_| false,
+        )
+        .expect("positive infinity is valid when an explicit marker exists");
+    assert_eq!(infinite_peak_sink.output, [1]);
+    assert!(infinite_peak_sink.committed && !infinite_peak_sink.aborted);
+
+    let infinite_tie_plan = ObjectMarkerOutOfCoreFallbackPlan::new(2, 1, 1, 1).unwrap();
+    let infinite_tie_options = ObjectMarkerOutOfCoreFallbackOptions {
+        scratch_directory: scratch.clone(),
+        maximum_scratch_bytes: infinite_tie_plan.scratch_bytes(),
+        maximum_page_working_bytes: infinite_tie_plan.maximum_page_working_bytes(),
+        page_order: ObjectMarkerOutOfCorePageOrder::Reverse,
+        upstream_ccl_status: 0,
+    };
+    let mut infinite_tie_source = Source {
+        width: 2,
+        labels: vec![1, 1],
+        distance: vec![f32::INFINITY; 2],
+        peaks: vec![0, 0],
+        reads: Vec::new(),
+        fail_at: None,
+        nonfinite_at: None,
+        skip_global_at: None,
+        invalid_label_at: None,
+        invalid_peak_at: None,
+    };
+    let mut infinite_tie_sink = Sink::default();
+    infinite_tie_plan
+        .execute(
+            &mut infinite_tie_source,
+            &mut infinite_tie_sink,
+            &infinite_tie_options,
+            |_| false,
+        )
+        .expect("positive-infinity maxima must be supported by the global reduction");
+    assert_eq!(
+        infinite_tie_sink.output,
+        [1, 0],
+        "positive-infinity ties choose the first global row-major pixel even for reverse page input"
+    );
+    assert!(infinite_tie_sink.committed && !infinite_tie_sink.aborted);
+
+    let one_pixel_plan = ObjectMarkerOutOfCoreFallbackPlan::new(1, 1, 1, 1).unwrap();
+    let one_pixel_options = ObjectMarkerOutOfCoreFallbackOptions {
+        scratch_directory: scratch.clone(),
+        maximum_scratch_bytes: one_pixel_plan.scratch_bytes(),
+        maximum_page_working_bytes: one_pixel_plan.maximum_page_working_bytes(),
+        page_order: ObjectMarkerOutOfCorePageOrder::RowMajor,
+        upstream_ccl_status: 0,
+    };
+    let mut one_pixel_source = Source {
+        width: 1,
+        labels: vec![1],
+        distance: vec![0.0],
+        peaks: vec![0],
+        reads: Vec::new(),
+        fail_at: None,
+        nonfinite_at: None,
+        skip_global_at: None,
+        invalid_label_at: None,
+        invalid_peak_at: None,
+    };
+    let mut one_pixel_sink = Sink::default();
+    let scratch_counts = super::ScratchIoByteCounts::default();
+    one_pixel_plan
+        .execute_with_scratch_io_counts(
+            &mut one_pixel_source,
+            &mut one_pixel_sink,
+            &one_pixel_options,
+            |_| false,
+            scratch_counts.clone(),
+        )
+        .unwrap();
+    assert_eq!(one_pixel_sink.output, [1]);
+    assert_eq!(
+        scratch_counts.bytes_written(),
+        17,
+        "statistics scratch relies on zero-filled file extension rather than writing a full sentinel pass"
+    );
+    assert_eq!(scratch_counts.bytes_read(), 29);
+
+    let plan = ObjectMarkerOutOfCoreFallbackPlan::new(width, height, 2, 2).unwrap();
+    let options = ObjectMarkerOutOfCoreFallbackOptions {
+        scratch_directory: scratch.clone(),
+        maximum_scratch_bytes: plan.scratch_bytes() - 1,
+        maximum_page_working_bytes: plan.maximum_page_working_bytes(),
+        page_order: ObjectMarkerOutOfCorePageOrder::RowMajor,
+        upstream_ccl_status: 0,
+    };
+    let mut source = Source {
+        width,
+        labels: labels.clone(),
+        distance: distances.clone(),
+        peaks: peaks.clone(),
+        reads: Vec::new(),
+        fail_at: None,
+        nonfinite_at: None,
+        skip_global_at: None,
+        invalid_label_at: None,
+        invalid_peak_at: None,
+    };
+    let mut sink = Sink::default();
+    assert!(matches!(
+        plan.execute(&mut source, &mut sink, &options, |_| false),
+        Err(super::ObjectMarkerOutOfCoreFallbackError::BudgetExceeded { .. })
+    ));
+    assert!(source.reads.is_empty() && !sink.began);
+
+    let page_budget_options = ObjectMarkerOutOfCoreFallbackOptions {
+        maximum_scratch_bytes: plan.scratch_bytes(),
+        maximum_page_working_bytes: plan.maximum_page_working_bytes() - 1,
+        ..options.clone()
+    };
+    let mut source = Source {
+        width,
+        labels: labels.clone(),
+        distance: distances.clone(),
+        peaks: peaks.clone(),
+        reads: Vec::new(),
+        fail_at: None,
+        nonfinite_at: None,
+        skip_global_at: None,
+        invalid_label_at: None,
+        invalid_peak_at: None,
+    };
+    let mut sink = Sink::default();
+    assert!(matches!(
+        plan.execute(&mut source, &mut sink, &page_budget_options, |_| false),
+        Err(super::ObjectMarkerOutOfCoreFallbackError::BudgetExceeded {
+            kind: super::ObjectMarkerOutOfCoreBudgetKind::PageWorkingSet,
+            required_bytes,
+            maximum_bytes,
+        }) if required_bytes == plan.maximum_page_working_bytes()
+            && maximum_bytes + 1 == required_bytes
+    ));
+    assert!(source.reads.is_empty() && !sink.began);
+
+    let mut begin_failure_source = Source {
+        width,
+        labels: labels.clone(),
+        distance: distances.clone(),
+        peaks: peaks.clone(),
+        reads: Vec::new(),
+        fail_at: None,
+        nonfinite_at: None,
+        skip_global_at: None,
+        invalid_label_at: None,
+        invalid_peak_at: None,
+    };
+    let mut begin_failure_sink = Sink {
+        fail_begin: true,
+        ..Sink::default()
+    };
+    let begin_options = ObjectMarkerOutOfCoreFallbackOptions {
+        maximum_scratch_bytes: plan.scratch_bytes(),
+        ..options.clone()
+    };
+    assert!(matches!(
+        plan.execute(
+            &mut begin_failure_source,
+            &mut begin_failure_sink,
+            &begin_options,
+            |_| false
+        ),
+        Err(super::ObjectMarkerOutOfCoreFallbackError::Begin(_))
+    ));
+    assert!(!begin_failure_sink.began && !begin_failure_sink.aborted);
+    assert!(begin_failure_source.reads.is_empty());
+    assert_eq!(std::fs::read_dir(&scratch).unwrap().count(), 0);
+
+    let options = ObjectMarkerOutOfCoreFallbackOptions {
+        maximum_scratch_bytes: plan.scratch_bytes(),
+        ..options
+    };
+    let mut source = Source {
+        width,
+        labels: labels.clone(),
+        distance: distances.clone(),
+        peaks: peaks.clone(),
+        reads: Vec::new(),
+        fail_at: None,
+        nonfinite_at: Some(5),
+        skip_global_at: None,
+        invalid_label_at: None,
+        invalid_peak_at: None,
+    };
+    let mut sink = Sink::default();
+    assert!(matches!(
+        plan.execute(&mut source, &mut sink, &options, |_| false),
+        Err(super::ObjectMarkerOutOfCoreFallbackError::Failed(
+            super::ObjectMarkerOutOfCoreFailure::NonFiniteDistance { .. }
+        ))
+    ));
+    assert!(sink.aborted && !sink.committed);
+    assert_eq!(std::fs::read_dir(&scratch).unwrap().count(), 0);
+
+    let mut negative_infinite_distances = distances.clone();
+    negative_infinite_distances[5] = f32::NEG_INFINITY;
+    let mut negative_infinite_source = Source {
+        width,
+        labels: labels.clone(),
+        distance: negative_infinite_distances,
+        peaks: peaks.clone(),
+        reads: Vec::new(),
+        fail_at: None,
+        nonfinite_at: None,
+        skip_global_at: None,
+        invalid_label_at: None,
+        invalid_peak_at: None,
+    };
+    let mut negative_infinite_sink = Sink::default();
+    assert!(matches!(
+        plan.execute(
+            &mut negative_infinite_source,
+            &mut negative_infinite_sink,
+            &options,
+            |_| false
+        ),
+        Err(super::ObjectMarkerOutOfCoreFallbackError::Failed(
+            super::ObjectMarkerOutOfCoreFailure::NonFiniteDistance {
+                value: f32::NEG_INFINITY,
+                ..
+            }
+        ))
+    ));
+    assert!(negative_infinite_sink.aborted && !negative_infinite_sink.committed);
+    assert_eq!(std::fs::read_dir(&scratch).unwrap().count(), 0);
+
+    let mut incomplete_source = Source {
+        width,
+        labels: labels.clone(),
+        distance: distances.clone(),
+        peaks: peaks.clone(),
+        reads: Vec::new(),
+        fail_at: None,
+        nonfinite_at: None,
+        skip_global_at: Some(5),
+        invalid_label_at: None,
+        invalid_peak_at: None,
+    };
+    let mut incomplete_sink = Sink::default();
+    assert!(matches!(
+        plan.execute(
+            &mut incomplete_source,
+            &mut incomplete_sink,
+            &options,
+            |_| false
+        ),
+        Err(super::ObjectMarkerOutOfCoreFallbackError::Failed(
+            super::ObjectMarkerOutOfCoreFailure::InvalidCanonicalLabel {
+                label: u32::MAX,
+                ..
+            }
+        ))
+    ));
+    assert!(incomplete_sink.aborted && !incomplete_sink.committed);
+    assert_eq!(std::fs::read_dir(&scratch).unwrap().count(), 0);
+
+    let mut status_options = options.clone();
+    status_options.upstream_ccl_status = 1;
+    let mut source = Source {
+        width,
+        labels: labels.clone(),
+        distance: distances.clone(),
+        peaks: peaks.clone(),
+        reads: Vec::new(),
+        fail_at: None,
+        nonfinite_at: None,
+        skip_global_at: None,
+        invalid_label_at: None,
+        invalid_peak_at: None,
+    };
+    let mut sink = Sink::default();
+    assert!(matches!(
+        plan.execute(&mut source, &mut sink, &status_options, |_| false),
+        Err(super::ObjectMarkerOutOfCoreFallbackError::UpstreamCclStatus { status: 1 })
+    ));
+    assert!(source.reads.is_empty() && !sink.began);
+
+    for (invalid_label_at, invalid_peak_at) in [(Some(5), None), (None, Some(0))] {
+        let mut source = Source {
+            width,
+            labels: labels.clone(),
+            distance: distances.clone(),
+            peaks: peaks.clone(),
+            reads: Vec::new(),
+            fail_at: None,
+            nonfinite_at: None,
+            skip_global_at: None,
+            invalid_label_at,
+            invalid_peak_at,
+        };
+        let mut sink = Sink::default();
+        assert!(matches!(
+            plan.execute(&mut source, &mut sink, &options, |_| false),
+            Err(super::ObjectMarkerOutOfCoreFallbackError::Failed(
+                super::ObjectMarkerOutOfCoreFailure::InvalidCanonicalLabel { .. }
+                    | super::ObjectMarkerOutOfCoreFailure::InvalidPeakValue { .. }
+            ))
+        ));
+        assert!(sink.aborted && !sink.committed);
+        assert_eq!(std::fs::read_dir(&scratch).unwrap().count(), 0);
+    }
+
+    let mut source = Source {
+        width,
+        labels: labels.clone(),
+        distance: distances.clone(),
+        peaks: peaks.clone(),
+        reads: Vec::new(),
+        fail_at: Some(1),
+        nonfinite_at: None,
+        skip_global_at: None,
+        invalid_label_at: None,
+        invalid_peak_at: None,
+    };
+    let mut sink = Sink::default();
+    assert!(matches!(
+        plan.execute(&mut source, &mut sink, &options, |_| false),
+        Err(super::ObjectMarkerOutOfCoreFallbackError::Failed(
+            super::ObjectMarkerOutOfCoreFailure::SourceIo { page_index: 1, .. }
+        ))
+    ));
+    assert!(sink.aborted && !sink.committed);
+
+    for cancelled_phase in [
+        super::ObjectMarkerOutOfCorePhase::CollectStatistics,
+        super::ObjectMarkerOutOfCorePhase::EmitFallback,
+    ] {
+        let mut source = Source {
+            width,
+            labels: labels.clone(),
+            distance: distances.clone(),
+            peaks: peaks.clone(),
+            reads: Vec::new(),
+            fail_at: None,
+            nonfinite_at: None,
+            skip_global_at: None,
+            invalid_label_at: None,
+            invalid_peak_at: None,
+        };
+        let mut sink = Sink::default();
+        assert!(matches!(
+            plan.execute(&mut source, &mut sink, &options, |phase| phase == cancelled_phase),
+            Err(super::ObjectMarkerOutOfCoreFallbackError::Failed(
+                super::ObjectMarkerOutOfCoreFailure::Cancelled { phase }
+            )) if phase == cancelled_phase
+        ));
+        assert!(sink.aborted && !sink.committed);
+        assert_eq!(std::fs::read_dir(&scratch).unwrap().count(), 0);
+    }
+
+    let mut source = Source {
+        width,
+        labels: labels.clone(),
+        distance: distances.clone(),
+        peaks: peaks.clone(),
+        reads: Vec::new(),
+        fail_at: None,
+        nonfinite_at: None,
+        skip_global_at: None,
+        invalid_label_at: None,
+        invalid_peak_at: None,
+    };
+    let mut sink = Sink {
+        fail_write: true,
+        ..Sink::default()
+    };
+    assert!(matches!(
+        plan.execute(&mut source, &mut sink, &options, |_| false),
+        Err(super::ObjectMarkerOutOfCoreFallbackError::Failed(
+            super::ObjectMarkerOutOfCoreFailure::SinkIo { .. }
+        ))
+    ));
+    assert!(sink.aborted && !sink.committed);
+    assert_eq!(std::fs::read_dir(&scratch).unwrap().count(), 0);
+
+    let mut source = Source {
+        width,
+        labels: labels.clone(),
+        distance: distances.clone(),
+        peaks: peaks.clone(),
+        reads: Vec::new(),
+        fail_at: Some(0),
+        nonfinite_at: None,
+        skip_global_at: None,
+        invalid_label_at: None,
+        invalid_peak_at: None,
+    };
+    let mut sink = Sink {
+        fail_abort: true,
+        ..Sink::default()
+    };
+    assert!(matches!(
+        plan.execute(&mut source, &mut sink, &options, |_| false),
+        Err(super::ObjectMarkerOutOfCoreFallbackError::AbortFailed {
+            failure: super::ObjectMarkerOutOfCoreFailure::SourceIo { page_index: 0, .. },
+            abort,
+        }) if abort.to_string().contains("statistics abort failure")
+    ));
+    assert!(sink.aborted && !sink.committed);
+    assert_eq!(std::fs::read_dir(&scratch).unwrap().count(), 0);
+
+    let mut source = Source {
+        width,
+        labels,
+        distance: distances,
+        peaks,
+        reads: Vec::new(),
+        fail_at: None,
+        nonfinite_at: None,
+        skip_global_at: None,
+        invalid_label_at: None,
+        invalid_peak_at: None,
+    };
+    let mut sink = Sink {
+        fail_commit: true,
+        ..Sink::default()
+    };
+    assert!(matches!(
+        plan.execute(&mut source, &mut sink, &options, |_| false),
+        Err(super::ObjectMarkerOutOfCoreFallbackError::Failed(
+            super::ObjectMarkerOutOfCoreFailure::SinkIo {
+                phase: super::ObjectMarkerOutOfCorePhase::Commit,
+                ..
+            }
+        ))
+    ));
+    assert!(sink.aborted && !sink.committed);
+    assert_eq!(std::fs::read_dir(&scratch).unwrap().count(), 0);
+    std::fs::remove_dir(scratch).unwrap();
+}
+
+#[test]
+fn pointer_jump_runtime_plan_uses_even_chunks_and_the_pixel_bound() {
+    use super::object_marker::add_object_components_pointer_jump_until_converged_to_graph;
+
+    let (width, height, initial_rounds) = (33_u32, 33_u32, 1_u32);
+    let pixel_count = u64::from(width) * u64::from(height);
+    let mut graph = RenderGraph::new();
+    let mask = graph
+        .import_texture(TextureDesc::rgba8_2d(width, height, TextureUsage::SAMPLED))
+        .unwrap();
+    let labels = add_object_components_pointer_jump_until_converged_to_graph(
+        &mut graph,
+        mask,
+        initial_rounds,
+    )
+    .unwrap();
+    let plan = graph.finish().unwrap();
+
+    assert_eq!(
+        plan.buffers()
+            .iter()
+            .find(|buffer| buffer.id == labels)
+            .unwrap()
+            .desc
+            .size,
+        (pixel_count + 1) * 4
+    );
+    let regions = plan.runtime_repeat_regions();
+    assert_eq!(regions.len(), 1);
+    let region = &regions[0];
+    assert_eq!(region.condition_buffer, labels);
+    assert_eq!(region.condition_offset, pixel_count * 4);
+    assert!(region.rounds_per_chunk > 0 && region.rounds_per_chunk.is_multiple_of(2));
+    assert_eq!(region.chunks_per_submission, 1);
+    let propagation_rounds =
+        initial_rounds as u64 + region.rounds_per_chunk as u64 * region.maximum_repeats;
+    assert!(
+        propagation_rounds >= pixel_count,
+        "initial plus bounded repeat rounds cover the P-round proof"
+    );
+    assert!(
+        initial_rounds as u64
+            + region.rounds_per_chunk as u64 * region.maximum_repeats.saturating_sub(1)
+            < pixel_count,
+        "repeat count is the smallest chunk count sufficient to cover the universal P-round bound"
+    );
+
+    let region_passes = |pass_ids: &[motionforge_gpu::PassId]| {
+        pass_ids
+            .iter()
+            .map(|pass_id| {
+                let index = plan
+                    .pass_ids()
+                    .iter()
+                    .position(|candidate| candidate == pass_id)
+                    .expect("runtime pass belongs to the plan");
+                &plan.passes()[index]
+            })
+            .collect::<Vec<_>>()
+    };
+    let repeat_passes = region_passes(&region.passes);
+    let repeat_propagation = repeat_passes
+        .iter()
+        .filter_map(|pass| match pass {
+            Pass::BufferCompute(pass)
+                if pass.shader.as_str() == "motionforge.object_components_pointer_jump" =>
+            {
+                Some(pass)
+            }
+            _ => None,
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(repeat_propagation.len(), region.rounds_per_chunk as usize);
+    assert_eq!(repeat_passes.len(), repeat_propagation.len() + 2);
+    assert!(matches!(
+        repeat_passes[repeat_passes.len() - 2],
+        Pass::BufferCompute(pass)
+            if pass.shader.as_str() == "motionforge.object_components_check"
+    ));
+    assert!(matches!(
+        repeat_passes[repeat_passes.len() - 1],
+        Pass::BufferCompute(pass)
+            if pass.shader.as_str() == "motionforge.object_components_check_reduce"
+    ));
+    for pass in &repeat_propagation {
+        let source = pass.bindings[0].buffer;
+        let destination = pass.bindings[1].buffer;
+        assert_ne!(source, destination, "ping-pong generations never alias");
+    }
+    assert!(
+        repeat_propagation
+            .windows(2)
+            .all(|pair| { pair[0].bindings[1].buffer == pair[1].bindings[0].buffer })
+    );
+    assert_eq!(
+        repeat_propagation.last().unwrap().bindings[1].buffer,
+        repeat_propagation.first().unwrap().bindings[0].buffer,
+        "an even repeat chunk restores ping-pong parity"
+    );
+    let first_repeat_pass = region.passes.first().unwrap();
+    let repeat_start = plan
+        .pass_ids()
+        .iter()
+        .position(|candidate| candidate == first_repeat_pass)
+        .unwrap();
+    let initial_status_end = plan
+        .pass_ids()
+        .iter()
+        .position(|candidate| candidate == region.initial_passes.last().unwrap())
+        .unwrap();
+    assert_eq!(initial_status_end + 1, repeat_start);
+}
+
+#[test]
+fn tiled_component_candidate_declares_checked_resources_and_ordered_runtime_stages() {
+    use super::object_marker::add_object_components_tiled_to_graph;
+    use motionforge_gpu::Pass;
+
+    const TILE_INIT: &str = "motionforge.object_components_tiled_local_init";
+    const TILE_PROPAGATE: &str = "motionforge.object_components_tiled_local_propagate";
+    const TILE_CHECK: &str = "motionforge.object_components_tiled_local_check";
+    const TILE_REDUCE: &str = "motionforge.object_components_tiled_local_reduce";
+    const SEAM_PAIRS: &str = "motionforge.object_components_tiled_seam_pairs";
+    const ROOT_INIT: &str = "motionforge.object_components_tiled_roots_init";
+    const ROOT_MERGE: &str = "motionforge.object_components_tiled_roots_merge";
+    const MERGE_CHECK: &str = "motionforge.object_components_tiled_merge_check";
+    const MERGE_REDUCE: &str = "motionforge.object_components_tiled_merge_reduce";
+    const FLATTEN: &str = "motionforge.object_components_tiled_flatten";
+
+    let (width, height) = (17_u32, 17_u32);
+    let pixel_count = u64::from(width) * u64::from(height);
+    let tile_columns = width.div_ceil(16);
+    let tile_rows = height.div_ceil(16);
+    let tile_count = u64::from(tile_columns) * u64::from(tile_rows);
+    let max_pairs = brute_force_object_component_tile_seam_pair_count(width, height);
+    assert_eq!(max_pairs, 96);
+
+    let mut graph = RenderGraph::new();
+    let mask = graph
+        .import_texture(TextureDesc::rgba8_2d(width, height, TextureUsage::SAMPLED))
+        .unwrap();
+    let candidate = add_object_components_tiled_to_graph(&mut graph, mask).unwrap();
+    assert_eq!(candidate.extent, Extent::new_2d(width, height));
+    assert_eq!(candidate.max_seam_pair_count, max_pairs);
+    assert_ne!(candidate.root_a, candidate.root_b);
+
+    let plan = graph.finish().unwrap();
+    let resource_size = |id| {
+        plan.buffers()
+            .iter()
+            .find(|buffer| buffer.id == id)
+            .unwrap_or_else(|| panic!("candidate buffer {id:?} is declared"))
+            .desc
+            .size
+    };
+    let expected_sizes = [
+        (candidate.local_labels, pixel_count * 4),
+        (candidate.local_status, 4),
+        (candidate.tile_flags, tile_count * 4),
+        (candidate.seam_pairs_and_count, 8 + max_pairs * 8),
+        (candidate.root_a, pixel_count * 4),
+        (candidate.root_b, pixel_count * 4),
+        (candidate.merge_status, 4),
+        (candidate.labels_and_status, (pixel_count + 1) * 4),
+    ];
+    for (buffer, expected_size) in expected_sizes {
+        assert_eq!(resource_size(buffer), expected_size, "buffer {buffer:?}");
+        assert!(
+            plan.buffers()
+                .iter()
+                .find(|resource| resource.id == buffer)
+                .unwrap()
+                .desc
+                .usage
+                .contains(BufferUsage::COPY_SRC),
+            "diagnostic candidate buffers must be selectable as graph outputs"
+        );
+    }
+
+    let shader_and_workgroups = plan
+        .passes()
+        .iter()
+        .map(|pass| match pass {
+            Pass::MixedCompute(pass) => (pass.shader.as_str(), pass.workgroups),
+            Pass::BufferCompute(pass) => (pass.shader.as_str(), pass.workgroups),
+            Pass::Compute(pass) => (pass.shader.as_str(), pass.workgroups),
+            other => panic!("candidate declares compute-only stages, got {other:?}"),
+        })
+        .collect::<Vec<_>>();
+    let position = |shader: &str| {
+        shader_and_workgroups
+            .iter()
+            .position(|(candidate, _)| *candidate == shader)
+            .unwrap_or_else(|| panic!("missing candidate stage {shader}"))
+    };
+    let ordered_stages = [
+        TILE_INIT,
+        TILE_PROPAGATE,
+        TILE_CHECK,
+        TILE_REDUCE,
+        SEAM_PAIRS,
+        ROOT_INIT,
+        ROOT_MERGE,
+        MERGE_CHECK,
+        MERGE_REDUCE,
+        FLATTEN,
+    ];
+    let ordered_positions = ordered_stages.map(position);
+    assert!(
+        ordered_positions.windows(2).all(|pair| pair[0] < pair[1]),
+        "local labeling, seam construction, root merging, and flattening stay ordered"
+    );
+    for stage in [TILE_INIT, TILE_PROPAGATE, TILE_CHECK, SEAM_PAIRS, FLATTEN] {
+        assert_eq!(
+            shader_and_workgroups[position(stage)].1,
+            [2, 2, 1],
+            "{stage}"
+        );
+    }
+    assert_eq!(shader_and_workgroups[position(ROOT_INIT)].1, [2, 1, 1]);
+    assert_eq!(shader_and_workgroups[position(ROOT_MERGE)].1, [2, 1, 1]);
+    for stage in [TILE_REDUCE, MERGE_REDUCE] {
+        assert_eq!(
+            shader_and_workgroups[position(stage)].1,
+            [1, 1, 1],
+            "{stage}"
+        );
+    }
+    let flatten_pass = plan
+        .passes()
+        .iter()
+        .find_map(|pass| match pass {
+            Pass::MixedCompute(pass) if pass.shader.as_str() == FLATTEN => Some(pass),
+            _ => None,
+        })
+        .expect("parameterized flatten must use the mixed compute backend path");
+    assert_eq!(
+        flatten_pass.parameters.len(),
+        5 * std::mem::size_of::<u32>()
+    );
+    assert_eq!(flatten_pass.buffer_bindings.len(), 5);
+
+    for shader in [ROOT_INIT, ROOT_MERGE, MERGE_CHECK] {
+        let pass = plan
+            .passes()
+            .iter()
+            .find_map(|pass| match pass {
+                Pass::MixedCompute(pass) if pass.shader.as_str() == shader => Some(pass),
+                _ => None,
+            })
+            .expect("linearized dispatch stage is declared");
+        assert_eq!(pass.parameters.len(), 6 * std::mem::size_of::<u32>());
+    }
+
+    let regions = plan.runtime_repeat_regions();
+    assert_eq!(regions.len(), 2, "local and seam roots converge separately");
+    assert_eq!(regions[0].condition_buffer, candidate.local_status);
+    assert_eq!(regions[0].condition_offset, 0);
+    assert_eq!(regions[0].rounds_per_chunk, 60);
+    assert_eq!(regions[0].chunks_per_submission, 1);
+    assert_eq!(regions[0].maximum_repeats, 4);
+    assert_eq!(regions[1].condition_buffer, candidate.merge_status);
+    assert_eq!(regions[1].condition_offset, 0);
+    assert_eq!(regions[1].rounds_per_chunk % 2, 0);
+    assert!(
+        regions[1].rounds_per_chunk as u64 * (regions[1].maximum_repeats + 1) >= pixel_count,
+        "initial and repeated root chunks cover the P-round convergence bound"
+    );
+    assert!(
+        regions
+            .iter()
+            .all(|region| region.chunks_per_submission > 0)
+    );
+
+    let pass_position = |pass_id| {
+        plan.pass_ids()
+            .iter()
+            .position(|candidate| *candidate == pass_id)
+            .expect("runtime pass is part of the plan")
+    };
+    let local_initial_positions = regions[0]
+        .initial_passes
+        .iter()
+        .map(|pass| pass_position(*pass))
+        .collect::<Vec<_>>();
+    let local_repeat_positions = regions[0]
+        .passes
+        .iter()
+        .map(|pass| pass_position(*pass))
+        .collect::<Vec<_>>();
+    let merge_initial_positions = regions[1]
+        .initial_passes
+        .iter()
+        .map(|pass| pass_position(*pass))
+        .collect::<Vec<_>>();
+    let merge_repeat_positions = regions[1]
+        .passes
+        .iter()
+        .map(|pass| pass_position(*pass))
+        .collect::<Vec<_>>();
+    assert!(
+        local_initial_positions
+            .windows(2)
+            .all(|pair| pair[0] + 1 == pair[1])
+    );
+    assert!(
+        local_repeat_positions
+            .windows(2)
+            .all(|pair| pair[0] + 1 == pair[1])
+    );
+    assert!(
+        merge_initial_positions
+            .windows(2)
+            .all(|pair| pair[0] + 1 == pair[1])
+    );
+    assert!(
+        merge_repeat_positions
+            .windows(2)
+            .all(|pair| pair[0] + 1 == pair[1])
+    );
+    assert!(local_repeat_positions.last().unwrap() < merge_initial_positions.first().unwrap());
+
+    let mut overflow_graph = RenderGraph::new();
+    let oversized_mask = overflow_graph
+        .import_texture(TextureDesc::rgba8_2d(65_536, 65_536, TextureUsage::SAMPLED))
+        .unwrap();
+    assert!(
+        add_object_components_tiled_to_graph(&mut overflow_graph, oversized_mask).is_err(),
+        "P above the one-based u32 label domain must fail before resource declarations"
+    );
+    let unchanged = overflow_graph.finish().unwrap();
+    assert!(unchanged.passes().is_empty());
+    assert!(unchanged.buffers().is_empty());
+    assert_eq!(unchanged.textures().len(), 1);
+    assert!(unchanged.runtime_repeat_regions().is_empty());
+}
+
+#[test]
+fn tiled_component_candidate_dispatch_axes_fit_webgpu_guaranteed_limit() {
+    use super::object_marker::add_object_components_tiled_to_graph;
+
+    const GUARANTEED_AXIS_LIMIT: u32 = 65_535;
+    let (width, height) = (3840_u32, 2160_u32);
+    let mut graph = RenderGraph::new();
+    let mask = graph
+        .import_texture(TextureDesc::rgba8_2d(width, height, TextureUsage::SAMPLED))
+        .unwrap();
+    add_object_components_tiled_to_graph(&mut graph, mask).unwrap();
+    let plan = graph.finish().unwrap();
+
+    for (pass_index, pass) in plan.passes().iter().enumerate() {
+        let workgroups = match pass {
+            Pass::MixedCompute(pass) => pass.workgroups,
+            Pass::BufferCompute(pass) => pass.workgroups,
+            Pass::Compute(pass) => pass.workgroups,
+            other => panic!("candidate pass {pass_index} is compute-only, got {other:?}"),
+        };
+        for (axis, count) in workgroups.into_iter().enumerate() {
+            assert!(
+                count <= GUARANTEED_AXIS_LIMIT,
+                "pass {pass_index} workgroup axis {axis} requests {count}; WebGPU guarantees at most {GUARANTEED_AXIS_LIMIT}"
+            );
+        }
+    }
+}
+
+#[test]
+fn tiled_component_candidate_large_merge_dispatch_axes_fit_webgpu_limit() {
+    use super::object_marker::add_object_components_tiled_to_graph;
+
+    const GUARANTEED_AXIS_LIMIT: u32 = 65_535;
+    let (width, height) = (4096_u32, 4096_u32);
+    let mut graph = RenderGraph::new();
+    let mask = graph
+        .import_texture(TextureDesc::rgba8_2d(width, height, TextureUsage::SAMPLED))
+        .unwrap();
+    add_object_components_tiled_to_graph(&mut graph, mask).unwrap();
+    let plan = graph.finish().unwrap();
+
+    let dispatches = plan
+        .passes()
+        .iter()
+        .map(|pass| match pass {
+            Pass::MixedCompute(pass) => (pass.shader.as_str(), pass.workgroups),
+            Pass::BufferCompute(pass) => (pass.shader.as_str(), pass.workgroups),
+            Pass::Compute(pass) => (pass.shader.as_str(), pass.workgroups),
+            other => panic!("candidate pass must be compute-only, got {other:?}"),
+        })
+        .collect::<Vec<_>>();
+    for shader in [
+        "motionforge.object_components_tiled_roots_merge",
+        "motionforge.object_components_tiled_merge_check",
+    ] {
+        let (_, workgroups) = dispatches
+            .iter()
+            .find(|(candidate, _)| *candidate == shader)
+            .unwrap_or_else(|| panic!("missing tiled candidate dispatch {shader}"));
+        for (axis, count) in workgroups.iter().copied().enumerate() {
+            assert!(
+                count <= GUARANTEED_AXIS_LIMIT,
+                "{shader} axis {axis} requests {count}; P=16,777,216 requires splitting the 65,536 one-dimensional groups"
+            );
+        }
+        assert_eq!(workgroups[0], GUARANTEED_AXIS_LIMIT);
+        assert!(
+            workgroups[1] > 1,
+            "{shader} splits the linear grid across Y"
+        );
+        assert!(
+            u64::from(workgroups[0]) * u64::from(workgroups[1]) >= 65_536,
+            "{shader} covers all 65,536 groups needed for P=16,777,216"
+        );
+    }
+    assert!(
+        dispatches
+            .iter()
+            .all(|(_, groups)| { groups.iter().all(|&count| count <= GUARANTEED_AXIS_LIMIT) })
+    );
+}
+
 #[test]
 fn production_shader_assets_are_non_empty_and_have_compute_entry_points() {
     let sources = [
@@ -34,6 +2579,8 @@ fn production_shader_assets_are_non_empty_and_have_compute_entry_points() {
         DENSE_OPTICAL_FLOW_HORIZONTAL_PRIMARY_WGSL,
         DENSE_OPTICAL_FLOW_HORIZONTAL_SECONDARY_WGSL,
         DENSE_OPTICAL_FLOW_VERTICAL_SOLVE_WGSL,
+        OBJECT_MARKER_THRESHOLD_FLOAT_WGSL,
+        OBJECT_MARKER_THRESHOLD_UINT_WGSL,
         MORPHOLOGY_WGSL,
         MORPHOLOGY_ARITHMETIC_WGSL,
     ];
@@ -898,6 +3445,14 @@ fn production_shader_assets_parse_and_validate_as_wgsl() {
         (
             "dense_optical_flow_vertical_solve",
             DENSE_OPTICAL_FLOW_VERTICAL_SOLVE_WGSL,
+        ),
+        (
+            "object_marker_threshold_float",
+            OBJECT_MARKER_THRESHOLD_FLOAT_WGSL,
+        ),
+        (
+            "object_marker_threshold_uint",
+            OBJECT_MARKER_THRESHOLD_UINT_WGSL,
         ),
         ("lens_flare", LENS_FLARE_WGSL),
         ("lens_flare_occluded", LENS_FLARE_OCCLUDED_WGSL),

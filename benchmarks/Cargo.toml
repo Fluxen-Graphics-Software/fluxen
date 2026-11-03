@@ -6,5 +6,26 @@ edition.workspace = true
 license.workspace = true
 repository.workspace = true
 
+[features]
+default = ["ffmpeg"]
+ffmpeg = ["motionforge/ffmpeg"]
+frontier-candidate-bench = ["motionforge/internal-candidate-tests"]
+resident-candidate-bench = ["frontier-candidate-bench"]
+full-frame-hybrid-candidate-bench = ["frontier-candidate-bench"]
+worklist-candidate-bench = ["motionforge/internal-candidate-tests"]
+tile-local-candidate-bench = ["motionforge/internal-candidate-tests"]
+compact-contour-candidate-bench = ["motionforge/internal-candidate-tests"]
+
 [dependencies]
-motionforge = { workspace = true, features = ["onnx", "scientific"] }
+libc = "0.2.189"
+motionforge = { path = "../crates/motionforge", version = "0.1.0", default-features = false, features = ["wgpu", "onnx", "scientific"] }
+
+[[bin]]
+name = "object_marker_worklist_compare"
+path = "src/bin/object_marker_worklist_compare.rs"
+required-features = ["worklist-candidate-bench"]
+
+[[bin]]
+name = "object_marker_tile_local_compare"
+path = "src/bin/object_marker_tile_local_compare.rs"
+required-features = ["tile-local-candidate-bench"]

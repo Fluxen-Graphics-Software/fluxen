@@ -24,8 +24,19 @@ mod gpu_statistics;
 mod gpu_watershed;
 mod morphology;
 mod multifocus;
+mod object_contour_page;
+mod object_contour_stream;
+mod object_distance_out_of_core;
 mod object_marker;
+mod object_marker_out_of_core;
+mod object_mask_out_of_core;
+mod object_peaks_out_of_core;
+#[cfg(feature = "internal-candidate-tests")]
+mod object_watershed_tile_local;
+#[cfg(feature = "internal-candidate-tests")]
+mod object_watershed_worklist;
 mod panorama;
+mod scratch_io;
 mod similarity_registration;
 mod statistics;
 
@@ -40,8 +51,50 @@ pub use gpu_statistics::*;
 pub use gpu_watershed::*;
 pub use morphology::*;
 pub use multifocus::*;
-pub use object_marker::*;
+pub use object_contour_page::*;
+pub use object_contour_stream::*;
+pub use object_distance_out_of_core::*;
+pub use object_marker::{
+    GaussianAdaptiveThreshold, GpuContourDecodeError, GpuContourPoint, GpuContourRing,
+    GpuObjectContourEdges, HslThreshold, MAX_OBJECT_GRAPH_ITERATIONS, ObjectMaskChannel,
+    ObjectThresholdError, add_object_boundary_to_graph,
+    add_object_components_pointer_jump_to_graph,
+    add_object_components_pointer_jump_until_converged_to_graph, add_object_components_to_graph,
+    add_object_components_until_converged_to_graph, add_object_contour_edges_to_graph,
+    add_object_distance_to_graph, add_object_fill_holes_to_graph, add_object_input_mask_to_graph,
+    add_object_label_contour_edges_from_labels_to_graph,
+    add_object_label_contour_edges_sparse_slots_to_graph, add_object_label_contour_edges_to_graph,
+    add_object_marker_fallback_to_graph, add_object_peaks_from_blurred_distance_to_graph,
+    add_object_peaks_to_graph, add_object_watershed_jacobi_page_to_graph,
+    add_object_watershed_to_graph, add_object_watershed_to_graph_until_converged,
+    add_object_watershed_to_graph_until_converged_with_submission_group,
+};
+pub use object_marker::{
+    ObjectComponentsTiled, ObjectComponentsTiledError, add_object_components_tiled_to_graph,
+};
+#[cfg(feature = "internal-candidate-tests")]
+pub use object_marker::{
+    add_object_label_contour_edges_compacted_for_capacity_to_graph,
+    add_object_watershed_frontier_page_to_graph,
+    add_object_watershed_to_graph_until_converged_with_temporal_block,
+    add_object_watershed_to_graph_with_temporal_block,
+};
+pub use object_marker_out_of_core::*;
+pub use object_mask_out_of_core::*;
+pub use object_peaks_out_of_core::*;
+#[cfg(feature = "internal-candidate-tests")]
+pub use object_watershed_tile_local::{
+    ObjectWatershedTileCertificateError, ObjectWatershedTileIndependenceCertificate,
+    add_object_watershed_to_graph_until_converged_for_independent_tiles,
+    certify_independent_watershed_tiles,
+};
+#[cfg(feature = "internal-candidate-tests")]
+pub use object_watershed_worklist::{
+    add_object_watershed_worklist_to_graph_until_converged,
+    add_object_watershed_worklist_to_graph_until_converged_with_submission_group,
+};
 pub use panorama::*;
+pub use scratch_io::{CountedScratchIo, ScratchIoByteCounts};
 pub use similarity_registration::*;
 pub use statistics::*;
 

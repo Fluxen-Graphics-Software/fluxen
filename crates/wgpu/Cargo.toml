@@ -10,6 +10,9 @@ repository.workspace = true
 name = "motionforge_wgpu"
 path = "lib.rs"
 
+[features]
+internal-candidate-tests = []
+
 [dependencies]
 motionforge-core.workspace = true
 motionforge-gpu.workspace = true

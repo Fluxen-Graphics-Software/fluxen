@@ -27,6 +27,15 @@ pub enum TraceEvent {
     BeginFrame { index: u64 },
     /// A plan pass was encoded.
     EncodePass { kind: &'static str, label: String },
+    /// A compute dispatch reads its workgroup counts from a validated logical buffer range.
+    EncodeIndirectDispatch {
+        /// Pass label associated with the indirect dispatch.
+        label: String,
+        /// Logical buffer containing the dispatch argument record.
+        buffer: crate::BufferId,
+        /// Byte offset of the three workgroup counts.
+        offset: u64,
+    },
     /// A generated semantic pointwise shader replaced multiple ordinary passes.
     EncodeFusedPointwise {
         /// Index of the fused pass in the optimized plan.
@@ -208,6 +217,14 @@ impl Backend for TraceBackend {
                         Pass::Compute(compute) => ("compute", compute.label.clone()),
                         Pass::MixedCompute(compute) => ("mixed-compute", compute.label.clone()),
                         Pass::BufferCompute(compute) => ("buffer-compute", compute.label.clone()),
+                        Pass::IndirectBufferCompute(compute) => {
+                            self.events.push(TraceEvent::EncodeIndirectDispatch {
+                                label: compute.label.clone(),
+                                buffer: compute.dispatch.buffer,
+                                offset: compute.dispatch.offset,
+                            });
+                            ("indirect-buffer-compute", compute.label.clone())
+                        }
                         Pass::ExternalInference(inference) => {
                             ("external-inference", inference.label.clone())
                         }
@@ -278,7 +295,10 @@ impl Backend for TraceBackend {
                         });
                     }
                 }
-                Pass::MixedCompute(_) | Pass::BufferCompute(_) | Pass::ExternalInference(_) => {
+                Pass::MixedCompute(_)
+                | Pass::BufferCompute(_)
+                | Pass::IndirectBufferCompute(_)
+                | Pass::ExternalInference(_) => {
                     return Err(TraceError);
                 }
             }

@@ -6,16 +6,16 @@ use motionforge_algorithms::{
     GAUSSIAN_VERTICAL_WGSL, SOBEL_WGSL,
 };
 use motionforge_core::{
-    BorderPolicy, FrameDesc, PixelFormat, ResourceDimension, TemporalFrameAction,
+    BorderPolicy, Extent, FrameDesc, PixelFormat, ResourceDimension, TemporalFrameAction,
     TemporalRequirements, TemporalScheduleError, TemporalScheduler, TextureDesc, TileWindow,
     TimelineError,
 };
 use motionforge_gpu::{
     Access, AllocationCapabilities, AllocationReport, AllocationSlotId, Backend, BufferId,
-    HostTensorBridge, HostTensorPayload, MixedComputePass, Pass, PassId, PlanStep, RenderPlan,
-    ReportUnavailable, ReportValue, ShaderId, SubmissionStatus, TensorConversionExecution,
-    TensorConversionKind, TensorId, TensorLayout, TextureId, TextureResource, TileExecutionPlan,
-    TilePassCompatibility,
+    BufferUsage, HostTensorBridge, HostTensorPayload, MixedComputePass, Pass, PassId, PlanStep,
+    RenderPlan, ReportUnavailable, ReportValue, ShaderId, SubmissionStatus,
+    TensorConversionExecution, TensorConversionKind, TensorId, TensorLayout, TextureId,
+    TextureResource, TileExecutionPlan, TilePassCompatibility,
 };
 use std::{
     collections::{HashMap, HashSet},
@@ -41,6 +41,44 @@ fn plan_texture(
         .get(texture.index() as usize)
         .filter(|resource| resource.id == texture)
         .ok_or(WgpuBackendError::UnknownTexture { texture })
+}
+
+fn runtime_region_initial_end(
+    plan: &RenderPlan,
+    region: &motionforge_gpu::RuntimeRepeatRegion,
+) -> Result<usize, WgpuBackendError> {
+    runtime_region_pass_end(plan, &region.initial_passes, "initial")
+}
+
+fn runtime_region_repeat_end(
+    plan: &RenderPlan,
+    region: &motionforge_gpu::RuntimeRepeatRegion,
+) -> Result<usize, WgpuBackendError> {
+    runtime_region_pass_end(plan, &region.passes, "repeat")
+}
+
+fn runtime_region_pass_end(
+    plan: &RenderPlan,
+    passes: &[PassId],
+    section: &str,
+) -> Result<usize, WgpuBackendError> {
+    let indices = passes
+        .iter()
+        .map(|pass_id| {
+            plan.steps()
+                .iter()
+                .position(|step| step.pass_id() == Some(*pass_id))
+        })
+        .collect::<Option<Vec<_>>>()
+        .ok_or_else(|| WgpuBackendError::UnsupportedPass {
+            label: format!("runtime repeat {section} passes are absent from the plan"),
+        })?;
+    indices
+        .into_iter()
+        .max()
+        .ok_or_else(|| WgpuBackendError::UnsupportedPass {
+            label: format!("runtime repeat {section} passes are empty"),
+        })
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
@@ -111,6 +149,7 @@ pub struct WgpuEncoder {
     pub(crate) skip_runtime_repeat_regions: bool,
     pub(crate) preserve_existing_buffers: bool,
     pub(crate) pass_filter: Option<HashSet<PassId>>,
+    pub(crate) step_filter: Option<(usize, usize)>,
     pub(crate) retains_runtime_slot: bool,
 }
 
@@ -401,6 +440,17 @@ pub struct ReadbackTicket {
     lease_released: bool,
 }
 
+impl ReadbackTicket {
+    /// Returns the exact descriptor-sized GPU staging allocation owned by this ticket.
+    pub const fn staging_buffer_size_bytes(&self) -> u64 {
+        if self.buffer.is_some() {
+            self.buffer_size
+        } else {
+            0
+        }
+    }
+}
+
 struct PendingHostTensorReadback {
     tensor: TensorId,
     descriptor: motionforge_gpu::TensorDescriptor,
@@ -623,16 +673,21 @@ pub struct WgpuBackend {
     shader_sources: HashMap<String, String>,
     pub(crate) frames: HashMap<u64, FrameResources>,
     free_frames: Vec<FrameResources>,
+    abandoned_submissions: Vec<WgpuSubmission>,
     next_slot_id: u64,
     active_slot_id: Option<u64>,
     max_in_flight: usize,
     texture_pool: HashMap<TextureDesc, Vec<wgpu::Texture>>,
     parameter_pool: HashMap<usize, Vec<wgpu::Buffer>>,
     readback_pool: HashMap<u64, Vec<wgpu::Buffer>>,
+    idle_pool_budget_bytes: Option<u64>,
+    known_idle_pool_payload_bytes: u64,
     history_bindings: HashMap<TextureId, GpuHistory>,
     pending_history_seed: Option<HistorySeed>,
     pub(crate) storage_runtime: StorageRuntime,
     last_allocation_report: AllocationReport,
+    #[cfg(feature = "internal-candidate-tests")]
+    fail_next_submit_for_test: bool,
 }
 
 impl WgpuBackend {
@@ -782,19 +837,39 @@ impl WgpuBackend {
             shader_sources: HashMap::new(),
             frames: HashMap::new(),
             free_frames: Vec::new(),
+            abandoned_submissions: Vec::new(),
             next_slot_id: 0,
             active_slot_id: None,
             max_in_flight: 3,
             texture_pool: HashMap::new(),
             parameter_pool: HashMap::new(),
             readback_pool: HashMap::new(),
+            idle_pool_budget_bytes: None,
+            known_idle_pool_payload_bytes: 0,
             history_bindings: HashMap::new(),
             pending_history_seed: None,
             storage_runtime: StorageRuntime::new(),
             last_allocation_report: AllocationReport::unavailable_with(
                 AllocationCapabilities::resource_handles_only(),
             ),
+            #[cfg(feature = "internal-candidate-tests")]
+            fail_next_submit_for_test: false,
         })
+    }
+
+    #[cfg(feature = "internal-candidate-tests")]
+    /// Rejects the next encoded submission before it reaches the wgpu queue.
+    pub fn fail_next_submit_for_test(&mut self) {
+        self.fail_next_submit_for_test = true;
+    }
+
+    /// Checks whether a compiled plan fits this adapter's dispatch and resource limits.
+    ///
+    /// This performs no graph-resource allocation or command submission and can be used before
+    /// starting input or scratch I/O for a job whose device requirements are known.
+    pub fn preflight_plan_capabilities(&self, plan: &RenderPlan) -> Result<(), WgpuBackendError> {
+        self.validate_plan_dispatch_limits(plan)?;
+        self.validate_plan_resource_limits(plan)
     }
 
     /// Returns the selected adapter.
@@ -1087,6 +1162,51 @@ impl WgpuBackend {
         self.parameter_pool.values().map(Vec::len).sum()
     }
 
+    /// Sets the maximum known GPU payload retained by idle resource pools.
+    ///
+    /// If the new finite limit is below the current known pool payload, all idle GPU resource
+    /// pools are cleared. Active frames, outstanding tickets, driver-private overhead, and host
+    /// allocations are not included in this limit.
+    pub fn set_idle_pool_budget_bytes(&mut self, budget_bytes: Option<u64>) {
+        self.idle_pool_budget_bytes = budget_bytes;
+        if budget_bytes.is_some_and(|budget| self.known_idle_pool_payload_bytes > budget) {
+            self.texture_pool.clear();
+            self.parameter_pool.clear();
+            self.readback_pool.clear();
+            self.storage_runtime.clear_idle_pools();
+            self.known_idle_pool_payload_bytes = 0;
+        }
+    }
+
+    /// Returns the known packed payload retained across all idle GPU resource pools.
+    ///
+    /// This is a logical size estimate. It excludes allocation alignment, host memory, active
+    /// resources, and driver-private overhead.
+    pub const fn known_idle_pool_payload_bytes(&self) -> u64 {
+        self.known_idle_pool_payload_bytes
+    }
+
+    pub(crate) fn admit_idle_pool_resource(&mut self, bytes: u64) -> bool {
+        let Some(total) = self.known_idle_pool_payload_bytes.checked_add(bytes) else {
+            return false;
+        };
+        if self
+            .idle_pool_budget_bytes
+            .is_some_and(|budget| total > budget)
+        {
+            return false;
+        }
+        self.known_idle_pool_payload_bytes = total;
+        true
+    }
+
+    pub(crate) fn release_idle_pool_resource(&mut self, bytes: u64) {
+        self.known_idle_pool_payload_bytes = self
+            .known_idle_pool_payload_bytes
+            .checked_sub(bytes)
+            .expect("idle pool payload accounting must match pooled resources");
+    }
+
     /// Registers a custom compute shader using the plan binding contract.
     pub fn register_wgsl(&mut self, shader: &str, source: impl Into<String>) {
         self.shader_sources.insert(shader.to_owned(), source.into());
@@ -1324,12 +1444,130 @@ impl WgpuBackend {
         Ok((submission, tickets))
     }
 
+    /// Executes a graph once and retains its frame resources for paged buffer readback.
+    pub fn execute_for_buffer_output_stream(
+        &mut self,
+        frame: &FrameDesc,
+        plan: &RenderPlan,
+    ) -> Result<WgpuSubmission, WgpuBackendError> {
+        if !plan.runtime_repeat_regions().is_empty() {
+            return Err(WgpuBackendError::UnsupportedPass {
+                label:
+                    "runtime repeat plans must enter buffer streaming through GraphSession stages"
+                        .into(),
+            });
+        }
+        let mut encoder = <Self as Backend>::begin_frame(self, frame)?;
+        encoder.allow_transient_texture_aliasing = true;
+        if let Err(error) = <Self as Backend>::execute_plan(self, plan, &mut encoder) {
+            <Self as Backend>::abort(self, encoder);
+            return Err(error);
+        }
+        encoder.retains_runtime_slot = true;
+        <Self as Backend>::submit(self, encoder)
+    }
+
+    /// Copies one aligned range from a completed graph buffer without re-executing the plan.
+    pub fn submit_buffer_output_range(
+        &mut self,
+        frame: &FrameDesc,
+        previous: &WgpuSubmission,
+        buffer: BufferId,
+        range: Range<u64>,
+    ) -> Result<(WgpuSubmission, BufferReadbackTicket), WgpuBackendError> {
+        let mut encoder = self.begin_runtime_encoder(frame, previous.slot_id)?;
+        let mut ticket = match self.append_graph_buffer_readback(&mut encoder, buffer, range) {
+            Ok(ticket) => ticket,
+            Err(error) => {
+                <Self as Backend>::abort(self, encoder);
+                return Err(error);
+            }
+        };
+        let submission = <Self as Backend>::submit(self, encoder)?;
+        self.arm_buffer_readback(&mut ticket);
+        Ok((submission, ticket))
+    }
+
+    /// Executes the graph prefix through the initial condition check for one runtime region.
+    pub fn execute_runtime_repeat_initial_segment(
+        &mut self,
+        frame: &FrameDesc,
+        plan: &RenderPlan,
+        region_index: usize,
+    ) -> Result<(WgpuSubmission, OutputReadbackTicket), WgpuBackendError> {
+        let region = plan
+            .runtime_repeat_regions()
+            .get(region_index)
+            .ok_or_else(|| WgpuBackendError::UnsupportedPass {
+                label: "runtime repeat region index is outside the plan".into(),
+            })?;
+        let end = runtime_region_initial_end(plan, region)? + 1;
+        let mut encoder = <Self as Backend>::begin_frame(self, frame)?;
+        encoder.allow_transient_texture_aliasing = true;
+        encoder.skip_runtime_repeat_regions = true;
+        encoder.step_filter = Some((0, end));
+        if let Err(error) = <Self as Backend>::execute_plan(self, plan, &mut encoder) {
+            <Self as Backend>::abort(self, encoder);
+            return Err(error);
+        }
+        let ticket = match self.append_graph_buffer_readback(
+            &mut encoder,
+            region.condition_buffer,
+            region.condition_offset..region.condition_offset + 4,
+        ) {
+            Ok(ticket) => ticket,
+            Err(error) => {
+                <Self as Backend>::abort(self, encoder);
+                return Err(error);
+            }
+        };
+        encoder.retains_runtime_slot = true;
+        let submission = <Self as Backend>::submit(self, encoder)?;
+        let mut ticket = OutputReadbackTicket::Buffer(ticket);
+        self.arm_buffer_readback(match &mut ticket {
+            OutputReadbackTicket::Buffer(ticket) => ticket,
+            OutputReadbackTicket::Texture(_) => unreachable!(),
+        });
+        Ok((submission, ticket))
+    }
+
     /// Releases a retained runtime-loop frame when its initial status is already terminal.
     pub fn release_runtime_slot(&mut self, submission: &WgpuSubmission) {
         if let Some(resources) = self.frames.get_mut(&submission.slot_id) {
             resources.runtime_leases = resources.runtime_leases.saturating_sub(1);
         }
         self.recycle_slot(submission.slot_id);
+    }
+
+    /// Retires a failed session submission after its queue completion callback arrives.
+    pub fn abandon_submission(&mut self, submission: WgpuSubmission, retained_runtime_slot: bool) {
+        if retained_runtime_slot && let Some(resources) = self.frames.get_mut(&submission.slot_id) {
+            resources.runtime_leases = resources.runtime_leases.saturating_sub(1);
+        }
+        self.abandoned_submissions.push(submission);
+        self.poll_abandoned_submissions();
+    }
+
+    fn poll_abandoned_submissions(&mut self) {
+        if self.abandoned_submissions.is_empty()
+            || self.context.device().poll(wgpu::PollType::Poll).is_err()
+        {
+            return;
+        }
+        let mut pending = Vec::new();
+        for mut submission in std::mem::take(&mut self.abandoned_submissions) {
+            match submission.receiver.try_recv() {
+                Ok(()) => {
+                    submission.upload_buffers.clear();
+                    self.mark_submission_complete(submission.slot_id);
+                }
+                Err(std::sync::mpsc::TryRecvError::Empty)
+                | Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                    pending.push(submission);
+                }
+            }
+        }
+        self.abandoned_submissions = pending;
     }
 
     /// Submits one bounded repeat group and asynchronously reads its continuation status.
@@ -1350,14 +1588,24 @@ impl WgpuBackend {
         let mut encoder = self.begin_runtime_encoder(frame, previous.slot_id)?;
         encoder.pass_filter = Some(region.passes.iter().copied().collect());
         for _ in 0..chunks {
-            self.execute_plan(plan, &mut encoder)?;
+            if let Err(error) = self.execute_plan(plan, &mut encoder) {
+                <Self as Backend>::abort(self, encoder);
+                return Err(error);
+            }
         }
-        let mut ticket = OutputReadbackTicket::Buffer(self.append_graph_buffer_readback(
+        let ticket = match self.append_graph_buffer_readback(
             &mut encoder,
             region.condition_buffer,
             region.condition_offset..region.condition_offset + 4,
-        )?);
+        ) {
+            Ok(ticket) => OutputReadbackTicket::Buffer(ticket),
+            Err(error) => {
+                <Self as Backend>::abort(self, encoder);
+                return Err(error);
+            }
+        };
         let submission = self.submit(encoder)?;
+        let mut ticket = ticket;
         match &mut ticket {
             OutputReadbackTicket::Texture(ticket) => self.arm_readback(ticket),
             OutputReadbackTicket::Buffer(ticket) => self.arm_buffer_readback(ticket),
@@ -1371,6 +1619,7 @@ impl WgpuBackend {
         frame: &FrameDesc,
         plan: &RenderPlan,
         region_index: usize,
+        next_region_index: Option<usize>,
         previous: &WgpuSubmission,
         requests: &[OutputReadbackRequest],
     ) -> Result<(WgpuSubmission, Vec<OutputReadbackTicket>), WgpuBackendError> {
@@ -1380,18 +1629,56 @@ impl WgpuBackend {
             .ok_or_else(|| WgpuBackendError::UnsupportedPass {
                 label: "runtime repeat region index is outside the plan".into(),
             })?;
-        let suffix_start = region
-            .passes
-            .iter()
-            .filter_map(|pass_id| {
-                plan.pass_ids()
-                    .iter()
-                    .position(|candidate| candidate == pass_id)
-            })
-            .max()
-            .map_or(plan.pass_ids().len(), |index| index + 1);
+        let start = runtime_region_repeat_end(plan, region)? + 1;
+        let (end, status_region) = match next_region_index {
+            Some(next_index) if next_index == region_index + 1 => {
+                let next = plan
+                    .runtime_repeat_regions()
+                    .get(next_index)
+                    .ok_or_else(|| WgpuBackendError::UnsupportedPass {
+                        label: "next runtime repeat region index is outside the plan".into(),
+                    })?;
+                (runtime_region_initial_end(plan, next)? + 1, Some(next))
+            }
+            Some(_) => {
+                return Err(WgpuBackendError::UnsupportedPass {
+                    label: "runtime repeat regions must execute in plan order".into(),
+                });
+            }
+            None => (plan.steps().len(), None),
+        };
+        if start > end || (status_region.is_some() && !requests.is_empty()) {
+            return Err(WgpuBackendError::UnsupportedPass {
+                label: "runtime repeat segment boundaries are invalid".into(),
+            });
+        }
         let mut encoder = self.begin_runtime_encoder(frame, previous.slot_id)?;
-        encoder.pass_filter = Some(plan.pass_ids()[suffix_start..].iter().copied().collect());
+        encoder.skip_runtime_repeat_regions = true;
+        encoder.step_filter = Some((start, end));
+        if let Some(next) = status_region {
+            if let Err(error) = self.execute_plan(plan, &mut encoder) {
+                <Self as Backend>::abort(self, encoder);
+                return Err(error);
+            }
+            let ticket = match self.append_graph_buffer_readback(
+                &mut encoder,
+                next.condition_buffer,
+                next.condition_offset..next.condition_offset + 4,
+            ) {
+                Ok(ticket) => ticket,
+                Err(error) => {
+                    <Self as Backend>::abort(self, encoder);
+                    return Err(error);
+                }
+            };
+            let submission = <Self as Backend>::submit(self, encoder)?;
+            let mut ticket = OutputReadbackTicket::Buffer(ticket);
+            self.arm_buffer_readback(match &mut ticket {
+                OutputReadbackTicket::Buffer(ticket) => ticket,
+                OutputReadbackTicket::Texture(_) => unreachable!(),
+            });
+            return Ok((submission, vec![ticket]));
+        }
         for request in requests {
             if let OutputReadbackRequest::Texture { texture, .. } = request {
                 encoder.pinned_readback_textures.insert(*texture);
@@ -1470,6 +1757,7 @@ impl WgpuBackend {
             skip_runtime_repeat_regions: false,
             preserve_existing_buffers: true,
             pass_filter: None,
+            step_filter: None,
             retains_runtime_slot: false,
         })
     }
@@ -1713,22 +2001,23 @@ impl WgpuBackend {
         let bytes_per_row = width
             .checked_mul(bytes_per_texel as u32)
             .ok_or(WgpuBackendError::ReadbackTooLarge { texture })?;
-        let device = self.context.device();
         let padded_bytes_per_row = bytes_per_row.div_ceil(wgpu::COPY_BYTES_PER_ROW_ALIGNMENT)
             * wgpu::COPY_BYTES_PER_ROW_ALIGNMENT;
         let buffer_size = padded_bytes_per_row as u64 * height as u64 * depth as u64;
-        let readback = self
-            .readback_pool
-            .get_mut(&buffer_size)
-            .and_then(Vec::pop)
-            .unwrap_or_else(|| {
-                device.create_buffer(&wgpu::BufferDescriptor {
-                    label: Some("motionforge.plan.readback"),
-                    size: buffer_size,
-                    usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
-                    mapped_at_creation: false,
-                })
-            });
+        let readback =
+            if let Some(buffer) = self.readback_pool.get_mut(&buffer_size).and_then(Vec::pop) {
+                self.release_idle_pool_resource(buffer_size);
+                buffer
+            } else {
+                self.context
+                    .device()
+                    .create_buffer(&wgpu::BufferDescriptor {
+                        label: Some("motionforge.plan.readback"),
+                        size: buffer_size,
+                        usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
+                        mapped_at_creation: false,
+                    })
+            };
         let resources = self
             .frames
             .get(&slot_id)
@@ -2000,10 +2289,12 @@ impl WgpuBackend {
             .take()
             .expect("completed readback ticket still owns its buffer");
         buffer.unmap();
-        self.readback_pool
-            .entry(ticket.buffer_size)
-            .or_default()
-            .push(buffer);
+        if self.admit_idle_pool_resource(ticket.buffer_size) {
+            self.readback_pool
+                .entry(ticket.buffer_size)
+                .or_default()
+                .push(buffer);
+        }
         if !ticket.lease_released {
             ticket.readback_leases.fetch_sub(1, Ordering::AcqRel);
             ticket.lease_released = true;
@@ -2112,18 +2403,11 @@ impl WgpuBackend {
         &mut self,
         desc: TextureDesc,
     ) -> Result<(wgpu::Texture, bool), WgpuBackendError> {
-        if !matches!(
-            desc.dimension,
-            ResourceDimension::D2 | ResourceDimension::D3
-        ) || desc.mip_levels != 1
-            || desc.array_layers != 1
-        {
-            return Err(WgpuBackendError::UnsupportedTexture {
-                dimension: desc.dimension,
-                format: desc.format,
-            });
-        }
+        self.validate_texture_descriptor(desc)?;
         if let Some(texture) = self.texture_pool.get_mut(&desc).and_then(Vec::pop) {
+            let bytes = u64::try_from(desc.byte_size().expect("validated texture size"))
+                .expect("texture size must fit in the host address space");
+            self.release_idle_pool_resource(bytes);
             return Ok((texture, true));
         }
         Ok((
@@ -2208,7 +2492,10 @@ impl WgpuBackend {
                 && resources.texture_owners.get(&id).copied().unwrap_or(id) == id
                 && let Some(desc) = resources.texture_descs.get(&id)
             {
-                self.texture_pool.entry(*desc).or_default().push(texture);
+                let bytes = desc.byte_size().and_then(|size| u64::try_from(size).ok());
+                if bytes.is_some_and(|bytes| self.admit_idle_pool_resource(bytes)) {
+                    self.texture_pool.entry(*desc).or_default().push(texture);
+                }
             }
         }
         for (id, buffer) in resources.buffers.drain() {
@@ -2217,7 +2504,7 @@ impl WgpuBackend {
             }
         }
         for (size, buffer) in resources.parameter_buffers.drain(..) {
-            self.parameter_pool.entry(size).or_default().push(buffer);
+            self.recycle_parameter_buffer(size, buffer);
         }
         resources.views.clear();
         resources.texture_descs.clear();
@@ -2300,6 +2587,176 @@ impl WgpuBackend {
         }
         Ok(uniform)
     }
+
+    fn validate_plan_dispatch_limits(&self, plan: &RenderPlan) -> Result<(), WgpuBackendError> {
+        let maximum = self
+            .context
+            .device()
+            .limits()
+            .max_compute_workgroups_per_dimension;
+        for step in plan.steps() {
+            let PlanStep::Pass { pass, .. } = step else {
+                continue;
+            };
+            let (label, workgroups) = match pass {
+                Pass::Compute(pass) => (&pass.label, pass.workgroups),
+                Pass::MixedCompute(pass) => (&pass.label, pass.workgroups),
+                Pass::BufferCompute(pass) => (&pass.label, pass.workgroups),
+                Pass::IndirectBufferCompute(_) => continue,
+                Pass::Upload { .. } | Pass::BufferUpload { .. } | Pass::ExternalInference(_) => {
+                    continue;
+                }
+            };
+            for (axis, requested) in workgroups.into_iter().enumerate() {
+                if requested > maximum {
+                    return Err(WgpuBackendError::WorkgroupsTooLarge {
+                        label: label.clone(),
+                        axis,
+                        requested,
+                        maximum,
+                    });
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn validate_plan_resource_limits(&self, plan: &RenderPlan) -> Result<(), WgpuBackendError> {
+        for resource in plan.textures() {
+            self.validate_texture_descriptor(resource.desc)?;
+        }
+
+        let limits = self.context.device().limits();
+        let maximum_storage_buffers = limits.max_storage_buffers_per_shader_stage;
+        let maximum_buffer_size = limits.max_storage_buffer_binding_size;
+        for resource in plan.buffers() {
+            resource
+                .desc
+                .validate()
+                .map_err(WgpuBackendError::InvalidBufferDescriptor)?;
+            if !resource.desc.usage.contains(BufferUsage::STORAGE)
+                && !resource.desc.usage.contains(BufferUsage::INDIRECT)
+            {
+                return Err(WgpuBackendError::StorageBufferUsage {
+                    required: "STORAGE or INDIRECT",
+                });
+            }
+            if resource.desc.usage.contains(BufferUsage::STORAGE)
+                && resource.desc.size > maximum_buffer_size
+            {
+                return Err(WgpuBackendError::StorageBufferTooLarge {
+                    size: resource.desc.size,
+                    maximum: maximum_buffer_size,
+                });
+            }
+        }
+
+        for step in plan.steps() {
+            let PlanStep::Pass { pass, .. } = step else {
+                continue;
+            };
+            let (label, binding_count) = match pass {
+                Pass::MixedCompute(pass) => (&pass.label, pass.buffer_bindings.len()),
+                Pass::BufferCompute(pass) => (&pass.label, pass.bindings.len()),
+                Pass::IndirectBufferCompute(pass) => (&pass.label, pass.bindings.len()),
+                Pass::Compute(_)
+                | Pass::Upload { .. }
+                | Pass::BufferUpload { .. }
+                | Pass::ExternalInference(_) => continue,
+            };
+            if binding_count > maximum_storage_buffers as usize {
+                return Err(WgpuBackendError::StorageBindingsTooLarge {
+                    label: label.clone(),
+                    requested: binding_count,
+                    maximum: maximum_storage_buffers,
+                });
+            }
+        }
+        Ok(())
+    }
+
+    fn validate_texture_descriptor(&self, desc: TextureDesc) -> Result<(), WgpuBackendError> {
+        if !matches!(
+            desc.dimension,
+            ResourceDimension::D2 | ResourceDimension::D3
+        ) || desc.mip_levels != 1
+            || desc.array_layers != 1
+        {
+            return Err(WgpuBackendError::UnsupportedTexture {
+                dimension: desc.dimension,
+                format: desc.format,
+            });
+        }
+
+        let format_features = self
+            .context
+            .adapter()
+            .get_texture_format_features(wgpu_texture_format(desc.format));
+        let required_usages = wgpu::TextureUsages::TEXTURE_BINDING
+            | wgpu::TextureUsages::STORAGE_BINDING
+            | wgpu::TextureUsages::COPY_DST
+            | wgpu::TextureUsages::COPY_SRC;
+        if !format_features.allowed_usages.contains(required_usages) {
+            return Err(WgpuBackendError::UnsupportedTexture {
+                dimension: desc.dimension,
+                format: desc.format,
+            });
+        }
+
+        let limits = self.context.device().limits();
+        let maximum = match desc.dimension {
+            ResourceDimension::D2 => Extent::new_2d(
+                limits.max_texture_dimension_2d,
+                limits.max_texture_dimension_2d,
+            ),
+            ResourceDimension::D3 => Extent::new_3d(
+                limits.max_texture_dimension_3d,
+                limits.max_texture_dimension_3d,
+                limits.max_texture_dimension_3d,
+            ),
+            ResourceDimension::D1 => unreachable!("one-dimensional textures rejected above"),
+        };
+        let exceeds_device_limit = match desc.dimension {
+            ResourceDimension::D2 => {
+                desc.extent.width > maximum.width || desc.extent.height > maximum.height
+            }
+            ResourceDimension::D3 => {
+                desc.extent.width > maximum.width
+                    || desc.extent.height > maximum.height
+                    || desc.extent.depth > maximum.depth
+            }
+            ResourceDimension::D1 => unreachable!("one-dimensional textures rejected above"),
+        };
+        if exceeds_device_limit {
+            return Err(WgpuBackendError::TextureTooLarge {
+                dimension: desc.dimension,
+                requested: desc.extent,
+                maximum,
+            });
+        }
+        Ok(())
+    }
+
+    fn take_parameter_buffer(&mut self, size: usize, label: &'static str) -> wgpu::Buffer {
+        if let Some(buffer) = self.parameter_pool.get_mut(&size).and_then(Vec::pop) {
+            self.release_idle_pool_resource(size as u64);
+            return buffer;
+        }
+        self.context
+            .device()
+            .create_buffer(&wgpu::BufferDescriptor {
+                label: Some(label),
+                size: size as u64,
+                usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+                mapped_at_creation: false,
+            })
+    }
+
+    fn recycle_parameter_buffer(&mut self, size: usize, buffer: wgpu::Buffer) {
+        if self.admit_idle_pool_resource(size as u64) {
+            self.parameter_pool.entry(size).or_default().push(buffer);
+        }
+    }
 }
 
 impl Backend for WgpuBackend {
@@ -2333,6 +2790,7 @@ impl Backend for WgpuBackend {
 
     fn begin_frame(&mut self, frame: &FrameDesc) -> Result<Self::Encoder, Self::Error> {
         frame.validate().map_err(WgpuBackendError::InvalidFrame)?;
+        self.poll_abandoned_submissions();
         let completed = self
             .frames
             .iter()
@@ -2380,6 +2838,7 @@ impl Backend for WgpuBackend {
             skip_runtime_repeat_regions: false,
             preserve_existing_buffers: false,
             pass_filter: None,
+            step_filter: None,
             retains_runtime_slot: false,
         })
     }
@@ -2389,6 +2848,8 @@ impl Backend for WgpuBackend {
         plan: &RenderPlan,
         encoder: &mut Self::Encoder,
     ) -> Result<(), Self::Error> {
+        self.validate_plan_dispatch_limits(plan)?;
+        self.validate_plan_resource_limits(plan)?;
         let slot_id = encoder.slot_id;
         if !self.frames.contains_key(&slot_id) {
             return Err(WgpuBackendError::NoActiveFrame);
@@ -2527,8 +2988,15 @@ impl Backend for WgpuBackend {
             resources.buffer_descs.insert(resource.id, resource.desc);
         }
 
-        for step in plan.steps() {
+        for (step_index, step) in plan.steps().iter().enumerate() {
+            if encoder
+                .step_filter
+                .is_some_and(|(start, end)| step_index < start || step_index >= end)
+            {
+                continue;
+            }
             match step {
+                PlanStep::TensorConversion { .. } if encoder.pass_filter.is_some() => continue,
                 PlanStep::TensorConversion { conversion, .. } => {
                     let operation = plan
                         .tensor_conversion_execution(conversion)
@@ -2711,21 +3179,10 @@ impl Backend for WgpuBackend {
                                 )?
                                 .clone();
                             let parameter_size = aligned_uniform_size(compute.parameters.len());
-                            let parameters = self
-                                .parameter_pool
-                                .get_mut(&parameter_size)
-                                .and_then(Vec::pop)
-                                .unwrap_or_else(|| {
-                                    self.context
-                                        .device()
-                                        .create_buffer(&wgpu::BufferDescriptor {
-                                            label: Some("motionforge.plan.parameters"),
-                                            size: parameter_size as u64,
-                                            usage: wgpu::BufferUsages::UNIFORM
-                                                | wgpu::BufferUsages::COPY_DST,
-                                            mapped_at_creation: false,
-                                        })
-                                });
+                            let parameters = self.take_parameter_buffer(
+                                parameter_size,
+                                "motionforge.plan.parameters",
+                            );
                             self.context
                                 .queue()
                                 .write_buffer(&parameters, 0, &compute.parameters);
@@ -2852,6 +3309,26 @@ impl Backend for WgpuBackend {
                                     self.shader_sources.get(compute.shader.as_str()).cloned()
                                 });
                             self.encode_graph_buffer_compute(
+                                encoder,
+                                compute,
+                                source.as_deref(),
+                                &buffers,
+                            )?;
+                        }
+                        Pass::IndirectBufferCompute(compute) => {
+                            let buffers = self
+                                .frames
+                                .get(&slot_id)
+                                .ok_or(WgpuBackendError::NoActiveFrame)?
+                                .buffers
+                                .clone();
+                            let source = plan
+                                .shader_source(&compute.shader)
+                                .map(str::to_owned)
+                                .or_else(|| {
+                                    self.shader_sources.get(compute.shader.as_str()).cloned()
+                                });
+                            self.encode_graph_indirect_buffer_compute(
                                 encoder,
                                 compute,
                                 source.as_deref(),
@@ -3090,20 +3567,8 @@ impl Backend for WgpuBackend {
                 reason,
             })?;
             let parameter_size = aligned_uniform_size(uniform.len());
-            let parameter_buffer = self
-                .parameter_pool
-                .get_mut(&parameter_size)
-                .and_then(Vec::pop)
-                .unwrap_or_else(|| {
-                    self.context
-                        .device()
-                        .create_buffer(&wgpu::BufferDescriptor {
-                            label: Some("motionforge.tile.parameters"),
-                            size: parameter_size as u64,
-                            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
-                            mapped_at_creation: false,
-                        })
-                });
+            let parameter_buffer =
+                self.take_parameter_buffer(parameter_size, "motionforge.tile.parameters");
             self.context
                 .queue()
                 .write_buffer(&parameter_buffer, 0, &uniform);
@@ -3184,6 +3649,11 @@ impl Backend for WgpuBackend {
     }
 
     fn submit(&mut self, encoder: Self::Encoder) -> Result<Self::Submission, Self::Error> {
+        #[cfg(feature = "internal-candidate-tests")]
+        if std::mem::take(&mut self.fail_next_submit_for_test) {
+            self.abort(encoder);
+            return Err(WgpuBackendError::InjectedSubmitFailure);
+        }
         let WgpuEncoder {
             slot_id,
             mut command,
@@ -3398,20 +3868,7 @@ impl MixedComputeSupport for WgpuBackend {
             None
         } else {
             let size = aligned_uniform_size(pass.parameters.len());
-            let buffer = self
-                .parameter_pool
-                .get_mut(&size)
-                .and_then(Vec::pop)
-                .unwrap_or_else(|| {
-                    self.context
-                        .device()
-                        .create_buffer(&wgpu::BufferDescriptor {
-                            label: Some("motionforge.mixed.parameters"),
-                            size: size as u64,
-                            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
-                            mapped_at_creation: false,
-                        })
-                });
+            let buffer = self.take_parameter_buffer(size, "motionforge.mixed.parameters");
             self.context
                 .queue()
                 .write_buffer(&buffer, 0, &pass.parameters);

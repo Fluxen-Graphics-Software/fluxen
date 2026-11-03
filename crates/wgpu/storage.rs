@@ -1,7 +1,7 @@
 use crate::{WgpuBackend, WgpuBackendError, WgpuEncoder, WgpuSubmission};
 use motionforge_algorithms::{GpuWatershedConfig, GpuWatershedReport};
 use motionforge_core::{BufferDesc, BufferUsage};
-use motionforge_gpu::{Access, Backend, BufferComputePass, BufferId};
+use motionforge_gpu::{Access, Backend, BufferComputePass, BufferId, IndirectBufferComputePass};
 use std::{collections::HashMap, ops::Range, sync::mpsc};
 
 /// Usage flags for a backend-owned storage buffer.
@@ -136,6 +136,7 @@ pub struct StorageComputePass<'a> {
     bindings: Vec<StorageBufferBinding<'a>>,
     /// Number of workgroups to dispatch.
     pub workgroups: [u32; 3],
+    indirect: Option<(&'a wgpu::Buffer, u64)>,
 }
 
 impl<'a> StorageComputePass<'a> {
@@ -158,6 +159,34 @@ impl<'a> StorageComputePass<'a> {
             shader: shader.into(),
             bindings,
             workgroups,
+            indirect: None,
+        })
+    }
+
+    fn new_indirect(
+        label: impl Into<String>,
+        shader: impl Into<String>,
+        bindings: impl IntoIterator<Item = StorageBufferBinding<'a>>,
+        indirect: &'a wgpu::Buffer,
+        offset: u64,
+    ) -> Result<Self, WgpuBackendError> {
+        if !offset.is_multiple_of(4)
+            || offset
+                .checked_add(12)
+                .is_none_or(|end| end > indirect.size())
+        {
+            return Err(WgpuBackendError::InvalidIndirectDispatch);
+        }
+        let bindings = bindings.into_iter().collect::<Vec<_>>();
+        if bindings.is_empty() {
+            return Err(WgpuBackendError::EmptyStorageBindings);
+        }
+        Ok(Self {
+            label: label.into(),
+            shader: shader.into(),
+            bindings,
+            workgroups: [0; 3],
+            indirect: Some((indirect, offset)),
         })
     }
 }
@@ -177,6 +206,16 @@ impl BufferReadback {
     /// Returns the copied bytes without decoding them.
     pub fn as_bytes(&self) -> &[u8] {
         &self.bytes
+    }
+
+    /// Returns the host allocation capacity retained by this readback.
+    pub fn capacity_bytes(&self) -> usize {
+        self.bytes.capacity()
+    }
+
+    /// Consumes the readback and returns its packed bytes without copying.
+    pub fn into_bytes(self) -> Vec<u8> {
+        self.bytes
     }
 
     /// Returns the source-buffer byte offset represented by this result.
@@ -229,6 +268,17 @@ pub struct BufferReadbackTicket {
     size: u64,
 }
 
+impl BufferReadbackTicket {
+    /// Returns the exact descriptor-sized GPU staging allocation owned by this ticket.
+    pub const fn staging_buffer_size_bytes(&self) -> u64 {
+        if self.buffer.is_some() {
+            self.buffer_size
+        } else {
+            0
+        }
+    }
+}
+
 struct StorageBufferPool {
     buffers: HashMap<StorageBufferDescriptor, Vec<wgpu::Buffer>>,
 }
@@ -264,6 +314,12 @@ impl StorageRuntime {
             pipelines: HashMap::new(),
             layouts: HashMap::new(),
         }
+    }
+
+    pub(crate) fn clear_idle_pools(&mut self) {
+        self.pool.buffers.clear();
+        self.graph_buffers.clear();
+        self.readback_pool.clear();
     }
 }
 
@@ -388,9 +444,22 @@ impl WgpuBackend {
         descriptor
             .validate()
             .map_err(WgpuBackendError::InvalidBufferDescriptor)?;
-        if !descriptor.usage.contains(BufferUsage::STORAGE) {
+        if !descriptor.usage.contains(BufferUsage::STORAGE)
+            && !descriptor.usage.contains(BufferUsage::INDIRECT)
+        {
             return Err(WgpuBackendError::StorageBufferUsage {
-                required: "STORAGE",
+                required: "STORAGE or INDIRECT",
+            });
+        }
+        let maximum_size = if descriptor.usage.contains(BufferUsage::STORAGE) {
+            self.storage_capabilities().max_storage_buffer_size
+        } else {
+            self.context.device().limits().max_buffer_size
+        };
+        if descriptor.size > maximum_size {
+            return Err(WgpuBackendError::StorageBufferTooLarge {
+                size: descriptor.size,
+                maximum: maximum_size,
             });
         }
         if let Some(buffer) = self
@@ -399,14 +468,21 @@ impl WgpuBackend {
             .get_mut(&descriptor)
             .and_then(Vec::pop)
         {
+            self.release_idle_pool_resource(descriptor.size);
             return Ok((buffer, true));
         }
-        let mut usage = wgpu::BufferUsages::STORAGE;
+        let mut usage = wgpu::BufferUsages::empty();
+        if descriptor.usage.contains(BufferUsage::STORAGE) {
+            usage |= wgpu::BufferUsages::STORAGE;
+        }
         if descriptor.usage.contains(BufferUsage::COPY_SRC) {
             usage |= wgpu::BufferUsages::COPY_SRC;
         }
         if descriptor.usage.contains(BufferUsage::COPY_DST) {
             usage |= wgpu::BufferUsages::COPY_DST;
+        }
+        if descriptor.usage.contains(BufferUsage::INDIRECT) {
+            usage |= wgpu::BufferUsages::INDIRECT;
         }
         Ok((
             self.context
@@ -422,11 +498,13 @@ impl WgpuBackend {
     }
 
     pub(crate) fn recycle_graph_buffer(&mut self, descriptor: BufferDesc, buffer: wgpu::Buffer) {
-        self.storage_runtime
-            .graph_buffers
-            .entry(descriptor)
-            .or_default()
-            .push(buffer);
+        if self.admit_idle_pool_resource(descriptor.size) {
+            self.storage_runtime
+                .graph_buffers
+                .entry(descriptor)
+                .or_default()
+                .push(buffer);
+        }
     }
 
     pub(crate) fn encode_graph_buffer_compute(
@@ -485,9 +563,72 @@ impl WgpuBackend {
         self.encode_storage_compute(encoder, &storage_pass)
     }
 
-    /// Returns the storage-buffer limits exposed by the selected adapter.
+    pub(crate) fn encode_graph_indirect_buffer_compute(
+        &mut self,
+        encoder: &mut WgpuEncoder,
+        pass: &IndirectBufferComputePass,
+        source: Option<&str>,
+        buffers: &HashMap<BufferId, wgpu::Buffer>,
+    ) -> Result<(), WgpuBackendError> {
+        if !pass.parameters.is_empty()
+            || pass.bindings.iter().any(|binding| binding.range.is_some())
+            || pass
+                .bindings
+                .iter()
+                .enumerate()
+                .any(|(index, binding)| binding.slot != index as u32)
+        {
+            return Err(WgpuBackendError::UnsupportedPass {
+                label: format!(
+                    "indirect buffer compute '{}' requires sequential full-buffer bindings and no parameters",
+                    pass.label
+                ),
+            });
+        }
+        let bindings = pass
+            .bindings
+            .iter()
+            .map(|binding| {
+                let buffer =
+                    buffers
+                        .get(&binding.buffer)
+                        .ok_or(WgpuBackendError::UnknownBuffer {
+                            buffer: binding.buffer,
+                        })?;
+                let descriptor = StorageBufferDescriptor::storage(buffer.size());
+                let owned = StorageBuffer {
+                    buffer: buffer.clone(),
+                    descriptor,
+                };
+                Ok((owned, binding.access))
+            })
+            .collect::<Result<Vec<_>, WgpuBackendError>>()?;
+        let pass_bindings = bindings
+            .iter()
+            .map(|(buffer, access)| match access {
+                Access::Read => StorageBufferBinding::read_only(buffer),
+                Access::Write | Access::ReadWrite => StorageBufferBinding::read_write(buffer),
+            })
+            .collect::<Vec<_>>();
+        let indirect =
+            buffers
+                .get(&pass.dispatch.buffer)
+                .ok_or(WgpuBackendError::UnknownBuffer {
+                    buffer: pass.dispatch.buffer,
+                })?;
+        let storage_pass = StorageComputePass::new_indirect(
+            pass.label.clone(),
+            source.ok_or_else(|| WgpuBackendError::UnknownShader(pass.shader.as_str().into()))?,
+            pass_bindings,
+            indirect,
+            pass.dispatch.offset,
+        )?;
+        self.encode_storage_compute(encoder, &storage_pass)
+    }
+
+    /// Returns the storage-buffer limits available to this device.
     pub fn storage_capabilities(&self) -> WgpuStorageCapabilities {
-        let limits = self.adapter().limits();
+        let limits = self.context.device().limits();
         WgpuStorageCapabilities {
             supports_storage_buffers: true,
             supports_storage_atomics: true,
@@ -502,22 +643,25 @@ impl WgpuBackend {
         descriptor: StorageBufferDescriptor,
     ) -> Result<StorageBuffer, WgpuBackendError> {
         self.validate_storage_descriptor(descriptor)?;
-        let buffer = self
+        let buffer = if let Some(buffer) = self
             .storage_runtime
             .pool
             .buffers
             .get_mut(&descriptor)
             .and_then(Vec::pop)
-            .unwrap_or_else(|| {
-                self.context
-                    .device()
-                    .create_buffer(&wgpu::BufferDescriptor {
-                        label: Some("motionforge.storage"),
-                        size: descriptor.size,
-                        usage: descriptor.usage.to_wgpu(),
-                        mapped_at_creation: false,
-                    })
-            });
+        {
+            self.release_idle_pool_resource(descriptor.size);
+            buffer
+        } else {
+            self.context
+                .device()
+                .create_buffer(&wgpu::BufferDescriptor {
+                    label: Some("motionforge.storage"),
+                    size: descriptor.size,
+                    usage: descriptor.usage.to_wgpu(),
+                    mapped_at_creation: false,
+                })
+        };
         Ok(StorageBuffer { buffer, descriptor })
     }
 
@@ -527,12 +671,14 @@ impl WgpuBackend {
         buffer: StorageBuffer,
     ) -> Result<(), WgpuBackendError> {
         self.validate_storage_descriptor(buffer.descriptor)?;
-        self.storage_runtime
-            .pool
-            .buffers
-            .entry(buffer.descriptor)
-            .or_default()
-            .push(buffer.buffer);
+        if self.admit_idle_pool_resource(buffer.descriptor.size) {
+            self.storage_runtime
+                .pool
+                .buffers
+                .entry(buffer.descriptor)
+                .or_default()
+                .push(buffer.buffer);
+        }
         Ok(())
     }
 
@@ -719,22 +865,22 @@ impl WgpuBackend {
         let mapped = buffer
             .slice(..)
             .get_mapped_range()
-            .map_err(|error| WgpuBackendError::Map(error.to_string()))?
-            .to_vec();
+            .map_err(|error| WgpuBackendError::Map(error.to_string()))?;
+        let bytes = mapped[..ticket.size as usize].to_vec();
+        drop(mapped);
         buffer.unmap();
         let buffer = ticket
             .buffer
             .take()
             .expect("completed buffer readback owns its staging buffer");
-        self.storage_runtime
-            .readback_pool
-            .entry(ticket.buffer_size)
-            .or_default()
-            .push(buffer);
-        Ok(Some(BufferReadback::new(
-            mapped[..ticket.size as usize].to_vec(),
-            ticket.offset,
-        )))
+        if self.admit_idle_pool_resource(ticket.buffer_size) {
+            self.storage_runtime
+                .readback_pool
+                .entry(ticket.buffer_size)
+                .or_default()
+                .push(buffer);
+        }
+        Ok(Some(BufferReadback::new(bytes, ticket.offset)))
     }
 
     fn validate_storage_descriptor(
@@ -775,6 +921,7 @@ impl WgpuBackend {
             skip_runtime_repeat_regions: false,
             preserve_existing_buffers: false,
             pass_filter: None,
+            step_filter: None,
             retains_runtime_slot: false,
         }
     }
@@ -859,7 +1006,11 @@ impl WgpuBackend {
         });
         compute.set_pipeline(pipeline);
         compute.set_bind_group(0, &bind_group, &[]);
-        compute.dispatch_workgroups(pass.workgroups[0], pass.workgroups[1], pass.workgroups[2]);
+        if let Some((indirect, offset)) = pass.indirect {
+            compute.dispatch_workgroups_indirect(indirect, offset);
+        } else {
+            compute.dispatch_workgroups(pass.workgroups[0], pass.workgroups[1], pass.workgroups[2]);
+        }
         Ok(())
     }
 
@@ -903,21 +1054,24 @@ impl WgpuBackend {
         range: Range<u64>,
     ) -> Result<BufferReadbackTicket, WgpuBackendError> {
         let size = range.end - range.start;
-        let staging = self
+        let staging = if let Some(buffer) = self
             .storage_runtime
             .readback_pool
             .get_mut(&size)
             .and_then(Vec::pop)
-            .unwrap_or_else(|| {
-                self.context
-                    .device()
-                    .create_buffer(&wgpu::BufferDescriptor {
-                        label: Some("motionforge.storage.readback"),
-                        size,
-                        usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
-                        mapped_at_creation: false,
-                    })
-            });
+        {
+            self.release_idle_pool_resource(size);
+            buffer
+        } else {
+            self.context
+                .device()
+                .create_buffer(&wgpu::BufferDescriptor {
+                    label: Some("motionforge.storage.readback"),
+                    size,
+                    usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
+                    mapped_at_creation: false,
+                })
+        };
         let command = encoder
             .command
             .as_mut()
@@ -991,14 +1145,14 @@ impl WgpuBackend {
     }
 }
 
-/// Storage and workgroup capabilities reported by the wgpu adapter.
+/// Storage and workgroup capabilities available to the created wgpu device.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct WgpuStorageCapabilities {
     /// Whether storage buffers can be allocated and bound.
     pub supports_storage_buffers: bool,
     /// Whether portable `atomic<u32>` storage operations are available.
     pub supports_storage_atomics: bool,
-    /// Maximum single storage-buffer binding size.
+    /// Maximum single storage-buffer binding size enabled on the device.
     pub max_storage_buffer_size: u64,
     /// Maximum workgroup size along X.
     pub max_compute_workgroup_size: u32,

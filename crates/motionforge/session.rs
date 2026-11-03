@@ -1,8 +1,37 @@
-use std::{collections::VecDeque, error::Error, fmt};
+use std::{
+    collections::VecDeque,
+    error::Error,
+    fmt,
+    path::PathBuf,
+    sync::{Arc, Weak},
+};
 
+use crate::object_marker_out_of_core_pipeline::{
+    serialize_object_labels_and_collect_edge_slots, should_collect_sparse_edge_slots,
+};
+#[cfg(feature = "internal-candidate-tests")]
+use crate::object_marker_out_of_core_session::ObjectMarkerOutOfCoreTestInjections;
+use crate::{
+    algorithm_nodes::ObjectMarkerOutput,
+    object_marker_out_of_core_session::{
+        ObjectMarkerOutOfCoreBudgetKind, ObjectMarkerOutOfCoreEvent, ObjectMarkerOutOfCoreJob,
+        ObjectMarkerOutOfCoreOptions, ObjectMarkerOutOfCorePageSource,
+        ObjectMarkerOutOfCorePayloadEstimate, ObjectMarkerOutOfCoreResultSink,
+        ObjectMarkerOutOfCoreSessionError, ObjectMarkerOutOfCoreWatershedSolver,
+        ObjectMarkerOutOfCoreWorker,
+    },
+    watershed_page_session::{
+        ObjectWatershedPagedSession, ObjectWatershedPagedSessionError, PagedWatershedOptions,
+    },
+};
+use motionforge_algorithms::{
+    add_object_label_contour_edges_from_labels_to_graph,
+    add_object_label_contour_edges_sparse_slots_to_graph,
+};
 use motionforge_core::{
-    BufferDesc, BufferRange, BufferRangeError, BufferUsage, Frame, FrameDesc, FrameError,
-    ImageBuffer, ResourceDimension, TemporalFrameAction, TemporalRequirements, TextureDesc,
+    BufferDesc, BufferRange, BufferRangeError, BufferUsage, CancellationToken, Frame, FrameDesc,
+    FrameError, ImageBuffer, PixelFormat, ResourceDimension, TemporalFrameAction,
+    TemporalRequirements, TextureDesc, TextureUsage,
 };
 use motionforge_gpu::{
     BufferId, ExecutionReport, Executor, GraphError, GraphOutputs, OutputBinding,
@@ -14,6 +43,20 @@ use motionforge_wgpu::{
     OutputReadbackTicket, ReadbackTicket, TemporalExecution, WgpuBackend, WgpuBackendError,
     WgpuHostTensorBridge, WgpuSubmission,
 };
+
+fn paged_object_marker_peak_gpu_payload_bytes(
+    upstream_bytes: u64,
+    page_bytes: u64,
+    contour_bytes: u64,
+) -> Result<u64, ProcessingSessionError> {
+    let upstream_and_page = upstream_bytes
+        .checked_add(page_bytes)
+        .ok_or(ProcessingSessionError::ObjectMarkerPagedInvalidContract)?;
+    let upstream_and_contours = upstream_bytes
+        .checked_add(contour_bytes)
+        .ok_or(ProcessingSessionError::ObjectMarkerPagedInvalidContract)?;
+    Ok(upstream_and_page.max(upstream_and_contours))
+}
 
 /// A completed frame returned by [`GraphSession`].
 #[derive(Debug, PartialEq)]
@@ -68,6 +111,13 @@ struct PendingOutputBatch {
     runtime_region_index: Option<usize>,
     runtime_repeats_remaining: u64,
     runtime_slot_leased: bool,
+    buffer_stream_cursor: u64,
+    buffer_stream_page_count: u64,
+    buffer_stream_continuation_submissions: u64,
+    buffer_stream_readback_submissions: u64,
+    buffer_stream_cancel_requested: bool,
+    #[cfg(feature = "internal-candidate-tests")]
+    fail_next_readback_for_test: bool,
 }
 
 enum PendingOutputReadback {
@@ -92,11 +142,40 @@ struct BufferOutputSelection {
     range: BufferRange,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct BufferOutputStreamConfig {
+    page_bytes: u64,
+}
+
 struct CompiledPlan {
     plan: motionforge_gpu::RenderPlan,
     input: motionforge_gpu::TextureId,
     output: motionforge_gpu::TextureId,
     output_desc: TextureDesc,
+}
+
+enum ObjectMarkerPagedPhase {
+    Ready,
+    Upstream,
+    Watershed {
+        descriptor: FrameDesc,
+        pager: Box<ObjectWatershedPagedSession>,
+    },
+    Contours {
+        session: Box<GraphSession>,
+        descriptor: FrameDesc,
+    },
+}
+
+struct ObjectMarkerPagedPipeline {
+    output: ObjectMarkerOutput,
+    options: ObjectMarkerPagedOptions,
+    phase: ObjectMarkerPagedPhase,
+    cancellation: CancellationToken,
+    #[cfg(all(test, feature = "internal-candidate-tests"))]
+    watershed_generation_limit_for_test: Option<u32>,
+    #[cfg(all(test, feature = "internal-candidate-tests"))]
+    inject_page_readback_failure_for_test: bool,
 }
 
 /// The graph output selected for a [`GraphSession`].
@@ -144,6 +223,157 @@ pub struct GraphOutputBatch {
     pub report: ExecutionReport,
 }
 
+/// One owned range from a paged storage-buffer graph output.
+///
+/// Keeping this value alive applies backpressure: the session will not schedule the next range
+/// until this page is dropped.
+#[derive(Debug, PartialEq)]
+pub struct BufferOutputPage {
+    /// Frame metadata associated with this range.
+    pub descriptor: FrameDesc,
+    /// Absolute byte range in the selected graph buffer.
+    pub range: BufferRange,
+    /// Bytes copied from the graph output buffer.
+    pub bytes: Vec<u8>,
+    _lease: Arc<()>,
+}
+
+/// Logical payload currently known to a [`GraphSession`] and reserved for its configured capacity.
+///
+/// The total combines in-flight graph resources, persistent temporal history, retained host upload
+/// vector capacities, pending readback staging and output vectors, and idle backend pools. It
+/// excludes queue/driver-private upload staging, allocator slack, and memory returned to the
+/// caller. It is a known-payload estimate, not a physical-memory cap.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct KnownSessionPayloadEstimate {
+    /// Known plan resources and uniforms reserved across in-flight session capacity.
+    pub in_flight_plan_bytes: u64,
+    /// Persistent temporal ring texture payload, counted independently from plan descriptors.
+    pub temporal_history_bytes: u64,
+    /// Capacities of upload vectors retained by the plan and its reusable input pool.
+    pub retained_upload_capacity_bytes: u64,
+    /// Descriptor-sized GPU staging buffers still owned by pending readback tickets.
+    pub active_readback_staging_bytes: u64,
+    /// Capacities of readback vectors still owned by pending batches or queued stream pages.
+    pub retained_host_output_capacity_bytes: u64,
+    /// Known bytes currently held by idle wgpu resource pools.
+    pub idle_pool_bytes: u64,
+    /// Checked sum of the six reported categories.
+    pub total_bytes: u64,
+}
+
+/// Per-category limits for the payload terms that a [`GraphSession`] can estimate.
+///
+/// The active GPU category is a conservative descriptor reservation across session capacity. It
+/// may overlap resources reusable from the idle pool, so category limits are independent and the
+/// report is not a physical-memory guarantee. Queue/driver-private upload staging and allocator
+/// overhead remain outside these limits.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct KnownPayloadBudget {
+    /// Maximum descriptor-sized plan payload reserved across in-flight capacity.
+    pub max_active_gpu_payload_bytes: u64,
+    /// Maximum readback staging reservation across in-flight capacity.
+    pub max_transfer_staging_bytes: u64,
+    /// Maximum retained upload capacities plus worst-case pending output payloads.
+    pub max_host_owned_payload_bytes: u64,
+    /// Maximum known payload retained in backend idle pools.
+    pub max_idle_backend_pool_payload_bytes: u64,
+}
+
+/// Pre-allocation limits for the session-owned paged Object Marker pipeline.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ObjectMarkerPagedOptions {
+    /// Maximum known host payload admitted by the paged pipeline, including its conservative
+    /// extent-based phase bound. This is a logical payload limit, not a process-RSS cap.
+    pub maximum_host_payload_bytes: u64,
+    /// Existing directory in which the pager may create its uniquely owned generation files.
+    pub scratch_directory: PathBuf,
+    /// Maximum logical payload for the two full `u32` watershed generation files.
+    ///
+    /// The required size is 8 bytes per input pixel. This does not reserve physical disk blocks
+    /// or bound OS page cache.
+    pub maximum_scratch_payload_bytes: u64,
+    /// Maximum conservative peak of simultaneously live known GPU plan payloads, excluding
+    /// allocator slack and opaque driver allocations.
+    pub maximum_gpu_payload_bytes: u64,
+    /// Maximum transfer staging payload for any one pipeline phase.
+    pub maximum_transfer_staging_bytes: u64,
+}
+
+/// Observable phase of an active paged Object Marker frame.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ObjectMarkerPagedProgress {
+    /// The session is ready for a new frame.
+    Ready,
+    /// Upstream foreground, component, and marker stages are running.
+    Upstream,
+    /// A watershed generation is being assembled or advanced between pages.
+    Watershed,
+    /// One watershed page submission is awaiting its readback.
+    WatershedPageInFlight,
+    /// The final label and optional contour outputs are running.
+    Contours,
+}
+
+/// Scheduling and timestamp policy for a bounded temporal graph session.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct TemporalSessionOptions {
+    /// Maximum number of temporal submissions in flight; currently must be one.
+    pub capacity: usize,
+    /// Optional expected frame duration in seconds.
+    pub frame_duration: Option<f64>,
+    /// Allowed timestamp deviation from the expected frame duration.
+    pub timestamp_tolerance: f64,
+    /// Temporal history and discontinuity requirements declared by the graph effect.
+    pub requirements: TemporalRequirements,
+}
+
+/// Payload category that exceeded its configured [`KnownPayloadBudget`] limit.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum KnownPayloadBudgetCategory {
+    /// Conservative descriptor reservation for in-flight graph resources.
+    ActiveGpu,
+    /// Padded readback staging allocations.
+    TransferStaging,
+    /// Retained host upload and output vectors.
+    HostOwned,
+    /// Logical spill files owned by an out-of-core stage.
+    ScratchStorage,
+    /// Reusable backend resources retained after execution.
+    IdleBackendPool,
+}
+
+/// A page or terminal event from a paged storage-buffer graph output.
+#[derive(Debug, PartialEq)]
+pub enum BufferOutputStreamEvent {
+    /// One ordered, independently owned buffer range.
+    Page(BufferOutputPage),
+    /// The selected output range was completely read back.
+    Complete {
+        /// Frame metadata associated with the complete range.
+        descriptor: FrameDesc,
+        /// Total number of bytes in the selected range.
+        total_bytes: u64,
+        /// Number of page events emitted.
+        page_count: u64,
+        /// Number of graph executions represented by the stream.
+        graph_submissions: u64,
+        /// Number of runtime repeat group submissions used by this graph execution.
+        continuation_submissions: u64,
+        /// Number of bounded readback range submissions.
+        readback_submissions: u64,
+    },
+    /// A pending stream was cancelled after its active GPU work was retired.
+    Cancelled {
+        /// Frame metadata associated with the cancelled range.
+        descriptor: FrameDesc,
+        /// Number of pages emitted before cancellation.
+        pages_emitted: u64,
+        /// Number of bytes emitted before cancellation.
+        bytes_emitted: u64,
+    },
+}
+
 /// A graph requirement that the texture-only [`GraphSession`] cannot execute yet.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SessionCapability {
@@ -157,9 +387,15 @@ pub enum SessionCapability {
     ExternalExecution,
     /// The graph requires persistent temporal history.
     TemporalHistory,
+    /// The specialized Object Marker pipeline uses phase-owned child sessions not covered by
+    /// the generic per-plan estimate API.
+    PagedObjectMarker,
+    /// The session owns a raw-page out-of-core Object Marker worker instead of the standard executor.
+    OutOfCoreObjectMarker,
     /// A graph pass produces more than one output resource.
     MultiOutput,
-    /// The graph contains more than one runtime repeat region.
+    /// Legacy capability identifier. Ordered runtime repeat regions are supported by
+    /// `GraphSession` and this capability is no longer emitted.
     MultipleRuntimeRepeatRegions,
     /// The selected buffer output cannot be read back by this wgpu session contract.
     BufferReadback,
@@ -168,7 +404,7 @@ pub enum SessionCapability {
     /// The graph output is not a two-dimensional texture.
     OutputDimension,
     /// The graph input format is not supported by this session API. The current wgpu session
-    /// accepts packed RGBA8, RGBA16F, and RGBA32F textures.
+    /// accepts packed RGBA8, unsigned RGBA16, RGBA16F, and RGBA32F textures.
     InputFormat,
     /// The graph output format is not supported by this session API. The current wgpu session
     /// accepts packed RGBA8, RGBA16F, and RGBA32F textures.
@@ -182,14 +418,41 @@ pub enum ProcessingSessionError {
     Backend(WgpuBackendError),
     /// The graph contract was invalid.
     Graph(GraphError),
+    /// Known packed-payload accounting overflowed while preflighting a plan.
+    PayloadEstimate(motionforge_gpu::KnownPayloadEstimateError),
     /// A tensor conversion could not be resolved into an executable boundary.
     TensorConversion(motionforge_gpu::TensorConversionExecutionError),
     /// An effect could not build its graph pass.
     Effect(motionforge_fx::EffectError),
     /// The input byte length did not match the frame descriptor.
     InputLength { expected: usize, actual: usize },
+    /// The plan's known packed payload exceeds an explicit pre-allocation budget.
+    PlanPayloadBudgetExceeded {
+        /// Maximum packed plan payload accepted by the caller.
+        limit_bytes: u64,
+        /// Estimated known payload of the optimized graph plan.
+        estimated_bytes: u64,
+    },
+    /// The per-frame known plan payload multiplied by session capacity exceeds its budget.
+    InFlightPlanPayloadBudgetExceeded {
+        /// Maximum in-flight plan payload accepted by the caller.
+        limit_bytes: u64,
+        /// Estimated known payload across the configured in-flight capacity.
+        estimated_bytes: u64,
+        /// Maximum number of in-flight frames in the session.
+        capacity: usize,
+    },
+    /// Multiplying known per-frame plan payload by the session capacity overflowed `u64`.
+    InFlightPlanPayloadOverflow {
+        /// Estimated known plan payload for one frame.
+        estimated_bytes_per_frame: u64,
+        /// Maximum number of in-flight frames in the session.
+        capacity: usize,
+    },
     /// The bounded queue is full and must be polled before another submission.
     QueueFull { capacity: usize },
+    /// A runtime algorithm returned a terminal status outside its success/continue contract.
+    RuntimeAlgorithmStatus { status: u32 },
     /// The session currently accepts only two-dimensional image frames.
     UnsupportedDimension,
     /// A submitted frame does not match the graph input descriptor.
@@ -216,8 +479,23 @@ pub enum ProcessingSessionError {
     BufferRange(BufferRangeError),
     /// A buffer readback range is not aligned to the backend's four-byte copy granularity.
     BufferReadbackAlignment { offset: u64, size: u64 },
+    /// A configured known-payload category exceeds its caller-provided limit.
+    KnownPayloadBudgetExceeded {
+        /// Category whose reservation exceeds its limit.
+        category: KnownPayloadBudgetCategory,
+        /// Current or already reserved category bytes.
+        current_bytes: u64,
+        /// Additional bytes requested by the operation.
+        requested_bytes: u64,
+        /// Maximum accepted bytes for this category.
+        maximum_bytes: u64,
+    },
     /// A named graph output binding is invalid for this session.
     OutputBinding(OutputBindingError),
+    /// A paged Object Marker stage failed; no intermediate output was published.
+    ObjectMarkerPaged(Box<ObjectWatershedPagedSessionError>),
+    /// The selected resources do not satisfy the paged Object Marker graph contract.
+    ObjectMarkerPagedInvalidContract,
 }
 
 /// Errors returned by the bounded host-staged graph runtime.
@@ -270,6 +548,9 @@ impl fmt::Display for ProcessingSessionError {
         match self {
             Self::Backend(error) => write!(formatter, "processing backend failed: {error}"),
             Self::Graph(error) => write!(formatter, "processing graph failed: {error}"),
+            Self::PayloadEstimate(error) => {
+                write!(formatter, "graph payload estimate failed: {error}")
+            }
             Self::TensorConversion(error) => {
                 write!(formatter, "tensor conversion failed: {error}")
             }
@@ -277,8 +558,36 @@ impl fmt::Display for ProcessingSessionError {
             Self::InputLength { expected, actual } => {
                 write!(formatter, "input has {actual} bytes, expected {expected}")
             }
+            Self::PlanPayloadBudgetExceeded {
+                limit_bytes,
+                estimated_bytes,
+            } => write!(
+                formatter,
+                "graph known payload is {estimated_bytes} bytes, exceeding the {limit_bytes}-byte budget"
+            ),
+            Self::InFlightPlanPayloadBudgetExceeded {
+                limit_bytes,
+                estimated_bytes,
+                capacity,
+            } => write!(
+                formatter,
+                "known plan payload for {capacity} in-flight frames is {estimated_bytes} bytes, exceeding the {limit_bytes}-byte budget"
+            ),
+            Self::InFlightPlanPayloadOverflow {
+                estimated_bytes_per_frame,
+                capacity,
+            } => write!(
+                formatter,
+                "known plan payload {estimated_bytes_per_frame} multiplied by capacity {capacity} overflows u64"
+            ),
             Self::QueueFull { capacity } => {
                 write!(formatter, "processing queue is full ({capacity} frames)")
+            }
+            Self::RuntimeAlgorithmStatus { status } => {
+                write!(
+                    formatter,
+                    "runtime algorithm returned terminal status {status}"
+                )
             }
             Self::UnsupportedDimension => {
                 formatter.write_str("processing session currently requires a 2D image frame")
@@ -309,14 +618,36 @@ impl fmt::Display for ProcessingSessionError {
                 "buffer output range {offset}..{} is not four-byte aligned",
                 offset.saturating_add(*size)
             ),
+            Self::KnownPayloadBudgetExceeded {
+                category,
+                current_bytes,
+                requested_bytes,
+                maximum_bytes,
+            } => write!(
+                formatter,
+                "known payload category {category:?} needs {current_bytes} + {requested_bytes} bytes, exceeding the {maximum_bytes}-byte budget"
+            ),
             Self::OutputBinding(error) => {
                 write!(formatter, "graph output binding is invalid: {error}")
+            }
+            Self::ObjectMarkerPaged(error) => {
+                write!(formatter, "paged Object Marker pipeline failed: {error}")
+            }
+            Self::ObjectMarkerPagedInvalidContract => {
+                formatter.write_str("paged Object Marker graph resources are inconsistent")
             }
         }
     }
 }
 
-impl Error for ProcessingSessionError {}
+impl Error for ProcessingSessionError {
+    fn source(&self) -> Option<&(dyn Error + 'static)> {
+        match self {
+            Self::ObjectMarkerPaged(error) => Some(error.as_ref()),
+            _ => None,
+        }
+    }
+}
 
 impl From<WgpuBackendError> for ProcessingSessionError {
     fn from(error: WgpuBackendError) -> Self {
@@ -354,6 +685,12 @@ impl From<OutputBindingError> for ProcessingSessionError {
     }
 }
 
+impl From<ObjectWatershedPagedSessionError> for ProcessingSessionError {
+    fn from(error: ObjectWatershedPagedSessionError) -> Self {
+        Self::ObjectMarkerPaged(Box::new(error))
+    }
+}
+
 impl From<motionforge_fx::EffectError> for ProcessingSessionError {
     fn from(error: motionforge_fx::EffectError) -> Self {
         Self::Effect(error)
@@ -372,7 +709,7 @@ impl From<motionforge_wgpu::TemporalSessionError> for ProcessingSessionError {
 /// in-flight submissions, asynchronous readback, and completion ordering. The graph input must
 /// have an upload pass so its payload can be replaced for each submitted frame.
 pub struct GraphSession {
-    executor: Executor<WgpuBackend>,
+    executor: Option<Executor<WgpuBackend>>,
     compiled_plan: CompiledPlan,
     pending: VecDeque<PendingFrame>,
     pending_output_batches: VecDeque<PendingOutputBatch>,
@@ -380,9 +717,15 @@ pub struct GraphSession {
     capacity: usize,
     temporal: Option<TemporalRuntime>,
     buffer_output: Option<BufferOutputSelection>,
+    buffer_output_stream: Option<BufferOutputStreamConfig>,
+    buffer_page_lease: Option<Weak<()>>,
+    completed_buffer_stream_events: VecDeque<BufferOutputStreamEvent>,
     output_bindings: GraphOutputs,
     output_ranges: Vec<Option<BufferRange>>,
     host_staged: bool,
+    known_payload_budget: Option<KnownPayloadBudget>,
+    object_marker_paged: Option<Box<ObjectMarkerPagedPipeline>>,
+    object_marker_out_of_core: Option<ObjectMarkerOutOfCoreWorker>,
 }
 
 struct TemporalRuntime {
@@ -391,6 +734,504 @@ struct TemporalRuntime {
 }
 
 impl GraphSession {
+    fn require_standard_executor(&self) -> Result<(), ProcessingSessionError> {
+        if self.executor.is_none() {
+            return Err(ProcessingSessionError::UnsupportedCapability {
+                capability: SessionCapability::OutOfCoreObjectMarker,
+            });
+        }
+        Ok(())
+    }
+
+    fn executor(&self) -> &Executor<WgpuBackend> {
+        self.executor
+            .as_ref()
+            .expect("executor operation is guarded against out-of-core mode")
+    }
+
+    fn estimate_known_upload_capacity(
+        plan: &motionforge_gpu::RenderPlan,
+        input_pool: &[Vec<u8>],
+    ) -> Result<u64, ProcessingSessionError> {
+        let plan_upload_bytes = plan.passes().iter().try_fold(0_u64, |total, pass| {
+            let capacity = match pass {
+                Pass::Upload { data, .. } | Pass::BufferUpload { data, .. } => data.capacity(),
+                Pass::Compute(_)
+                | Pass::MixedCompute(_)
+                | Pass::BufferCompute(_)
+                | Pass::IndirectBufferCompute(_)
+                | Pass::ExternalInference(_) => 0,
+            };
+            let capacity = u64::try_from(capacity).map_err(|_| {
+                ProcessingSessionError::PayloadEstimate(
+                    motionforge_gpu::KnownPayloadEstimateError::TotalOverflow,
+                )
+            })?;
+            total
+                .checked_add(capacity)
+                .ok_or(ProcessingSessionError::PayloadEstimate(
+                    motionforge_gpu::KnownPayloadEstimateError::TotalOverflow,
+                ))
+        })?;
+        input_pool
+            .iter()
+            .try_fold(plan_upload_bytes, |total, buffer| {
+                let capacity = u64::try_from(buffer.capacity()).map_err(|_| {
+                    ProcessingSessionError::PayloadEstimate(
+                        motionforge_gpu::KnownPayloadEstimateError::TotalOverflow,
+                    )
+                })?;
+                total
+                    .checked_add(capacity)
+                    .ok_or(ProcessingSessionError::PayloadEstimate(
+                        motionforge_gpu::KnownPayloadEstimateError::TotalOverflow,
+                    ))
+            })
+    }
+
+    fn checked_payload_add(total: u64, bytes: u64) -> Result<u64, ProcessingSessionError> {
+        total
+            .checked_add(bytes)
+            .ok_or(ProcessingSessionError::PayloadEstimate(
+                motionforge_gpu::KnownPayloadEstimateError::TotalOverflow,
+            ))
+    }
+
+    fn checked_capacity_bytes(capacity: usize) -> Result<u64, ProcessingSessionError> {
+        u64::try_from(capacity).map_err(|_| {
+            ProcessingSessionError::PayloadEstimate(
+                motionforge_gpu::KnownPayloadEstimateError::TotalOverflow,
+            )
+        })
+    }
+
+    fn checked_budget_capacity(bytes: u64, capacity: usize) -> Result<u64, ProcessingSessionError> {
+        let capacity = u64::try_from(capacity).map_err(|_| {
+            ProcessingSessionError::PayloadEstimate(
+                motionforge_gpu::KnownPayloadEstimateError::TotalOverflow,
+            )
+        })?;
+        bytes
+            .checked_mul(capacity)
+            .ok_or(ProcessingSessionError::PayloadEstimate(
+                motionforge_gpu::KnownPayloadEstimateError::TotalOverflow,
+            ))
+    }
+
+    fn texture_readback_staging_bytes(
+        descriptor: TextureDesc,
+    ) -> Result<u64, ProcessingSessionError> {
+        const COPY_ALIGNMENT: u64 = 256;
+        let bytes_per_texel = u64::try_from(descriptor.format.bytes_per_texel()).map_err(|_| {
+            ProcessingSessionError::PayloadEstimate(
+                motionforge_gpu::KnownPayloadEstimateError::TextureSizeOverflow,
+            )
+        })?;
+        let row_bytes = u64::from(descriptor.extent.width)
+            .checked_mul(bytes_per_texel)
+            .ok_or(ProcessingSessionError::PayloadEstimate(
+                motionforge_gpu::KnownPayloadEstimateError::TextureSizeOverflow,
+            ))?;
+        let padded_row_bytes = row_bytes
+            .div_ceil(COPY_ALIGNMENT)
+            .checked_mul(COPY_ALIGNMENT)
+            .ok_or(ProcessingSessionError::PayloadEstimate(
+                motionforge_gpu::KnownPayloadEstimateError::TextureSizeOverflow,
+            ))?;
+        padded_row_bytes
+            .checked_mul(u64::from(descriptor.extent.height))
+            .and_then(|bytes| bytes.checked_mul(u64::from(descriptor.extent.depth)))
+            .ok_or(ProcessingSessionError::PayloadEstimate(
+                motionforge_gpu::KnownPayloadEstimateError::TextureSizeOverflow,
+            ))
+    }
+
+    fn known_output_reservations_per_frame(&self) -> Result<(u64, u64), ProcessingSessionError> {
+        Self::output_reservations_per_frame(
+            &self.compiled_plan.plan,
+            &self.output_bindings,
+            &self.output_ranges,
+            self.buffer_output_stream.map(|stream| stream.page_bytes),
+        )
+    }
+
+    fn output_reservations_per_frame(
+        plan: &motionforge_gpu::RenderPlan,
+        output_bindings: &GraphOutputs,
+        output_ranges: &[Option<BufferRange>],
+        stream_page_bytes: Option<u64>,
+    ) -> Result<(u64, u64), ProcessingSessionError> {
+        if let Some(page_bytes) = stream_page_bytes {
+            return Ok((page_bytes.max(4), page_bytes.max(4)));
+        }
+
+        let mut staging_bytes = 0_u64;
+        let mut host_bytes = 0_u64;
+        for (binding, range) in output_bindings.bindings().iter().zip(output_ranges.iter()) {
+            let (staging, host) = match binding.resource {
+                OutputResource::Texture(texture) => {
+                    let descriptor = plan
+                        .textures()
+                        .iter()
+                        .find(|resource| resource.id == texture)
+                        .expect("validated output texture")
+                        .desc;
+                    let host = u64::try_from(descriptor.byte_size().ok_or(
+                        ProcessingSessionError::PayloadEstimate(
+                            motionforge_gpu::KnownPayloadEstimateError::TextureSizeOverflow,
+                        ),
+                    )?)
+                    .map_err(|_| {
+                        ProcessingSessionError::PayloadEstimate(
+                            motionforge_gpu::KnownPayloadEstimateError::TextureSizeOverflow,
+                        )
+                    })?;
+                    (Self::texture_readback_staging_bytes(descriptor)?, host)
+                }
+                OutputResource::Buffer(_) => {
+                    let bytes = range.expect("validated buffer output range").size;
+                    (bytes, bytes)
+                }
+                OutputResource::Tensor(_) | OutputResource::External(_) => {
+                    return Err(ProcessingSessionError::UnsupportedCapability {
+                        capability: SessionCapability::Tensors,
+                    });
+                }
+            };
+            staging_bytes = Self::checked_payload_add(staging_bytes, staging)?;
+            host_bytes = Self::checked_payload_add(host_bytes, host)?;
+        }
+
+        if !plan.runtime_repeat_regions().is_empty() {
+            staging_bytes = staging_bytes.max(4);
+            host_bytes = host_bytes.max(4);
+        }
+        Ok((staging_bytes, host_bytes))
+    }
+
+    fn known_budget_requirements(&self) -> Result<(u64, u64, u64, u64), ProcessingSessionError> {
+        let estimate = self.known_payload_estimate()?;
+        let active_gpu = Self::checked_payload_add(
+            estimate.in_flight_plan_bytes,
+            estimate.temporal_history_bytes,
+        )?;
+        let (staging_per_frame, host_output_per_frame) =
+            self.known_output_reservations_per_frame()?;
+        let transfer_staging = Self::checked_budget_capacity(staging_per_frame, self.capacity)?;
+        let host_output = Self::checked_budget_capacity(host_output_per_frame, self.capacity)?;
+        let host_owned =
+            Self::checked_payload_add(estimate.retained_upload_capacity_bytes, host_output)?;
+        Ok((
+            active_gpu,
+            transfer_staging,
+            estimate.retained_upload_capacity_bytes,
+            host_owned,
+        ))
+    }
+
+    fn validate_compiled_outputs_budget(
+        compiled_plan: &CompiledPlan,
+        output_bindings: &GraphOutputs,
+        output_ranges: &[Option<BufferRange>],
+        capacity: usize,
+        stream_page_bytes: Option<u64>,
+        budget: KnownPayloadBudget,
+    ) -> Result<(), ProcessingSessionError> {
+        let pinned_textures = output_bindings
+            .bindings()
+            .iter()
+            .filter_map(|binding| match binding.resource {
+                OutputResource::Texture(texture) => Some(texture),
+                OutputResource::Buffer(_)
+                | OutputResource::Tensor(_)
+                | OutputResource::External(_) => None,
+            })
+            .collect::<Vec<_>>();
+        let execution = compiled_plan
+            .plan
+            .known_execution_payload_estimate(&pinned_textures)
+            .map_err(ProcessingSessionError::PayloadEstimate)?;
+        let active_per_frame = execution
+            .total_bytes
+            .checked_sub(execution.history_texture_bytes)
+            .ok_or(ProcessingSessionError::PayloadEstimate(
+                motionforge_gpu::KnownPayloadEstimateError::TotalOverflow,
+            ))?;
+        let active_gpu = Self::checked_budget_capacity(active_per_frame, capacity)?;
+        let (staging_per_frame, host_output_per_frame) = Self::output_reservations_per_frame(
+            &compiled_plan.plan,
+            output_bindings,
+            output_ranges,
+            stream_page_bytes,
+        )?;
+        let transfer_staging = Self::checked_budget_capacity(staging_per_frame, capacity)?;
+        let current_upload = Self::estimate_known_upload_capacity(&compiled_plan.plan, &[])?;
+        let host_owned = Self::checked_payload_add(
+            current_upload,
+            Self::checked_budget_capacity(host_output_per_frame, capacity)?,
+        )?;
+        Self::validate_known_payload_budget(
+            budget,
+            active_gpu,
+            transfer_staging,
+            current_upload,
+            host_owned,
+        )
+    }
+
+    fn budget_error(
+        category: KnownPayloadBudgetCategory,
+        current_bytes: u64,
+        requested_bytes: u64,
+        maximum_bytes: u64,
+    ) -> ProcessingSessionError {
+        ProcessingSessionError::KnownPayloadBudgetExceeded {
+            category,
+            current_bytes,
+            requested_bytes,
+            maximum_bytes,
+        }
+    }
+
+    fn validate_known_payload_budget(
+        budget: KnownPayloadBudget,
+        active_gpu: u64,
+        transfer_staging: u64,
+        current_upload: u64,
+        host_owned: u64,
+    ) -> Result<(), ProcessingSessionError> {
+        for (category, requested_bytes, maximum_bytes) in [
+            (
+                KnownPayloadBudgetCategory::ActiveGpu,
+                active_gpu,
+                budget.max_active_gpu_payload_bytes,
+            ),
+            (
+                KnownPayloadBudgetCategory::TransferStaging,
+                transfer_staging,
+                budget.max_transfer_staging_bytes,
+            ),
+            (
+                KnownPayloadBudgetCategory::HostOwned,
+                host_owned,
+                budget.max_host_owned_payload_bytes,
+            ),
+        ] {
+            if requested_bytes > maximum_bytes {
+                let (current_bytes, requested_delta) =
+                    if category == KnownPayloadBudgetCategory::HostOwned {
+                        (
+                            current_upload,
+                            requested_bytes.checked_sub(current_upload).ok_or(
+                                ProcessingSessionError::PayloadEstimate(
+                                    motionforge_gpu::KnownPayloadEstimateError::TotalOverflow,
+                                ),
+                            )?,
+                        )
+                    } else {
+                        (0, requested_bytes)
+                    };
+                return Err(Self::budget_error(
+                    category,
+                    current_bytes,
+                    requested_delta,
+                    maximum_bytes,
+                ));
+            }
+        }
+        Ok(())
+    }
+
+    fn check_known_payload_budget_for_input(
+        &self,
+        input_capacity: usize,
+        candidate_from_pool: bool,
+    ) -> Result<(), ProcessingSessionError> {
+        let Some(budget) = self.known_payload_budget else {
+            return Ok(());
+        };
+        let (_, _, current_upload_bytes, host_reservation) = self.known_budget_requirements()?;
+        let input_capacity = Self::checked_capacity_bytes(input_capacity)?;
+        let projected_upload_bytes = if candidate_from_pool {
+            current_upload_bytes
+        } else {
+            let input_upload_bytes = self
+                .compiled_plan
+                .plan
+                .passes()
+                .iter()
+                .find_map(|pass| match pass {
+                    Pass::Upload { texture, data } if *texture == self.compiled_plan.input => {
+                        Some(data.capacity())
+                    }
+                    Pass::Upload { .. }
+                    | Pass::BufferUpload { .. }
+                    | Pass::Compute(_)
+                    | Pass::MixedCompute(_)
+                    | Pass::BufferCompute(_)
+                    | Pass::IndirectBufferCompute(_)
+                    | Pass::ExternalInference(_) => None,
+                })
+                .ok_or(GraphError::MissingUpload {
+                    texture: self.compiled_plan.input,
+                })?;
+            let input_upload_bytes = Self::checked_capacity_bytes(input_upload_bytes)?;
+            if self.input_pool.len() < self.capacity {
+                Self::checked_payload_add(current_upload_bytes, input_capacity)?
+            } else {
+                current_upload_bytes
+                    .checked_sub(input_upload_bytes)
+                    .ok_or(ProcessingSessionError::PayloadEstimate(
+                        motionforge_gpu::KnownPayloadEstimateError::TotalOverflow,
+                    ))?
+                    .checked_add(input_capacity)
+                    .ok_or(ProcessingSessionError::PayloadEstimate(
+                        motionforge_gpu::KnownPayloadEstimateError::TotalOverflow,
+                    ))?
+            }
+        };
+        let current_host_bytes = Self::checked_payload_add(
+            current_upload_bytes,
+            host_reservation.checked_sub(current_upload_bytes).ok_or(
+                ProcessingSessionError::PayloadEstimate(
+                    motionforge_gpu::KnownPayloadEstimateError::TotalOverflow,
+                ),
+            )?,
+        )?;
+        let projected_host_bytes = Self::checked_payload_add(
+            projected_upload_bytes,
+            host_reservation.checked_sub(current_upload_bytes).ok_or(
+                ProcessingSessionError::PayloadEstimate(
+                    motionforge_gpu::KnownPayloadEstimateError::TotalOverflow,
+                ),
+            )?,
+        )?;
+        if projected_host_bytes > budget.max_host_owned_payload_bytes {
+            return Err(Self::budget_error(
+                KnownPayloadBudgetCategory::HostOwned,
+                current_host_bytes,
+                projected_host_bytes.saturating_sub(current_host_bytes),
+                budget.max_host_owned_payload_bytes,
+            ));
+        }
+        Ok(())
+    }
+
+    fn known_pending_readback_staging_bytes(&self) -> Result<u64, ProcessingSessionError> {
+        let temporal_bytes = self.pending.iter().try_fold(0_u64, |total, frame| {
+            Self::checked_payload_add(total, frame.readback.staging_buffer_size_bytes())
+        })?;
+        self.pending_output_batches
+            .iter()
+            .flat_map(|batch| batch.readbacks.iter())
+            .try_fold(temporal_bytes, |total, readback| {
+                let ticket = match readback {
+                    PendingOutputReadback::Texture { ticket, .. }
+                    | PendingOutputReadback::Buffer { ticket, .. }
+                    | PendingOutputReadback::RuntimeStatus { ticket } => ticket,
+                };
+                let bytes = match ticket {
+                    OutputReadbackTicket::Texture(ticket) => ticket.staging_buffer_size_bytes(),
+                    OutputReadbackTicket::Buffer(ticket) => ticket.staging_buffer_size_bytes(),
+                };
+                Self::checked_payload_add(total, bytes)
+            })
+    }
+
+    fn known_retained_host_output_capacity_bytes(&self) -> Result<u64, ProcessingSessionError> {
+        let temporal_bytes = self.pending.iter().try_fold(0_u64, |total, frame| {
+            let bytes = frame
+                .pixels
+                .as_ref()
+                .map(|pixels| pixels.capacity())
+                .unwrap_or_default();
+            Self::checked_payload_add(total, Self::checked_capacity_bytes(bytes)?)
+        })?;
+        let batch_bytes =
+            self.pending_output_batches
+                .iter()
+                .try_fold(temporal_bytes, |total, batch| {
+                    batch.values.iter().try_fold(total, |total, value| {
+                        let bytes = match value {
+                            Some(GraphOutputValue::Texture { pixels, .. }) => pixels.capacity(),
+                            Some(GraphOutputValue::Buffer(readback)) => readback.capacity_bytes(),
+                            None => 0,
+                        };
+                        Self::checked_payload_add(total, Self::checked_capacity_bytes(bytes)?)
+                    })
+                })?;
+        self.completed_buffer_stream_events
+            .iter()
+            .try_fold(batch_bytes, |total, event| {
+                let bytes = match event {
+                    BufferOutputStreamEvent::Page(page) => page.bytes.capacity(),
+                    BufferOutputStreamEvent::Complete { .. }
+                    | BufferOutputStreamEvent::Cancelled { .. } => 0,
+                };
+                Self::checked_payload_add(total, Self::checked_capacity_bytes(bytes)?)
+            })
+    }
+
+    fn check_payload_budget(
+        plan: &motionforge_gpu::RenderPlan,
+        output: motionforge_gpu::TextureId,
+        limit_bytes: u64,
+    ) -> Result<(), ProcessingSessionError> {
+        let estimate = plan
+            .known_execution_payload_estimate(&[output])
+            .map_err(ProcessingSessionError::PayloadEstimate)?;
+        if estimate.total_bytes > limit_bytes {
+            return Err(ProcessingSessionError::PlanPayloadBudgetExceeded {
+                limit_bytes,
+                estimated_bytes: estimate.total_bytes,
+            });
+        }
+        Ok(())
+    }
+
+    fn check_in_flight_plan_payload_budget(
+        plan: &motionforge_gpu::RenderPlan,
+        output: motionforge_gpu::TextureId,
+        capacity: usize,
+        limit_bytes: u64,
+    ) -> Result<(), ProcessingSessionError> {
+        let estimate = plan
+            .known_execution_payload_estimate(&[output])
+            .map_err(ProcessingSessionError::PayloadEstimate)?;
+        let per_frame_bytes = estimate
+            .total_bytes
+            .checked_sub(estimate.history_texture_bytes)
+            .ok_or(ProcessingSessionError::PayloadEstimate(
+                motionforge_gpu::KnownPayloadEstimateError::TotalOverflow,
+            ))?;
+        let multiplier = u64::try_from(capacity).map_err(|_| {
+            ProcessingSessionError::InFlightPlanPayloadOverflow {
+                estimated_bytes_per_frame: per_frame_bytes,
+                capacity,
+            }
+        })?;
+        let estimated_bytes = per_frame_bytes.checked_mul(multiplier).ok_or(
+            ProcessingSessionError::InFlightPlanPayloadOverflow {
+                estimated_bytes_per_frame: per_frame_bytes,
+                capacity,
+            },
+        )?;
+        let estimated_bytes = estimated_bytes
+            .checked_add(estimate.history_texture_bytes)
+            .ok_or(ProcessingSessionError::InFlightPlanPayloadOverflow {
+                estimated_bytes_per_frame: per_frame_bytes,
+                capacity,
+            })?;
+        if estimated_bytes > limit_bytes {
+            return Err(ProcessingSessionError::InFlightPlanPayloadBudgetExceeded {
+                limit_bytes,
+                estimated_bytes,
+                capacity,
+            });
+        }
+        Ok(())
+    }
+
     fn compile_plan(
         graph: RenderGraph,
         input: motionforge_gpu::TextureId,
@@ -436,17 +1277,31 @@ impl GraphSession {
         input: motionforge_gpu::TextureId,
         outputs: &GraphOutputs,
     ) -> Result<(CompiledPlan, Vec<Option<BufferRange>>), ProcessingSessionError> {
+        let (compiled, ranges, _) =
+            Self::compile_outputs_plan_with_full_estimate(graph, input, outputs)?;
+        Ok((compiled, ranges))
+    }
+
+    fn compile_outputs_plan_with_full_estimate(
+        graph: RenderGraph,
+        input: motionforge_gpu::TextureId,
+        outputs: &GraphOutputs,
+    ) -> Result<(CompiledPlan, Vec<Option<BufferRange>>, u64), ProcessingSessionError> {
         if outputs.bindings().is_empty() {
             return Err(GraphError::EmptyOutputSelection.into());
         }
-        let plan = graph.finish()?;
-        plan.validate_output_bindings(outputs.bindings())?;
+        let full_plan = graph.finish()?;
+        let full_payload = full_plan
+            .known_execution_payload_estimate(&[])
+            .map_err(ProcessingSessionError::PayloadEstimate)?
+            .total_bytes;
+        full_plan.validate_output_bindings(outputs.bindings())?;
         let resources = outputs
             .bindings()
             .iter()
             .map(|binding| binding.resource.clone())
             .collect::<Vec<_>>();
-        let (mut plan, _) = plan.optimize_for_outputs(&resources)?;
+        let (mut plan, _) = full_plan.optimize_for_outputs(&resources)?;
         Self::preflight_outputs_plan(&plan, input, outputs)?;
         if !plan.passes().iter().any(|pass| {
             matches!(
@@ -502,6 +1357,7 @@ impl GraphSession {
                 output_desc,
             },
             ranges,
+            full_payload,
         ))
     }
 
@@ -694,6 +1550,7 @@ impl GraphSession {
                 pass,
                 motionforge_gpu::Pass::BufferUpload { .. }
                     | motionforge_gpu::Pass::BufferCompute(_)
+                    | motionforge_gpu::Pass::IndirectBufferCompute(_)
             ) || matches!(
                 pass,
                 motionforge_gpu::Pass::MixedCompute(compute)
@@ -712,6 +1569,7 @@ impl GraphSession {
             motionforge_gpu::Pass::Upload { .. }
             | motionforge_gpu::Pass::BufferUpload { .. }
             | motionforge_gpu::Pass::BufferCompute(_)
+            | motionforge_gpu::Pass::IndirectBufferCompute(_)
             | motionforge_gpu::Pass::ExternalInference(_) => false,
         }) {
             return Err(ProcessingSessionError::UnsupportedCapability {
@@ -937,6 +1795,7 @@ impl GraphSession {
             Pass::Upload { .. }
             | Pass::BufferUpload { .. }
             | Pass::BufferCompute(_)
+            | Pass::IndirectBufferCompute(_)
             | Pass::ExternalInference(_) => false,
         }) {
             return Err(ProcessingSessionError::UnsupportedCapability {
@@ -1028,6 +1887,43 @@ impl GraphSession {
         Ok(selected)
     }
 
+    /// Validates that a graph's known packed allocation payload fits an explicit byte budget.
+    ///
+    /// The estimate is based on logical texture slots and declared storage buffers. It excludes
+    /// staging/readback allocations, host input/output retention, allocator overhead, and opaque
+    /// driver residency; use this as a deterministic plan preflight, not a physical-memory claim.
+    pub fn preflight_with_plan_payload_budget(
+        graph: RenderGraph,
+        input: motionforge_gpu::TextureId,
+        output: motionforge_gpu::TextureId,
+        limit_bytes: u64,
+    ) -> Result<GraphSessionOutput, ProcessingSessionError> {
+        let (compiled, selected) = Self::compile_plan(graph, input, output, false)?;
+        Self::check_payload_budget(&compiled.plan, output, limit_bytes)?;
+        Ok(selected)
+    }
+
+    /// Validates the known GPU plan payload multiplied by the session's in-flight capacity.
+    ///
+    /// This deterministic estimate covers the optimized plan's texture slots, individually
+    /// allocated textures, and graph buffers once per in-flight frame. It excludes host vectors,
+    /// upload/readback staging, uniform buffers, idle pools, temporal history, and opaque driver
+    /// residency; it is not a complete session or physical-memory cap.
+    pub fn preflight_with_in_flight_plan_payload_budget(
+        graph: RenderGraph,
+        input: motionforge_gpu::TextureId,
+        output: motionforge_gpu::TextureId,
+        capacity: usize,
+        limit_bytes: u64,
+    ) -> Result<GraphSessionOutput, ProcessingSessionError> {
+        if capacity == 0 {
+            return Err(ProcessingSessionError::QueueFull { capacity });
+        }
+        let (compiled, selected) = Self::compile_plan(graph, input, output, false)?;
+        Self::check_in_flight_plan_payload_budget(&compiled.plan, output, capacity, limit_bytes)?;
+        Ok(selected)
+    }
+
     /// Validates the bounded RGBA32F host-staged external graph contract without creating a GPU
     /// backend. The graph must contain image/tensor conversions and one external pass; provider
     /// execution remains supplied by [`Self::process_host_staged`].
@@ -1053,6 +1949,28 @@ impl GraphSession {
         Ok(selected)
     }
 
+    /// Validates selected graph outputs against known payload limits without creating a backend.
+    pub fn preflight_outputs_with_known_payload_budget(
+        graph: RenderGraph,
+        input: motionforge_gpu::TextureId,
+        outputs: GraphOutputs,
+        capacity: usize,
+        budget: KnownPayloadBudget,
+    ) -> Result<(), ProcessingSessionError> {
+        if capacity == 0 {
+            return Err(ProcessingSessionError::QueueFull { capacity });
+        }
+        let (compiled_plan, output_ranges) = Self::compile_outputs_plan(graph, input, &outputs)?;
+        Self::validate_compiled_outputs_budget(
+            &compiled_plan,
+            &outputs,
+            &output_ranges,
+            capacity,
+            None,
+            budget,
+        )
+    }
+
     /// Validates a graph that reads a texture input and returns a storage-buffer result.
     ///
     /// The selected range must be non-empty and four-byte aligned because the current wgpu
@@ -1068,6 +1986,18 @@ impl GraphSession {
         Ok(selection.range)
     }
 
+    pub(crate) fn preflight_buffer_output_with_backend(
+        graph: RenderGraph,
+        input: motionforge_gpu::TextureId,
+        output: BufferId,
+        range: BufferRange,
+        backend: &WgpuBackend,
+    ) -> Result<(), ProcessingSessionError> {
+        let (compiled, _) = Self::compile_buffer_plan(graph, input, output, range)?;
+        backend.preflight_plan_capabilities(&compiled.plan)?;
+        Ok(())
+    }
+
     /// Creates a bounded session for an ordered set of texture and storage-buffer outputs.
     ///
     /// Each call to [`Self::submit_outputs`] starts one graph execution. Plans with a runtime repeat
@@ -1078,13 +2008,1161 @@ impl GraphSession {
         outputs: GraphOutputs,
         capacity: usize,
     ) -> Result<Self, ProcessingSessionError> {
+        Self::new_outputs_internal(graph, input, outputs, capacity, None, None, None)
+    }
+
+    /// Creates a bounded multi-output session after known payload preflight and before backend
+    /// creation.
+    pub fn new_outputs_with_known_payload_budget(
+        graph: RenderGraph,
+        input: motionforge_gpu::TextureId,
+        outputs: GraphOutputs,
+        capacity: usize,
+        budget: KnownPayloadBudget,
+    ) -> Result<Self, ProcessingSessionError> {
+        Self::new_outputs_internal(graph, input, outputs, capacity, Some(budget), None, None)
+    }
+
+    /// Creates a capacity-one Object Marker session that executes upstream CCL, paged watershed,
+    /// and the declared contour suffix as one pollable operation.
+    ///
+    /// Intermediate graph outputs are never published. The caller polls
+    /// [`Self::poll_outputs_completed`] until the final labels and contours are available. The
+    /// three limits are checked before the first backend is created; they account for known plan,
+    /// readback-staging, and host payloads, but exclude allocator slack and opaque driver memory.
+    pub fn new_object_marker_paged(
+        graph: RenderGraph,
+        input: motionforge_gpu::TextureId,
+        output: ObjectMarkerOutput,
+        options: ObjectMarkerPagedOptions,
+    ) -> Result<Self, ProcessingSessionError> {
+        let extent = output.watershed_inputs.extent;
+        if extent != output.extent {
+            return Err(ProcessingSessionError::ObjectMarkerPagedInvalidContract);
+        }
+        let pixels = u64::from(extent.width)
+            .checked_mul(u64::from(extent.height))
+            .filter(|pixels| *pixels > 0 && *pixels <= u64::from(u32::MAX))
+            .ok_or(ProcessingSessionError::ObjectMarkerPagedInvalidContract)?;
+        let label_bytes = pixels
+            .checked_add(1)
+            .and_then(|words| words.checked_mul(4))
+            .ok_or(ProcessingSessionError::ObjectMarkerPagedInvalidContract)?;
+        let scratch_payload = pixels
+            .checked_mul(8)
+            .ok_or(ProcessingSessionError::ObjectMarkerPagedInvalidContract)?;
+        if scratch_payload > options.maximum_scratch_payload_bytes {
+            return Err(ProcessingSessionError::KnownPayloadBudgetExceeded {
+                category: KnownPayloadBudgetCategory::ScratchStorage,
+                current_bytes: 0,
+                requested_bytes: scratch_payload,
+                maximum_bytes: options.maximum_scratch_payload_bytes,
+            });
+        }
+        let contours = output.contours;
+        if contours.is_some_and(|contours| {
+            contours.label_buffer != Some(output.labels_and_status)
+                || contours.width != extent.width
+                || contours.height != extent.height
+                || graph
+                    .buffer_desc(contours.buffer)
+                    .is_none_or(|descriptor| descriptor.size != contours.byte_len)
+        }) || graph
+            .texture_desc(input)
+            .is_none_or(|descriptor| descriptor.extent != extent)
+            || graph
+                .texture_desc(output.watershed_inputs.foreground)
+                .is_none_or(|descriptor| {
+                    descriptor.extent != extent
+                        || descriptor.format != motionforge_core::PixelFormat::Rgba8
+                })
+            || graph
+                .buffer_desc(output.labels_and_status)
+                .is_none_or(|descriptor| descriptor.size != label_bytes)
+            || graph
+                .buffer_desc(output.watershed_inputs.components_and_status)
+                .is_none_or(|descriptor| descriptor.size != label_bytes)
+            || graph
+                .buffer_desc(output.watershed_inputs.markers_and_status)
+                .is_none_or(|descriptor| descriptor.size != label_bytes)
+        {
+            return Err(ProcessingSessionError::ObjectMarkerPagedInvalidContract);
+        }
+
+        let host_bound = pixels
+            .checked_mul(96)
+            .and_then(|bytes| bytes.checked_add(4096))
+            .ok_or(ProcessingSessionError::ObjectMarkerPagedInvalidContract)?;
+        if host_bound > options.maximum_host_payload_bytes {
+            return Err(ProcessingSessionError::KnownPayloadBudgetExceeded {
+                category: KnownPayloadBudgetCategory::HostOwned,
+                current_bytes: 0,
+                requested_bytes: host_bound,
+                maximum_bytes: options.maximum_host_payload_bytes,
+            });
+        }
+        let contour_staging = label_bytes
+            .checked_add(contours.map(|contours| contours.byte_len).unwrap_or(4))
+            .ok_or(ProcessingSessionError::ObjectMarkerPagedInvalidContract)?;
+        if contour_staging > options.maximum_transfer_staging_bytes {
+            return Err(ProcessingSessionError::KnownPayloadBudgetExceeded {
+                category: KnownPayloadBudgetCategory::TransferStaging,
+                current_bytes: 0,
+                requested_bytes: contour_staging,
+                maximum_bytes: options.maximum_transfer_staging_bytes,
+            });
+        }
+
+        let upstream_outputs = GraphOutputs::try_new(vec![
+            OutputBinding::new(
+                "foreground",
+                OutputResource::Texture(output.watershed_inputs.foreground),
+            ),
+            OutputBinding::new(
+                "components_and_status",
+                OutputResource::Buffer(output.watershed_inputs.components_and_status),
+            ),
+            OutputBinding::new(
+                "markers_and_status",
+                OutputResource::Buffer(output.watershed_inputs.markers_and_status),
+            ),
+        ])
+        .expect("paged Object Marker output names are unique and non-empty");
+        // The complete node plan is an independent reservation check. The phase ledger below also
+        // accounts for child backends that overlap the retained upstream session.
+        let (compiled_plan, output_ranges, full_gpu_payload) =
+            Self::compile_outputs_plan_with_full_estimate(graph, input, &upstream_outputs)?;
+        if full_gpu_payload > options.maximum_gpu_payload_bytes {
+            return Err(ProcessingSessionError::PlanPayloadBudgetExceeded {
+                limit_bytes: options.maximum_gpu_payload_bytes,
+                estimated_bytes: full_gpu_payload,
+            });
+        }
+        let upstream_gpu_payload = compiled_plan
+            .plan
+            .known_execution_payload_estimate(&[])
+            .map_err(ProcessingSessionError::PayloadEstimate)?
+            .total_bytes;
+        let (page_width, page_height) = crate::watershed_page_session::page_shape_for(
+            output.extent.width,
+            output.extent.height,
+        );
+        let page_gpu_payload =
+            crate::watershed_page_session::known_page_gpu_payload_bytes(page_width, page_height)?;
+        // The original plan contains the complete contour stage and is a conservative upper bound
+        // for its isolated child plan, including the duplicated uploaded image and label buffer.
+        let contour_gpu_payload = if contours.is_some() {
+            full_gpu_payload
+        } else {
+            0
+        };
+        let peak_gpu_payload = paged_object_marker_peak_gpu_payload_bytes(
+            upstream_gpu_payload,
+            page_gpu_payload,
+            contour_gpu_payload,
+        )?;
+        if peak_gpu_payload > options.maximum_gpu_payload_bytes {
+            return Err(ProcessingSessionError::PlanPayloadBudgetExceeded {
+                limit_bytes: options.maximum_gpu_payload_bytes,
+                estimated_bytes: peak_gpu_payload,
+            });
+        }
+        let page_staging = u64::from(16_u32 * 16 * 4);
+        if page_staging > options.maximum_transfer_staging_bytes {
+            return Err(ProcessingSessionError::KnownPayloadBudgetExceeded {
+                category: KnownPayloadBudgetCategory::TransferStaging,
+                current_bytes: 0,
+                requested_bytes: page_staging,
+                maximum_bytes: options.maximum_transfer_staging_bytes,
+            });
+        }
+        let budget = KnownPayloadBudget {
+            max_active_gpu_payload_bytes: options.maximum_gpu_payload_bytes,
+            max_transfer_staging_bytes: options.maximum_transfer_staging_bytes,
+            max_host_owned_payload_bytes: options.maximum_host_payload_bytes,
+            max_idle_backend_pool_payload_bytes: 0,
+        };
+        Self::validate_compiled_outputs_budget(
+            &compiled_plan,
+            &upstream_outputs,
+            &output_ranges,
+            1,
+            None,
+            budget,
+        )?;
+
+        let mut backend = WgpuBackend::new()?.with_max_in_flight(1)?;
+        backend.set_idle_pool_budget_bytes(Some(0));
+        Ok(Self {
+            executor: Some(Executor::new(backend)),
+            compiled_plan,
+            pending: VecDeque::new(),
+            pending_output_batches: VecDeque::new(),
+            input_pool: Vec::new(),
+            capacity: 1,
+            temporal: None,
+            buffer_output: None,
+            buffer_output_stream: None,
+            buffer_page_lease: None,
+            completed_buffer_stream_events: VecDeque::new(),
+            output_bindings: upstream_outputs,
+            output_ranges,
+            host_staged: false,
+            known_payload_budget: Some(budget),
+            object_marker_paged: Some(Box::new(ObjectMarkerPagedPipeline {
+                output,
+                options,
+                phase: ObjectMarkerPagedPhase::Ready,
+                cancellation: CancellationToken::new(),
+                #[cfg(all(test, feature = "internal-candidate-tests"))]
+                watershed_generation_limit_for_test: None,
+                #[cfg(all(test, feature = "internal-candidate-tests"))]
+                inject_page_readback_failure_for_test: false,
+            })),
+            object_marker_out_of_core: None,
+        })
+    }
+
+    /// Checks the raw-page Object Marker contract and caller budgets without creating a backend,
+    /// reading a source page, creating scratch, or beginning the sink. The estimate is an upper
+    /// bound across the paged route and any resident route that may be selected after preparation.
+    pub fn preflight_object_marker_out_of_core(
+        graph: RenderGraph,
+        input: motionforge_gpu::TextureId,
+        output: ObjectMarkerOutput,
+        descriptor: FrameDesc,
+        options: ObjectMarkerOutOfCoreOptions,
+    ) -> Result<ObjectMarkerOutOfCorePayloadEstimate, ObjectMarkerOutOfCoreSessionError> {
+        let paged = Self::preflight_object_marker_out_of_core_ref(
+            &graph,
+            input,
+            output,
+            descriptor,
+            options.clone(),
+        )?;
+        let pixel_count = u64::from(descriptor.image.extent.width)
+            .checked_mul(u64::from(descriptor.image.extent.height))
+            .ok_or(ObjectMarkerOutOfCoreSessionError::ArithmeticOverflow)?;
+        if pixel_count < 57_600 {
+            return Ok(paged);
+        }
+        let resident = ObjectMarkerOutOfCoreWorker::estimate_resident_candidate(
+            descriptor.image.extent.width,
+            descriptor.image.extent.height,
+            &options,
+            paged,
+            4,
+            1,
+        )
+        .unwrap_or(paged);
+        let estimate = paged.maximum_across_routes(resident)?;
+        for (kind, required_bytes, maximum_bytes) in [
+            (
+                ObjectMarkerOutOfCoreBudgetKind::ScratchStorage,
+                estimate.scratch_bytes,
+                options.maximum_scratch_payload_bytes,
+            ),
+            (
+                ObjectMarkerOutOfCoreBudgetKind::HostWorkingSet,
+                estimate.host_bytes,
+                options.maximum_host_payload_bytes,
+            ),
+            (
+                ObjectMarkerOutOfCoreBudgetKind::GpuPayload,
+                estimate.gpu_bytes,
+                options.maximum_gpu_payload_bytes,
+            ),
+            (
+                ObjectMarkerOutOfCoreBudgetKind::TransferStaging,
+                estimate.transfer_staging_bytes,
+                options.maximum_transfer_staging_bytes,
+            ),
+            (
+                ObjectMarkerOutOfCoreBudgetKind::ContourScratch,
+                estimate.contour_scratch_bytes,
+                options.maximum_contour_scratch_bytes,
+            ),
+            (
+                ObjectMarkerOutOfCoreBudgetKind::ContourResult,
+                estimate.contour_result_bytes,
+                options.maximum_contour_result_bytes,
+            ),
+            (
+                ObjectMarkerOutOfCoreBudgetKind::AggregateKnownPayload,
+                estimate.total_known_payload_bytes,
+                options.maximum_total_known_payload_bytes,
+            ),
+        ] {
+            if required_bytes > maximum_bytes {
+                return Err(ObjectMarkerOutOfCoreSessionError::BudgetExceeded {
+                    kind,
+                    required_bytes,
+                    maximum_bytes,
+                });
+            }
+        }
+        Ok(estimate)
+    }
+
+    /// Preflights the experimental layered-frontier OOC watershed candidate without creating a
+    /// backend or touching source, sink, or scratch state.
+    #[cfg(feature = "internal-candidate-tests")]
+    pub fn preflight_object_marker_frontier_candidate(
+        graph: RenderGraph,
+        input: motionforge_gpu::TextureId,
+        output: ObjectMarkerOutput,
+        descriptor: FrameDesc,
+        options: ObjectMarkerOutOfCoreOptions,
+    ) -> Result<ObjectMarkerOutOfCorePayloadEstimate, ObjectMarkerOutOfCoreSessionError> {
+        let mut unbounded_options = options.clone();
+        unbounded_options.maximum_scratch_payload_bytes = u64::MAX;
+        unbounded_options.maximum_host_payload_bytes = u64::MAX;
+        unbounded_options.maximum_gpu_payload_bytes = u64::MAX;
+        unbounded_options.maximum_transfer_staging_bytes = u64::MAX;
+        unbounded_options.maximum_contour_scratch_bytes = u64::MAX;
+        unbounded_options.maximum_contour_result_bytes = u64::MAX;
+        unbounded_options.maximum_total_known_payload_bytes = u64::MAX;
+        let baseline = Self::preflight_object_marker_out_of_core_ref(
+            &graph,
+            input,
+            output,
+            descriptor,
+            unbounded_options,
+        )?;
+        ObjectMarkerOutOfCoreWorker::estimate_frontier_candidate(
+            descriptor.image.extent.width,
+            descriptor.image.extent.height,
+            &options,
+            baseline,
+        )
+    }
+
+    #[cfg(feature = "internal-candidate-tests")]
+    #[doc(hidden)]
+    pub fn preflight_object_marker_resident_candidate(
+        graph: RenderGraph,
+        input: motionforge_gpu::TextureId,
+        output: ObjectMarkerOutput,
+        descriptor: FrameDesc,
+        options: ObjectMarkerOutOfCoreOptions,
+    ) -> Result<ObjectMarkerOutOfCorePayloadEstimate, ObjectMarkerOutOfCoreSessionError> {
+        Self::preflight_object_marker_resident_candidate_with_repeat_group(
+            graph, input, output, descriptor, options, 4,
+        )
+    }
+
+    #[cfg(feature = "internal-candidate-tests")]
+    #[doc(hidden)]
+    pub fn preflight_object_marker_resident_candidate_with_repeat_group(
+        graph: RenderGraph,
+        input: motionforge_gpu::TextureId,
+        output: ObjectMarkerOutput,
+        descriptor: FrameDesc,
+        options: ObjectMarkerOutOfCoreOptions,
+        chunks_per_submission: u32,
+    ) -> Result<ObjectMarkerOutOfCorePayloadEstimate, ObjectMarkerOutOfCoreSessionError> {
+        Self::preflight_object_marker_resident_candidate_with_temporal_block(
+            graph,
+            input,
+            output,
+            descriptor,
+            options,
+            chunks_per_submission,
+            1,
+        )
+    }
+
+    #[cfg(feature = "internal-candidate-tests")]
+    #[doc(hidden)]
+    pub fn preflight_object_marker_resident_candidate_with_temporal_block(
+        graph: RenderGraph,
+        input: motionforge_gpu::TextureId,
+        output: ObjectMarkerOutput,
+        descriptor: FrameDesc,
+        options: ObjectMarkerOutOfCoreOptions,
+        chunks_per_submission: u32,
+        temporal_steps: u32,
+    ) -> Result<ObjectMarkerOutOfCorePayloadEstimate, ObjectMarkerOutOfCoreSessionError> {
+        if ![1, 2, 4].contains(&chunks_per_submission) {
+            return Err(ObjectMarkerOutOfCoreSessionError::InvalidInput);
+        }
+        if ![1, 2].contains(&temporal_steps) {
+            return Err(ObjectMarkerOutOfCoreSessionError::InvalidInput);
+        }
+        let mut unbounded_options = options.clone();
+        unbounded_options.maximum_scratch_payload_bytes = u64::MAX;
+        unbounded_options.maximum_host_payload_bytes = u64::MAX;
+        unbounded_options.maximum_gpu_payload_bytes = u64::MAX;
+        unbounded_options.maximum_transfer_staging_bytes = u64::MAX;
+        unbounded_options.maximum_contour_scratch_bytes = u64::MAX;
+        unbounded_options.maximum_contour_result_bytes = u64::MAX;
+        unbounded_options.maximum_total_known_payload_bytes = u64::MAX;
+        let baseline = Self::preflight_object_marker_out_of_core_ref(
+            &graph,
+            input,
+            output,
+            descriptor,
+            unbounded_options,
+        )?;
+        ObjectMarkerOutOfCoreWorker::estimate_resident_candidate(
+            descriptor.image.extent.width,
+            descriptor.image.extent.height,
+            &options,
+            baseline,
+            chunks_per_submission,
+            temporal_steps,
+        )
+    }
+
+    fn preflight_object_marker_out_of_core_ref(
+        graph: &RenderGraph,
+        input: motionforge_gpu::TextureId,
+        output: ObjectMarkerOutput,
+        descriptor: FrameDesc,
+        options: ObjectMarkerOutOfCoreOptions,
+    ) -> Result<ObjectMarkerOutOfCorePayloadEstimate, ObjectMarkerOutOfCoreSessionError> {
+        let extent = descriptor.image.extent;
+        let pixels = u64::from(extent.width)
+            .checked_mul(u64::from(extent.height))
+            .filter(|pixels| *pixels > 0 && *pixels <= u64::from(u32::MAX))
+            .ok_or(ObjectMarkerOutOfCoreSessionError::InvalidInput)?;
+        let label_bytes = pixels
+            .checked_add(1)
+            .and_then(|words| words.checked_mul(4))
+            .ok_or(ObjectMarkerOutOfCoreSessionError::ArithmeticOverflow)?;
+        let input_format = descriptor.image.format;
+        if descriptor.image.dimension != ResourceDimension::D2
+            || extent.depth != 1
+            || !matches!(
+                input_format,
+                PixelFormat::Rgba8
+                    | PixelFormat::Rgba16
+                    | PixelFormat::Rgba16Float
+                    | PixelFormat::Rgba32Float
+            )
+            || graph.texture_desc(input) != Some(descriptor.image)
+            || output.extent != extent
+            || output.watershed_inputs.extent != extent
+            || output.config.include_contours != output.contours.is_some()
+            || graph
+                .texture_desc(output.watershed_inputs.foreground)
+                .is_none_or(|desc| desc.extent != extent || desc.format != PixelFormat::Rgba8)
+            || [
+                output.labels_and_status,
+                output.watershed_inputs.components_and_status,
+                output.watershed_inputs.markers_and_status,
+            ]
+            .into_iter()
+            .any(|buffer| {
+                graph
+                    .buffer_desc(buffer)
+                    .is_none_or(|desc| desc.size != label_bytes)
+            })
+            || output.contours.is_some_and(|contours| {
+                contours.label_buffer != Some(output.labels_and_status)
+                    || contours.width != extent.width
+                    || contours.height != extent.height
+                    || graph
+                        .buffer_desc(contours.buffer)
+                        .is_none_or(|desc| desc.size != contours.byte_len)
+            })
+        {
+            return Err(ObjectMarkerOutOfCoreSessionError::InvalidGraph);
+        }
+        if options.page_width == 0
+            || options.page_height == 0
+            || !options.scratch_directory.is_dir()
+        {
+            return Err(if options.scratch_directory.is_dir() {
+                ObjectMarkerOutOfCoreSessionError::InvalidInput
+            } else {
+                ObjectMarkerOutOfCoreSessionError::ScratchDirectoryUnavailable
+            });
+        }
+        ObjectMarkerOutOfCoreWorker::estimate(
+            extent.width,
+            extent.height,
+            input_format,
+            output.config,
+            output.config.include_contours,
+            &options,
+        )
+    }
+
+    /// Creates a capacity-one GraphSession whose worker owns raw pages, scratch stages, GPU
+    /// watershed execution, and one atomic final labels/contours transaction.
+    pub fn new_object_marker_out_of_core<S, K>(
+        graph: RenderGraph,
+        input: motionforge_gpu::TextureId,
+        output: ObjectMarkerOutput,
+        descriptor: FrameDesc,
+        source: S,
+        sink: K,
+        options: ObjectMarkerOutOfCoreOptions,
+    ) -> Result<Self, ObjectMarkerOutOfCoreSessionError>
+    where
+        S: ObjectMarkerOutOfCorePageSource,
+        K: ObjectMarkerOutOfCoreResultSink,
+    {
+        let estimate = Self::preflight_object_marker_out_of_core_ref(
+            &graph,
+            input,
+            output,
+            descriptor,
+            options.clone(),
+        )?;
+        let resident_estimate = ObjectMarkerOutOfCoreWorker::estimate_resident_candidate(
+            descriptor.image.extent.width,
+            descriptor.image.extent.height,
+            &options,
+            estimate,
+            4,
+            1,
+        )
+        .ok();
+        Self::new_object_marker_out_of_core_with_estimate(
+            descriptor,
+            output,
+            source,
+            sink,
+            options,
+            (estimate, ObjectMarkerOutOfCoreWatershedSolver::Jacobi, true),
+            resident_estimate,
+            #[cfg(feature = "internal-candidate-tests")]
+            ObjectMarkerOutOfCoreTestInjections::default(),
+        )
+    }
+
+    #[cfg(feature = "internal-candidate-tests")]
+    #[doc(hidden)]
+    pub fn preflight_object_marker_out_of_core_paged_baseline_for_bench(
+        graph: RenderGraph,
+        input: motionforge_gpu::TextureId,
+        output: ObjectMarkerOutput,
+        descriptor: FrameDesc,
+        options: ObjectMarkerOutOfCoreOptions,
+    ) -> Result<ObjectMarkerOutOfCorePayloadEstimate, ObjectMarkerOutOfCoreSessionError> {
+        Self::preflight_object_marker_out_of_core_ref(&graph, input, output, descriptor, options)
+    }
+
+    #[cfg(feature = "internal-candidate-tests")]
+    #[doc(hidden)]
+    pub fn new_object_marker_out_of_core_paged_baseline_for_bench<S, K>(
+        graph: RenderGraph,
+        input: motionforge_gpu::TextureId,
+        output: ObjectMarkerOutput,
+        descriptor: FrameDesc,
+        source: S,
+        sink: K,
+        options: ObjectMarkerOutOfCoreOptions,
+    ) -> Result<Self, ObjectMarkerOutOfCoreSessionError>
+    where
+        S: ObjectMarkerOutOfCorePageSource,
+        K: ObjectMarkerOutOfCoreResultSink,
+    {
+        let estimate = Self::preflight_object_marker_out_of_core_ref(
+            &graph,
+            input,
+            output,
+            descriptor,
+            options.clone(),
+        )?;
+        Self::new_object_marker_out_of_core_with_estimate(
+            descriptor,
+            output,
+            source,
+            sink,
+            options,
+            (
+                estimate,
+                ObjectMarkerOutOfCoreWatershedSolver::Jacobi,
+                false,
+            ),
+            None,
+            ObjectMarkerOutOfCoreTestInjections::default(),
+        )
+    }
+
+    #[cfg(feature = "internal-candidate-tests")]
+    #[doc(hidden)]
+    pub fn new_object_marker_out_of_core_auto_baseline_for_bench<S, K>(
+        graph: RenderGraph,
+        input: motionforge_gpu::TextureId,
+        output: ObjectMarkerOutput,
+        descriptor: FrameDesc,
+        source: S,
+        sink: K,
+        options: ObjectMarkerOutOfCoreOptions,
+    ) -> Result<Self, ObjectMarkerOutOfCoreSessionError>
+    where
+        S: ObjectMarkerOutOfCorePageSource,
+        K: ObjectMarkerOutOfCoreResultSink,
+    {
+        let estimate = Self::preflight_object_marker_out_of_core_ref(
+            &graph,
+            input,
+            output,
+            descriptor,
+            options.clone(),
+        )?;
+        let resident_estimate = ObjectMarkerOutOfCoreWorker::estimate_resident_candidate(
+            descriptor.image.extent.width,
+            descriptor.image.extent.height,
+            &options,
+            estimate,
+            4,
+            1,
+        )
+        .ok();
+        Self::new_object_marker_out_of_core_with_estimate(
+            descriptor,
+            output,
+            source,
+            sink,
+            options,
+            (
+                estimate,
+                ObjectMarkerOutOfCoreWatershedSolver::Jacobi,
+                false,
+            ),
+            resident_estimate,
+            ObjectMarkerOutOfCoreTestInjections::default(),
+        )
+    }
+
+    /// Creates a default Jacobi OOC session with one injected queue submission rejection.
+    #[cfg(feature = "internal-candidate-tests")]
+    #[doc(hidden)]
+    pub fn new_object_marker_out_of_core_with_submit_failure_for_test<S, K>(
+        graph: RenderGraph,
+        input: motionforge_gpu::TextureId,
+        output: ObjectMarkerOutput,
+        descriptor: FrameDesc,
+        source: S,
+        sink: K,
+        options: ObjectMarkerOutOfCoreOptions,
+    ) -> Result<Self, ObjectMarkerOutOfCoreSessionError>
+    where
+        S: ObjectMarkerOutOfCorePageSource,
+        K: ObjectMarkerOutOfCoreResultSink,
+    {
+        let estimate = Self::preflight_object_marker_out_of_core_ref(
+            &graph,
+            input,
+            output,
+            descriptor,
+            options.clone(),
+        )?;
+        Self::new_object_marker_out_of_core_with_estimate(
+            descriptor,
+            output,
+            source,
+            sink,
+            options,
+            (
+                estimate,
+                ObjectMarkerOutOfCoreWatershedSolver::Jacobi,
+                false,
+            ),
+            None,
+            ObjectMarkerOutOfCoreTestInjections {
+                readback_failure: false,
+                submit_failure: true,
+            },
+        )
+    }
+
+    /// Runs the internal layered-frontier watershed candidate through the complete OOC worker.
+    #[cfg(feature = "internal-candidate-tests")]
+    pub fn new_object_marker_out_of_core_frontier_candidate<S, K>(
+        graph: RenderGraph,
+        input: motionforge_gpu::TextureId,
+        output: ObjectMarkerOutput,
+        descriptor: FrameDesc,
+        source: S,
+        sink: K,
+        options: ObjectMarkerOutOfCoreOptions,
+    ) -> Result<Self, ObjectMarkerOutOfCoreSessionError>
+    where
+        S: ObjectMarkerOutOfCorePageSource,
+        K: ObjectMarkerOutOfCoreResultSink,
+    {
+        let estimate = Self::preflight_object_marker_frontier_candidate(
+            graph,
+            input,
+            output,
+            descriptor,
+            options.clone(),
+        )?;
+        Self::new_object_marker_out_of_core_with_estimate(
+            descriptor,
+            output,
+            source,
+            sink,
+            options,
+            (
+                estimate,
+                ObjectMarkerOutOfCoreWatershedSolver::LayeredFrontierCandidate,
+                false,
+            ),
+            None,
+            #[cfg(feature = "internal-candidate-tests")]
+            ObjectMarkerOutOfCoreTestInjections::default(),
+        )
+    }
+
+    #[cfg(feature = "internal-candidate-tests")]
+    #[doc(hidden)]
+    pub fn new_object_marker_out_of_core_resident_candidate<S, K>(
+        graph: RenderGraph,
+        input: motionforge_gpu::TextureId,
+        output: ObjectMarkerOutput,
+        descriptor: FrameDesc,
+        source: S,
+        sink: K,
+        options: ObjectMarkerOutOfCoreOptions,
+    ) -> Result<Self, ObjectMarkerOutOfCoreSessionError>
+    where
+        S: ObjectMarkerOutOfCorePageSource,
+        K: ObjectMarkerOutOfCoreResultSink,
+    {
+        Self::new_object_marker_out_of_core_resident_candidate_with_repeat_group(
+            graph, input, output, descriptor, source, sink, options, 4,
+        )
+    }
+
+    #[cfg(feature = "internal-candidate-tests")]
+    #[doc(hidden)]
+    #[allow(clippy::too_many_arguments)]
+    pub fn new_object_marker_out_of_core_resident_candidate_with_repeat_group<S, K>(
+        graph: RenderGraph,
+        input: motionforge_gpu::TextureId,
+        output: ObjectMarkerOutput,
+        descriptor: FrameDesc,
+        source: S,
+        sink: K,
+        options: ObjectMarkerOutOfCoreOptions,
+        chunks_per_submission: u32,
+    ) -> Result<Self, ObjectMarkerOutOfCoreSessionError>
+    where
+        S: ObjectMarkerOutOfCorePageSource,
+        K: ObjectMarkerOutOfCoreResultSink,
+    {
+        Self::new_object_marker_out_of_core_resident_candidate_with_temporal_block(
+            graph,
+            input,
+            output,
+            descriptor,
+            source,
+            sink,
+            options,
+            chunks_per_submission,
+            1,
+        )
+    }
+
+    #[cfg(feature = "internal-candidate-tests")]
+    #[doc(hidden)]
+    #[allow(clippy::too_many_arguments)]
+    pub fn new_object_marker_out_of_core_resident_candidate_with_temporal_block<S, K>(
+        graph: RenderGraph,
+        input: motionforge_gpu::TextureId,
+        output: ObjectMarkerOutput,
+        descriptor: FrameDesc,
+        source: S,
+        sink: K,
+        options: ObjectMarkerOutOfCoreOptions,
+        chunks_per_submission: u32,
+        temporal_steps: u32,
+    ) -> Result<Self, ObjectMarkerOutOfCoreSessionError>
+    where
+        S: ObjectMarkerOutOfCorePageSource,
+        K: ObjectMarkerOutOfCoreResultSink,
+    {
+        let estimate = Self::preflight_object_marker_resident_candidate_with_temporal_block(
+            graph,
+            input,
+            output,
+            descriptor,
+            options.clone(),
+            chunks_per_submission,
+            temporal_steps,
+        )?;
+        Self::new_object_marker_out_of_core_with_estimate(
+            descriptor,
+            output,
+            source,
+            sink,
+            options,
+            (
+                estimate,
+                ObjectMarkerOutOfCoreWatershedSolver::ResidentJacobiCandidate {
+                    chunks_per_submission,
+                    temporal_steps,
+                },
+                false,
+            ),
+            None,
+            #[cfg(feature = "internal-candidate-tests")]
+            ObjectMarkerOutOfCoreTestInjections::default(),
+        )
+    }
+
+    #[cfg(feature = "internal-candidate-tests")]
+    #[doc(hidden)]
+    pub fn new_object_marker_out_of_core_resident_candidate_with_readback_failure_for_test<S, K>(
+        graph: RenderGraph,
+        input: motionforge_gpu::TextureId,
+        output: ObjectMarkerOutput,
+        descriptor: FrameDesc,
+        source: S,
+        sink: K,
+        options: ObjectMarkerOutOfCoreOptions,
+    ) -> Result<Self, ObjectMarkerOutOfCoreSessionError>
+    where
+        S: ObjectMarkerOutOfCorePageSource,
+        K: ObjectMarkerOutOfCoreResultSink,
+    {
+        let estimate = Self::preflight_object_marker_resident_candidate(
+            graph,
+            input,
+            output,
+            descriptor,
+            options.clone(),
+        )?;
+        Self::new_object_marker_out_of_core_with_estimate(
+            descriptor,
+            output,
+            source,
+            sink,
+            options,
+            (
+                estimate,
+                ObjectMarkerOutOfCoreWatershedSolver::ResidentJacobiCandidate {
+                    chunks_per_submission: 4,
+                    temporal_steps: 1,
+                },
+                false,
+            ),
+            None,
+            ObjectMarkerOutOfCoreTestInjections {
+                readback_failure: true,
+                submit_failure: false,
+            },
+        )
+    }
+
+    #[cfg(feature = "internal-candidate-tests")]
+    #[doc(hidden)]
+    pub fn new_object_marker_out_of_core_resident_candidate_with_submit_failure_for_test<S, K>(
+        graph: RenderGraph,
+        input: motionforge_gpu::TextureId,
+        output: ObjectMarkerOutput,
+        descriptor: FrameDesc,
+        source: S,
+        sink: K,
+        options: ObjectMarkerOutOfCoreOptions,
+    ) -> Result<Self, ObjectMarkerOutOfCoreSessionError>
+    where
+        S: ObjectMarkerOutOfCorePageSource,
+        K: ObjectMarkerOutOfCoreResultSink,
+    {
+        let estimate = Self::preflight_object_marker_resident_candidate(
+            graph,
+            input,
+            output,
+            descriptor,
+            options.clone(),
+        )?;
+        Self::new_object_marker_out_of_core_with_estimate(
+            descriptor,
+            output,
+            source,
+            sink,
+            options,
+            (
+                estimate,
+                ObjectMarkerOutOfCoreWatershedSolver::ResidentJacobiCandidate {
+                    chunks_per_submission: 4,
+                    temporal_steps: 1,
+                },
+                false,
+            ),
+            None,
+            ObjectMarkerOutOfCoreTestInjections {
+                readback_failure: false,
+                submit_failure: true,
+            },
+        )
+    }
+
+    /// Creates an internal candidate session with one injected watershed page readback error.
+    #[cfg(feature = "internal-candidate-tests")]
+    #[doc(hidden)]
+    pub fn new_object_marker_out_of_core_frontier_candidate_with_readback_failure_for_test<S, K>(
+        graph: RenderGraph,
+        input: motionforge_gpu::TextureId,
+        output: ObjectMarkerOutput,
+        descriptor: FrameDesc,
+        source: S,
+        sink: K,
+        options: ObjectMarkerOutOfCoreOptions,
+    ) -> Result<Self, ObjectMarkerOutOfCoreSessionError>
+    where
+        S: ObjectMarkerOutOfCorePageSource,
+        K: ObjectMarkerOutOfCoreResultSink,
+    {
+        let estimate = Self::preflight_object_marker_frontier_candidate(
+            graph,
+            input,
+            output,
+            descriptor,
+            options.clone(),
+        )?;
+        Self::new_object_marker_out_of_core_with_estimate(
+            descriptor,
+            output,
+            source,
+            sink,
+            options,
+            (
+                estimate,
+                ObjectMarkerOutOfCoreWatershedSolver::LayeredFrontierCandidate,
+                false,
+            ),
+            None,
+            ObjectMarkerOutOfCoreTestInjections {
+                readback_failure: true,
+                submit_failure: false,
+            },
+        )
+    }
+
+    #[cfg(feature = "internal-candidate-tests")]
+    #[doc(hidden)]
+    pub fn new_object_marker_out_of_core_full_frame_hybrid_candidate_for_test<S, K>(
+        graph: RenderGraph,
+        input: motionforge_gpu::TextureId,
+        output: ObjectMarkerOutput,
+        descriptor: FrameDesc,
+        source: S,
+        sink: K,
+        options: ObjectMarkerOutOfCoreOptions,
+    ) -> Result<Self, ObjectMarkerOutOfCoreSessionError>
+    where
+        S: ObjectMarkerOutOfCorePageSource,
+        K: ObjectMarkerOutOfCoreResultSink,
+    {
+        Self::new_full_frame_hybrid_candidate_for_test(
+            graph, input, output, descriptor, source, sink, options, false,
+        )
+    }
+
+    #[cfg(feature = "internal-candidate-tests")]
+    #[doc(hidden)]
+    pub fn new_object_marker_out_of_core_full_frame_hybrid_candidate_with_readback_failure_for_test<
+        S,
+        K,
+    >(
+        graph: RenderGraph,
+        input: motionforge_gpu::TextureId,
+        output: ObjectMarkerOutput,
+        descriptor: FrameDesc,
+        source: S,
+        sink: K,
+        options: ObjectMarkerOutOfCoreOptions,
+    ) -> Result<Self, ObjectMarkerOutOfCoreSessionError>
+    where
+        S: ObjectMarkerOutOfCorePageSource,
+        K: ObjectMarkerOutOfCoreResultSink,
+    {
+        Self::new_full_frame_hybrid_candidate_for_test(
+            graph, input, output, descriptor, source, sink, options, true,
+        )
+    }
+
+    #[cfg(feature = "internal-candidate-tests")]
+    #[allow(clippy::too_many_arguments)]
+    fn new_full_frame_hybrid_candidate_for_test<S, K>(
+        graph: RenderGraph,
+        input: motionforge_gpu::TextureId,
+        output: ObjectMarkerOutput,
+        descriptor: FrameDesc,
+        source: S,
+        sink: K,
+        options: ObjectMarkerOutOfCoreOptions,
+        inject_readback_failure: bool,
+    ) -> Result<Self, ObjectMarkerOutOfCoreSessionError>
+    where
+        S: ObjectMarkerOutOfCorePageSource,
+        K: ObjectMarkerOutOfCoreResultSink,
+    {
+        let estimate = Self::preflight_object_marker_out_of_core_ref(
+            &graph,
+            input,
+            output,
+            descriptor,
+            options.clone(),
+        )?;
+        Self::new_object_marker_out_of_core_with_estimate(
+            descriptor,
+            output,
+            source,
+            sink,
+            options,
+            (
+                estimate,
+                if inject_readback_failure {
+                    ObjectMarkerOutOfCoreWatershedSolver::FullFrameHybridCandidateReadbackFailure
+                } else {
+                    ObjectMarkerOutOfCoreWatershedSolver::FullFrameHybridCandidate
+                },
+                false,
+            ),
+            None,
+            ObjectMarkerOutOfCoreTestInjections::default(),
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn new_object_marker_out_of_core_with_estimate<S, K>(
+        descriptor: FrameDesc,
+        output: ObjectMarkerOutput,
+        source: S,
+        sink: K,
+        options: ObjectMarkerOutOfCoreOptions,
+        execution: (
+            ObjectMarkerOutOfCorePayloadEstimate,
+            ObjectMarkerOutOfCoreWatershedSolver,
+            bool,
+        ),
+        resident_estimate: Option<ObjectMarkerOutOfCorePayloadEstimate>,
+        #[cfg(feature = "internal-candidate-tests")]
+        test_injections: ObjectMarkerOutOfCoreTestInjections,
+    ) -> Result<Self, ObjectMarkerOutOfCoreSessionError>
+    where
+        S: ObjectMarkerOutOfCorePageSource,
+        K: ObjectMarkerOutOfCoreResultSink,
+    {
+        let (estimate, watershed_solver, auto_hybrid_enabled) = execution;
+        let shared_reservation = options
+            .shared_resource_budget
+            .as_ref()
+            .map(|budget| budget.reserve(estimate.total_known_payload_bytes))
+            .transpose()?;
+        let placeholder_descriptor = descriptor.image;
+        let mut placeholder_graph = RenderGraph::new();
+        let placeholder_texture = placeholder_graph
+            .import_texture(placeholder_descriptor)
+            .map_err(|error| ObjectMarkerOutOfCoreSessionError::Execution(error.to_string()))?;
+        let placeholder_plan = placeholder_graph
+            .finish()
+            .map_err(|error| ObjectMarkerOutOfCoreSessionError::Execution(error.to_string()))?;
+        let compiled_plan = CompiledPlan {
+            plan: placeholder_plan,
+            input: placeholder_texture,
+            output: placeholder_texture,
+            output_desc: placeholder_descriptor,
+        };
+        let bindings = GraphOutputs::try_new(vec![OutputBinding::new(
+            "out_of_core_preflight",
+            OutputResource::Texture(placeholder_texture),
+        )])
+        .map_err(|error| ObjectMarkerOutOfCoreSessionError::Execution(error.to_string()))?;
+        let worker = ObjectMarkerOutOfCoreWorker::spawn(
+            source,
+            sink,
+            ObjectMarkerOutOfCoreJob {
+                width: descriptor.image.extent.width,
+                height: descriptor.image.extent.height,
+                format: descriptor.image.format,
+                descriptor,
+                config: output.config,
+                output,
+                options,
+                estimate,
+                resident_estimate,
+                watershed_solver,
+                auto_hybrid_enabled,
+                #[cfg(feature = "internal-candidate-tests")]
+                test_injections,
+            },
+            shared_reservation,
+        )?;
+        Ok(Self {
+            executor: None,
+            compiled_plan,
+            pending: VecDeque::new(),
+            pending_output_batches: VecDeque::new(),
+            input_pool: Vec::new(),
+            capacity: 1,
+            temporal: None,
+            buffer_output: None,
+            buffer_output_stream: None,
+            buffer_page_lease: None,
+            completed_buffer_stream_events: VecDeque::new(),
+            output_bindings: bindings,
+            output_ranges: vec![None],
+            host_staged: false,
+            known_payload_budget: None,
+            object_marker_paged: None,
+            object_marker_out_of_core: Some(worker),
+        })
+    }
+
+    /// Polls the out-of-core worker's coalesced progress or terminal transaction result.
+    pub fn poll_object_marker_out_of_core(
+        &mut self,
+    ) -> Result<Option<ObjectMarkerOutOfCoreEvent>, ObjectMarkerOutOfCoreSessionError> {
+        self.object_marker_out_of_core
+            .as_mut()
+            .ok_or(ObjectMarkerOutOfCoreSessionError::UnsupportedSessionOperation)?
+            .poll()
+    }
+
+    /// Requests cooperative cancellation of the out-of-core worker.
+    pub fn cancel_object_marker_out_of_core(
+        &mut self,
+    ) -> Result<(), ObjectMarkerOutOfCoreSessionError> {
+        self.object_marker_out_of_core
+            .as_ref()
+            .ok_or(ObjectMarkerOutOfCoreSessionError::UnsupportedSessionOperation)?
+            .cancel();
+        Ok(())
+    }
+
+    fn new_outputs_internal(
+        graph: RenderGraph,
+        input: motionforge_gpu::TextureId,
+        outputs: GraphOutputs,
+        capacity: usize,
+        budget: Option<KnownPayloadBudget>,
+        stream_page_bytes: Option<u64>,
+        backend: Option<WgpuBackend>,
+    ) -> Result<Self, ProcessingSessionError> {
         if capacity == 0 {
             return Err(ProcessingSessionError::QueueFull { capacity });
         }
         let (compiled_plan, output_ranges) = Self::compile_outputs_plan(graph, input, &outputs)?;
-        let backend = WgpuBackend::new()?.with_max_in_flight(capacity)?;
+        if let Some(budget) = budget {
+            Self::validate_compiled_outputs_budget(
+                &compiled_plan,
+                &outputs,
+                &output_ranges,
+                capacity,
+                stream_page_bytes,
+                budget,
+            )?;
+        }
+        let mut backend = match backend {
+            Some(backend) => backend.with_max_in_flight(capacity)?,
+            None => WgpuBackend::new()?.with_max_in_flight(capacity)?,
+        };
+        if let Some(budget) = budget {
+            backend.set_idle_pool_budget_bytes(Some(budget.max_idle_backend_pool_payload_bytes));
+        }
         Ok(Self {
-            executor: Executor::new(backend),
+            executor: Some(Executor::new(backend)),
             compiled_plan,
             pending: VecDeque::new(),
             pending_output_batches: VecDeque::new(),
@@ -1092,9 +3170,16 @@ impl GraphSession {
             capacity,
             temporal: None,
             buffer_output: None,
+            buffer_output_stream: stream_page_bytes
+                .map(|page_bytes| BufferOutputStreamConfig { page_bytes }),
+            buffer_page_lease: None,
+            completed_buffer_stream_events: VecDeque::new(),
             output_bindings: outputs,
             output_ranges,
             host_staged: false,
+            known_payload_budget: budget,
+            object_marker_paged: None,
+            object_marker_out_of_core: None,
         })
     }
 
@@ -1120,7 +3205,7 @@ impl GraphSession {
         )])
         .expect("single output binding has a valid name");
         Ok(Self {
-            executor: Executor::new(backend),
+            executor: Some(Executor::new(backend)),
             compiled_plan,
             pending: VecDeque::new(),
             pending_output_batches: VecDeque::new(),
@@ -1128,9 +3213,15 @@ impl GraphSession {
             capacity,
             temporal: None,
             buffer_output: None,
+            buffer_output_stream: None,
+            buffer_page_lease: None,
+            completed_buffer_stream_events: VecDeque::new(),
             output_bindings: outputs,
             output_ranges: vec![None],
             host_staged: true,
+            known_payload_budget: None,
+            object_marker_paged: None,
+            object_marker_out_of_core: None,
         })
     }
 
@@ -1149,6 +3240,100 @@ impl GraphSession {
         Self::new_outputs(graph, input, outputs, capacity).map_err(map_legacy_output_binding_error)
     }
 
+    /// Creates a bounded session only when its selected execution payload fits `limit_bytes`.
+    ///
+    /// Budget validation completes before wgpu backend creation. The estimate covers logical
+    /// texture slots, additional allocations for the selected output, graph buffers, and aligned
+    /// uniform buffers; it excludes transfer staging, host retention, allocator overhead, and
+    /// opaque driver residency.
+    pub fn new_with_plan_payload_budget(
+        graph: RenderGraph,
+        input: motionforge_gpu::TextureId,
+        output: motionforge_gpu::TextureId,
+        capacity: usize,
+        limit_bytes: u64,
+    ) -> Result<Self, ProcessingSessionError> {
+        if capacity == 0 {
+            return Err(ProcessingSessionError::QueueFull { capacity });
+        }
+        let (compiled_plan, _) = Self::compile_plan(graph, input, output, false)?;
+        Self::check_payload_budget(&compiled_plan.plan, output, limit_bytes)?;
+        let outputs = GraphOutputs::try_new(vec![OutputBinding::new(
+            "output",
+            OutputResource::Texture(output),
+        )])
+        .expect("single output binding has a valid name");
+        let backend = WgpuBackend::new()?.with_max_in_flight(capacity)?;
+        Ok(Self {
+            executor: Some(Executor::new(backend)),
+            compiled_plan,
+            pending: VecDeque::new(),
+            pending_output_batches: VecDeque::new(),
+            input_pool: Vec::new(),
+            capacity,
+            temporal: None,
+            buffer_output: None,
+            buffer_output_stream: None,
+            buffer_page_lease: None,
+            completed_buffer_stream_events: VecDeque::new(),
+            output_bindings: outputs,
+            output_ranges: vec![None],
+            host_staged: false,
+            known_payload_budget: None,
+            object_marker_paged: None,
+            object_marker_out_of_core: None,
+        })
+    }
+
+    /// Creates a bounded session only when estimated execution payload fits the capacity budget.
+    ///
+    /// The checked estimate is multiplied by `capacity` before creating the wgpu backend. It
+    /// includes selected-output pinning and aligned uniforms, but excludes host vectors,
+    /// transfer staging, idle pools, temporal-history ownership, and opaque driver residency.
+    pub fn new_with_in_flight_plan_payload_budget(
+        graph: RenderGraph,
+        input: motionforge_gpu::TextureId,
+        output: motionforge_gpu::TextureId,
+        capacity: usize,
+        limit_bytes: u64,
+    ) -> Result<Self, ProcessingSessionError> {
+        if capacity == 0 {
+            return Err(ProcessingSessionError::QueueFull { capacity });
+        }
+        let (compiled_plan, _) = Self::compile_plan(graph, input, output, false)?;
+        Self::check_in_flight_plan_payload_budget(
+            &compiled_plan.plan,
+            output,
+            capacity,
+            limit_bytes,
+        )?;
+        let outputs = GraphOutputs::try_new(vec![OutputBinding::new(
+            "output",
+            OutputResource::Texture(output),
+        )])
+        .expect("single output binding has a valid name");
+        let backend = WgpuBackend::new()?.with_max_in_flight(capacity)?;
+        Ok(Self {
+            executor: Some(Executor::new(backend)),
+            compiled_plan,
+            pending: VecDeque::new(),
+            pending_output_batches: VecDeque::new(),
+            input_pool: Vec::new(),
+            capacity,
+            temporal: None,
+            buffer_output: None,
+            buffer_output_stream: None,
+            buffer_page_lease: None,
+            completed_buffer_stream_events: VecDeque::new(),
+            output_bindings: outputs,
+            output_ranges: vec![None],
+            host_staged: false,
+            known_payload_budget: None,
+            object_marker_paged: None,
+            object_marker_out_of_core: None,
+        })
+    }
+
     /// Creates a bounded session whose typed result is an asynchronous storage-buffer readback.
     ///
     /// This is a single-output session: it accepts one texture upload per submission and returns
@@ -1161,12 +3346,42 @@ impl GraphSession {
         range: BufferRange,
         capacity: usize,
     ) -> Result<Self, ProcessingSessionError> {
+        Self::new_buffer_output_with_optional_backend(graph, input, output, range, capacity, None)
+    }
+
+    pub(crate) fn new_buffer_output_with_backend(
+        graph: RenderGraph,
+        input: motionforge_gpu::TextureId,
+        output: BufferId,
+        range: BufferRange,
+        capacity: usize,
+        backend: WgpuBackend,
+    ) -> Result<Self, ProcessingSessionError> {
+        Self::new_buffer_output_with_optional_backend(
+            graph,
+            input,
+            output,
+            range,
+            capacity,
+            Some(backend),
+        )
+    }
+
+    fn new_buffer_output_with_optional_backend(
+        graph: RenderGraph,
+        input: motionforge_gpu::TextureId,
+        output: BufferId,
+        range: BufferRange,
+        capacity: usize,
+        backend: Option<WgpuBackend>,
+    ) -> Result<Self, ProcessingSessionError> {
         let outputs = GraphOutputs::try_new(vec![OutputBinding::new(
             "output",
             OutputResource::Buffer(output),
         )])
         .expect("single output binding has a valid name");
-        let mut session = Self::new_outputs(graph, input, outputs, capacity)?;
+        let mut session =
+            Self::new_outputs_internal(graph, input, outputs, capacity, None, None, backend)?;
         let descriptor = session
             .compiled_plan
             .plan
@@ -1191,6 +3406,135 @@ impl GraphSession {
         Ok(session)
     }
 
+    /// Creates a bounded graph session that reads a selected storage-buffer range in pages.
+    ///
+    /// The graph runs once per submitted frame. Each call to [`Self::poll_buffer_page`] returns
+    /// at most one range, and the next range is not scheduled until the returned page is dropped.
+    /// `page_bytes` must be nonzero and aligned to the backend's four-byte copy requirement.
+    pub fn new_buffer_output_stream(
+        graph: RenderGraph,
+        input: motionforge_gpu::TextureId,
+        output: BufferId,
+        range: BufferRange,
+        page_bytes: u64,
+        capacity: usize,
+    ) -> Result<Self, ProcessingSessionError> {
+        if page_bytes == 0 || !page_bytes.is_multiple_of(4) {
+            return Err(ProcessingSessionError::BufferReadbackAlignment {
+                offset: 0,
+                size: page_bytes,
+            });
+        }
+        let mut session = Self::new_buffer_output(graph, input, output, range, capacity)?;
+        session.buffer_output_stream = Some(BufferOutputStreamConfig { page_bytes });
+        Ok(session)
+    }
+
+    pub(crate) fn new_buffer_output_stream_with_backend(
+        graph: RenderGraph,
+        input: motionforge_gpu::TextureId,
+        output: BufferId,
+        range: BufferRange,
+        page_bytes: u64,
+        capacity: usize,
+        backend: WgpuBackend,
+    ) -> Result<Self, ProcessingSessionError> {
+        if page_bytes == 0 || !page_bytes.is_multiple_of(4) {
+            return Err(ProcessingSessionError::BufferReadbackAlignment {
+                offset: 0,
+                size: page_bytes,
+            });
+        }
+        let outputs = GraphOutputs::try_new(vec![
+            OutputBinding::new("output", OutputResource::Buffer(output)).with_buffer_range(range),
+        ])
+        .expect("single output binding has a valid name");
+        let mut session = Self::new_outputs_internal(
+            graph,
+            input,
+            outputs,
+            capacity,
+            None,
+            Some(page_bytes),
+            Some(backend),
+        )?;
+        let descriptor = session
+            .compiled_plan
+            .plan
+            .buffers()
+            .iter()
+            .find(|resource| resource.id == output)
+            .expect("validated buffer output")
+            .desc;
+        range.validate(descriptor)?;
+        if range.size == 0 || !range.offset.is_multiple_of(4) || !range.size.is_multiple_of(4) {
+            return Err(ProcessingSessionError::BufferReadbackAlignment {
+                offset: range.offset,
+                size: range.size,
+            });
+        }
+        session.output_ranges[0] = Some(range);
+        session.buffer_output = Some(BufferOutputSelection {
+            buffer: output,
+            descriptor,
+            range,
+        });
+        Ok(session)
+    }
+
+    /// Creates a paged buffer-output session after known payload preflight and before backend
+    /// creation. The budget reserves one page per in-flight slot rather than the entire range.
+    pub fn new_buffer_output_stream_with_known_payload_budget(
+        graph: RenderGraph,
+        input: motionforge_gpu::TextureId,
+        output: BufferId,
+        range: BufferRange,
+        page_bytes: u64,
+        capacity: usize,
+        budget: KnownPayloadBudget,
+    ) -> Result<Self, ProcessingSessionError> {
+        if page_bytes == 0 || !page_bytes.is_multiple_of(4) {
+            return Err(ProcessingSessionError::BufferReadbackAlignment {
+                offset: 0,
+                size: page_bytes,
+            });
+        }
+        let outputs = GraphOutputs::try_new(vec![
+            OutputBinding::new("output", OutputResource::Buffer(output)).with_buffer_range(range),
+        ])
+        .expect("single output binding has a valid name");
+        let mut session = Self::new_outputs_internal(
+            graph,
+            input,
+            outputs,
+            capacity,
+            Some(budget),
+            Some(page_bytes),
+            None,
+        )?;
+        let descriptor = session
+            .compiled_plan
+            .plan
+            .buffers()
+            .iter()
+            .find(|resource| resource.id == output)
+            .expect("validated buffer output")
+            .desc;
+        range.validate(descriptor)?;
+        if range.size == 0 || !range.offset.is_multiple_of(4) || !range.size.is_multiple_of(4) {
+            return Err(ProcessingSessionError::BufferReadbackAlignment {
+                offset: range.offset,
+                size: range.size,
+            });
+        }
+        session.buffer_output = Some(BufferOutputSelection {
+            buffer: output,
+            descriptor,
+            range,
+        });
+        Ok(session)
+    }
+
     /// Creates a bounded temporal graph session with GPU-resident history.
     pub fn new_temporal(
         graph: RenderGraph,
@@ -1201,7 +3545,40 @@ impl GraphSession {
         timestamp_tolerance: f64,
         requirements: TemporalRequirements,
     ) -> Result<Self, ProcessingSessionError> {
-        Self::validate_temporal_options(capacity, requirements)?;
+        Self::new_temporal_internal(
+            graph,
+            input,
+            output,
+            TemporalSessionOptions {
+                capacity,
+                frame_duration,
+                timestamp_tolerance,
+                requirements,
+            },
+            None,
+        )
+    }
+
+    /// Creates a temporal session after checking known payload limits before backend or history
+    /// allocation.
+    pub fn new_temporal_with_known_payload_budget(
+        graph: RenderGraph,
+        input: motionforge_gpu::TextureId,
+        output: motionforge_gpu::TextureId,
+        options: TemporalSessionOptions,
+        budget: KnownPayloadBudget,
+    ) -> Result<Self, ProcessingSessionError> {
+        Self::new_temporal_internal(graph, input, output, options, Some(budget))
+    }
+
+    fn new_temporal_internal(
+        graph: RenderGraph,
+        input: motionforge_gpu::TextureId,
+        output: motionforge_gpu::TextureId,
+        options: TemporalSessionOptions,
+        budget: Option<KnownPayloadBudget>,
+    ) -> Result<Self, ProcessingSessionError> {
+        Self::validate_temporal_options(options.capacity, options.requirements)?;
         let (compiled_plan, _) = Self::compile_plan(graph, input, output, true)?;
         let history_texture = compiled_plan
             .plan
@@ -1211,7 +3588,6 @@ impl GraphSession {
             .ok_or(ProcessingSessionError::TemporalConfiguration {
                 reason: TemporalConfigurationError::HistoryCountMustBeOne,
             })?;
-        let backend = WgpuBackend::new()?.with_max_in_flight(capacity)?;
         let history_desc = compiled_plan
             .plan
             .textures()
@@ -1219,26 +3595,90 @@ impl GraphSession {
             .find(|resource| resource.id == history_texture)
             .expect("validated history texture")
             .desc;
+        if let Some(budget) = budget {
+            let estimate = compiled_plan
+                .plan
+                .known_execution_payload_estimate(&[output])
+                .map_err(ProcessingSessionError::PayloadEstimate)?;
+            let per_frame_plan = estimate
+                .total_bytes
+                .checked_sub(estimate.history_texture_bytes)
+                .ok_or(ProcessingSessionError::PayloadEstimate(
+                    motionforge_gpu::KnownPayloadEstimateError::TotalOverflow,
+                ))?;
+            let history_bytes = u64::try_from(history_desc.byte_size().ok_or(
+                ProcessingSessionError::PayloadEstimate(
+                    motionforge_gpu::KnownPayloadEstimateError::TextureSizeOverflow,
+                ),
+            )?)
+            .map_err(|_| {
+                ProcessingSessionError::PayloadEstimate(
+                    motionforge_gpu::KnownPayloadEstimateError::TextureSizeOverflow,
+                )
+            })?;
+            let active_gpu = Self::checked_payload_add(
+                Self::checked_budget_capacity(per_frame_plan, options.capacity)?,
+                history_bytes,
+            )?;
+            let mut staging_per_frame =
+                Self::texture_readback_staging_bytes(compiled_plan.output_desc)?;
+            let mut host_output_per_frame =
+                u64::try_from(compiled_plan.output_desc.byte_size().ok_or(
+                    ProcessingSessionError::PayloadEstimate(
+                        motionforge_gpu::KnownPayloadEstimateError::TextureSizeOverflow,
+                    ),
+                )?)
+                .map_err(|_| {
+                    ProcessingSessionError::PayloadEstimate(
+                        motionforge_gpu::KnownPayloadEstimateError::TextureSizeOverflow,
+                    )
+                })?;
+            if !compiled_plan.plan.runtime_repeat_regions().is_empty() {
+                staging_per_frame = staging_per_frame.max(4);
+                host_output_per_frame = host_output_per_frame.max(4);
+            }
+            let transfer_staging =
+                Self::checked_budget_capacity(staging_per_frame, options.capacity)?;
+            let current_upload = Self::estimate_known_upload_capacity(&compiled_plan.plan, &[])?;
+            let host_owned = Self::checked_payload_add(
+                current_upload,
+                Self::checked_budget_capacity(host_output_per_frame, options.capacity)?,
+            )?;
+            Self::validate_known_payload_budget(
+                budget,
+                active_gpu,
+                transfer_staging,
+                current_upload,
+                host_owned,
+            )?;
+        }
+        let mut backend = WgpuBackend::new()?.with_max_in_flight(options.capacity)?;
+        if let Some(budget) = budget {
+            backend.set_idle_pool_budget_bytes(Some(budget.max_idle_backend_pool_payload_bytes));
+        }
         let temporal = GpuTemporalSession::new(
             &backend,
             history_desc,
             1,
-            frame_duration,
-            timestamp_tolerance,
-            requirements,
+            options.frame_duration,
+            options.timestamp_tolerance,
+            options.requirements,
         )?;
         Ok(Self {
-            executor: Executor::new(backend),
+            executor: Some(Executor::new(backend)),
             compiled_plan,
             pending: VecDeque::new(),
             pending_output_batches: VecDeque::new(),
             input_pool: Vec::new(),
-            capacity,
+            capacity: options.capacity,
             temporal: Some(TemporalRuntime {
                 session: temporal,
                 history_texture,
             }),
             buffer_output: None,
+            buffer_output_stream: None,
+            buffer_page_lease: None,
+            completed_buffer_stream_events: VecDeque::new(),
             output_bindings: GraphOutputs::try_new(vec![OutputBinding::new(
                 "output",
                 OutputResource::Texture(output),
@@ -1246,6 +3686,9 @@ impl GraphSession {
             .expect("single output binding has a valid name"),
             output_ranges: vec![None],
             host_staged: false,
+            known_payload_budget: budget,
+            object_marker_paged: None,
+            object_marker_out_of_core: None,
         })
     }
 
@@ -1254,9 +3697,310 @@ impl GraphSession {
         self.capacity
     }
 
-    /// Returns the number of frames waiting for ordered completion.
+    /// Sets the wgpu idle-resource-pool payload budget for this session's backend.
+    ///
+    /// This limits known bytes retained after completed work. Active frame resources, pending
+    /// submissions, host input/output storage, and driver-private overhead remain outside the cap.
+    /// When a [`KnownPayloadBudget`] is attached, this setting can only tighten its idle-pool
+    /// limit; requesting a larger or unlimited pool retains the configured maximum.
+    pub fn set_idle_pool_budget_bytes(
+        &mut self,
+        budget_bytes: Option<u64>,
+    ) -> Result<(), ProcessingSessionError> {
+        let budget_bytes = self.known_payload_budget.map_or(budget_bytes, |budget| {
+            Some(
+                budget_bytes.map_or(budget.max_idle_backend_pool_payload_bytes, |requested| {
+                    requested.min(budget.max_idle_backend_pool_payload_bytes)
+                }),
+            )
+        });
+        self.executor
+            .as_mut()
+            .ok_or(ProcessingSessionError::UnsupportedCapability {
+                capability: SessionCapability::OutOfCoreObjectMarker,
+            })?
+            .backend_mut()
+            .set_idle_pool_budget_bytes(budget_bytes);
+        Ok(())
+    }
+
+    /// Returns the known payload currently retained by this session's idle wgpu resource pools.
+    pub fn known_idle_pool_payload_bytes(&self) -> u64 {
+        let Some(executor) = self.executor.as_ref() else {
+            return 0;
+        };
+        let child_pool_bytes =
+            self.object_marker_paged
+                .as_ref()
+                .map_or(0, |pipeline| match &pipeline.phase {
+                    ObjectMarkerPagedPhase::Watershed { pager, .. } => {
+                        pager.known_idle_pool_payload_bytes()
+                    }
+                    ObjectMarkerPagedPhase::Contours { session, .. } => {
+                        session.executor().backend().known_idle_pool_payload_bytes()
+                    }
+                    ObjectMarkerPagedPhase::Ready | ObjectMarkerPagedPhase::Upstream => 0,
+                });
+        executor
+            .backend()
+            .known_idle_pool_payload_bytes()
+            .saturating_add(child_pool_bytes)
+    }
+
+    /// Reports graph, upload-vector, readback, temporal-history, and idle-pool payload currently
+    /// known to the session.
+    ///
+    /// The plan term reserves each configured in-flight slot using its selected output bindings.
+    /// Host uploads and materialized outputs use observable `Vec::capacity`; pending readback
+    /// staging uses the backend ticket's exact buffer size. Explicit host-staged execution,
+    /// paged Object Marker child phases, queue/driver-private upload staging, and allocator slack
+    /// remain outside this partial report. The paged Object Marker mode returns a typed unsupported
+    /// result until its cross-phase ledger is available.
+    pub fn known_payload_estimate(
+        &self,
+    ) -> Result<KnownSessionPayloadEstimate, ProcessingSessionError> {
+        self.require_standard_executor()?;
+        if self.host_staged {
+            return Err(ProcessingSessionError::UnsupportedCapability {
+                capability: SessionCapability::ExternalExecution,
+            });
+        }
+        if self.object_marker_paged.is_some() {
+            return Err(ProcessingSessionError::UnsupportedCapability {
+                capability: SessionCapability::PagedObjectMarker,
+            });
+        }
+        let pinned_textures = self
+            .output_bindings
+            .bindings()
+            .iter()
+            .filter_map(|binding| match binding.resource {
+                OutputResource::Texture(texture) => Some(texture),
+                OutputResource::Buffer(_)
+                | OutputResource::Tensor(_)
+                | OutputResource::External(_) => None,
+            })
+            .collect::<Vec<_>>();
+        let estimate = self
+            .compiled_plan
+            .plan
+            .known_execution_payload_estimate(&pinned_textures)
+            .map_err(ProcessingSessionError::PayloadEstimate)?;
+        let per_frame_plan_bytes = estimate
+            .total_bytes
+            .checked_sub(estimate.history_texture_bytes)
+            .ok_or(ProcessingSessionError::PayloadEstimate(
+                motionforge_gpu::KnownPayloadEstimateError::TotalOverflow,
+            ))?;
+        let capacity = u64::try_from(self.capacity).map_err(|_| {
+            ProcessingSessionError::PayloadEstimate(
+                motionforge_gpu::KnownPayloadEstimateError::TotalOverflow,
+            )
+        })?;
+        let in_flight_plan_bytes = per_frame_plan_bytes.checked_mul(capacity).ok_or(
+            ProcessingSessionError::PayloadEstimate(
+                motionforge_gpu::KnownPayloadEstimateError::TotalOverflow,
+            ),
+        )?;
+        let temporal_history_bytes = if let Some(temporal) = &self.temporal {
+            let history = temporal.session.history();
+            let per_history_texture = u64::try_from(history.descriptor().byte_size().ok_or(
+                ProcessingSessionError::PayloadEstimate(
+                    motionforge_gpu::KnownPayloadEstimateError::TextureSizeOverflow,
+                ),
+            )?)
+            .map_err(|_| {
+                ProcessingSessionError::PayloadEstimate(
+                    motionforge_gpu::KnownPayloadEstimateError::TextureSizeOverflow,
+                )
+            })?;
+            per_history_texture
+                .checked_mul(u64::try_from(history.capacity()).map_err(|_| {
+                    ProcessingSessionError::PayloadEstimate(
+                        motionforge_gpu::KnownPayloadEstimateError::TotalOverflow,
+                    )
+                })?)
+                .ok_or(ProcessingSessionError::PayloadEstimate(
+                    motionforge_gpu::KnownPayloadEstimateError::TotalOverflow,
+                ))?
+        } else {
+            0
+        };
+        let retained_upload_capacity_bytes =
+            Self::estimate_known_upload_capacity(&self.compiled_plan.plan, &self.input_pool)?;
+        let active_readback_staging_bytes = self.known_pending_readback_staging_bytes()?;
+        let retained_host_output_capacity_bytes =
+            self.known_retained_host_output_capacity_bytes()?;
+        let idle_pool_bytes = self
+            .executor
+            .as_ref()
+            .expect("guarded standard session executor")
+            .backend()
+            .known_idle_pool_payload_bytes();
+        let total_bytes = Self::checked_payload_add(
+            Self::checked_payload_add(
+                Self::checked_payload_add(
+                    Self::checked_payload_add(
+                        Self::checked_payload_add(in_flight_plan_bytes, temporal_history_bytes)?,
+                        retained_upload_capacity_bytes,
+                    )?,
+                    active_readback_staging_bytes,
+                )?,
+                retained_host_output_capacity_bytes,
+            )?,
+            idle_pool_bytes,
+        )?;
+        Ok(KnownSessionPayloadEstimate {
+            in_flight_plan_bytes,
+            temporal_history_bytes,
+            retained_upload_capacity_bytes,
+            active_readback_staging_bytes,
+            retained_host_output_capacity_bytes,
+            idle_pool_bytes,
+            total_bytes,
+        })
+    }
+
+    /// Attaches category-specific known-payload limits before subsequent frame submissions.
+    ///
+    /// Active GPU resources use a checked plan descriptor reservation across capacity. Transfer
+    /// and host output budgets reserve the worst output phase per slot, including padded texture
+    /// readbacks and sequential runtime-status phases. Upload Vec capacity is checked again before
+    /// replacing the graph input. Idle backend pools receive the corresponding byte cap. The
+    /// limits exclude opaque queue/driver staging and native allocation overhead.
+    pub fn with_known_payload_budget(
+        mut self,
+        budget: KnownPayloadBudget,
+    ) -> Result<Self, ProcessingSessionError> {
+        self.require_standard_executor()?;
+        if self.host_staged {
+            return Err(ProcessingSessionError::UnsupportedCapability {
+                capability: SessionCapability::ExternalExecution,
+            });
+        }
+        let (active_gpu, transfer_staging, current_upload, host_owned) =
+            self.known_budget_requirements()?;
+        if active_gpu > budget.max_active_gpu_payload_bytes {
+            return Err(Self::budget_error(
+                KnownPayloadBudgetCategory::ActiveGpu,
+                0,
+                active_gpu,
+                budget.max_active_gpu_payload_bytes,
+            ));
+        }
+        if transfer_staging > budget.max_transfer_staging_bytes {
+            return Err(Self::budget_error(
+                KnownPayloadBudgetCategory::TransferStaging,
+                0,
+                transfer_staging,
+                budget.max_transfer_staging_bytes,
+            ));
+        }
+        if host_owned > budget.max_host_owned_payload_bytes {
+            let output_reservation = host_owned.checked_sub(current_upload).ok_or(
+                ProcessingSessionError::PayloadEstimate(
+                    motionforge_gpu::KnownPayloadEstimateError::TotalOverflow,
+                ),
+            )?;
+            return Err(Self::budget_error(
+                KnownPayloadBudgetCategory::HostOwned,
+                current_upload,
+                output_reservation,
+                budget.max_host_owned_payload_bytes,
+            ));
+        }
+        self.executor
+            .as_mut()
+            .expect("guarded standard session executor")
+            .backend_mut()
+            .set_idle_pool_budget_bytes(Some(budget.max_idle_backend_pool_payload_bytes));
+        self.known_payload_budget = Some(budget);
+        Ok(self)
+    }
+
+    /// Returns the number of frames occupying session capacity.
+    ///
+    /// For paged buffer streams, unread terminal events continue to occupy capacity until polled.
     pub fn pending_len(&self) -> usize {
-        self.pending.len() + self.pending_output_batches.len()
+        if self.object_marker_out_of_core.is_some() {
+            return 1;
+        }
+        let pipeline_pending = self
+            .object_marker_paged
+            .as_ref()
+            .is_some_and(|pipeline| !matches!(&pipeline.phase, ObjectMarkerPagedPhase::Ready));
+        if self.buffer_output_stream.is_some() {
+            (self.pending_output_batches.len() + self.completed_buffer_stream_events.len())
+                .max(usize::from(pipeline_pending))
+        } else {
+            (self.pending.len() + self.pending_output_batches.len())
+                .max(usize::from(pipeline_pending))
+        }
+    }
+
+    #[cfg(all(test, feature = "internal-candidate-tests"))]
+    pub(crate) fn set_front_runtime_repeat_budget_for_test(&mut self, maximum_repeats: u64) {
+        let pending = self
+            .pending_output_batches
+            .front_mut()
+            .expect("test repeat limit requires a submitted output batch");
+        assert!(
+            pending.runtime_region_index.is_some(),
+            "test repeat limit requires an active runtime region"
+        );
+        pending.runtime_repeats_remaining = maximum_repeats;
+    }
+
+    #[cfg(feature = "internal-candidate-tests")]
+    pub(crate) fn inject_next_output_readback_failure_for_test(&mut self) {
+        self.pending_output_batches
+            .front_mut()
+            .expect("test readback failure requires a submitted output batch")
+            .fail_next_readback_for_test = true;
+    }
+
+    #[cfg(all(test, feature = "internal-candidate-tests"))]
+    fn set_object_marker_paged_generation_limit_for_test(&mut self, generation_limit: u32) {
+        self.object_marker_paged
+            .as_mut()
+            .expect("test generation limit requires paged Object Marker mode")
+            .watershed_generation_limit_for_test = Some(generation_limit);
+    }
+
+    #[cfg(all(test, feature = "internal-candidate-tests"))]
+    fn inject_next_object_marker_paged_readback_failure_for_test(&mut self) {
+        self.object_marker_paged
+            .as_mut()
+            .expect("test readback failure requires paged Object Marker mode")
+            .inject_page_readback_failure_for_test = true;
+    }
+
+    /// Requests cancellation of the active paged Object Marker frame.
+    ///
+    /// Any submitted upstream or contour work is retired before the next poll returns the typed
+    /// cancellation error. No intermediate or partial labels are published.
+    pub fn cancel_object_marker_paged(&mut self) -> Result<(), ProcessingSessionError> {
+        let Some(pipeline) = self.object_marker_paged.as_mut() else {
+            return Err(ProcessingSessionError::UnsupportedCapability {
+                capability: SessionCapability::PagedObjectMarker,
+            });
+        };
+        pipeline.cancellation.cancel();
+        Ok(())
+    }
+
+    /// Returns the current phase when this is a paged Object Marker session.
+    pub fn object_marker_paged_progress(&self) -> Option<ObjectMarkerPagedProgress> {
+        let pipeline = self.object_marker_paged.as_ref()?;
+        Some(match &pipeline.phase {
+            ObjectMarkerPagedPhase::Ready => ObjectMarkerPagedProgress::Ready,
+            ObjectMarkerPagedPhase::Upstream => ObjectMarkerPagedProgress::Upstream,
+            ObjectMarkerPagedPhase::Watershed { pager, .. } if pager.has_pending_page() => {
+                ObjectMarkerPagedProgress::WatershedPageInFlight
+            }
+            ObjectMarkerPagedPhase::Watershed { .. } => ObjectMarkerPagedProgress::Watershed,
+            ObjectMarkerPagedPhase::Contours { .. } => ObjectMarkerPagedProgress::Contours,
+        })
     }
 
     /// Returns the selected buffer output contract for a buffer-output session.
@@ -1366,6 +4110,7 @@ impl GraphSession {
         descriptor: FrameDesc,
         pixels: Vec<u8>,
     ) -> Result<(), ProcessingSessionError> {
+        self.require_standard_executor()?;
         if self.host_staged {
             return Err(ProcessingSessionError::UnsupportedCapability {
                 capability: SessionCapability::ExternalExecution,
@@ -1376,7 +4121,7 @@ impl GraphSession {
                 capability: SessionCapability::TemporalHistory,
             });
         }
-        if self.pending_output_batches.len() >= self.capacity {
+        if self.pending_len() >= self.capacity {
             return Err(ProcessingSessionError::QueueFull {
                 capacity: self.capacity,
             });
@@ -1393,75 +4138,145 @@ impl GraphSession {
             })
             .map_err(ProcessingSessionError::from)?;
         Self::validate_frame(&descriptor, pixels.len(), input_desc)?;
+        let input_bytes = pixels.len();
+        if self.object_marker_paged.is_some() {
+            let input_capacity = Self::checked_capacity_bytes(pixels.capacity())?;
+            let budget = self
+                .known_payload_budget
+                .expect("paged Object Marker sessions always carry their constructor budget");
+            let current_upload =
+                Self::estimate_known_upload_capacity(&self.compiled_plan.plan, &self.input_pool)?;
+            let current_input_upload = self
+                .compiled_plan
+                .plan
+                .passes()
+                .iter()
+                .find_map(|pass| match pass {
+                    Pass::Upload { texture, data } if *texture == self.compiled_plan.input => {
+                        Some(data.capacity())
+                    }
+                    Pass::Upload { .. }
+                    | Pass::BufferUpload { .. }
+                    | Pass::Compute(_)
+                    | Pass::MixedCompute(_)
+                    | Pass::BufferCompute(_)
+                    | Pass::IndirectBufferCompute(_)
+                    | Pass::ExternalInference(_) => None,
+                })
+                .ok_or(GraphError::MissingUpload {
+                    texture: self.compiled_plan.input,
+                })
+                .map_err(ProcessingSessionError::from)?;
+            let projected_upload = if self.input_pool.len() < self.capacity {
+                Self::checked_payload_add(current_upload, input_capacity)?
+            } else {
+                current_upload
+                    .checked_sub(Self::checked_capacity_bytes(current_input_upload)?)
+                    .and_then(|bytes| bytes.checked_add(input_capacity))
+                    .ok_or(ProcessingSessionError::PayloadEstimate(
+                        motionforge_gpu::KnownPayloadEstimateError::TotalOverflow,
+                    ))?
+            };
+            let (_, host_output) = self.known_output_reservations_per_frame()?;
+            let current_host = Self::checked_payload_add(current_upload, host_output)?;
+            let projected_host = Self::checked_payload_add(projected_upload, host_output)?;
+            if projected_host > budget.max_host_owned_payload_bytes {
+                return Err(ProcessingSessionError::KnownPayloadBudgetExceeded {
+                    category: KnownPayloadBudgetCategory::HostOwned,
+                    current_bytes: current_host,
+                    requested_bytes: projected_host.saturating_sub(current_host),
+                    maximum_bytes: budget.max_host_owned_payload_bytes,
+                });
+            }
+        } else {
+            self.check_known_payload_budget_for_input(pixels.capacity(), false)?;
+        }
         let previous_pixels = self
             .compiled_plan
             .plan
-            .replace_upload(self.compiled_plan.input, pixels.clone())?;
-        self.input_pool.push(previous_pixels);
+            .replace_upload(self.compiled_plan.input, pixels)?;
+        self.recycle_input_buffer(previous_pixels);
 
-        let runtime_region_index = match self.compiled_plan.plan.runtime_repeat_regions().len() {
-            0 => None,
-            1 => Some(0),
-            _ => {
-                return Err(ProcessingSessionError::UnsupportedCapability {
-                    capability: SessionCapability::MultipleRuntimeRepeatRegions,
-                });
+        let runtime_region_index =
+            (!self.compiled_plan.plan.runtime_repeat_regions().is_empty()).then_some(0);
+        let mut requests = Vec::with_capacity(self.output_bindings.bindings().len());
+        if self.buffer_output_stream.is_none() {
+            for (binding, range) in self
+                .output_bindings
+                .bindings()
+                .iter()
+                .zip(self.output_ranges.iter())
+            {
+                match binding.resource {
+                    OutputResource::Texture(texture) => {
+                        let descriptor = self
+                            .compiled_plan
+                            .plan
+                            .textures()
+                            .iter()
+                            .find(|resource| resource.id == texture)
+                            .expect("validated output texture")
+                            .desc;
+                        requests.push(OutputReadbackRequest::Texture {
+                            texture,
+                            width: descriptor.extent.width,
+                            height: descriptor.extent.height,
+                        });
+                    }
+                    OutputResource::Buffer(buffer) => {
+                        requests.push(OutputReadbackRequest::Buffer {
+                            buffer,
+                            range: range.expect("validated buffer output range").offset
+                                ..range.expect("validated buffer output range").offset
+                                    + range.expect("validated buffer output range").size,
+                        })
+                    }
+                    OutputResource::Tensor(_) | OutputResource::External(_) => {
+                        return Err(ProcessingSessionError::UnsupportedCapability {
+                            capability: SessionCapability::Tensors,
+                        });
+                    }
+                }
             }
+        }
+        let (submission, tickets, status_only) = if let Some(index) = runtime_region_index {
+            let (submission, ticket) = self
+                .executor
+                .as_mut()
+                .expect("guarded standard session executor")
+                .backend_mut()
+                .execute_runtime_repeat_initial_segment(
+                    &descriptor,
+                    &self.compiled_plan.plan,
+                    index,
+                )?;
+            (submission, vec![ticket], true)
+        } else if self.buffer_output_stream.is_some() {
+            let submission = self
+                .executor
+                .as_mut()
+                .expect("guarded standard session executor")
+                .backend_mut()
+                .execute_for_buffer_output_stream(&descriptor, &self.compiled_plan.plan)?;
+            (submission, Vec::new(), false)
+        } else {
+            let (submission, tickets) = self
+                .executor
+                .as_mut()
+                .expect("guarded standard session executor")
+                .backend_mut()
+                .execute_with_output_readbacks(&descriptor, &self.compiled_plan.plan, &requests)?;
+            (submission, tickets, false)
         };
-        let mut requests = Vec::with_capacity(
-            self.output_bindings.bindings().len() + usize::from(runtime_region_index.is_some()),
-        );
-        for (binding, range) in self
-            .output_bindings
-            .bindings()
-            .iter()
-            .zip(self.output_ranges.iter())
-        {
-            match binding.resource {
-                OutputResource::Texture(texture) => {
-                    let descriptor = self
-                        .compiled_plan
-                        .plan
-                        .textures()
-                        .iter()
-                        .find(|resource| resource.id == texture)
-                        .expect("validated output texture")
-                        .desc;
-                    requests.push(OutputReadbackRequest::Texture {
-                        texture,
-                        width: descriptor.extent.width,
-                        height: descriptor.extent.height,
-                    });
-                }
-                OutputResource::Buffer(buffer) => requests.push(OutputReadbackRequest::Buffer {
-                    buffer,
-                    range: range.expect("validated buffer output range").offset
-                        ..range.expect("validated buffer output range").offset
-                            + range.expect("validated buffer output range").size,
-                }),
-                OutputResource::Tensor(_) | OutputResource::External(_) => {
-                    return Err(ProcessingSessionError::UnsupportedCapability {
-                        capability: SessionCapability::Tensors,
-                    });
-                }
-            }
-        }
-        if let Some(index) = runtime_region_index {
-            let region = &self.compiled_plan.plan.runtime_repeat_regions()[index];
-            requests.push(OutputReadbackRequest::Buffer {
-                buffer: region.condition_buffer,
-                range: region.condition_offset..region.condition_offset + 4,
-            });
-        }
-        let (submission, tickets) = self.executor.backend_mut().execute_with_output_readbacks(
-            &descriptor,
-            &self.compiled_plan.plan,
-            &requests,
-        )?;
         let mut readbacks = Vec::with_capacity(tickets.len());
         let mut output_bytes = 0u64;
         for (index, ticket) in tickets.into_iter().enumerate() {
-            if index == self.output_bindings.bindings().len() {
+            if status_only {
+                if index != 0 {
+                    return Err(ProcessingSessionError::UnsupportedCapability {
+                        capability: SessionCapability::Buffers,
+                    });
+                }
                 output_bytes = output_bytes.saturating_add(4);
                 readbacks.push(PendingOutputReadback::RuntimeStatus {
                     ticket: match ticket {
@@ -1526,7 +4341,7 @@ impl GraphSession {
         }
         let mut report = ExecutionReport::unavailable();
         report.submissions = ReportValue::Available(1);
-        report.host_input_bytes = ReportValue::Available(pixels.len() as u64);
+        report.host_input_bytes = ReportValue::Available(input_bytes as u64);
         report.host_output_bytes = ReportValue::Available(output_bytes);
         report.gpu_copy_count = ReportValue::Available(readbacks.len());
         let runtime_repeats_remaining = runtime_region_index
@@ -1541,8 +4356,20 @@ impl GraphSession {
             submission_ready: false,
             runtime_region_index,
             runtime_repeats_remaining,
-            runtime_slot_leased: runtime_region_index.is_some(),
+            runtime_slot_leased: runtime_region_index.is_some()
+                || self.buffer_output_stream.is_some(),
+            buffer_stream_cursor: 0,
+            buffer_stream_page_count: 0,
+            buffer_stream_continuation_submissions: 0,
+            buffer_stream_readback_submissions: 0,
+            buffer_stream_cancel_requested: false,
+            #[cfg(feature = "internal-candidate-tests")]
+            fail_next_readback_for_test: false,
         });
+        if let Some(pipeline) = self.object_marker_paged.as_mut() {
+            pipeline.phase = ObjectMarkerPagedPhase::Upstream;
+            pipeline.cancellation = CancellationToken::new();
+        }
         Ok(())
     }
 
@@ -1553,6 +4380,299 @@ impl GraphSession {
     pub fn poll_outputs_completed(
         &mut self,
     ) -> Result<Option<GraphOutputBatch>, ProcessingSessionError> {
+        self.require_standard_executor()?;
+        if self.buffer_output_stream.is_some() {
+            return Err(ProcessingSessionError::UnsupportedCapability {
+                capability: SessionCapability::BufferReadback,
+            });
+        }
+        if self.object_marker_paged.is_some() {
+            return self.poll_object_marker_paged();
+        }
+        self.poll_outputs_completed_inner()
+    }
+
+    fn poll_object_marker_paged(
+        &mut self,
+    ) -> Result<Option<GraphOutputBatch>, ProcessingSessionError> {
+        let Some(mut pipeline) = self.object_marker_paged.take() else {
+            return self.poll_outputs_completed_inner();
+        };
+        let result = self.advance_object_marker_paged(&mut pipeline);
+        if result.is_err() {
+            pipeline.phase = ObjectMarkerPagedPhase::Ready;
+            pipeline.cancellation = CancellationToken::new();
+        }
+        self.object_marker_paged = Some(pipeline);
+        result
+    }
+
+    fn advance_object_marker_paged(
+        &mut self,
+        pipeline: &mut ObjectMarkerPagedPipeline,
+    ) -> Result<Option<GraphOutputBatch>, ProcessingSessionError> {
+        let phase = std::mem::replace(&mut pipeline.phase, ObjectMarkerPagedPhase::Ready);
+        match phase {
+            ObjectMarkerPagedPhase::Ready => Ok(None),
+            ObjectMarkerPagedPhase::Upstream => {
+                let Some(batch) = self.poll_outputs_completed_inner()? else {
+                    pipeline.phase = ObjectMarkerPagedPhase::Upstream;
+                    return Ok(None);
+                };
+                if pipeline.cancellation.is_cancelled() {
+                    pipeline.cancellation = CancellationToken::new();
+                    return Err(ObjectWatershedPagedSessionError::Cancelled.into());
+                }
+                let descriptor = batch.descriptor;
+                let mut foreground = None;
+                let mut components = None;
+                let mut markers = None;
+                for output in batch.outputs {
+                    match (output.name.as_str(), output.value) {
+                        ("foreground", GraphOutputValue::Texture { pixels, .. }) => {
+                            foreground = Some(pixels)
+                        }
+                        ("components_and_status", GraphOutputValue::Buffer(buffer)) => {
+                            components = Some(buffer.into_u32s()?)
+                        }
+                        ("markers_and_status", GraphOutputValue::Buffer(buffer)) => {
+                            markers = Some(buffer.into_u32s()?)
+                        }
+                        _ => {
+                            return Err(ProcessingSessionError::UnsupportedCapability {
+                                capability: SessionCapability::MultiOutput,
+                            });
+                        }
+                    }
+                }
+                let foreground =
+                    foreground.ok_or(ProcessingSessionError::UnsupportedCapability {
+                        capability: SessionCapability::MultiOutput,
+                    })?;
+                let components =
+                    components.ok_or(ProcessingSessionError::UnsupportedCapability {
+                        capability: SessionCapability::Buffers,
+                    })?;
+                let markers = markers.ok_or(ProcessingSessionError::UnsupportedCapability {
+                    capability: SessionCapability::Buffers,
+                })?;
+                let extent = pipeline.output.extent;
+                let generation_limit =
+                    u32::try_from(u64::from(extent.width) * u64::from(extent.height))
+                        .map_err(|_| ProcessingSessionError::ObjectMarkerPagedInvalidContract)?;
+                #[cfg(all(test, feature = "internal-candidate-tests"))]
+                let generation_limit = pipeline
+                    .watershed_generation_limit_for_test
+                    .unwrap_or(generation_limit);
+                let pager = ObjectWatershedPagedSession::new_from_upstream_readbacks_with_scratch(
+                    extent.width,
+                    extent.height,
+                    &foreground,
+                    &components,
+                    &markers,
+                    PagedWatershedOptions {
+                        generation_limit,
+                        maximum_host_payload_bytes: pipeline.options.maximum_host_payload_bytes,
+                        scratch_directory: &pipeline.options.scratch_directory,
+                        maximum_scratch_payload_bytes: pipeline
+                            .options
+                            .maximum_scratch_payload_bytes,
+                        scratch_io_counts: None,
+                    },
+                )?;
+                #[cfg(all(test, feature = "internal-candidate-tests"))]
+                let mut pager = pager;
+                #[cfg(all(test, feature = "internal-candidate-tests"))]
+                if pipeline.inject_page_readback_failure_for_test {
+                    pager.inject_next_page_readback_failure_for_test();
+                    pipeline.inject_page_readback_failure_for_test = false;
+                }
+                pipeline.phase = ObjectMarkerPagedPhase::Watershed {
+                    descriptor,
+                    pager: Box::new(pager),
+                };
+                Ok(None)
+            }
+            ObjectMarkerPagedPhase::Watershed {
+                descriptor,
+                mut pager,
+            } => match pager.poll(&pipeline.cancellation) {
+                Ok(None) => {
+                    pipeline.phase = ObjectMarkerPagedPhase::Watershed { descriptor, pager };
+                    Ok(None)
+                }
+                Ok(Some(labels)) => {
+                    if pipeline.cancellation.is_cancelled() {
+                        return Err(ObjectWatershedPagedSessionError::Cancelled.into());
+                    }
+                    let texture =
+                        TextureDesc::rgba8_2d(1, 1, TextureUsage::SAMPLED | TextureUsage::COPY_DST);
+                    let mut graph = RenderGraph::new();
+                    let image = graph.import_texture(texture)?;
+                    let session_input = vec![0, 0, 0, 255];
+                    graph.add_upload(image, session_input.clone())?;
+                    let label_buffer = graph.create_buffer(BufferDesc::new(
+                        u64::from(pipeline.output.extent.width)
+                            .checked_mul(u64::from(pipeline.output.extent.height))
+                            .and_then(|pixels| pixels.checked_add(1))
+                            .and_then(|words| words.checked_mul(4))
+                            .ok_or(ProcessingSessionError::ObjectMarkerPagedInvalidContract)?,
+                        BufferUsage::STORAGE | BufferUsage::COPY_DST | BufferUsage::COPY_SRC,
+                    ))?;
+                    let pixel_count = u64::from(pipeline.output.extent.width)
+                        * u64::from(pipeline.output.extent.height);
+                    let label_output_bytes = pixel_count
+                        .checked_add(1)
+                        .and_then(|words| words.checked_mul(4))
+                        .ok_or(ProcessingSessionError::ObjectMarkerPagedInvalidContract)?;
+                    let (label_upload_bytes, compact_active_slots) = {
+                        let force_fixed_contours = cfg!(feature = "internal-candidate-tests")
+                            && std::env::var(
+                                "MOTIONFORGE_OBJECT_MARKER_PAGED_FORCE_FIXED_CONTOURS",
+                            )
+                            .as_deref()
+                                == Ok("1");
+                        if !force_fixed_contours
+                            && pixel_count >= 2_073_600
+                            && pipeline.output.contours.is_some()
+                            && should_collect_sparse_edge_slots(
+                                pipeline.output.extent.width,
+                                pipeline.output.extent.height,
+                                &labels,
+                            )
+                        {
+                            let maximum_active_edges =
+                                usize::try_from((pixel_count / 1_000).max(1)).map_err(|_| {
+                                    ProcessingSessionError::ObjectMarkerPagedInvalidContract
+                                })?;
+                            let (bytes, active_slots) =
+                                serialize_object_labels_and_collect_edge_slots(
+                                    pipeline.output.extent.width,
+                                    pipeline.output.extent.height,
+                                    &labels,
+                                    maximum_active_edges,
+                                )
+                                .ok_or(ProcessingSessionError::ObjectMarkerPagedInvalidContract)?;
+                            (bytes, active_slots)
+                        } else {
+                            let mut labels_with_status = labels.clone();
+                            labels_with_status.push(0);
+                            (
+                                labels_with_status
+                                    .iter()
+                                    .flat_map(|label| label.to_ne_bytes())
+                                    .collect(),
+                                None,
+                            )
+                        }
+                    };
+                    graph.add_buffer_upload(label_buffer, label_upload_bytes)?;
+                    let contour_output = if let Some(contours) = pipeline.output.contours {
+                        let sparse_slots = compact_active_slots.filter(|slots| {
+                            slots.len() as u64 <= (pixel_count / 1_000).max(1)
+                                && (slots.len() as u64)
+                                    .checked_mul(12)
+                                    .and_then(|bytes| bytes.checked_add(20))
+                                    .is_some_and(|bytes| bytes < contours.byte_len)
+                        });
+                        let generated = if let Some(slots) = sparse_slots {
+                            add_object_label_contour_edges_sparse_slots_to_graph(
+                                &mut graph,
+                                pipeline.output.extent.width,
+                                pipeline.output.extent.height,
+                                label_buffer,
+                                &slots,
+                            )
+                        } else {
+                            add_object_label_contour_edges_from_labels_to_graph(
+                                &mut graph,
+                                pipeline.output.extent.width,
+                                pipeline.output.extent.height,
+                                label_buffer,
+                            )
+                        }
+                        .map_err(ObjectWatershedPagedSessionError::from)?;
+                        if generated.width != contours.width
+                            || generated.height != contours.height
+                            || generated.byte_len > contours.byte_len
+                        {
+                            return Err(ProcessingSessionError::ObjectMarkerPagedInvalidContract);
+                        }
+                        Some(generated)
+                    } else {
+                        None
+                    };
+                    let mut bindings = vec![
+                        OutputBinding::new(
+                            "labels_and_status",
+                            OutputResource::Buffer(label_buffer),
+                        )
+                        .with_buffer_range(BufferRange::new(0, label_output_bytes)),
+                    ];
+                    if let Some(contours) = contour_output {
+                        bindings.push(
+                            OutputBinding::new("contours", OutputResource::Buffer(contours.buffer))
+                                .with_buffer_range(BufferRange::new(0, contours.byte_len)),
+                        );
+                    }
+                    bindings.push(OutputBinding::new(
+                        "internal_input",
+                        OutputResource::Texture(image),
+                    ));
+                    let outputs = GraphOutputs::try_new(bindings)
+                        .expect("paged Object Marker output names are unique and non-empty");
+                    let budget = KnownPayloadBudget {
+                        max_active_gpu_payload_bytes: pipeline.options.maximum_gpu_payload_bytes,
+                        max_transfer_staging_bytes: pipeline.options.maximum_transfer_staging_bytes,
+                        max_host_owned_payload_bytes: pipeline.options.maximum_host_payload_bytes,
+                        max_idle_backend_pool_payload_bytes: 0,
+                    };
+                    let mut session = GraphSession::new_outputs_with_known_payload_budget(
+                        graph, image, outputs, 1, budget,
+                    )?;
+                    session.set_idle_pool_budget_bytes(Some(0))?;
+                    let internal_descriptor = FrameDesc {
+                        image: texture,
+                        ..descriptor
+                    };
+                    session.submit_outputs(internal_descriptor, session_input)?;
+                    pipeline.phase = ObjectMarkerPagedPhase::Contours {
+                        session: Box::new(session),
+                        descriptor,
+                    };
+                    Ok(None)
+                }
+                Err(error) => Err(error.into()),
+            },
+            ObjectMarkerPagedPhase::Contours {
+                mut session,
+                descriptor,
+            } => match session.poll_outputs_completed()? {
+                Some(mut batch) => {
+                    if pipeline.cancellation.is_cancelled() {
+                        return Err(ObjectWatershedPagedSessionError::Cancelled.into());
+                    }
+                    batch
+                        .outputs
+                        .retain(|output| output.name != "internal_input");
+                    batch.descriptor = descriptor;
+                    pipeline.cancellation = CancellationToken::new();
+                    Ok(Some(batch))
+                }
+                None => {
+                    pipeline.phase = ObjectMarkerPagedPhase::Contours {
+                        session,
+                        descriptor,
+                    };
+                    Ok(None)
+                }
+            },
+        }
+    }
+
+    fn poll_outputs_completed_inner(
+        &mut self,
+    ) -> Result<Option<GraphOutputBatch>, ProcessingSessionError> {
         if self.pending_output_batches.is_empty() {
             return Ok(None);
         }
@@ -1561,8 +4681,24 @@ impl GraphSession {
             return Ok(None);
         };
         if !front.submission_ready {
-            front.submission_ready =
-                self.executor.poll_submission(&mut front.submission)? == SubmissionStatus::Ready;
+            match self
+                .executor
+                .as_mut()
+                .expect("guarded standard session executor")
+                .poll_submission(&mut front.submission)
+            {
+                Ok(status) => front.submission_ready = status == SubmissionStatus::Ready,
+                Err(error) => {
+                    self.discard_front_output_batch(false);
+                    return Err(error.into());
+                }
+            }
+        }
+        #[cfg(feature = "internal-candidate-tests")]
+        if front.fail_next_readback_for_test {
+            let submission_completed = front.submission_ready;
+            self.discard_front_output_batch(submission_completed);
+            return Err(WgpuBackendError::Map("injected output readback failure".into()).into());
         }
         for index in 0..front.readbacks.len() {
             if front.values[index].is_some() {
@@ -1571,10 +4707,21 @@ impl GraphSession {
             let result = match &mut front.readbacks[index] {
                 PendingOutputReadback::Texture { ticket, .. }
                 | PendingOutputReadback::Buffer { ticket, .. }
-                | PendingOutputReadback::RuntimeStatus { ticket } => {
-                    self.executor.backend_mut().poll_output_readback(ticket)
+                | PendingOutputReadback::RuntimeStatus { ticket } => self
+                    .executor
+                    .as_mut()
+                    .expect("guarded standard session executor")
+                    .backend_mut()
+                    .poll_output_readback(ticket),
+            };
+            let result = match result {
+                Ok(result) => result,
+                Err(error) => {
+                    let submission_completed = front.submission_ready;
+                    self.discard_front_output_batch(submission_completed);
+                    return Err(error.into());
                 }
-            }?;
+            };
             if let Some(value) = result {
                 front.values[index] = Some(match value {
                     OutputReadback::Texture(pixels) => GraphOutputValue::Texture {
@@ -1592,6 +4739,27 @@ impl GraphSession {
         if !front.submission_ready || front.values.iter().any(Option::is_none) {
             return Ok(None);
         }
+        if front.buffer_stream_cancel_requested {
+            let descriptor = front.descriptor;
+            let pages_emitted = front.buffer_stream_page_count;
+            let bytes_emitted = front.buffer_stream_cursor;
+            if front.runtime_slot_leased {
+                self.executor
+                    .as_mut()
+                    .expect("guarded standard session executor")
+                    .backend_mut()
+                    .release_runtime_slot(&front.submission);
+                front.runtime_slot_leased = false;
+            }
+            self.pending_output_batches.pop_front();
+            self.completed_buffer_stream_events
+                .push_back(BufferOutputStreamEvent::Cancelled {
+                    descriptor,
+                    pages_emitted,
+                    bytes_emitted,
+                });
+            return Ok(None);
+        }
         if let Some(region_index) = front.runtime_region_index {
             let status_index = front.readbacks.len() - 1;
             let status = match front.values[status_index]
@@ -1604,9 +4772,20 @@ impl GraphSession {
                 }
                 GraphOutputValue::Texture { .. } => unreachable!("runtime status is a buffer"),
             };
+            if status > 1 {
+                self.executor
+                    .as_mut()
+                    .expect("guarded standard session executor")
+                    .backend_mut()
+                    .release_runtime_slot(&front.submission);
+                self.pending_output_batches.pop_front();
+                return Err(ProcessingSessionError::RuntimeAlgorithmStatus { status });
+            }
             if status == 1 {
                 if front.runtime_repeats_remaining == 0 {
                     self.executor
+                        .as_mut()
+                        .expect("guarded standard session executor")
                         .backend_mut()
                         .release_runtime_slot(&front.submission);
                     self.pending_output_batches.pop_front();
@@ -1615,15 +4794,36 @@ impl GraphSession {
                 let region = &self.compiled_plan.plan.runtime_repeat_regions()[region_index];
                 let chunks = u64::from(region.chunks_per_submission)
                     .min(front.runtime_repeats_remaining) as u32;
-                let (submission, ticket) =
-                    self.executor.backend_mut().submit_runtime_repeat_group(
+                let repeat = self
+                    .executor
+                    .as_mut()
+                    .expect("guarded standard session executor")
+                    .backend_mut()
+                    .submit_runtime_repeat_group(
                         &front.descriptor,
                         &self.compiled_plan.plan,
                         region_index,
                         &front.submission,
                         chunks,
-                    )?;
+                    );
+                let (submission, ticket) = match repeat {
+                    Ok(repeat) => repeat,
+                    Err(error) => {
+                        self.executor
+                            .as_mut()
+                            .expect("guarded standard session executor")
+                            .backend_mut()
+                            .release_runtime_slot(&front.submission);
+                        self.pending_output_batches.pop_front();
+                        return Err(error.into());
+                    }
+                };
                 front.runtime_repeats_remaining -= u64::from(chunks);
+                if self.buffer_output_stream.is_some() {
+                    front.buffer_stream_continuation_submissions = front
+                        .buffer_stream_continuation_submissions
+                        .saturating_add(1);
+                }
                 front.submission = submission;
                 front.submission_ready = false;
                 front.readbacks = vec![PendingOutputReadback::RuntimeStatus { ticket }];
@@ -1637,49 +4837,238 @@ impl GraphSession {
                 }
                 return Ok(None);
             } else {
-                let status_only = front.readbacks.len() == 1
-                    && matches!(
-                        front.readbacks[0],
-                        PendingOutputReadback::RuntimeStatus { .. }
+                let next_region_index = (region_index + 1
+                    < self.compiled_plan.plan.runtime_repeat_regions().len())
+                .then_some(region_index + 1);
+                let requests = if next_region_index.is_some() || self.buffer_output_stream.is_some()
+                {
+                    &[][..]
+                } else {
+                    runtime_requests.as_slice()
+                };
+                let continuation = self
+                    .executor
+                    .as_mut()
+                    .expect("guarded standard session executor")
+                    .backend_mut()
+                    .submit_runtime_repeat_suffix(
+                        &front.descriptor,
+                        &self.compiled_plan.plan,
+                        region_index,
+                        next_region_index,
+                        &front.submission,
+                        requests,
                     );
-                if status_only {
-                    let (submission, tickets) =
-                        self.executor.backend_mut().submit_runtime_repeat_suffix(
-                            &front.descriptor,
-                            &self.compiled_plan.plan,
-                            region_index,
-                            &front.submission,
-                            &runtime_requests,
-                        )?;
-                    front.submission = submission;
-                    front.submission_ready = false;
-                    front.readbacks = Self::pending_output_readbacks(
+                let (submission, tickets) = match continuation {
+                    Ok(continuation) => continuation,
+                    Err(error) => {
+                        self.executor
+                            .as_mut()
+                            .expect("guarded standard session executor")
+                            .backend_mut()
+                            .release_runtime_slot(&front.submission);
+                        self.pending_output_batches.pop_front();
+                        return Err(error.into());
+                    }
+                };
+                let readbacks = if next_region_index.is_some() {
+                    match tickets.into_iter().next() {
+                        Some(OutputReadbackTicket::Buffer(ticket)) => {
+                            vec![PendingOutputReadback::RuntimeStatus {
+                                ticket: OutputReadbackTicket::Buffer(ticket),
+                            }]
+                        }
+                        _ => {
+                            self.executor
+                                .as_mut()
+                                .expect("guarded standard session executor")
+                                .backend_mut()
+                                .release_runtime_slot(&submission);
+                            self.pending_output_batches.pop_front();
+                            return Err(ProcessingSessionError::UnsupportedCapability {
+                                capability: SessionCapability::Buffers,
+                            });
+                        }
+                    }
+                } else if self.buffer_output_stream.is_some() {
+                    Vec::new()
+                } else {
+                    match Self::pending_output_readbacks(
                         &self.output_bindings,
                         &self.compiled_plan.plan,
                         tickets,
-                    )?;
-                    front.values = (0..front.readbacks.len()).map(|_| None).collect();
-                    front.runtime_region_index = None;
-                    if let ReportValue::Available(submissions) = front.report.submissions {
-                        front.report.submissions =
-                            ReportValue::Available(submissions.saturating_add(1));
+                    ) {
+                        Ok(readbacks) => readbacks,
+                        Err(error) => {
+                            self.executor
+                                .as_mut()
+                                .expect("guarded standard session executor")
+                                .backend_mut()
+                                .release_runtime_slot(&submission);
+                            self.pending_output_batches.pop_front();
+                            return Err(error);
+                        }
                     }
-                    if let ReportValue::Available(copies) = front.report.gpu_copy_count {
-                        front.report.gpu_copy_count =
-                            ReportValue::Available(copies.saturating_add(runtime_requests.len()));
-                    }
-                    return Ok(None);
+                };
+                front.submission = submission;
+                front.submission_ready = false;
+                front.values = (0..readbacks.len()).map(|_| None).collect();
+                front.readbacks = readbacks;
+                front.runtime_region_index = next_region_index;
+                front.runtime_repeats_remaining = next_region_index
+                    .map(|index| {
+                        self.compiled_plan.plan.runtime_repeat_regions()[index].maximum_repeats
+                    })
+                    .unwrap_or(0);
+                if let ReportValue::Available(submissions) = front.report.submissions {
+                    front.report.submissions =
+                        ReportValue::Available(submissions.saturating_add(1));
                 }
+                if let ReportValue::Available(copies) = front.report.gpu_copy_count {
+                    front.report.gpu_copy_count = ReportValue::Available(copies.saturating_add(
+                        if next_region_index.is_some() {
+                            1
+                        } else {
+                            runtime_requests.len()
+                        },
+                    ));
+                }
+                if next_region_index.is_none()
+                    && let ReportValue::Available(bytes) = front.report.host_output_bytes
+                {
+                    let output_bytes = requests
+                        .iter()
+                        .map(|request| match request {
+                            OutputReadbackRequest::Buffer { range, .. } => {
+                                range.end.saturating_sub(range.start)
+                            }
+                            OutputReadbackRequest::Texture {
+                                texture,
+                                width: _,
+                                height: _,
+                            } => self
+                                .compiled_plan
+                                .plan
+                                .textures()
+                                .iter()
+                                .find(|resource| resource.id == *texture)
+                                .and_then(|resource| resource.desc.byte_size())
+                                .unwrap_or_default() as u64,
+                        })
+                        .fold(0_u64, u64::saturating_add);
+                    front.report.host_output_bytes =
+                        ReportValue::Available(bytes.saturating_add(output_bytes));
+                }
+                return Ok(None);
+            }
+        } else if let Some(stream) = self.buffer_output_stream {
+            let selection = self
+                .buffer_output
+                .expect("buffer output streaming requires a selected buffer");
+            if front.readbacks.is_empty() {
+                let remaining = selection.range.size - front.buffer_stream_cursor;
+                let page_size = stream.page_bytes.min(remaining);
+                let range_start = selection.range.offset + front.buffer_stream_cursor;
+                let range = range_start..range_start + page_size;
+                let readback = self
+                    .executor
+                    .as_mut()
+                    .expect("guarded standard session executor")
+                    .backend_mut()
+                    .submit_buffer_output_range(
+                        &front.descriptor,
+                        &front.submission,
+                        selection.buffer,
+                        range,
+                    );
+                let (submission, ticket) = match readback {
+                    Ok(readback) => readback,
+                    Err(error) => {
+                        self.executor
+                            .as_mut()
+                            .expect("guarded standard session executor")
+                            .backend_mut()
+                            .release_runtime_slot(&front.submission);
+                        self.pending_output_batches.pop_front();
+                        return Err(error.into());
+                    }
+                };
+                front.submission = submission;
+                front.submission_ready = false;
+                front.readbacks = vec![PendingOutputReadback::Buffer {
+                    binding: self.output_bindings.bindings()[0].clone(),
+                    ticket: OutputReadbackTicket::Buffer(ticket),
+                }];
+                front.values = vec![None];
+                front.buffer_stream_readback_submissions =
+                    front.buffer_stream_readback_submissions.saturating_add(1);
+                return Ok(None);
+            }
+
+            let readback = match front.values[0]
+                .take()
+                .expect("completed streamed readback exists")
+            {
+                GraphOutputValue::Buffer(readback) => readback,
+                GraphOutputValue::Texture { .. } => unreachable!("stream output is a buffer"),
+            };
+            let byte_len = readback.as_bytes().len() as u64;
+            let descriptor = front.descriptor;
+            let binding = match &front.readbacks[0] {
+                PendingOutputReadback::Buffer { binding, .. } => binding.clone(),
+                PendingOutputReadback::Texture { .. }
+                | PendingOutputReadback::RuntimeStatus { .. } => {
+                    unreachable!("stream output readback has a buffer binding")
+                }
+            };
+            front.buffer_stream_cursor += byte_len;
+            front.buffer_stream_page_count = front.buffer_stream_page_count.saturating_add(1);
+            if let ReportValue::Available(output_bytes) = front.report.host_output_bytes {
+                front.report.host_output_bytes =
+                    ReportValue::Available(output_bytes.saturating_add(byte_len));
+            }
+            if let ReportValue::Available(copies) = front.report.gpu_copy_count {
+                front.report.gpu_copy_count = ReportValue::Available(copies.saturating_add(1));
+            }
+            let report = front.report.clone();
+            if front.buffer_stream_cursor == selection.range.size {
+                let complete = BufferOutputStreamEvent::Complete {
+                    descriptor,
+                    total_bytes: selection.range.size,
+                    page_count: front.buffer_stream_page_count,
+                    graph_submissions: match report.submissions {
+                        ReportValue::Available(submissions) => submissions as u64,
+                        ReportValue::Unavailable(_) => 0,
+                    },
+                    continuation_submissions: front.buffer_stream_continuation_submissions,
+                    readback_submissions: front.buffer_stream_readback_submissions,
+                };
                 self.executor
+                    .as_mut()
+                    .expect("guarded standard session executor")
                     .backend_mut()
                     .release_runtime_slot(&front.submission);
                 front.runtime_slot_leased = false;
+                self.pending_output_batches.pop_front();
+                self.completed_buffer_stream_events.push_back(complete);
+            } else {
+                front.readbacks.clear();
+                front.values.clear();
+                front.submission_ready = true;
             }
-            if !front.runtime_slot_leased {
-                front.runtime_region_index = None;
-            }
+            return Ok(Some(GraphOutputBatch {
+                descriptor,
+                outputs: vec![GraphOutput {
+                    name: binding.name,
+                    resource: binding.resource,
+                    value: GraphOutputValue::Buffer(readback),
+                }],
+                report,
+            }));
         } else if front.runtime_slot_leased {
             self.executor
+                .as_mut()
+                .expect("guarded standard session executor")
                 .backend_mut()
                 .release_runtime_slot(&front.submission);
             front.runtime_slot_leased = false;
@@ -1720,12 +5109,41 @@ impl GraphSession {
         }))
     }
 
+    fn discard_front_output_batch(&mut self, submission_completed: bool) {
+        let Some(batch) = self.pending_output_batches.pop_front() else {
+            return;
+        };
+        let PendingOutputBatch {
+            submission,
+            readbacks,
+            runtime_slot_leased,
+            ..
+        } = batch;
+        drop(readbacks);
+        if submission_completed {
+            if runtime_slot_leased {
+                self.executor
+                    .as_mut()
+                    .expect("guarded standard session executor")
+                    .backend_mut()
+                    .release_runtime_slot(&submission);
+            }
+        } else {
+            self.executor
+                .as_mut()
+                .expect("guarded standard session executor")
+                .backend_mut()
+                .abandon_submission(submission, runtime_slot_leased);
+        }
+    }
+
     /// Submits one texture input to the selected buffer output without waiting for completion.
     pub fn submit_buffer(
         &mut self,
         descriptor: FrameDesc,
         pixels: Vec<u8>,
     ) -> Result<(), ProcessingSessionError> {
+        self.require_standard_executor()?;
         if self.buffer_output.is_none() {
             return Err(ProcessingSessionError::UnsupportedCapability {
                 capability: SessionCapability::Buffers,
@@ -1746,11 +5164,77 @@ impl GraphSession {
         self.submit_buffer(descriptor, buffer)
     }
 
+    /// Polls one page or completion event from a paged buffer-output session.
+    ///
+    /// Events are returned in frame order and then increasing byte offset. The next page is not
+    /// scheduled while the previously returned [`BufferOutputPage`] is still alive.
+    pub fn poll_buffer_page(
+        &mut self,
+    ) -> Result<Option<BufferOutputStreamEvent>, ProcessingSessionError> {
+        self.require_standard_executor()?;
+        if self.buffer_output_stream.is_none() {
+            return Err(ProcessingSessionError::UnsupportedCapability {
+                capability: SessionCapability::BufferReadback,
+            });
+        }
+        if self
+            .buffer_page_lease
+            .as_ref()
+            .is_some_and(|lease| lease.upgrade().is_some())
+        {
+            return Ok(None);
+        }
+        self.buffer_page_lease = None;
+        if let Some(event) = self.completed_buffer_stream_events.pop_front() {
+            return Ok(Some(event));
+        }
+        let Some(batch) = self.poll_outputs_completed_inner()? else {
+            return Ok(self.completed_buffer_stream_events.pop_front());
+        };
+        let descriptor = batch.descriptor;
+        let readback = batch
+            .outputs
+            .into_iter()
+            .find_map(|output| match output.value {
+                GraphOutputValue::Buffer(readback) => Some(readback),
+                GraphOutputValue::Texture { .. } => None,
+            })
+            .expect("streamed buffer batch contains one buffer page");
+        let offset = readback.offset();
+        let bytes = readback.into_bytes();
+        let range = BufferRange::new(offset, bytes.len() as u64);
+        let lease = Arc::new(());
+        self.buffer_page_lease = Some(Arc::downgrade(&lease));
+        Ok(Some(BufferOutputStreamEvent::Page(BufferOutputPage {
+            descriptor,
+            range,
+            bytes,
+            _lease: lease,
+        })))
+    }
+
+    /// Cancels all pending frames in this paged buffer-output session.
+    ///
+    /// Each frame emits `Cancelled` only after its current submission and readback, if any, have
+    /// retired. Pages that have already been returned remain owned by the caller.
+    pub fn cancel_buffer_output_stream(&mut self) -> Result<(), ProcessingSessionError> {
+        if self.buffer_output_stream.is_none() {
+            return Err(ProcessingSessionError::UnsupportedCapability {
+                capability: SessionCapability::BufferReadback,
+            });
+        }
+        for batch in &mut self.pending_output_batches {
+            batch.buffer_stream_cancel_requested = true;
+        }
+        Ok(())
+    }
+
     /// Polls the oldest buffer output in submission order.
     pub fn poll_buffer_completed(
         &mut self,
     ) -> Result<Option<(FrameDesc, BufferReadback)>, ProcessingSessionError> {
-        if self.buffer_output.is_none() {
+        self.require_standard_executor()?;
+        if self.buffer_output.is_none() || self.buffer_output_stream.is_some() {
             return Err(ProcessingSessionError::UnsupportedCapability {
                 capability: SessionCapability::Buffers,
             });
@@ -1776,6 +5260,11 @@ impl GraphSession {
         descriptor: FrameDesc,
         pixels: Vec<u8>,
     ) -> Result<(FrameDesc, BufferReadback), ProcessingSessionError> {
+        if self.buffer_output_stream.is_some() {
+            return Err(ProcessingSessionError::UnsupportedCapability {
+                capability: SessionCapability::BufferReadback,
+            });
+        }
         self.submit_buffer(descriptor, pixels)?;
         loop {
             if let Some(output) = self.poll_buffer_completed()? {
@@ -1789,7 +5278,7 @@ impl GraphSession {
     pub fn finish_buffer_output(
         &mut self,
     ) -> Result<Vec<(FrameDesc, BufferReadback)>, ProcessingSessionError> {
-        if self.buffer_output.is_none() {
+        if self.buffer_output.is_none() || self.buffer_output_stream.is_some() {
             return Err(ProcessingSessionError::UnsupportedCapability {
                 capability: SessionCapability::Buffers,
             });
@@ -1843,13 +5332,29 @@ impl GraphSession {
             .unwrap_or_else(|| Vec::with_capacity(len))
     }
 
+    fn recycle_input_buffer(&mut self, buffer: Vec<u8>) {
+        if self.input_pool.len() < self.capacity {
+            self.input_pool.push(buffer);
+        }
+    }
+
     /// Submits a borrowed frame while reusing the session's upload allocation.
     pub fn submit_borrowed(
         &mut self,
         descriptor: FrameDesc,
         pixels: &[u8],
     ) -> Result<(), ProcessingSessionError> {
+        if self.host_staged {
+            return Err(ProcessingSessionError::UnsupportedCapability {
+                capability: SessionCapability::ExternalExecution,
+            });
+        }
+        self.check_known_payload_budget_for_input(pixels.len(), false)?;
         let mut buffer = self.acquire_input_buffer(pixels.len());
+        if let Err(error) = self.check_known_payload_budget_for_input(buffer.capacity(), false) {
+            self.recycle_input_buffer(buffer);
+            return Err(error);
+        }
         buffer.clear();
         buffer.extend_from_slice(pixels);
         self.submit(descriptor, buffer)
@@ -1861,6 +5366,7 @@ impl GraphSession {
         descriptor: FrameDesc,
         pixels: Vec<u8>,
     ) -> Result<(), ProcessingSessionError> {
+        self.require_standard_executor()?;
         if self.host_staged {
             return Err(ProcessingSessionError::UnsupportedCapability {
                 capability: SessionCapability::ExternalExecution,
@@ -1895,17 +5401,22 @@ impl GraphSession {
                 texture: self.compiled_plan.input,
             })?;
         Self::validate_frame(&descriptor, pixels.len(), input_desc)?;
+        self.check_known_payload_budget_for_input(pixels.capacity(), false)?;
         let previous_pixels = self
             .compiled_plan
             .plan
             .replace_upload(self.compiled_plan.input, pixels)
             .map_err(ProcessingSessionError::from)?;
-        self.input_pool.push(previous_pixels);
+        self.recycle_input_buffer(previous_pixels);
         let (submission, readback, history_slot, temporal) = if let Some(runtime) =
             self.temporal.as_mut()
         {
             let history_texture = runtime.history_texture;
-            let backend = self.executor.backend_mut();
+            let backend = self
+                .executor
+                .as_mut()
+                .expect("guarded standard session executor")
+                .backend_mut();
             let (action, bound) = runtime
                 .session
                 .prepare(backend, history_texture, descriptor)?;
@@ -1933,13 +5444,18 @@ impl GraphSession {
                 Some(TemporalFrameReport { action, generation }),
             )
         } else {
-            let (submission, readback) = self.executor.backend_mut().execute_with_readback(
-                &descriptor,
-                &self.compiled_plan.plan,
-                self.compiled_plan.output,
-                self.compiled_plan.output_desc.extent.width,
-                self.compiled_plan.output_desc.extent.height,
-            )?;
+            let (submission, readback) = self
+                .executor
+                .as_mut()
+                .expect("guarded standard session executor")
+                .backend_mut()
+                .execute_with_readback(
+                    &descriptor,
+                    &self.compiled_plan.plan,
+                    self.compiled_plan.output,
+                    self.compiled_plan.output_desc.extent.width,
+                    self.compiled_plan.output_desc.extent.height,
+                )?;
             (submission, readback, None, None)
         };
         let output_descriptor = FrameDesc {
@@ -1962,6 +5478,7 @@ impl GraphSession {
 
     /// Polls the oldest frame and returns it after GPU completion and readback.
     pub fn poll_completed(&mut self) -> Result<Option<ProcessedFrame>, ProcessingSessionError> {
+        self.require_standard_executor()?;
         if self.temporal.is_none() {
             if self.buffer_output.is_some() {
                 return Err(ProcessingSessionError::UnsupportedCapability {
@@ -1998,12 +5515,18 @@ impl GraphSession {
             return Ok(None);
         };
         if !front.submission_ready {
-            front.submission_ready =
-                self.executor.poll_submission(&mut front.submission)? == SubmissionStatus::Ready;
+            front.submission_ready = self
+                .executor
+                .as_mut()
+                .expect("guarded standard session executor")
+                .poll_submission(&mut front.submission)?
+                == SubmissionStatus::Ready;
         }
         if front.pixels.is_none() {
             front.pixels = self
                 .executor
+                .as_mut()
+                .expect("guarded standard session executor")
                 .backend_mut()
                 .poll_readback(&mut front.readback)?;
         }
@@ -2094,7 +5617,7 @@ impl GraphSession {
             .plan
             .replace_upload(self.compiled_plan.input, pixels)
             .map_err(ProcessingSessionError::from)?;
-        self.input_pool.push(previous_pixels);
+        self.recycle_input_buffer(previous_pixels);
 
         let output_tensor = self
             .compiled_plan
@@ -2109,7 +5632,11 @@ impl GraphSession {
             .expect("host-staged preflight requires a final image-to-tensor conversion");
         let mut bridge = WgpuHostTensorBridge::new();
         let (report, host_outputs) = {
-            let backend = self.executor.backend_mut();
+            let backend = self
+                .executor
+                .as_mut()
+                .expect("guarded standard session executor")
+                .backend_mut();
             let mut segmented = SegmentedExecutor::new(backend, external);
             segmented
                 .execute_host_staged_with_bridge(&descriptor, &self.compiled_plan.plan, &mut bridge)
@@ -2246,6 +5773,7 @@ fn supports_graph_session_format(format: motionforge_core::PixelFormat) -> bool 
     matches!(
         format,
         motionforge_core::PixelFormat::Rgba8
+            | motionforge_core::PixelFormat::Rgba16
             | motionforge_core::PixelFormat::Rgba16Float
             | motionforge_core::PixelFormat::Rgba32Float
     )
@@ -2274,4 +5802,332 @@ fn processed_to_frame(processed: ProcessedFrame) -> Result<Frame, ProcessingSess
     )
     .map_err(|error| ProcessingSessionError::Frame(FrameError::Image(error)))?;
     Frame::new(image, descriptor.index, descriptor.timestamp).map_err(ProcessingSessionError::Frame)
+}
+
+#[cfg(test)]
+mod input_pool_tests {
+    use super::*;
+    use motionforge_core::{AlphaMode, ColorMetadata, ColorSpace, Timestamp};
+
+    #[test]
+    fn paged_object_marker_gpu_reservation_covers_overlapping_phase_backends() {
+        assert_eq!(
+            paged_object_marker_peak_gpu_payload_bytes(100, 40, 70)
+                .expect("bounded phase reservations"),
+            170,
+            "the upstream backend overlaps each child backend"
+        );
+        assert!(matches!(
+            paged_object_marker_peak_gpu_payload_bytes(u64::MAX, 1, 1),
+            Err(ProcessingSessionError::ObjectMarkerPagedInvalidContract)
+        ));
+    }
+
+    #[test]
+    fn recycled_input_pool_retention_stays_within_session_capacity() {
+        let image = TextureDesc::rgba8_2d(
+            1,
+            1,
+            motionforge_core::TextureUsage::SAMPLED
+                | motionforge_core::TextureUsage::COPY_DST
+                | motionforge_core::TextureUsage::COPY_SRC,
+        );
+        let mut graph = RenderGraph::new();
+        let input = graph.import_texture(image).expect("import input");
+        graph
+            .add_upload(input, vec![0, 0, 0, 255])
+            .expect("upload input");
+        let mut session = match GraphSession::new(graph, input, input, 1) {
+            Ok(session) => session,
+            Err(ProcessingSessionError::Backend(error)) => {
+                if std::env::var("MOTIONFORGE_REQUIRE_GPU").as_deref() == Ok("1") {
+                    panic!("MOTIONFORGE_REQUIRE_GPU=1 but wgpu session setup failed: {error}");
+                }
+                eprintln!("skipping input-pool retention contract: {error}");
+                return;
+            }
+            Err(error) => panic!("input-pool session setup failed: {error}"),
+        };
+        let descriptor = FrameDesc {
+            image,
+            color: ColorMetadata {
+                color_space: ColorSpace::Srgb,
+                alpha_mode: AlphaMode::Opaque,
+            },
+            timestamp: Timestamp(0.0),
+            index: 0,
+        };
+
+        for index in 0..4 {
+            let mut frame = descriptor;
+            frame.index = index;
+            session
+                .submit_outputs(frame, vec![index as u8, 0, 0, 255])
+                .expect("submit frame");
+            loop {
+                if session.poll_outputs_completed().unwrap().is_some() {
+                    break;
+                }
+                std::thread::yield_now();
+            }
+
+            let retained_bytes = session.input_pool.iter().map(Vec::capacity).sum::<usize>();
+            assert!(
+                session.input_pool.len() <= session.capacity,
+                "retained input buffer count {} exceeds session capacity {} after frame {index}",
+                session.input_pool.len(),
+                session.capacity
+            );
+            assert!(
+                retained_bytes <= session.capacity * 4,
+                "retained input allocation {retained_bytes} bytes exceeds session budget {} after frame {index}",
+                session.capacity * 4
+            );
+        }
+    }
+
+    #[cfg(feature = "internal-candidate-tests")]
+    #[test]
+    fn paged_object_marker_generation_exhaustion_is_typed_and_retires_capacity() {
+        use crate::algorithm_nodes::ObjectMarkerNode;
+        use motionforge_core::{AlphaMode, ColorMetadata, ColorSpace, Timestamp};
+        use motionforge_gpu::RenderGraph;
+
+        let (width, height) = (17_u32, 9_u32);
+        let descriptor = TextureDesc::rgba8_2d(
+            width,
+            height,
+            motionforge_core::TextureUsage::SAMPLED | motionforge_core::TextureUsage::COPY_DST,
+        );
+        let mut pixels = vec![0_u8; (width * height * 4) as usize];
+        for pixel in pixels.as_chunks_mut::<4>().0 {
+            pixel[3] = 255;
+        }
+        for y in 2..7 {
+            for x in 2..15 {
+                let offset = ((y * width + x) * 4) as usize;
+                pixels[offset..offset + 4].copy_from_slice(&[255, 255, 255, 255]);
+            }
+        }
+        let mut graph = RenderGraph::new();
+        let input = graph.import_texture(descriptor).expect("import input");
+        graph
+            .add_upload(input, pixels.clone())
+            .expect("upload deterministic mask");
+        let output = graph
+            .attach(ObjectMarkerNode::new(input))
+            .expect("declare Object Marker node");
+        let scratch_directory = std::env::temp_dir().join(format!(
+            "motionforge-paged-exhaustion-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .expect("system clock is after Unix epoch")
+                .as_nanos()
+        ));
+        std::fs::create_dir(&scratch_directory).expect("create isolated scratch root");
+        let options = super::ObjectMarkerPagedOptions {
+            scratch_directory: scratch_directory.clone(),
+            maximum_scratch_payload_bytes: u64::from(width) * u64::from(height) * 8,
+            maximum_host_payload_bytes: 1_000_000,
+            maximum_gpu_payload_bytes: 1_000_000_000,
+            maximum_transfer_staging_bytes: 1_000_000,
+        };
+        let mut session = match GraphSession::new_object_marker_paged(graph, input, output, options)
+        {
+            Ok(session) => session,
+            Err(error) if std::env::var("MOTIONFORGE_REQUIRE_GPU").as_deref() == Ok("1") => {
+                panic!("required GPU cannot create paged Object Marker session: {error}");
+            }
+            Err(error) => {
+                eprintln!("skipping paged watershed exhaustion contract: {error}");
+                return;
+            }
+        };
+        session.set_object_marker_paged_generation_limit_for_test(1);
+        let frame = FrameDesc {
+            image: descriptor,
+            color: ColorMetadata {
+                color_space: ColorSpace::Srgb,
+                alpha_mode: AlphaMode::Opaque,
+            },
+            timestamp: Timestamp(0.0),
+            index: 19,
+        };
+        session
+            .submit_outputs(frame, pixels.clone())
+            .expect("submit frame before forced one-generation limit");
+
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+        loop {
+            match session.poll_outputs_completed() {
+                Ok(Some(batch)) => panic!(
+                    "generation exhaustion must never publish partial output: {:?}",
+                    batch
+                        .outputs
+                        .iter()
+                        .map(|output| &output.name)
+                        .collect::<Vec<_>>()
+                ),
+                Ok(None) => {
+                    assert!(
+                        std::time::Instant::now() < deadline,
+                        "one-generation watershed must exhaust within the bounded poll window"
+                    );
+                    std::thread::sleep(std::time::Duration::from_millis(1));
+                }
+                Err(ProcessingSessionError::ObjectMarkerPaged(error)) => {
+                    assert!(matches!(
+                        *error,
+                        ObjectWatershedPagedSessionError::GenerationExhausted { limit: 1 }
+                    ));
+                    break;
+                }
+                Err(error) => panic!("unexpected paged watershed exhaustion error: {error}"),
+            }
+        }
+        assert_eq!(
+            session.pending_len(),
+            0,
+            "exhaustion retires the frame lease"
+        );
+        assert_eq!(
+            session.object_marker_paged_progress(),
+            Some(ObjectMarkerPagedProgress::Ready),
+            "exhaustion restores the session to its ready phase"
+        );
+        assert_eq!(
+            std::fs::read_dir(&scratch_directory)
+                .expect("inspect isolated scratch root")
+                .count(),
+            0,
+            "generation exhaustion removes its private scratch files"
+        );
+        std::fs::remove_dir(&scratch_directory).expect("remove isolated scratch root");
+        session
+            .submit_outputs(frame, pixels)
+            .expect("the capacity-one session accepts another frame after exhaustion");
+        assert_eq!(session.pending_len(), 1);
+    }
+
+    #[cfg(feature = "internal-candidate-tests")]
+    #[test]
+    fn paged_object_marker_page_readback_failure_is_typed_and_cleans_up() {
+        use crate::algorithm_nodes::{ObjectMarkerConfig, ObjectMarkerNode};
+        use motionforge_core::{AlphaMode, ColorMetadata, ColorSpace, Timestamp};
+        use motionforge_gpu::RenderGraph;
+
+        let (width, height) = (17_u32, 9_u32);
+        let descriptor = TextureDesc::rgba8_2d(
+            width,
+            height,
+            motionforge_core::TextureUsage::SAMPLED | motionforge_core::TextureUsage::COPY_DST,
+        );
+        let mut pixels = vec![0_u8; (width * height * 4) as usize];
+        for pixel in pixels.as_chunks_mut::<4>().0 {
+            pixel[3] = 255;
+        }
+        for y in 2..7 {
+            for x in 2..15 {
+                let offset = ((y * width + x) * 4) as usize;
+                pixels[offset..offset + 4].copy_from_slice(&[255, 255, 255, 255]);
+            }
+        }
+        let mut graph = RenderGraph::new();
+        let input = graph.import_texture(descriptor).expect("import input");
+        graph
+            .add_upload(input, pixels.clone())
+            .expect("upload deterministic mask");
+        let output = graph
+            .attach(ObjectMarkerNode::with_config(
+                input,
+                ObjectMarkerConfig {
+                    include_contours: false,
+                    ..ObjectMarkerConfig::default()
+                },
+            ))
+            .expect("declare Object Marker node");
+        let scratch_directory = std::env::temp_dir().join(format!(
+            "motionforge-paged-readback-failure-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .expect("system clock is after Unix epoch")
+                .as_nanos()
+        ));
+        std::fs::create_dir(&scratch_directory).expect("create isolated scratch root");
+        let options = ObjectMarkerPagedOptions {
+            scratch_directory: scratch_directory.clone(),
+            maximum_scratch_payload_bytes: u64::from(width) * u64::from(height) * 8,
+            maximum_host_payload_bytes: 1_000_000,
+            maximum_gpu_payload_bytes: 1_000_000_000,
+            maximum_transfer_staging_bytes: 1_000_000,
+        };
+        let mut session = match GraphSession::new_object_marker_paged(graph, input, output, options)
+        {
+            Ok(session) => session,
+            Err(error) if std::env::var("MOTIONFORGE_REQUIRE_GPU").as_deref() == Ok("1") => {
+                panic!("required GPU cannot create paged Object Marker session: {error}");
+            }
+            Err(error) => {
+                eprintln!("skipping paged readback-failure contract: {error}");
+                std::fs::remove_dir(&scratch_directory).expect("remove unused scratch root");
+                return;
+            }
+        };
+        session.inject_next_object_marker_paged_readback_failure_for_test();
+        let frame = FrameDesc {
+            image: descriptor,
+            color: ColorMetadata {
+                color_space: ColorSpace::Srgb,
+                alpha_mode: AlphaMode::Opaque,
+            },
+            timestamp: Timestamp(0.0),
+            index: 23,
+        };
+        session
+            .submit_outputs(frame, pixels)
+            .expect("submit before injected page readback failure");
+
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+        loop {
+            match session.poll_outputs_completed() {
+                Ok(Some(_)) => panic!("backend readback failure must not publish output"),
+                Ok(None) => {
+                    assert!(
+                        std::time::Instant::now() < deadline,
+                        "injected page readback failure must surface within the bounded poll window"
+                    );
+                    std::thread::sleep(std::time::Duration::from_millis(1));
+                }
+                Err(ProcessingSessionError::ObjectMarkerPaged(error)) => {
+                    assert!(matches!(
+                        *error,
+                        ObjectWatershedPagedSessionError::Session(ProcessingSessionError::Backend(
+                            WgpuBackendError::Map(_)
+                        ))
+                    ));
+                    break;
+                }
+                Err(error) => panic!("unexpected paged readback failure: {error}"),
+            }
+        }
+        assert_eq!(
+            session.pending_len(),
+            0,
+            "readback failure retires frame lease"
+        );
+        assert_eq!(
+            session.object_marker_paged_progress(),
+            Some(ObjectMarkerPagedProgress::Ready)
+        );
+        assert_eq!(
+            std::fs::read_dir(&scratch_directory)
+                .expect("inspect isolated scratch root")
+                .count(),
+            0,
+            "readback failure cleans page-generation scratch files"
+        );
+        std::fs::remove_dir(&scratch_directory).expect("remove isolated scratch root");
+    }
 }

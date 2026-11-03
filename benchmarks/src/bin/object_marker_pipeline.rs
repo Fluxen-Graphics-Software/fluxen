@@ -11,6 +11,7 @@ use motionforge::{
 };
 
 const WARMUPS: usize = 3;
+const SOLVER_COMPARE_WARMUPS: usize = 5;
 
 #[derive(Clone, Copy)]
 struct IterationBudgets {
@@ -43,6 +44,7 @@ fn main() -> Result<(), Box<dyn Error>> {
     let component_solver = match std::env::var("MOTIONFORGE_OBJECT_MARKER_COMPONENT_SOLVER") {
         Ok(value) if value == "synchronous" => ObjectMarkerComponentSolver::Synchronous,
         Ok(value) if value == "pointer-jump" => ObjectMarkerComponentSolver::PointerJumping,
+        Ok(value) if value == "resident-tiled" => ObjectMarkerComponentSolver::ResidentTiled,
         Ok(value) => return Err(format!("unsupported component solver: {value}").into()),
         Err(std::env::VarError::NotPresent) => ObjectMarkerComponentSolver::Synchronous,
         Err(error) => return Err(error.into()),
@@ -52,8 +54,18 @@ fn main() -> Result<(), Box<dyn Error>> {
         watershed: watershed_iteration_budget,
         component_solver,
     };
+    let compare_candidate = std::env::var("MOTIONFORGE_OBJECT_MARKER_COMPARE_CANDIDATE")
+        .is_ok_and(|value| value == "1");
+    let compare_solvers =
+        std::env::var("MOTIONFORGE_OBJECT_MARKER_COMPARE_SOLVERS").is_ok_and(|value| value == "1");
+    let compare_adversarial = std::env::var("MOTIONFORGE_OBJECT_MARKER_COMPARE_ADVERSARIAL")
+        .is_ok_and(|value| value == "1");
+    let compare_dense_checkerboard =
+        std::env::var("MOTIONFORGE_OBJECT_MARKER_COMPARE_DENSE_CHECKERBOARD")
+            .is_ok_and(|value| value == "1");
     let samples = match std::env::var("MOTIONFORGE_OBJECT_MARKER_BENCH_SAMPLES") {
         Ok(value) => value.parse::<usize>()?,
+        Err(std::env::VarError::NotPresent) if compare_solvers => 31,
         Err(std::env::VarError::NotPresent) => 11,
         Err(error) => return Err(error.into()),
     };
@@ -73,6 +85,114 @@ fn main() -> Result<(), Box<dyn Error>> {
         samples,
         poll_interval,
     };
+    if let Ok(value) = std::env::var("MOTIONFORGE_OBJECT_MARKER_MEASURE_SOLVER") {
+        let measured_solver = match value.as_str() {
+            "synchronous" => ObjectMarkerComponentSolver::Synchronous,
+            "pointer-jump" => ObjectMarkerComponentSolver::PointerJumping,
+            "resident-tiled" => ObjectMarkerComponentSolver::ResidentTiled,
+            _ => return Err(format!("unsupported measured solver: {value}").into()),
+        };
+        let extents = if compare_adversarial {
+            vec![(129, 97)]
+        } else {
+            vec![(640, 360), (1920, 1080)]
+        };
+        let patterns = if compare_adversarial {
+            vec![
+                MaskPattern::Serpentine,
+                MaskPattern::FragmentedIslands,
+                MaskPattern::DenseForeground,
+                MaskPattern::CheckerboardIslands,
+            ]
+        } else if compare_dense_checkerboard {
+            vec![
+                MaskPattern::DenseForeground,
+                MaskPattern::CheckerboardIslands,
+            ]
+        } else {
+            vec![MaskPattern::SparseObjects, MaskPattern::GridIslands]
+        };
+        println!(
+            "Object Marker isolated solver benchmark; solver={measured_solver:?}, component_iterations={component_iteration_budget}, watershed_iterations={watershed_iteration_budget}, samples={samples}, warmups={WARMUPS}, parity_checks=output validation only"
+        );
+        let measured_budgets = IterationBudgets {
+            components: component_iteration_budget,
+            watershed: watershed_iteration_budget,
+            component_solver: measured_solver,
+        };
+        for (width, height) in extents {
+            for pattern in patterns.iter().copied() {
+                benchmark_case(width, height, pattern, measured_budgets, settings)?;
+            }
+        }
+        return Ok(());
+    }
+    if compare_solvers || compare_candidate {
+        let compared_solvers = if compare_candidate {
+            [
+                ObjectMarkerComponentSolver::Synchronous,
+                ObjectMarkerComponentSolver::ResidentTiled,
+            ]
+        } else {
+            [
+                ObjectMarkerComponentSolver::Synchronous,
+                ObjectMarkerComponentSolver::PointerJumping,
+            ]
+        };
+        let smoke = std::env::var("MOTIONFORGE_OBJECT_MARKER_COMPARE_SMOKE")
+            .is_ok_and(|value| value == "1");
+        let compare_warmups = match std::env::var("MOTIONFORGE_OBJECT_MARKER_COMPARE_WARMUPS") {
+            Ok(value) => value.parse::<usize>()?,
+            Err(std::env::VarError::NotPresent) if smoke => 0,
+            Err(std::env::VarError::NotPresent) => SOLVER_COMPARE_WARMUPS,
+            Err(error) => return Err(error.into()),
+        };
+        println!(
+            "Object Marker paired solver benchmark; solvers={compared_solvers:?}, component_iterations={component_iteration_budget}, watershed_iterations={watershed_iteration_budget}, samples={samples}, warmups={compare_warmups}, poll_interval_us={poll_interval_us}, smoke={smoke}, parity_checks=outside_timed_sections"
+        );
+        let extents = if compare_adversarial {
+            vec![(129, 97)]
+        } else if smoke {
+            vec![(640, 360)]
+        } else {
+            vec![(640, 360), (1920, 1080)]
+        };
+        let patterns = if compare_adversarial {
+            vec![
+                MaskPattern::Serpentine,
+                MaskPattern::FragmentedIslands,
+                MaskPattern::DenseForeground,
+                MaskPattern::CheckerboardIslands,
+            ]
+        } else if compare_dense_checkerboard {
+            vec![
+                MaskPattern::DenseForeground,
+                MaskPattern::CheckerboardIslands,
+            ]
+        } else if smoke {
+            vec![MaskPattern::SparseObjects]
+        } else {
+            vec![MaskPattern::SparseObjects, MaskPattern::GridIslands]
+        };
+        for (width, height) in extents {
+            for pattern in patterns.iter().copied() {
+                benchmark_solver_pair_case(
+                    width,
+                    height,
+                    pattern,
+                    IterationBudgets {
+                        components: component_iteration_budget,
+                        watershed: watershed_iteration_budget,
+                        component_solver: ObjectMarkerComponentSolver::Synchronous,
+                    },
+                    settings,
+                    compare_warmups,
+                    compared_solvers,
+                )?;
+            }
+        }
+        return Ok(());
+    }
     println!(
         "Object Marker complete graph benchmark; component_solver={component_solver:?}, component_iterations={component_iteration_budget}, watershed_iterations={watershed_iteration_budget}, samples={samples}, warmups={WARMUPS}, poll_interval_us={poll_interval_us}"
     );
@@ -82,6 +202,226 @@ fn main() -> Result<(), Box<dyn Error>> {
         }
     }
     Ok(())
+}
+
+fn benchmark_solver_pair_case(
+    width: u32,
+    height: u32,
+    pattern: MaskPattern,
+    budgets: IterationBudgets,
+    settings: BenchmarkSettings,
+    warmups: usize,
+    solvers: [ObjectMarkerComponentSolver; 2],
+) -> Result<(), Box<dyn Error>> {
+    let pixels = make_mask(width, height, pattern);
+    let mut sessions = [
+        build_mode_session(
+            width,
+            height,
+            IterationBudgets {
+                components: budgets.components,
+                watershed: budgets.watershed,
+                component_solver: solvers[0],
+            },
+            &pixels,
+            true,
+        )?,
+        build_mode_session(
+            width,
+            height,
+            IterationBudgets {
+                components: budgets.components,
+                watershed: budgets.watershed,
+                component_solver: solvers[1],
+            },
+            &pixels,
+            true,
+        )?,
+    ];
+    if sessions[0].descriptor != sessions[1].descriptor {
+        return Err("solver comparison descriptors differ".into());
+    }
+    let mut times = [
+        Vec::with_capacity(settings.samples),
+        Vec::with_capacity(settings.samples),
+    ];
+    let mut prior_pair: Option<[Vec<u32>; 2]> = None;
+    for iteration in 0..warmups + settings.samples {
+        let order = solver_order(iteration);
+        let mut pair: [Option<SampleResult>; 2] = [None, None];
+        for solver in order {
+            let session = &mut sessions[solver];
+            let result = execute_sample(
+                &mut session.session,
+                session.descriptor,
+                &pixels,
+                session.contours,
+                settings.poll_interval,
+            )?;
+            validate_output(&result.rings, &result.labels, width, height, pattern, true)?;
+            session.last_rings = result.rings.len();
+            session.last_vertices = result.rings.iter().map(|ring| ring.vertices.len()).sum();
+            pair[solver] = Some(result);
+        }
+        let synchronous = pair[0].take().ok_or("missing synchronous sample")?;
+        let pointer_jump = pair[1].take().ok_or("missing pointer-jump sample")?;
+        if synchronous.labels != pointer_jump.labels || synchronous.rings != pointer_jump.rings {
+            return Err(format!(
+                "solver outputs differ for {:?} vs. {:?} on {} {}x{} at paired iteration {iteration}",
+                solvers[0],
+                solvers[1],
+                pattern.name(),
+                width,
+                height
+            )
+            .into());
+        }
+        if iteration >= warmups {
+            times[0].push(synchronous.execution_time.as_secs_f64() * 1000.0);
+            times[1].push(pointer_jump.execution_time.as_secs_f64() * 1000.0);
+            prior_pair = Some([synchronous.labels, pointer_jump.labels]);
+        }
+    }
+    let sync_sorted = sorted(times[0].clone());
+    let jump_sorted = sorted(times[1].clone());
+    let ratios = times[0]
+        .iter()
+        .zip(&times[1])
+        .map(|(sync, jump)| jump / sync)
+        .collect::<Vec<_>>();
+    let ratios_sorted = sorted(ratios.clone());
+    let parity = prior_pair.ok_or("solver benchmark produced no measured pair")?;
+    println!(
+        "pattern={} extent={}x{} solver_a={:?} solver_a_median_ms={:.3} solver_a_p95_ms={:.3} solver_a_samples_ms={:?} solver_b={:?} solver_b_median_ms={:.3} solver_b_p95_ms={:.3} solver_b_samples_ms={:?} paired_b_over_a_ratio_median={:.3} paired_ratio_p95={:.3} paired_ratios={:?} labels_bitwise_identical={} rings_equal=true rings={} vertices={}",
+        pattern.name(),
+        width,
+        height,
+        solvers[0],
+        percentile(&sync_sorted, 0.5),
+        percentile(&sync_sorted, 0.95),
+        times[0],
+        solvers[1],
+        percentile(&jump_sorted, 0.5),
+        percentile(&jump_sorted, 0.95),
+        times[1],
+        percentile(&ratios_sorted, 0.5),
+        percentile(&ratios_sorted, 0.95),
+        ratios,
+        parity[0] == parity[1],
+        sessions[1].last_rings,
+        sessions[1].last_vertices,
+    );
+    Ok(())
+}
+
+struct SolverBenchmarkSession {
+    session: GraphSession,
+    descriptor: FrameDesc,
+    contours: Option<motionforge::algorithms::GpuObjectContourEdges>,
+    last_rings: usize,
+    last_vertices: usize,
+}
+
+fn build_mode_session(
+    width: u32,
+    height: u32,
+    budgets: IterationBudgets,
+    pixels: &[u8],
+    include_contours: bool,
+) -> Result<SolverBenchmarkSession, Box<dyn Error>> {
+    let (graph, input, output, descriptor) =
+        build_graph(width, height, pixels, budgets, include_contours)?;
+    let contour_output = output.contours;
+    let mut bindings = Vec::with_capacity(2);
+    if let Some(contour) = contour_output {
+        bindings.push(
+            OutputBinding::new("contours", OutputResource::Buffer(contour.buffer))
+                .with_buffer_range(motionforge::BufferRange::new(0, contour.byte_len)),
+        );
+    }
+    bindings.push(OutputBinding::new(
+        "labels",
+        OutputResource::Buffer(output.labels_and_status),
+    ));
+    Ok(SolverBenchmarkSession {
+        session: GraphSession::new_outputs(graph, input, GraphOutputs::try_new(bindings)?, 1)?,
+        descriptor,
+        contours: contour_output,
+        last_rings: 0,
+        last_vertices: 0,
+    })
+}
+
+fn sorted(mut values: Vec<f64>) -> Vec<f64> {
+    values.sort_by(f64::total_cmp);
+    values
+}
+
+fn solver_order(iteration: usize) -> [usize; 2] {
+    if iteration.is_multiple_of(2) {
+        [0, 1]
+    } else {
+        [1, 0]
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{MaskPattern, make_mask, solver_order};
+
+    #[test]
+    fn solver_pair_order_alternates_to_balance_device_drift() {
+        assert_eq!(solver_order(0), [0, 1]);
+        assert_eq!(solver_order(1), [1, 0]);
+        assert_eq!(solver_order(2), [0, 1]);
+        assert_eq!(solver_order(3), [1, 0]);
+    }
+
+    #[test]
+    fn serpentine_benchmark_mask_is_one_four_connected_path() {
+        let width = 129;
+        let height = 97;
+        let mask = make_mask(width, height, MaskPattern::Serpentine);
+        let foreground_pixels = mask
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .filter(|pixel| pixel[0] == 255)
+            .count();
+        assert_eq!(foreground_pixels, width as usize * 49 + 48);
+        assert_eq!(mask[(96 * width * 4) as usize], 255);
+        assert_eq!(mask[((96 * width + width - 1) * 4) as usize], 255);
+
+        let mut reached = vec![false; width as usize * height as usize];
+        let mut pending = std::collections::VecDeque::from([0_usize]);
+        reached[0] = true;
+        while let Some(index) = pending.pop_front() {
+            let x = index % width as usize;
+            let y = index / width as usize;
+            let neighbors = [
+                x.checked_sub(1).map(|next_x| y * width as usize + next_x),
+                (x + 1 < width as usize).then_some(y * width as usize + x + 1),
+                y.checked_sub(1).map(|next_y| next_y * width as usize + x),
+                (y + 1 < height as usize).then_some((y + 1) * width as usize + x),
+            ];
+            for neighbor in neighbors.into_iter().flatten() {
+                let byte = neighbor * 4;
+                if mask[byte] == 255 && !reached[neighbor] {
+                    reached[neighbor] = true;
+                    pending.push_back(neighbor);
+                }
+            }
+        }
+        assert_eq!(
+            reached
+                .into_iter()
+                .zip(mask.as_chunks::<4>().0)
+                .filter(|(was_reached, pixel)| *was_reached && pixel[0] == 255)
+                .count(),
+            foreground_pixels,
+            "all foreground pixels must form one 4-connected path"
+        );
+    }
 }
 
 fn parse_budget(name: &str, default: u32) -> Result<u32, Box<dyn Error>> {
@@ -500,6 +840,10 @@ fn active_label_count(labels: &[u32]) -> usize {
 enum MaskPattern {
     SparseObjects,
     GridIslands,
+    Serpentine,
+    FragmentedIslands,
+    DenseForeground,
+    CheckerboardIslands,
 }
 
 impl MaskPattern {
@@ -507,6 +851,10 @@ impl MaskPattern {
         match self {
             Self::SparseObjects => "sparse_objects",
             Self::GridIslands => "grid_islands",
+            Self::Serpentine => "serpentine_path",
+            Self::FragmentedIslands => "fragmented_islands",
+            Self::DenseForeground => "dense_foreground",
+            Self::CheckerboardIslands => "checkerboard_islands",
         }
     }
 }
@@ -545,6 +893,83 @@ fn make_mask(width: u32, height: u32, pattern: MaskPattern) -> Vec<u8> {
                 }
             }
         }
+        MaskPattern::Serpentine => {
+            for y in (0..height).step_by(2) {
+                for x in 0..width {
+                    set_foreground(x, y);
+                }
+                let connector_x = if (y / 2).is_multiple_of(2) {
+                    width - 1
+                } else {
+                    0
+                };
+                if y + 1 < height {
+                    set_foreground(connector_x, y + 1);
+                }
+            }
+        }
+        MaskPattern::FragmentedIslands => {
+            let island = 5_u32;
+            let spacing = 9_u32;
+            for origin_y in (4..height.saturating_sub(island)).step_by(spacing as usize) {
+                for origin_x in (4..width.saturating_sub(island)).step_by(spacing as usize) {
+                    for y in origin_y..origin_y + island {
+                        for x in origin_x..origin_x + island {
+                            set_foreground(x, y);
+                        }
+                    }
+                }
+            }
+        }
+        MaskPattern::DenseForeground => {
+            for y in 0..height {
+                for x in 0..width {
+                    set_foreground(x, y);
+                }
+            }
+        }
+        MaskPattern::CheckerboardIslands => {
+            let cell = 6_u32;
+            let island = 5_u32;
+            for origin_y in (4..height.saturating_sub(island)).step_by(cell as usize) {
+                let cell_y = origin_y / cell;
+                for origin_x in (4..width.saturating_sub(island)).step_by(cell as usize) {
+                    let cell_x = origin_x / cell;
+                    if (cell_x + cell_y).is_multiple_of(2) {
+                        for y in origin_y..origin_y + island {
+                            for x in origin_x..origin_x + island {
+                                set_foreground(x, y);
+                            }
+                        }
+                    }
+                }
+            }
+        }
     }
     pixels
+}
+
+#[cfg(test)]
+mod mask_pattern_tests {
+    use super::{MaskPattern, make_mask};
+
+    #[test]
+    fn dense_and_checkerboard_workloads_have_distinct_adversarial_occupancy() {
+        let (width, height) = (129, 97);
+        let dense = make_mask(width, height, MaskPattern::DenseForeground);
+        let checkerboard = make_mask(width, height, MaskPattern::CheckerboardIslands);
+        let count_foreground = |pixels: &[u8]| {
+            pixels
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .filter(|pixel| pixel[0] > 0)
+                .count()
+        };
+
+        assert_eq!(count_foreground(&dense), (width * height) as usize);
+        let checkerboard_count = count_foreground(&checkerboard);
+        assert!(checkerboard_count > 0);
+        assert!(checkerboard_count < (width * height / 2) as usize);
+    }
 }

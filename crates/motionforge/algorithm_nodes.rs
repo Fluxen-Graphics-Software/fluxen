@@ -7,15 +7,16 @@ use motionforge_algorithms::{
     AffineWarp, AutoLevelsGpuConfig, BinaryMorphologyConfig, ClassicError, ColorEffectError,
     DenseOpticalFlow, EqualizationConfig, Fft2d, FftError, FlareSourceSet, FocusStack,
     FocusStackGraphError, GaussianBlur, GpuObjectContourEdges, GpuStatisticsGraphBuilder,
-    GpuStatisticsPlan, GpuWatershedConfig, LuminanceSourceExtraction,
-    MAX_GPU_OBJECT_CONTOUR_EDGE_PIXELS, MAX_OBJECT_GRAPH_ITERATIONS, MorphologyChannelPolicy,
-    MorphologyRadius, MorphologyTransform, MotionError, PanoramaCanvas, PanoramaError,
-    PanoramaRegistration, PhaseCorrelation, RegisteredPanoramaSequenceOutput, ResizeFilter,
-    RollingShutterCorrection, Sharpen, SimilarityRegistration, SimilarityRegistrationConfig,
-    SimilarityRegistrationError, SimilarityTransform, SourceConfidenceReduction,
-    StabilizationTransform, StatisticsGpuError, StatisticsGraphError, TrackingError,
-    add_object_components_pointer_jump_to_graph, add_object_components_to_graph,
-    add_object_distance_to_graph, add_object_label_contour_edges_to_graph,
+    GpuStatisticsPlan, GpuWatershedConfig, LuminanceSourceExtraction, MAX_OBJECT_GRAPH_ITERATIONS,
+    MorphologyChannelPolicy, MorphologyRadius, MorphologyTransform, MotionError, ObjectMaskChannel,
+    PanoramaCanvas, PanoramaError, PanoramaRegistration, PhaseCorrelation,
+    RegisteredPanoramaSequenceOutput, ResizeFilter, RollingShutterCorrection, Sharpen,
+    SimilarityRegistration, SimilarityRegistrationConfig, SimilarityRegistrationError,
+    SimilarityTransform, SourceConfidenceReduction, StabilizationTransform, StatisticsGpuError,
+    StatisticsGraphError, TrackingError,
+    add_object_components_pointer_jump_until_converged_to_graph,
+    add_object_components_until_converged_to_graph, add_object_distance_to_graph,
+    add_object_input_mask_to_graph, add_object_label_contour_edges_to_graph,
     add_object_marker_fallback_to_graph, add_object_peaks_from_blurred_distance_to_graph,
     add_object_watershed_to_graph_until_converged, resize_rgba8,
 };
@@ -54,11 +55,17 @@ pub enum ObjectMarkerCleanupShape {
 /// Selects the algorithm used to label foreground components.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ObjectMarkerComponentSolver {
-    /// Preserve exact finite-round synchronous propagation behavior.
+    /// Use synchronous minimum-label propagation. The standalone algorithm helper remains
+    /// finite-budget; `ObjectMarkerNode` continues this solver through runtime status checks.
     Synchronous,
-    /// Use direct-neighbor propagation with parent-pointer jumps. Intermediate labels differ;
-    /// status remains authoritative and must be zero before labels are consumed.
+    /// Use direct-neighbor propagation with parent-pointer jumps. Runtime status checks continue
+    /// this recurrence to its proven pixel-count bound before downstream stages consume labels.
+    /// Intermediate labels differ from synchronous propagation.
     PointerJumping,
+    /// Use resident tiled 8-connected CCL with fixed 16×16 tiles and full-frame `O(P)` buffers.
+    /// This explicit opt-in can use more graph-buffer memory than other solvers; device resource
+    /// limits can reject its plan with a typed error. No automatic fallback is performed.
+    ResidentTiled,
 }
 
 /// Validated settings for GPU marker-based object splitting.
@@ -76,7 +83,9 @@ pub struct ObjectMarkerConfig {
     pub cleanup_radius: u32,
     /// Local distance-maximum neighborhood radius used to seed markers.
     pub peak_radius: u32,
-    /// Fixed propagation budget used by foreground and marker component labeling.
+    /// Initial propagation chunk for foreground and marker component labeling with either solver.
+    /// Runtime status checks continue until convergence within the solver's proven pixel-count
+    /// bound. This value controls the first chunk, not the total round limit.
     pub component_iteration_budget: u32,
     /// Initial propagation rounds for watershed label propagation.
     ///
@@ -92,10 +101,10 @@ impl Default for ObjectMarkerConfig {
             threshold: 128,
             mask_source: ObjectMarkerMaskSource::Luminance,
             cleanup_shape: ObjectMarkerCleanupShape::Ellipse,
-            component_solver: ObjectMarkerComponentSolver::Synchronous,
+            component_solver: ObjectMarkerComponentSolver::PointerJumping,
             cleanup_radius: 1,
             peak_radius: 2,
-            component_iteration_budget: 256,
+            component_iteration_budget: 32,
             watershed_iteration_budget: 256,
             include_contours: true,
         }
@@ -105,12 +114,35 @@ impl Default for ObjectMarkerConfig {
 /// Graph-local outputs from marker-based object splitting.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct ObjectMarkerOutput {
+    /// Exact settings used by the graph node to declare this output.
+    ///
+    /// Session-owned execution modes use this value to preserve the same semantics without
+    /// reinterpreting caller settings.
+    pub config: ObjectMarkerConfig,
     /// Buffer containing one label per pixel followed by the watershed status word.
     pub labels_and_status: BufferId,
     /// Optional label-separated contour storage descriptor; host rings require explicit readback
     /// and [`GpuObjectContourEdges::decode`].
     pub contours: Option<GpuObjectContourEdges>,
     /// Input extent shared by labels and optional contours.
+    pub extent: motionforge_core::Extent,
+    /// Graph-local resources immediately before watershed propagation.
+    ///
+    /// Select these resources with `GraphSession::new_outputs` to execute the real foreground,
+    /// component, and marker GPU stages while pruning watershed and contour suffixes.
+    pub watershed_inputs: ObjectMarkerWatershedInputs,
+}
+
+/// Foreground and canonical label buffers consumed by Object Marker watershed initialization.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ObjectMarkerWatershedInputs {
+    /// Cleaned RGBA8 foreground texture consumed by watershed initialization.
+    pub foreground: TextureId,
+    /// Foreground connected-component labels followed by the runtime status word.
+    pub components_and_status: BufferId,
+    /// Marker connected-component labels followed by the runtime status word.
+    pub markers_and_status: BufferId,
+    /// Shared input extent of the foreground and label buffers.
     pub extent: motionforge_core::Extent,
 }
 
@@ -206,16 +238,18 @@ impl GraphNode for PanoramaNode {
 pub enum ObjectMarkerError {
     /// A config field is outside the supported domain.
     InvalidSetting { setting: &'static str },
-    /// Input must be a 2D RGBA8 foreground mask.
+    /// Complete contour streaming requires CCL convergence to be covered by runtime status checks.
+    UnsupportedComponentSolver { solver: ObjectMarkerComponentSolver },
+    /// Input must use a supported two-dimensional RGBA texture format.
     UnsupportedInput,
-    /// Requested contours exceed the documented GPU binding limit.
-    ContourExtentTooLarge { pixels: u32, maximum: u32 },
     /// A low-level graph-native algorithm rejected its input or graph construction.
     Algorithm(motionforge_algorithms::ObjectThresholdError),
     /// Morphology lowering rejected the input graph resources.
     Morphology(motionforge_algorithms::MorphologyGraphError),
     /// Graph resource or pass construction failed.
     Graph(GraphError),
+    /// The resident tiled CCL graph could not be added.
+    ResidentTiled(motionforge_algorithms::ObjectComponentsTiledError),
 }
 
 impl std::fmt::Display for ObjectMarkerError {
@@ -224,13 +258,17 @@ impl std::fmt::Display for ObjectMarkerError {
             Self::InvalidSetting { setting } => {
                 write!(f, "invalid object marker setting `{setting}`")
             }
-            Self::UnsupportedInput => f.write_str("object marker requires a 2D RGBA8 mask"),
-            Self::ContourExtentTooLarge { pixels, maximum } => {
-                write!(f, "contour extent {pixels} exceeds maximum {maximum}")
+            Self::UnsupportedComponentSolver { solver } => write!(
+                f,
+                "object marker contour streaming does not support component solver {solver:?}"
+            ),
+            Self::UnsupportedInput => {
+                f.write_str("object marker requires a supported 2D RGBA input")
             }
             Self::Algorithm(error) => write!(f, "object marker algorithm: {error}"),
             Self::Morphology(error) => write!(f, "object marker morphology: {error}"),
             Self::Graph(error) => write!(f, "object marker graph construction failed: {error}"),
+            Self::ResidentTiled(error) => write!(f, "object marker resident tiled CCL: {error}"),
         }
     }
 }
@@ -252,6 +290,21 @@ impl ObjectMarkerNode {
     /// Creates a node with explicit autosplit settings.
     pub fn with_config(input: TextureId, config: ObjectMarkerConfig) -> Self {
         Self { input, config }
+    }
+
+    /// Creates a graph node for producing finalized labels for incremental contour extraction.
+    ///
+    /// This constructor disables legacy full-frame contour passes. Each component solver has a
+    /// dedicated runtime status region before downstream work, so the final label status word
+    /// remains dedicated to watershed convergence. The returned node only declares
+    /// graph work; the caller executes it through `GraphSession` and may stream
+    /// [`ObjectMarkerOutput::labels_and_status`] into contour pages.
+    pub fn for_contour_stream(
+        input: TextureId,
+        mut config: ObjectMarkerConfig,
+    ) -> Result<Self, ObjectMarkerError> {
+        config.include_contours = false;
+        Ok(Self { input, config })
     }
 }
 
@@ -286,25 +339,26 @@ impl GraphNode for ObjectMarkerNode {
                 texture: self.input,
             })
         })?;
-        if desc.dimension != motionforge_core::ResourceDimension::D2
-            || desc.format != PixelFormat::Rgba8
-        {
+        if desc.dimension != motionforge_core::ResourceDimension::D2 {
             return Err(ObjectMarkerError::UnsupportedInput);
         }
-        let pixels = desc
-            .extent
-            .width
-            .checked_mul(desc.extent.height)
-            .ok_or(ObjectMarkerError::UnsupportedInput)?;
-        if config.include_contours && pixels > MAX_GPU_OBJECT_CONTOUR_EDGE_PIXELS {
-            return Err(ObjectMarkerError::ContourExtentTooLarge {
-                pixels,
-                maximum: MAX_GPU_OBJECT_CONTOUR_EDGE_PIXELS,
-            });
-        }
-
-        let mut cleanup = BinaryMorphologyConfig::new(
+        let thresholded_input = add_object_input_mask_to_graph(
+            graph,
+            self.input,
             config.threshold,
+            match config.mask_source {
+                ObjectMarkerMaskSource::Luminance => ObjectMaskChannel::Luminance,
+                ObjectMarkerMaskSource::RedChannel => ObjectMaskChannel::Red,
+            },
+        )
+        .map_err(ObjectMarkerError::Algorithm)?;
+        let morphology_threshold = if desc.format == PixelFormat::Rgba8 {
+            config.threshold
+        } else {
+            128
+        };
+        let mut cleanup = BinaryMorphologyConfig::new(
+            morphology_threshold,
             MorphologyRadius::square(config.cleanup_radius).map_err(|_| {
                 ObjectMarkerError::InvalidSetting {
                     setting: "cleanup_radius",
@@ -316,12 +370,16 @@ impl GraphNode for ObjectMarkerNode {
             ObjectMarkerMaskSource::RedChannel => MorphologyChannelPolicy::PerChannel,
         };
         let foreground = match config.cleanup_shape {
-            ObjectMarkerCleanupShape::Ellipse => {
-                cleanup.add_elliptical_to_graph(graph, self.input, MorphologyTransform::Opening)
-            }
-            ObjectMarkerCleanupShape::Rectangle => {
-                cleanup.add_transform_to_graph(graph, self.input, MorphologyTransform::Opening)
-            }
+            ObjectMarkerCleanupShape::Ellipse => cleanup.add_elliptical_to_graph(
+                graph,
+                thresholded_input,
+                MorphologyTransform::Opening,
+            ),
+            ObjectMarkerCleanupShape::Rectangle => cleanup.add_transform_to_graph(
+                graph,
+                thresholded_input,
+                MorphologyTransform::Opening,
+            ),
         }
         .map_err(ObjectMarkerError::Morphology)?;
         let distance = add_object_distance_to_graph(graph, foreground)
@@ -339,21 +397,31 @@ impl GraphNode for ObjectMarkerNode {
         .map_err(ObjectMarkerError::Algorithm)?;
         let label_components = |graph: &mut RenderGraph, mask| match config.component_solver {
             ObjectMarkerComponentSolver::Synchronous => {
-                add_object_components_to_graph(graph, mask, config.component_iteration_budget)
-            }
-            ObjectMarkerComponentSolver::PointerJumping => {
-                add_object_components_pointer_jump_to_graph(
+                add_object_components_until_converged_to_graph(
                     graph,
                     mask,
                     config.component_iteration_budget,
                 )
+                .map_err(ObjectMarkerError::Algorithm)
+            }
+            ObjectMarkerComponentSolver::PointerJumping => {
+                add_object_components_pointer_jump_until_converged_to_graph(
+                    graph,
+                    mask,
+                    config.component_iteration_budget,
+                )
+                .map_err(ObjectMarkerError::Algorithm)
+            }
+            ObjectMarkerComponentSolver::ResidentTiled => {
+                motionforge_algorithms::add_object_components_tiled_to_graph(graph, mask)
+                    .map(|candidate| candidate.labels_and_status)
+                    .map_err(ObjectMarkerError::ResidentTiled)
             }
         };
-        let components =
-            label_components(graph, foreground).map_err(ObjectMarkerError::Algorithm)?;
+        let components = label_components(graph, foreground)?;
         let peaks = add_object_marker_fallback_to_graph(graph, smoothed, peaks, components)
             .map_err(ObjectMarkerError::Algorithm)?;
-        let markers = label_components(graph, peaks).map_err(ObjectMarkerError::Algorithm)?;
+        let markers = label_components(graph, peaks)?;
         let labels = add_object_watershed_to_graph_until_converged(
             graph,
             foreground,
@@ -368,9 +436,16 @@ impl GraphNode for ObjectMarkerNode {
             .transpose()
             .map_err(ObjectMarkerError::Algorithm)?;
         Ok(ObjectMarkerOutput {
+            config,
             labels_and_status: labels,
             contours,
             extent: desc.extent,
+            watershed_inputs: ObjectMarkerWatershedInputs {
+                foreground,
+                components_and_status: components,
+                markers_and_status: markers,
+                extent: desc.extent,
+            },
         })
     }
 }

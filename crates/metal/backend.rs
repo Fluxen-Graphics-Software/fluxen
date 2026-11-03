@@ -620,8 +620,13 @@ mod native {
                         | Pass::MixedCompute(_)
                         | Pass::ExternalInference(_) => {
                             return Err(MetalError::UnsupportedPass {
-                            label: "storage-buffer or external inference passes are not implemented by the Metal bridge".into(),
-                        });
+                                label: "storage-buffer or external inference passes are not implemented by the Metal bridge".into(),
+                            });
+                        }
+                        Pass::IndirectBufferCompute(compute) => {
+                            return Err(MetalError::UnsupportedPass {
+                                label: compute.label.clone(),
+                            });
                         }
                     },
                 }
@@ -713,6 +718,11 @@ mod native {
                         return Err(MetalError::UnsupportedPass {
                             label: "tiled Metal execution supports texture compute passes only"
                                 .into(),
+                        });
+                    }
+                    Pass::IndirectBufferCompute(compute) => {
+                        return Err(MetalError::UnsupportedPass {
+                            label: compute.label.clone(),
                         });
                     }
                 }
@@ -873,6 +883,68 @@ mod tests {
     #[test]
     fn tile_uniforms_have_stable_native_abi_size() {
         assert_eq!(std::mem::size_of::<crate::native::MetalTileUniforms>(), 96);
+    }
+
+    #[test]
+    fn indirect_buffer_compute_returns_typed_unsupported_pass_error() {
+        use motionforge_core::AlphaMode;
+        use motionforge_gpu::{
+            Access, BufferBinding, BufferDesc, BufferUsage, IndirectBufferComputePass,
+            IndirectDispatch,
+        };
+
+        let mut backend = match MetalBackend::new() {
+            Ok(backend) => backend,
+            Err(error) if std::env::var("MOTIONFORGE_REQUIRE_GPU").as_deref() == Ok("1") => {
+                panic!("MOTIONFORGE_REQUIRE_GPU=1 requires a working Metal device: {error}");
+            }
+            Err(error) => {
+                eprintln!("skipping Metal indirect-pass contract: {error}");
+                return;
+            }
+        };
+        let label = "indirect storage buffer is unsupported on Metal";
+        let mut graph = RenderGraph::new();
+        let arguments = graph
+            .import_buffer(BufferDesc::new(12, BufferUsage::INDIRECT))
+            .unwrap();
+        let output = graph.create_buffer(BufferDesc::storage(16)).unwrap();
+        graph
+            .add_indirect_buffer_compute_pass(IndirectBufferComputePass {
+                label: label.into(),
+                shader: ShaderId::new("test.metal_unsupported_indirect"),
+                reads: Vec::new(),
+                writes: vec![output],
+                bindings: vec![BufferBinding::storage(0, output, Access::Write)],
+                dispatch: IndirectDispatch {
+                    buffer: arguments,
+                    offset: 0,
+                },
+                parameters: Vec::new(),
+            })
+            .unwrap();
+        let plan = graph.finish().unwrap();
+        assert_eq!(
+            plan.passes().len(),
+            1,
+            "plan must contain only the indirect pass"
+        );
+
+        let frame = FrameDesc {
+            image: TextureDesc::rgba8_2d(1, 1, TextureUsage::SAMPLED),
+            color: ColorMetadata {
+                color_space: ColorSpace::Srgb,
+                alpha_mode: AlphaMode::Straight,
+            },
+            timestamp: Timestamp(0.0),
+            index: 0,
+        };
+        let mut encoder = backend.begin_frame(&frame).unwrap();
+        let error = backend.execute_plan(&plan, &mut encoder).unwrap_err();
+        assert!(
+            matches!(&error, MetalError::UnsupportedPass { label: error_label } if error_label == label),
+            "Metal must return UnsupportedPass with the original label, got {error:?}"
+        );
     }
 
     #[test]

@@ -52,13 +52,34 @@ fn gpu_contour_decoder_rejects_incomplete_or_invalid_gpu_records() {
             actual: 0
         })
     ));
+    let duplicate_rank = [
+        0_u32,
+        0x8000_0000,
+        0,
+        0x8000_0000,
+        0,
+        0x8000_0002,
+        0,
+        0x8000_0003,
+    ];
+    assert!(matches!(
+        output.decode(&duplicate_rank, None),
+        Err(GpuContourDecodeError::InvalidRing { cycle_id: 0 })
+    ));
+    let full_width_ranks = [0_u32, 0, 0, 1, 0, 0x8000_0000, 0, 0x8000_0001];
+    let rings = output.decode(&full_width_ranks, None).unwrap();
+    assert_eq!(rings.len(), 1);
+    assert_eq!(rings[0].vertices.len(), 4);
+    assert_eq!(rings[0].signed_area2, 2);
+
     let mut failed = vec![0; 8];
+    failed[0] = u32::MAX - 2;
     failed[1] = 2;
     assert!(matches!(
         output.decode(&failed, None),
         Err(GpuContourDecodeError::InvalidEdgeState { slot: 0, state: 2 })
     ));
-    let mut duplicate_rank = vec![0; 8];
+    let mut duplicate_rank = [u32::MAX, 0, u32::MAX, 0, u32::MAX, 0, u32::MAX, 0];
     duplicate_rank[0..2].copy_from_slice(&[4, 0x8000_0000]);
     duplicate_rank[2..4].copy_from_slice(&[4, 0x8000_0000]);
     assert!(matches!(
@@ -1398,61 +1419,290 @@ fn gpu_cell_edge_contours_preserve_hole_and_nested_island_cycles() {
 }
 
 #[test]
-fn gpu_contours_reject_oversized_inputs_without_partial_graph() {
-    use motionforge::algorithms::{
-        MAX_GPU_OBJECT_CONTOUR_EDGE_PIXELS, ObjectThresholdError, add_object_contour_edges_to_graph,
-    };
+fn gpu_contours_plan_extents_above_the_previous_portable_pixel_ceiling() {
+    use motionforge::algorithms::add_object_contour_edges_to_graph;
     let mut graph = RenderGraph::new();
     let input = graph
         .import_texture(TextureDesc::rgba8_2d(2048, 1366, TextureUsage::SAMPLED))
         .unwrap();
-    assert!(matches!(
-        add_object_contour_edges_to_graph(&mut graph, input),
-        Err(ObjectThresholdError::ContourExtentTooLarge {
-            pixels: 2_797_568,
-            maximum: MAX_GPU_OBJECT_CONTOUR_EDGE_PIXELS
-        })
-    ));
+    let contours = add_object_contour_edges_to_graph(&mut graph, input)
+        .expect("graph construction must not impose a device-independent contour pixel cap");
+    assert_eq!(contours.width, 2048);
+    assert_eq!(contours.height, 1366);
+    assert_eq!(contours.byte_len, 2_797_568_u64 * 32);
+
+    let plan = graph.finish().unwrap();
     assert!(
-        graph.finish().unwrap().passes().is_empty(),
-        "oversized contour must not leave partial graph passes"
+        plan.passes().iter().any(|pass| matches!(
+            pass,
+            motionforge::graph::Pass::BufferCompute(compute)
+                if compute.shader == motionforge::graph::ShaderId::new("motionforge.object_cell_edges.cycle_jump")
+        )),
+        "the above-ceiling contour plan must retain its GPU cycle-ranking stage"
+    );
+    assert!(
+        plan.buffers()
+            .iter()
+            .any(|buffer| buffer.desc.size == contours.byte_len)
+    );
+    assert!(
+        plan.buffers()
+            .iter()
+            .all(|buffer| buffer.desc.size <= contours.byte_len)
     );
 }
 
 #[test]
-fn gpu_contours_pack_internal_edges_within_the_portable_storage_limit() {
-    use motionforge::algorithms::{
-        MAX_GPU_OBJECT_CONTOUR_EDGE_PIXELS, add_object_contour_edges_to_graph,
-    };
+fn gpu_contours_plan_extents_above_the_legacy_30_bit_successor_limit() {
+    use motionforge::algorithms::add_object_contour_edges_to_graph;
 
     let mut graph = RenderGraph::new();
     let input = graph
-        .import_texture(TextureDesc::rgba8_2d(
-            MAX_GPU_OBJECT_CONTOUR_EDGE_PIXELS,
-            1,
-            TextureUsage::SAMPLED,
-        ))
+        .import_texture(TextureDesc::rgba8_2d(268_435_456, 1, TextureUsage::SAMPLED))
         .unwrap();
-    let contours = add_object_contour_edges_to_graph(&mut graph, input).unwrap();
-    assert_eq!(
-        contours.byte_len,
-        u64::from(MAX_GPU_OBJECT_CONTOUR_EDGE_PIXELS) * 32
-    );
-
+    let contours = add_object_contour_edges_to_graph(&mut graph, input)
+        .expect("full-width successor storage must remove the packed 30-bit limit");
+    assert_eq!(contours.byte_len, 268_435_456_u64 * 32);
     let plan = graph.finish().unwrap();
+    assert!(!plan.passes().is_empty(), "the large plan must be declared");
+    assert_eq!(
+        plan.buffers().len(),
+        7,
+        "five SoA work arrays, counts, and output"
+    );
+    assert_eq!(
+        plan.buffers()
+            .iter()
+            .filter(|buffer| buffer.desc.size == 4_294_967_296)
+            .count(),
+        6,
+        "four successor/cycle generations, rank scratch, and cycle counts use one u32 per edge"
+    );
     assert!(
         plan.buffers()
             .iter()
-            .all(|buffer| { buffer.desc.size <= 128 * 1024 * 1024 })
+            .any(|buffer| buffer.desc.size == 8_589_934_592)
+    );
+    assert!(plan.passes().iter().any(|pass| matches!(
+        pass,
+        motionforge::graph::Pass::BufferCompute(compute)
+            if compute.shader == motionforge::graph::ShaderId::new("motionforge.object_cell_edges.rank_jump")
+                && compute.bindings.len() == 4
+    )));
+}
+
+#[test]
+fn gpu_contours_plan_extents_above_the_previous_rank_marker_limit() {
+    use motionforge::algorithms::add_object_contour_edges_to_graph;
+
+    let mut graph = RenderGraph::new();
+    let input = graph
+        .import_texture(TextureDesc::rgba8_2d(536_870_913, 1, TextureUsage::SAMPLED))
+        .unwrap();
+    let contours = add_object_contour_edges_to_graph(&mut graph, input)
+        .expect("full-width rank values must no longer be restricted to 31 bits");
+    assert_eq!(contours.byte_len, 536_870_913_u64 * 32);
+    let plan = graph.finish().unwrap();
+    assert_eq!(plan.buffers().len(), 7);
+    assert!(
+        plan.buffers()
+            .iter()
+            .any(|buffer| buffer.desc.size == contours.byte_len)
+    );
+}
+
+#[test]
+fn gpu_contours_accept_exact_u32_edge_and_area_representation_limit() {
+    use motionforge::algorithms::add_object_contour_edges_to_graph;
+    use motionforge::graph::Pass;
+
+    let width = 0x3fff_ffff_u32;
+    let edge_count = width * 4;
+    let mut graph = RenderGraph::new();
+    let input = graph
+        .import_texture(TextureDesc::rgba8_2d(width, 1, TextureUsage::SAMPLED))
+        .unwrap();
+    let contours = add_object_contour_edges_to_graph(&mut graph, input)
+        .expect("maximum sentinel-safe full-u32 rank domain must compile");
+    assert_eq!(edge_count, 0xffff_fffc);
+    assert_eq!(contours.byte_len, u64::from(width) * 32);
+
+    let plan = graph.finish().unwrap();
+    let compact = plan
+        .passes()
+        .iter()
+        .find_map(|pass| match pass {
+            Pass::MixedCompute(pass)
+                if pass.shader.as_str() == "motionforge.object_cell_edges.compact" =>
+            {
+                Some(pass)
+            }
+            _ => None,
+        })
+        .expect("maximum contour plan includes the output compaction shader");
+    assert_eq!(compact.workgroups, [edge_count.div_ceil(256), 1, 1]);
+    assert_eq!(
+        compact.parameters,
+        [width, 1, edge_count, 0]
+            .into_iter()
+            .flat_map(u32::to_ne_bytes)
+            .collect::<Vec<_>>()
+    );
+    assert!(
+        plan.buffers()
+            .iter()
+            .any(|buffer| buffer.desc.size == contours.byte_len)
+    );
+}
+
+#[test]
+fn gpu_contour_4k_plan_exposes_adapter_dispatch_limit_before_execution() {
+    use motionforge::algorithms::add_object_contour_edges_to_graph;
+    use motionforge::graph::Pass;
+
+    let width = 3840;
+    let height = 2160;
+    let edge_count = width * height * 4;
+    let mut graph = RenderGraph::new();
+    let input = graph
+        .import_texture(TextureDesc::rgba8_2d(width, height, TextureUsage::SAMPLED))
+        .unwrap();
+    add_object_contour_edges_to_graph(&mut graph, input).unwrap();
+
+    let plan = graph.finish().unwrap();
+    let link = plan
+        .passes()
+        .iter()
+        .find_map(|pass| match pass {
+            Pass::MixedCompute(pass) if pass.label == "link object cell edges" => Some(pass),
+            _ => None,
+        })
+        .expect("4K contour plan includes the linear edge-link dispatch");
+
+    assert_eq!(edge_count.div_ceil(256), 129_600);
+    assert_eq!(link.workgroups, [129_600, 1, 1]);
+}
+
+#[test]
+fn gpu_contour_4k_adapter_preflight_rejects_before_resource_allocation() {
+    use motionforge::algorithms::add_object_contour_edges_to_graph;
+    use motionforge::graph::RenderGraph;
+    use motionforge::prelude::{TextureDesc, TextureUsage};
+
+    let backend = match motionforge::WgpuBackend::new() {
+        Ok(backend) => backend,
+        Err(error) => {
+            if std::env::var("MOTIONFORGE_REQUIRE_GPU").as_deref() == Ok("1") {
+                panic!("MOTIONFORGE_REQUIRE_GPU=1 but wgpu is unavailable: {error}");
+            }
+            eprintln!("skipping 4K contour capability test: {error}");
+            return;
+        }
+    };
+    let mut graph = RenderGraph::new();
+    let input = graph
+        .import_texture(TextureDesc::rgba8_2d(3840, 2160, TextureUsage::SAMPLED))
+        .unwrap();
+    add_object_contour_edges_to_graph(&mut graph, input).unwrap();
+    let plan = graph.finish().unwrap();
+
+    let error = backend
+        .preflight_plan_capabilities(&plan)
+        .expect_err("4K contour dispatch exceeds this adapter's workgroup axis limit");
+    assert!(matches!(
+        error,
+        motionforge::WgpuBackendError::WorkgroupsTooLarge {
+            axis: 0,
+            requested: 129_600,
+            ..
+        }
+    ));
+}
+
+#[test]
+fn gpu_contours_reject_extents_beyond_u32_edge_identity_transactionally() {
+    use motionforge::algorithms::{ObjectThresholdError, add_object_contour_edges_to_graph};
+
+    let mut graph = RenderGraph::new();
+    let input = graph
+        .import_texture(TextureDesc::rgba8_2d(0x4000_0000, 1, TextureUsage::SAMPLED))
+        .unwrap();
+    assert!(matches!(
+        add_object_contour_edges_to_graph(&mut graph, input),
+        Err(ObjectThresholdError::ContourIndexLimit {
+            pixels: 0x4000_0000,
+            maximum_pixels: 0x3fff_ffff,
+        })
+    ));
+    let plan = graph.finish().unwrap();
+    assert!(
+        plan.passes().is_empty(),
+        "overflow must fail before scheduling"
+    );
+    assert!(
+        plan.buffers().is_empty(),
+        "overflow must fail before allocation planning"
+    );
+}
+
+#[test]
+fn gpu_contours_pack_internal_edges_and_size_the_wire_output() {
+    use motionforge::algorithms::add_object_contour_edges_to_graph;
+
+    let mut graph = RenderGraph::new();
+    let input = graph
+        .import_texture(TextureDesc::rgba8_2d(1024, 1, TextureUsage::SAMPLED))
+        .unwrap();
+    let contours = add_object_contour_edges_to_graph(&mut graph, input).unwrap();
+    assert_eq!(contours.byte_len, 1024 * 32);
+
+    let plan = graph.finish().unwrap();
+    assert!(plan.buffers().iter().all(|buffer| buffer.desc.size > 0));
+    assert_eq!(
+        plan.buffers()
+            .iter()
+            .filter(|buffer| buffer.desc.size == 1024 * 16)
+            .count(),
+        6,
+        "direct-index successor/cycle/rank scratch and cycle counts use one word per edge"
     );
     assert_eq!(
         plan.buffers()
             .iter()
-            .filter(|buffer| buffer.desc.size == u64::from(MAX_GPU_OBJECT_CONTOUR_EDGE_PIXELS) * 48)
-            .count(),
-        2,
-        "both ping-pong edge buffers use three words per edge slot"
+            .map(|buffer| buffer.desc.size)
+            .sum::<u64>(),
+        1024 * 128,
+        "the SoA plan accounts for 128 logical buffer bytes per input pixel"
     );
+    for (name, expected) in [
+        ("motionforge.object_cell_edges.emit", 2),
+        ("motionforge.object_cell_edges.link", 2),
+        ("motionforge.object_cell_edges.cycle_jump", 4),
+        ("motionforge.object_cell_edges.accumulate_counts", 3),
+        ("motionforge.object_cell_edges.rank_init", 4),
+        ("motionforge.object_cell_edges.rank_jump", 4),
+        ("motionforge.object_cell_edges.rank_normalize", 5),
+        ("motionforge.object_cell_edges.compact", 5),
+    ] {
+        let bindings = plan
+            .passes()
+            .iter()
+            .find_map(|pass| match pass {
+                motionforge::graph::Pass::BufferCompute(compute)
+                    if compute.shader == motionforge::graph::ShaderId::new(name) =>
+                {
+                    Some(compute.bindings.len())
+                }
+                motionforge::graph::Pass::MixedCompute(compute)
+                    if compute.shader == motionforge::graph::ShaderId::new(name) =>
+                {
+                    Some(compute.buffer_bindings.len())
+                }
+                _ => None,
+            })
+            .unwrap_or_else(|| panic!("missing contour stage {name}"));
+        assert_eq!(bindings, expected, "storage bindings for {name}");
+    }
 }
 
 #[test]
@@ -1523,7 +1773,7 @@ fn gpu_contours_accept_a_640_by_360_showcase_extent() {
         .as_chunks::<2>()
         .0
         .iter()
-        .filter(|r| r[1] & 0x8000_0000 != 0)
+        .filter(|r| r[0] != u32::MAX && r[0] != u32::MAX - 2 && r[0] != u32::MAX - 1)
         .collect();
     assert_eq!(
         active.len(),
@@ -1532,10 +1782,7 @@ fn gpu_contours_accept_a_640_by_360_showcase_extent() {
     );
     let cycle = 4 * (10 * width + 10);
     assert!(active.iter().all(|record| record[0] == cycle));
-    let mut ranks: Vec<_> = active
-        .iter()
-        .map(|record| record[1] & 0x7fff_ffff)
-        .collect();
+    let mut ranks: Vec<_> = active.iter().map(|record| record[1]).collect();
     ranks.sort_unstable();
     assert_eq!(ranks, [0, 620, 960, 1580]);
     let rings = output.decode(&words, None).unwrap();
@@ -1681,11 +1928,15 @@ fn gpu_cell_edge_cycles_are_ordered_and_resolve_diagonal_saddles() {
     let records = words.as_chunks::<2>().0;
     let first: Vec<_> = records[..4]
         .iter()
-        .filter(|record| record[1] & 0x8000_0000 != 0)
+        .filter(|record| {
+            record[0] != u32::MAX && record[0] != u32::MAX - 2 && record[0] != u32::MAX - 1
+        })
         .collect();
     let second: Vec<_> = records[12..16]
         .iter()
-        .filter(|record| record[1] & 0x8000_0000 != 0)
+        .filter(|record| {
+            record[0] != u32::MAX && record[0] != u32::MAX - 2 && record[0] != u32::MAX - 1
+        })
         .collect();
     assert_eq!(
         first.len(),
@@ -1701,7 +1952,7 @@ fn gpu_cell_edge_cycles_are_ordered_and_resolve_diagonal_saddles() {
     assert!(second.iter().all(|record| record[0] == second[0][0]));
     assert_ne!(first[0][0], second[0][0], "saddles form separate cycles");
     for cycle in [first, second] {
-        let mut ranks: Vec<_> = cycle.iter().map(|record| record[1] & 0x7fff_ffff).collect();
+        let mut ranks: Vec<_> = cycle.iter().map(|record| record[1]).collect();
         ranks.sort_unstable();
         assert_eq!(ranks, [0, 1, 2, 3], "cycle order is GPU assigned");
     }

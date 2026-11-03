@@ -155,6 +155,7 @@ impl SequenceCase {
 
 fn main() -> Result<(), String> {
     let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+    verify_object_marker_out_of_core(&root)?;
     for case in SEQUENCES {
         verify_sequence(&root, *case)?;
     }
@@ -1019,6 +1020,13 @@ fn verify_object_marker(root: &Path) -> Result<(), String> {
     {
         return Err("autosplit extent mismatch".into());
     }
+    let autosplit_float = decode_one(root, "object_marker/output/autosplit-float-%03d.png")?;
+    if autosplit_float.width != autosplit_output.width
+        || autosplit_float.height != autosplit_output.height
+        || autosplit_float.pixels != autosplit_output.pixels
+    {
+        return Err("RGBA32Float Object Marker output differs from the RGBA8 reference".into());
+    }
     let left = ((180 * autosplit_output.width + 280) * 4) as usize;
     let right = ((180 * autosplit_output.width + 360) * 4) as usize;
     if autosplit_output.pixels[left..left + 4] != [220, 64, 64, 255]
@@ -1118,6 +1126,71 @@ fn verify_object_marker(root: &Path) -> Result<(), String> {
                 "hole filling mismatch at pixel {index}: {output:?}"
             ));
         }
+    }
+    Ok(())
+}
+
+fn verify_object_marker_out_of_core(root: &Path) -> Result<(), String> {
+    let input = decode_one(root, "object_marker/input/out-of-core-%03d.png")?;
+    let output = decode_one(root, "object_marker/output/out-of-core-labels-%03d.png")?;
+    if input.width != 33
+        || input.height != 17
+        || output.width != input.width
+        || output.height != input.height
+    {
+        return Err("out-of-core Object Marker fixture must be 33x17".into());
+    }
+    for (index, (source, label_color)) in input
+        .pixels
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .zip(output.pixels.as_chunks::<4>().0.iter())
+        .enumerate()
+    {
+        let x = index as u32 % input.width;
+        let y = index as u32 / input.width;
+        let foreground = (6..26).contains(&x) && (5..15).contains(&y);
+        let distractor = (0..5).contains(&x) && (5..15).contains(&y);
+        let expected_input = if foreground {
+            [220, 0, 0, 255]
+        } else if distractor {
+            [0, 220, 0, 255]
+        } else {
+            [0, 0, 0, 255]
+        };
+        let expected_output = if foreground {
+            [220, 64, 64, 255]
+        } else {
+            [0, 0, 0, 255]
+        };
+        if *source != expected_input || *label_color != expected_output {
+            return Err(format!(
+                "out-of-core Object Marker pixel {index} mismatch: input {source:?}, output {label_color:?}"
+            ));
+        }
+    }
+
+    let contours =
+        std::fs::read_to_string(root.join("object_marker/output/out-of-core-contours.txt"))
+            .map_err(|error| format!("out-of-core contour artifact: {error}"))?;
+    let contour_records = contours
+        .lines()
+        .map(|line| {
+            line.split_whitespace()
+                .map(|value| value.parse::<i64>().map_err(|error| error.to_string()))
+                .collect::<Result<Vec<_>, _>>()
+        })
+        .collect::<Result<Vec<_>, _>>()?;
+    if contour_records.len() != 1
+        || contour_records[0].len() != 3
+        || contour_records[0][0] <= 1
+        || contour_records[0][1] != 400
+        || contour_records[0][2] != 4
+    {
+        return Err(format!(
+            "out-of-core contour must be one 20x10 object ring: {contours}"
+        ));
     }
     Ok(())
 }

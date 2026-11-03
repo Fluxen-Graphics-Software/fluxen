@@ -128,6 +128,18 @@ pub const DENSE_OPTICAL_FLOW_HORIZONTAL_SECONDARY_WGSL: &str =
 pub const DENSE_OPTICAL_FLOW_VERTICAL_SOLVE_WGSL: &str =
     include_str!("shaders/dense_optical_flow_vertical_solve_wgsl.wgsl");
 
+/// WGSL threshold conversion for normalized floating-point Object Marker inputs.
+pub const OBJECT_MARKER_THRESHOLD_FLOAT_WGSL: &str =
+    include_str!("shaders/object_marker_threshold_float.wgsl");
+
+/// WGSL threshold conversion for unsigned 16-bit integer Object Marker inputs.
+pub const OBJECT_MARKER_THRESHOLD_UINT_WGSL: &str =
+    include_str!("shaders/object_marker_threshold_uint.wgsl");
+
+/// WGSL implementation of bounded page-local Object Marker contour edge emission.
+pub const OBJECT_CONTOUR_PAGE_EDGES_WGSL: &str =
+    include_str!("shaders/object_contour_page_edges.wgsl");
+
 /// WGSL implementation of [`BilinearTranslationWarp`].
 pub const WARP_BILINEAR_TRANSLATION_WGSL: &str =
     include_str!("shaders/warp_bilinear_translation_wgsl.wgsl");

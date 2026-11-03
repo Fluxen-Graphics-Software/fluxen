@@ -29,11 +29,50 @@ use motionforge_gpu::{
     Access, AllocationCapability, AllocationCapabilityUnavailable, Backend, BufferBinding,
     BufferComputePass, BufferDesc, BufferUsage, ComputePass, Executor, ExternalInferencePass,
     ExternalOperationIdentity, ExternalPassExecutor, ExternalResourceLease, ExternalTensorBinding,
-    InferencePlacement, PlanStep, ProviderKind, ProviderPolicy, RenderGraph, ReportValue,
-    SegmentedEvent, SegmentedExecutor, ShaderId, TensorConversionKind, TensorConversionPass,
-    TensorConversionPlacement, TensorDescriptor, TensorMemory, TensorResource, TensorShape,
-    TileExecutionError,
+    IndirectBufferComputePass, IndirectDispatch, InferencePlacement, PlanStep, ProviderKind,
+    ProviderPolicy, RenderGraph, ReportValue, SegmentedEvent, SegmentedExecutor, ShaderId,
+    TensorConversionKind, TensorConversionPass, TensorConversionPlacement, TensorDescriptor,
+    TensorMemory, TensorResource, TensorShape, TileExecutionError,
 };
+
+fn active_graph_buffer_count(backend: &WgpuBackend) -> usize {
+    backend
+        .frames
+        .values()
+        .map(|resources| resources.buffers.len())
+        .sum()
+}
+
+fn capability_preflight_resource_state(
+    backend: &WgpuBackend,
+) -> (AllocationReport, usize, usize, usize, usize, usize, usize) {
+    (
+        Backend::allocation_report(backend),
+        backend.frames.len(),
+        backend.texture_count(),
+        active_graph_buffer_count(backend),
+        backend.pooled_texture_count(),
+        backend.pooled_parameter_buffer_count(),
+        backend.pooled_storage_buffer_count(),
+    )
+}
+
+fn capability_preflight_plan(texture: TextureDesc, workgroups: [u32; 3]) -> RenderPlan {
+    let mut graph = RenderGraph::new();
+    let input = graph.import_texture(texture).unwrap();
+    let output = graph.create_texture(texture).unwrap();
+    graph
+        .add_compute_pass(ComputePass {
+            label: "capability preflight".into(),
+            shader: ShaderId::new("test.capability-preflight"),
+            reads: vec![input],
+            writes: vec![output],
+            workgroups,
+            parameters: Vec::new(),
+        })
+        .unwrap();
+    graph.finish().unwrap()
+}
 use std::process::Command;
 
 #[test]
@@ -148,15 +187,120 @@ fn main(@builtin(global_invocation_id) id: vec3<u32>) {
     );
     let second_report = Backend::allocation_report(&backend);
     assert!(
-        matches!(
-            second_report.physical_resource_reuse,
-            ReportValue::Available(value) if value >= 2
-        ),
+        matches!(second_report.physical_resource_reuse, ReportValue::Available(value) if value >= 2),
         "the second graph-buffer frame must reuse pooled handles: {second_report:?}"
     );
     assert_eq!(
         second_report.physical_memory_reuse,
         ReportValue::Unavailable(motionforge_gpu::ReportUnavailable::Unsupported)
+    );
+}
+
+#[test]
+fn executes_gpu_generated_indirect_dispatch_and_reads_partial_workgroup_output() {
+    let mut backend = match WgpuBackend::new() {
+        Ok(backend) => backend,
+        Err(error) => {
+            if std::env::var("MOTIONFORGE_REQUIRE_GPU").as_deref() == Ok("1") {
+                panic!("MOTIONFORGE_REQUIRE_GPU=1 but wgpu is unavailable: {error}");
+            }
+            eprintln!("skipping indirect dispatch execution validation: {error}");
+            return;
+        }
+    };
+    let mut graph = RenderGraph::new();
+    let arguments = graph
+        .create_buffer(BufferDesc::new(
+            16,
+            BufferUsage::STORAGE | BufferUsage::INDIRECT | BufferUsage::COPY_SRC,
+        ))
+        .unwrap();
+    let output = graph
+        .create_buffer(BufferDesc::new(
+            7 * 4,
+            BufferUsage::STORAGE | BufferUsage::COPY_SRC,
+        ))
+        .unwrap();
+    let argument_shader = ShaderId::new("motionforge.test.write-indirect-args");
+    graph
+        .register_wgsl(
+            argument_shader.clone(),
+            r#"
+@group(0) @binding(0) var<storage, read_write> arguments: array<u32>;
+@compute @workgroup_size(1)
+fn main() {
+    arguments[0] = 0u;
+    arguments[1] = 2u;
+    arguments[2] = 1u;
+    arguments[3] = 1u;
+}
+"#,
+        )
+        .unwrap();
+    graph
+        .add_buffer_compute_pass(BufferComputePass {
+            label: "write indirect arguments".into(),
+            shader: argument_shader,
+            reads: vec![],
+            writes: vec![arguments],
+            bindings: vec![BufferBinding::storage(0, arguments, Access::Write)],
+            workgroups: [1, 1, 1],
+            parameters: Vec::new(),
+        })
+        .unwrap();
+    let output_shader = ShaderId::new("motionforge.test.indirect-fill");
+    graph
+        .register_wgsl(
+            output_shader.clone(),
+            r#"
+@group(0) @binding(0) var<storage, read_write> output: array<u32>;
+@compute @workgroup_size(4)
+fn main(@builtin(global_invocation_id) id: vec3<u32>) {
+    if (id.x < 7u) {
+        output[id.x] = id.x + 10u;
+    }
+}
+"#,
+        )
+        .unwrap();
+    graph
+        .add_indirect_buffer_compute_pass(IndirectBufferComputePass {
+            label: "indirect fill partial workgroup".into(),
+            shader: output_shader,
+            reads: vec![],
+            writes: vec![output],
+            bindings: vec![BufferBinding::storage(0, output, Access::Write)],
+            dispatch: IndirectDispatch {
+                buffer: arguments,
+                offset: 4,
+            },
+            parameters: Vec::new(),
+        })
+        .unwrap();
+    let plan = graph.finish().unwrap();
+    let frame = FrameDesc {
+        image: TextureDesc::rgba8_2d(1, 1, TextureUsage::SAMPLED),
+        color: ColorMetadata {
+            color_space: ColorSpace::Srgb,
+            alpha_mode: AlphaMode::Opaque,
+        },
+        timestamp: Timestamp(0.0),
+        index: 0,
+    };
+    let (mut submission, mut ticket) = backend
+        .execute_with_buffer_readback(&frame, &plan, output, 0..(7 * 4))
+        .unwrap();
+    let values = loop {
+        if let Some(readback) = backend.poll_buffer_readback(&mut ticket).unwrap() {
+            break readback.into_u32s().unwrap();
+        }
+        std::thread::yield_now();
+    };
+
+    assert_eq!(values, (10..17).collect::<Vec<_>>());
+    assert_eq!(
+        backend.poll_submission(&mut submission).unwrap(),
+        SubmissionStatus::Ready
     );
 }
 
@@ -176,6 +320,767 @@ fn storage_buffer_descriptor_and_capabilities_are_explicit() {
     let capabilities = backend.storage_capabilities();
     assert!(capabilities.supports_storage_buffers);
     assert!(capabilities.max_storage_buffer_size >= 148);
+}
+
+#[test]
+fn graph_storage_buffer_above_adapter_limit_returns_typed_error() {
+    let mut backend = match WgpuBackend::new() {
+        Ok(backend) => backend,
+        Err(error) => {
+            if std::env::var("MOTIONFORGE_REQUIRE_GPU").as_deref() == Ok("1") {
+                panic!("MOTIONFORGE_REQUIRE_GPU=1 but wgpu is unavailable: {error}");
+            }
+            eprintln!("skipping graph storage limit validation: {error}");
+            return;
+        }
+    };
+    let maximum = backend.storage_capabilities().max_storage_buffer_size;
+    let size = maximum + 4;
+    assert!(matches!(
+        backend.create_graph_buffer(BufferDesc::new(size, BufferUsage::STORAGE)),
+        Err(WgpuBackendError::StorageBufferTooLarge {
+            size: actual,
+            maximum: actual_maximum
+        }) if actual == size && actual_maximum == maximum
+    ));
+}
+
+#[test]
+fn graph_texture_above_adapter_dimension_limit_returns_typed_error() {
+    let mut backend = match WgpuBackend::new() {
+        Ok(backend) => backend,
+        Err(error) => {
+            if std::env::var("MOTIONFORGE_REQUIRE_GPU").as_deref() == Ok("1") {
+                panic!("MOTIONFORGE_REQUIRE_GPU=1 but wgpu is unavailable: {error}");
+            }
+            eprintln!("skipping graph texture extent validation: {error}");
+            return;
+        }
+    };
+    let maximum = backend.context.device().limits().max_texture_dimension_2d;
+    let requested = maximum + 1;
+    let descriptor = TextureDesc::rgba8_2d(requested, 1, TextureUsage::SAMPLED);
+
+    assert!(matches!(
+        backend.create_texture(descriptor),
+        Err(WgpuBackendError::TextureTooLarge { .. })
+    ));
+}
+
+#[test]
+fn graph_dispatch_above_adapter_limit_fails_before_texture_allocation() {
+    let mut backend = match WgpuBackend::new() {
+        Ok(backend) => backend,
+        Err(error) => {
+            if std::env::var("MOTIONFORGE_REQUIRE_GPU").as_deref() == Ok("1") {
+                panic!("MOTIONFORGE_REQUIRE_GPU=1 but wgpu is unavailable: {error}");
+            }
+            eprintln!("skipping graph dispatch limit validation: {error}");
+            return;
+        }
+    };
+    let maximum = backend
+        .context
+        .device()
+        .limits()
+        .max_compute_workgroups_per_dimension;
+    let desc = TextureDesc::rgba8_2d(
+        1,
+        1,
+        TextureUsage::SAMPLED | TextureUsage::COPY_DST | TextureUsage::STORAGE,
+    );
+    let mut graph = RenderGraph::new();
+    let input = graph.import_texture(desc).unwrap();
+    graph.add_upload(input, vec![0, 0, 0, 255]).unwrap();
+    let output = graph.create_texture(desc).unwrap();
+    graph
+        .add_compute_pass(ComputePass {
+            label: "over-limit dispatch".into(),
+            shader: ShaderId::new("test.dispatch-limit"),
+            reads: vec![input],
+            writes: vec![output],
+            workgroups: [maximum + 1, 1, 1],
+            parameters: Vec::new(),
+        })
+        .unwrap();
+    let plan = graph.finish().unwrap();
+    let frame = FrameDesc {
+        image: desc,
+        color: ColorMetadata {
+            color_space: ColorSpace::Srgb,
+            alpha_mode: AlphaMode::Opaque,
+        },
+        timestamp: Timestamp(0.0),
+        index: 0,
+    };
+    let mut encoder = backend.begin_frame(&frame).unwrap();
+
+    assert!(matches!(
+        backend.execute_plan(&plan, &mut encoder),
+        Err(WgpuBackendError::WorkgroupsTooLarge {
+            axis: 0,
+            requested,
+            maximum: actual_maximum,
+            ..
+        }) if requested == maximum + 1 && actual_maximum == maximum
+    ));
+    assert_eq!(backend.texture_count(), 0);
+    assert_eq!(backend.pooled_texture_count(), 0);
+    assert_eq!(active_graph_buffer_count(&backend), 0);
+}
+
+#[test]
+fn plan_capability_preflight_rejects_adapter_limits_without_resource_side_effects() {
+    let backend = match WgpuBackend::new() {
+        Ok(backend) => backend,
+        Err(error) => {
+            if std::env::var("MOTIONFORGE_REQUIRE_GPU").as_deref() == Ok("1") {
+                panic!("MOTIONFORGE_REQUIRE_GPU=1 but wgpu is unavailable: {error}");
+            }
+            eprintln!("skipping plan capability preflight validation: {error}");
+            return;
+        }
+    };
+    let limits = backend.context.device().limits();
+    let small = TextureDesc::rgba8_2d(1, 1, TextureUsage::SAMPLED | TextureUsage::STORAGE);
+    let cases = [
+        (
+            capability_preflight_plan(
+                TextureDesc::rgba8_2d(
+                    limits.max_texture_dimension_2d + 1,
+                    1,
+                    TextureUsage::SAMPLED | TextureUsage::STORAGE,
+                ),
+                [1, 1, 1],
+            ),
+            "oversized texture descriptor",
+        ),
+        (
+            capability_preflight_plan(
+                small,
+                [limits.max_compute_workgroups_per_dimension + 1, 1, 1],
+            ),
+            "oversized workgroup count",
+        ),
+    ];
+
+    for (plan, case) in cases {
+        let before = capability_preflight_resource_state(&backend);
+        let error = backend.preflight_plan_capabilities(&plan).expect_err(case);
+        assert!(
+            matches!(
+                error,
+                WgpuBackendError::TextureTooLarge { .. }
+                    | WgpuBackendError::WorkgroupsTooLarge { .. }
+            ),
+            "{case} must return a typed device capability error, got {error:?}"
+        );
+        assert_eq!(
+            capability_preflight_resource_state(&backend),
+            before,
+            "{case} preflight must not change reports, frames, active resources, or pools"
+        );
+    }
+}
+
+#[test]
+fn valid_plan_capability_preflight_passes_without_allocating_or_submitting() {
+    let backend = match WgpuBackend::new() {
+        Ok(backend) => backend,
+        Err(error) => {
+            if std::env::var("MOTIONFORGE_REQUIRE_GPU").as_deref() == Ok("1") {
+                panic!("MOTIONFORGE_REQUIRE_GPU=1 but wgpu is unavailable: {error}");
+            }
+            eprintln!("skipping valid plan capability preflight validation: {error}");
+            return;
+        }
+    };
+    let texture = TextureDesc::rgba8_2d(1, 1, TextureUsage::SAMPLED | TextureUsage::STORAGE);
+    let plan = capability_preflight_plan(texture, [1, 1, 1]);
+    let before = capability_preflight_resource_state(&backend);
+
+    backend.preflight_plan_capabilities(&plan).unwrap();
+
+    assert_eq!(
+        capability_preflight_resource_state(&backend),
+        before,
+        "valid preflight must not allocate resources, create a frame, or submit work"
+    );
+}
+
+#[test]
+fn graph_texture_descriptor_failure_precedes_every_texture_allocation() {
+    let mut backend = match WgpuBackend::new() {
+        Ok(backend) => backend,
+        Err(error) => {
+            if std::env::var("MOTIONFORGE_REQUIRE_GPU").as_deref() == Ok("1") {
+                panic!("MOTIONFORGE_REQUIRE_GPU=1 but wgpu is unavailable: {error}");
+            }
+            eprintln!("skipping graph texture preflight validation: {error}");
+            return;
+        }
+    };
+    let maximum = backend.context.device().limits().max_texture_dimension_2d;
+    let small = TextureDesc::rgba8_2d(
+        1,
+        1,
+        TextureUsage::SAMPLED | TextureUsage::COPY_DST | TextureUsage::STORAGE,
+    );
+    let oversized = TextureDesc::rgba8_2d(
+        maximum + 1,
+        1,
+        TextureUsage::SAMPLED | TextureUsage::STORAGE,
+    );
+    let mut graph = RenderGraph::new();
+    let input = graph.import_texture(small).unwrap();
+    graph.add_upload(input, vec![0, 0, 0, 255]).unwrap();
+    let output = graph.create_texture(oversized).unwrap();
+    graph
+        .add_compute_pass(ComputePass {
+            label: "oversized output descriptor".into(),
+            shader: ShaderId::new("test.preflight-oversized-texture"),
+            reads: vec![input],
+            writes: vec![output],
+            workgroups: [1, 1, 1],
+            parameters: Vec::new(),
+        })
+        .unwrap();
+    let plan = graph.finish().unwrap();
+    let frame = FrameDesc {
+        image: small,
+        color: ColorMetadata {
+            color_space: ColorSpace::Srgb,
+            alpha_mode: AlphaMode::Opaque,
+        },
+        timestamp: Timestamp(0.0),
+        index: 0,
+    };
+    let mut encoder = backend.begin_frame(&frame).unwrap();
+
+    assert!(matches!(
+        backend.execute_plan(&plan, &mut encoder),
+        Err(WgpuBackendError::TextureTooLarge { requested, .. })
+            if requested.width == maximum + 1
+    ));
+    assert_eq!(backend.texture_count(), 0);
+    assert_eq!(backend.pooled_texture_count(), 0);
+    assert_eq!(active_graph_buffer_count(&backend), 0);
+}
+
+#[test]
+fn graph_buffer_descriptor_failure_precedes_every_texture_allocation() {
+    let mut backend = match WgpuBackend::new() {
+        Ok(backend) => backend,
+        Err(error) => {
+            if std::env::var("MOTIONFORGE_REQUIRE_GPU").as_deref() == Ok("1") {
+                panic!("MOTIONFORGE_REQUIRE_GPU=1 but wgpu is unavailable: {error}");
+            }
+            eprintln!("skipping graph buffer preflight validation: {error}");
+            return;
+        }
+    };
+    let maximum = backend.storage_capabilities().max_storage_buffer_size;
+    let texture_desc = TextureDesc::rgba8_2d(
+        1,
+        1,
+        TextureUsage::SAMPLED | TextureUsage::COPY_DST | TextureUsage::STORAGE,
+    );
+    let mut graph = RenderGraph::new();
+    let input = graph.import_texture(texture_desc).unwrap();
+    graph.add_upload(input, vec![0, 0, 0, 255]).unwrap();
+    let oversized = graph
+        .create_buffer(BufferDesc::new(maximum + 1, BufferUsage::STORAGE))
+        .unwrap();
+    graph
+        .add_buffer_compute_pass(BufferComputePass {
+            label: "oversized graph buffer descriptor".into(),
+            shader: ShaderId::new("test.preflight-oversized-buffer"),
+            reads: Vec::new(),
+            writes: vec![oversized],
+            bindings: vec![BufferBinding::storage(0, oversized, Access::Write)],
+            workgroups: [1, 1, 1],
+            parameters: Vec::new(),
+        })
+        .unwrap();
+    let plan = graph.finish().unwrap();
+    let frame = FrameDesc {
+        image: texture_desc,
+        color: ColorMetadata {
+            color_space: ColorSpace::Srgb,
+            alpha_mode: AlphaMode::Opaque,
+        },
+        timestamp: Timestamp(0.0),
+        index: 0,
+    };
+    let mut encoder = backend.begin_frame(&frame).unwrap();
+
+    assert!(matches!(
+        backend.execute_plan(&plan, &mut encoder),
+        Err(WgpuBackendError::StorageBufferTooLarge { size, maximum: actual_maximum })
+            if size == maximum + 1 && actual_maximum == maximum
+    ));
+    assert_eq!(backend.texture_count(), 0);
+    assert_eq!(backend.pooled_texture_count(), 0);
+    assert_eq!(active_graph_buffer_count(&backend), 0);
+}
+
+#[test]
+fn graph_storage_binding_count_is_rejected_before_resource_allocation() {
+    let mut backend = match WgpuBackend::new() {
+        Ok(backend) => backend,
+        Err(error) => {
+            if std::env::var("MOTIONFORGE_REQUIRE_GPU").as_deref() == Ok("1") {
+                panic!("MOTIONFORGE_REQUIRE_GPU=1 but wgpu is unavailable: {error}");
+            }
+            eprintln!("skipping graph storage binding preflight validation: {error}");
+            return;
+        }
+    };
+    let maximum = backend
+        .context
+        .device()
+        .limits()
+        .max_storage_buffers_per_shader_stage;
+    let texture_desc = TextureDesc::rgba8_2d(
+        1,
+        1,
+        TextureUsage::SAMPLED | TextureUsage::COPY_DST | TextureUsage::STORAGE,
+    );
+    let mut graph = RenderGraph::new();
+    let input = graph.import_texture(texture_desc).unwrap();
+    graph.add_upload(input, vec![0, 0, 0, 255]).unwrap();
+    let mut bindings = Vec::new();
+    let mut reads = Vec::new();
+    for slot in 0..=maximum {
+        let buffer = graph
+            .create_buffer(BufferDesc::new(
+                4,
+                BufferUsage::STORAGE | BufferUsage::COPY_DST,
+            ))
+            .unwrap();
+        graph.add_buffer_upload(buffer, vec![0; 4]).unwrap();
+        reads.push(buffer);
+        bindings.push(BufferBinding::storage(slot, buffer, Access::Read));
+    }
+    graph
+        .add_buffer_compute_pass(BufferComputePass {
+            label: "over-limit storage bindings".into(),
+            shader: ShaderId::new("test.preflight-storage-binding-count"),
+            reads,
+            writes: Vec::new(),
+            bindings,
+            workgroups: [1, 1, 1],
+            parameters: Vec::new(),
+        })
+        .unwrap();
+    let plan = graph.finish().unwrap();
+    let frame = FrameDesc {
+        image: texture_desc,
+        color: ColorMetadata {
+            color_space: ColorSpace::Srgb,
+            alpha_mode: AlphaMode::Opaque,
+        },
+        timestamp: Timestamp(0.0),
+        index: 0,
+    };
+    let mut encoder = backend.begin_frame(&frame).unwrap();
+
+    assert!(matches!(
+        backend.execute_plan(&plan, &mut encoder),
+        Err(WgpuBackendError::StorageBindingsTooLarge {
+            requested,
+            maximum: actual_maximum,
+            ..
+        }) if requested == maximum as usize + 1 && actual_maximum == maximum
+    ));
+    assert_eq!(backend.texture_count(), 0);
+    assert_eq!(backend.pooled_texture_count(), 0);
+    assert_eq!(active_graph_buffer_count(&backend), 0);
+}
+
+fn execute_upload_only_plan_and_wait(backend: &mut WgpuBackend) {
+    let image = TextureDesc::rgba8_2d(1, 1, TextureUsage::SAMPLED | TextureUsage::COPY_DST);
+    let mut graph = RenderGraph::new();
+    let input = graph.import_texture(image).unwrap();
+    graph.add_upload(input, vec![12, 34, 56, 255]).unwrap();
+    let plan = graph.finish().unwrap();
+    let frame = FrameDesc {
+        image,
+        color: ColorMetadata {
+            color_space: ColorSpace::Srgb,
+            alpha_mode: AlphaMode::Opaque,
+        },
+        timestamp: Timestamp(0.0),
+        index: 0,
+    };
+    let mut encoder = backend.begin_frame(&frame).unwrap();
+    backend.execute_plan(&plan, &mut encoder).unwrap();
+    let mut submission = backend.submit(encoder).unwrap();
+    while backend.poll_submission(&mut submission).unwrap() == SubmissionStatus::Pending {
+        std::thread::yield_now();
+    }
+}
+
+#[test]
+fn idle_pool_budget_retains_a_texture_that_fits_exactly() {
+    let mut backend = match WgpuBackend::new() {
+        Ok(backend) => backend,
+        Err(error) => {
+            if std::env::var("MOTIONFORGE_REQUIRE_GPU").as_deref() == Ok("1") {
+                panic!("MOTIONFORGE_REQUIRE_GPU=1 but wgpu is unavailable: {error}");
+            }
+            eprintln!("skipping idle-pool exact-budget validation: {error}");
+            return;
+        }
+    };
+    let image = TextureDesc::rgba8_2d(1, 1, TextureUsage::SAMPLED | TextureUsage::COPY_DST);
+    let exact_bytes = image.byte_size().unwrap() as u64;
+    backend.set_idle_pool_budget_bytes(Some(exact_bytes));
+
+    execute_upload_only_plan_and_wait(&mut backend);
+
+    assert_eq!(backend.pooled_texture_count(), 1);
+    assert_eq!(backend.known_idle_pool_payload_bytes(), exact_bytes);
+}
+
+#[test]
+fn idle_pool_budget_drops_a_texture_that_exceeds_the_remaining_bytes() {
+    let mut backend = match WgpuBackend::new() {
+        Ok(backend) => backend,
+        Err(error) => {
+            if std::env::var("MOTIONFORGE_REQUIRE_GPU").as_deref() == Ok("1") {
+                panic!("MOTIONFORGE_REQUIRE_GPU=1 but wgpu is unavailable: {error}");
+            }
+            eprintln!("skipping idle-pool over-budget validation: {error}");
+            return;
+        }
+    };
+    let image = TextureDesc::rgba8_2d(1, 1, TextureUsage::SAMPLED | TextureUsage::COPY_DST);
+    let texture_bytes = image.byte_size().unwrap() as u64;
+    backend.set_idle_pool_budget_bytes(Some(texture_bytes - 1));
+
+    execute_upload_only_plan_and_wait(&mut backend);
+
+    assert_eq!(backend.pooled_texture_count(), 0);
+    assert_eq!(backend.known_idle_pool_payload_bytes(), 0);
+}
+
+#[test]
+fn lowering_idle_pool_budget_drops_existing_idle_resources() {
+    let mut backend = match WgpuBackend::new() {
+        Ok(backend) => backend,
+        Err(error) => {
+            if std::env::var("MOTIONFORGE_REQUIRE_GPU").as_deref() == Ok("1") {
+                panic!("MOTIONFORGE_REQUIRE_GPU=1 but wgpu is unavailable: {error}");
+            }
+            eprintln!("skipping idle-pool budget reduction validation: {error}");
+            return;
+        }
+    };
+    let image = TextureDesc::rgba8_2d(1, 1, TextureUsage::SAMPLED | TextureUsage::COPY_DST);
+    let texture_bytes = image.byte_size().unwrap() as u64;
+    let storage_descriptor = StorageBufferDescriptor::storage(8);
+
+    execute_upload_only_plan_and_wait(&mut backend);
+    let storage = backend.create_storage_buffer(storage_descriptor).unwrap();
+    backend.recycle_storage_buffer(storage).unwrap();
+    let idle_bytes = texture_bytes + storage_descriptor.size;
+    assert_eq!(backend.known_idle_pool_payload_bytes(), idle_bytes);
+    assert_eq!(backend.pooled_texture_count(), 1);
+    assert_eq!(backend.pooled_storage_buffer_count(), 1);
+
+    backend.set_idle_pool_budget_bytes(Some(idle_bytes - 1));
+
+    assert_eq!(backend.known_idle_pool_payload_bytes(), 0);
+    assert_eq!(backend.pooled_texture_count(), 0);
+    assert_eq!(backend.pooled_storage_buffer_count(), 0);
+}
+
+#[test]
+fn idle_pool_budget_counts_recycled_storage_buffers_and_drops_overflow() {
+    let mut backend = match WgpuBackend::new() {
+        Ok(backend) => backend,
+        Err(error) => {
+            if std::env::var("MOTIONFORGE_REQUIRE_GPU").as_deref() == Ok("1") {
+                panic!("MOTIONFORGE_REQUIRE_GPU=1 but wgpu is unavailable: {error}");
+            }
+            eprintln!("skipping storage idle-pool budget validation: {error}");
+            return;
+        }
+    };
+    let descriptor = StorageBufferDescriptor::storage(256);
+    backend.set_idle_pool_budget_bytes(Some(256));
+    let first = backend.create_storage_buffer(descriptor).unwrap();
+    let second = backend.create_storage_buffer(descriptor).unwrap();
+
+    backend.recycle_storage_buffer(first).unwrap();
+    backend.recycle_storage_buffer(second).unwrap();
+
+    assert_eq!(backend.pooled_storage_buffer_count(), 1);
+    assert_eq!(backend.known_idle_pool_payload_bytes(), 256);
+}
+
+#[test]
+fn idle_pool_budget_counts_completed_graph_buffers_and_drops_overflow() {
+    let mut backend = match WgpuBackend::new() {
+        Ok(backend) => backend,
+        Err(error) => {
+            if std::env::var("MOTIONFORGE_REQUIRE_GPU").as_deref() == Ok("1") {
+                panic!("MOTIONFORGE_REQUIRE_GPU=1 but wgpu is unavailable: {error}");
+            }
+            eprintln!("skipping graph-buffer idle-pool budget validation: {error}");
+            return;
+        }
+    };
+    backend.set_idle_pool_budget_bytes(Some(256));
+    let mut graph = RenderGraph::new();
+    let first = graph
+        .create_buffer(BufferDesc::new(
+            256,
+            BufferUsage::STORAGE | BufferUsage::COPY_DST,
+        ))
+        .unwrap();
+    let second = graph
+        .create_buffer(BufferDesc::new(
+            256,
+            BufferUsage::STORAGE | BufferUsage::COPY_DST,
+        ))
+        .unwrap();
+    graph.add_buffer_upload(first, vec![1; 256]).unwrap();
+    graph.add_buffer_upload(second, vec![2; 256]).unwrap();
+    let plan = graph.finish().unwrap();
+    let image = TextureDesc::rgba8_2d(1, 1, TextureUsage::SAMPLED);
+    let frame = FrameDesc {
+        image,
+        color: ColorMetadata {
+            color_space: ColorSpace::Srgb,
+            alpha_mode: AlphaMode::Opaque,
+        },
+        timestamp: Timestamp(0.0),
+        index: 0,
+    };
+    let mut encoder = backend.begin_frame(&frame).unwrap();
+    backend.execute_plan(&plan, &mut encoder).unwrap();
+    let mut submission = backend.submit(encoder).unwrap();
+    while backend.poll_submission(&mut submission).unwrap() == SubmissionStatus::Pending {
+        std::thread::yield_now();
+    }
+
+    assert_eq!(backend.known_idle_pool_payload_bytes(), 256);
+}
+
+#[test]
+fn idle_pool_budget_counts_uniform_parameter_buffers() {
+    let mut backend = match WgpuBackend::new() {
+        Ok(backend) => backend,
+        Err(error) => {
+            if std::env::var("MOTIONFORGE_REQUIRE_GPU").as_deref() == Ok("1") {
+                panic!("MOTIONFORGE_REQUIRE_GPU=1 but wgpu is unavailable: {error}");
+            }
+            eprintln!("skipping uniform idle-pool budget validation: {error}");
+            return;
+        }
+    };
+    let desc = TextureDesc::rgba8_2d(
+        1,
+        1,
+        TextureUsage::SAMPLED | TextureUsage::COPY_DST | TextureUsage::STORAGE,
+    );
+    backend.set_idle_pool_budget_bytes(Some(24));
+    let mut graph = RenderGraph::new();
+    let input = graph.import_texture(desc).unwrap();
+    graph.add_upload(input, vec![16, 32, 48, 255]).unwrap();
+    let output = graph.create_texture(desc).unwrap();
+    let shader = ShaderId::new("motionforge.exposure");
+    graph.register_wgsl(shader.clone(), EXPOSURE_WGSL).unwrap();
+    graph
+        .add_compute_pass(ComputePass {
+            label: "budgeted uniform parameters".into(),
+            shader,
+            reads: vec![input],
+            writes: vec![output],
+            workgroups: [1, 1, 1],
+            parameters: [0.0_f32, 0.0, 0.0, 0.0]
+                .into_iter()
+                .flat_map(f32::to_ne_bytes)
+                .collect(),
+        })
+        .unwrap();
+    let plan = graph.finish().unwrap();
+    let frame = FrameDesc {
+        image: desc,
+        color: ColorMetadata {
+            color_space: ColorSpace::Srgb,
+            alpha_mode: AlphaMode::Opaque,
+        },
+        timestamp: Timestamp(0.0),
+        index: 0,
+    };
+    let mut encoder = backend.begin_frame(&frame).unwrap();
+    backend.execute_plan(&plan, &mut encoder).unwrap();
+    let mut submission = backend.submit(encoder).unwrap();
+    while backend.poll_submission(&mut submission).unwrap() == SubmissionStatus::Pending {
+        std::thread::yield_now();
+    }
+
+    assert_eq!(backend.known_idle_pool_payload_bytes(), 24);
+}
+
+#[test]
+fn idle_pool_budget_counts_storage_readback_staging_buffers() {
+    let mut backend = match WgpuBackend::new() {
+        Ok(backend) => backend,
+        Err(error) => {
+            if std::env::var("MOTIONFORGE_REQUIRE_GPU").as_deref() == Ok("1") {
+                panic!("MOTIONFORGE_REQUIRE_GPU=1 but wgpu is unavailable: {error}");
+            }
+            eprintln!("skipping storage readback idle-pool budget validation: {error}");
+            return;
+        }
+    };
+    backend.set_idle_pool_budget_bytes(Some(8));
+    let mut graph = RenderGraph::new();
+    let buffer = graph
+        .create_buffer(BufferDesc::new(
+            4,
+            BufferUsage::STORAGE | BufferUsage::COPY_DST | BufferUsage::COPY_SRC,
+        ))
+        .unwrap();
+    graph.add_buffer_upload(buffer, vec![1, 2, 3, 4]).unwrap();
+    let plan = graph.finish().unwrap();
+    let image = TextureDesc::rgba8_2d(1, 1, TextureUsage::SAMPLED);
+    let frame = FrameDesc {
+        image,
+        color: ColorMetadata {
+            color_space: ColorSpace::Srgb,
+            alpha_mode: AlphaMode::Opaque,
+        },
+        timestamp: Timestamp(0.0),
+        index: 0,
+    };
+    let (mut submission, mut readback) = backend
+        .execute_with_buffer_readback(&frame, &plan, buffer, 0..4)
+        .unwrap();
+    let mut result = None;
+    let mut submission_ready = false;
+    while result.is_none() || !submission_ready {
+        if result.is_none() {
+            result = backend.poll_buffer_readback(&mut readback).unwrap();
+        }
+        if !submission_ready {
+            submission_ready =
+                backend.poll_submission(&mut submission).unwrap() == SubmissionStatus::Ready;
+        }
+        if result.is_none() || !submission_ready {
+            std::thread::yield_now();
+        }
+    }
+    assert_eq!(result.unwrap().as_bytes(), &[1, 2, 3, 4]);
+
+    assert_eq!(backend.known_idle_pool_payload_bytes(), 8);
+}
+
+#[test]
+fn idle_pool_budget_counts_texture_readback_staging_buffers() {
+    let mut backend = match WgpuBackend::new() {
+        Ok(backend) => backend,
+        Err(error) => {
+            if std::env::var("MOTIONFORGE_REQUIRE_GPU").as_deref() == Ok("1") {
+                panic!("MOTIONFORGE_REQUIRE_GPU=1 but wgpu is unavailable: {error}");
+            }
+            eprintln!("skipping texture readback idle-pool budget validation: {error}");
+            return;
+        }
+    };
+    let image = TextureDesc::rgba8_2d(1, 1, TextureUsage::SAMPLED | TextureUsage::COPY_DST);
+    let texture_bytes = image.byte_size().unwrap() as u64;
+    let staging_bytes = u64::from(wgpu::COPY_BYTES_PER_ROW_ALIGNMENT);
+    backend.set_idle_pool_budget_bytes(Some(texture_bytes + staging_bytes));
+    let mut graph = RenderGraph::new();
+    let input = graph.import_texture(image).unwrap();
+    graph.add_upload(input, vec![9, 8, 7, 255]).unwrap();
+    let plan = graph.finish().unwrap();
+    let frame = FrameDesc {
+        image,
+        color: ColorMetadata {
+            color_space: ColorSpace::Srgb,
+            alpha_mode: AlphaMode::Opaque,
+        },
+        timestamp: Timestamp(0.0),
+        index: 0,
+    };
+    let mut encoder = backend.begin_frame(&frame).unwrap();
+    backend.execute_plan(&plan, &mut encoder).unwrap();
+    let mut submission = backend.submit(encoder).unwrap();
+    let mut readback = backend
+        .begin_readback_for_submission(&submission, input, 1, 1)
+        .unwrap();
+    let mut output = Vec::new();
+    while !backend
+        .poll_readback_into(&mut readback, &mut output)
+        .unwrap()
+    {
+        std::thread::yield_now();
+    }
+    assert_eq!(output, [9, 8, 7, 255]);
+    while backend.poll_submission(&mut submission).unwrap() == SubmissionStatus::Pending {
+        std::thread::yield_now();
+    }
+
+    assert_eq!(
+        backend.known_idle_pool_payload_bytes(),
+        texture_bytes + staging_bytes
+    );
+}
+
+#[test]
+fn lowering_idle_pool_budget_does_not_invalidate_pending_readback_tickets() {
+    let mut backend = match WgpuBackend::new() {
+        Ok(backend) => backend,
+        Err(error) => {
+            if std::env::var("MOTIONFORGE_REQUIRE_GPU").as_deref() == Ok("1") {
+                panic!("MOTIONFORGE_REQUIRE_GPU=1 but wgpu is unavailable: {error}");
+            }
+            eprintln!("skipping active readback idle-pool budget validation: {error}");
+            return;
+        }
+    };
+    let image = TextureDesc::rgba8_2d(1, 1, TextureUsage::SAMPLED | TextureUsage::COPY_DST);
+    backend.set_idle_pool_budget_bytes(Some(4));
+    let mut graph = RenderGraph::new();
+    let input = graph.import_texture(image).unwrap();
+    graph.add_upload(input, vec![42, 24, 12, 255]).unwrap();
+    let plan = graph.finish().unwrap();
+    let frame = FrameDesc {
+        image,
+        color: ColorMetadata {
+            color_space: ColorSpace::Srgb,
+            alpha_mode: AlphaMode::Opaque,
+        },
+        timestamp: Timestamp(0.0),
+        index: 0,
+    };
+    let mut encoder = backend.begin_frame(&frame).unwrap();
+    backend.execute_plan(&plan, &mut encoder).unwrap();
+    let mut submission = backend.submit(encoder).unwrap();
+    let mut readback = backend
+        .begin_readback_for_submission(&submission, input, 1, 1)
+        .unwrap();
+
+    backend.set_idle_pool_budget_bytes(Some(0));
+    let mut output = Vec::new();
+    while !backend
+        .poll_readback_into(&mut readback, &mut output)
+        .unwrap()
+    {
+        std::thread::yield_now();
+    }
+    while backend.poll_submission(&mut submission).unwrap() == SubmissionStatus::Pending {
+        std::thread::yield_now();
+    }
+
+    assert_eq!(output, [42, 24, 12, 255]);
+    assert_eq!(backend.known_idle_pool_payload_bytes(), 0);
 }
 
 #[test]
@@ -5773,4 +6678,100 @@ fn gpu_object_boundary_extracts_outer_pixels_of_filled_square() {
         executor.poll_submission(&mut submission).unwrap(),
         SubmissionStatus::Ready
     );
+}
+
+#[cfg(feature = "internal-candidate-tests")]
+#[test]
+fn injected_submit_rejection_retires_slot_and_backend_recovers() {
+    let mut backend = match WgpuBackend::new() {
+        Ok(backend) => backend,
+        Err(error) => {
+            if std::env::var("MOTIONFORGE_REQUIRE_GPU").as_deref() == Ok("1") {
+                panic!("GPU required for submit rejection lifecycle test: {error}");
+            }
+            eprintln!("skipping submit rejection lifecycle test: {error}");
+            return;
+        }
+    };
+    let values = [7_u32];
+    let mut graph = RenderGraph::new();
+    let input = graph
+        .create_buffer(BufferDesc::new(
+            4,
+            BufferUsage::STORAGE | BufferUsage::COPY_DST,
+        ))
+        .unwrap();
+    let output = graph
+        .create_buffer(BufferDesc::new(
+            4,
+            BufferUsage::STORAGE | BufferUsage::COPY_SRC,
+        ))
+        .unwrap();
+    graph.add_buffer_upload(input, as_bytes(&values)).unwrap();
+    let shader = ShaderId::new("motionforge.test.submit-rejection-double");
+    graph
+        .register_wgsl(
+            shader.clone(),
+            r#"
+@group(0) @binding(0) var<storage, read> input_values: array<u32>;
+@group(0) @binding(1) var<storage, read_write> output_values: array<u32>;
+@compute @workgroup_size(1)
+fn main(@builtin(global_invocation_id) id: vec3<u32>) {
+    if (id.x == 0u) { output_values[0] = input_values[0] * 2u; }
+}
+"#,
+        )
+        .unwrap();
+    graph
+        .add_buffer_compute_pass(BufferComputePass {
+            label: "submit rejection recovery reference".into(),
+            shader,
+            reads: vec![input],
+            writes: vec![output],
+            bindings: vec![
+                BufferBinding::storage(0, input, Access::Read),
+                BufferBinding::storage(1, output, Access::Write),
+            ],
+            workgroups: [1, 1, 1],
+            parameters: Vec::new(),
+        })
+        .unwrap();
+    let plan = graph.finish().unwrap();
+    let frame = FrameDesc {
+        image: TextureDesc::rgba8_2d(1, 1, TextureUsage::SAMPLED),
+        color: ColorMetadata {
+            color_space: ColorSpace::Srgb,
+            alpha_mode: AlphaMode::Opaque,
+        },
+        timestamp: Timestamp(0.0),
+        index: 0,
+    };
+
+    let mut encoder = Backend::begin_frame(&mut backend, &frame).unwrap();
+    Backend::execute_plan(&mut backend, &plan, &mut encoder).unwrap();
+    backend.fail_next_submit_for_test();
+    assert!(matches!(
+        Backend::submit(&mut backend, encoder),
+        Err(WgpuBackendError::InjectedSubmitFailure)
+    ));
+    assert!(backend.active_slot_id.is_none());
+    assert!(backend.frames.is_empty());
+    assert_eq!(active_graph_buffer_count(&backend), 0);
+
+    let (mut submission, mut ticket) = backend
+        .execute_with_buffer_readback(&frame, &plan, output, 0..4)
+        .expect("healthy submission should succeed after the injected rejection");
+    let actual = loop {
+        if let Some(readback) = backend.poll_buffer_readback(&mut ticket).unwrap() {
+            break readback.into_u32s().unwrap();
+        }
+        std::thread::yield_now();
+    };
+    while matches!(
+        backend.poll_submission(&mut submission).unwrap(),
+        SubmissionStatus::Pending
+    ) {
+        std::thread::yield_now();
+    }
+    assert_eq!(actual, [14]);
 }

@@ -20,7 +20,10 @@ fn main(@builtin(global_invocation_id) id: vec3<u32>) {
             maximum = max(maximum, textureLoad(distance, sample, 0).r);
         }
     }
-    let selected = center >= 0.5 && center >= maximum && textureLoad(original, point, 0).a >= 0.5;
+    let comparison_scale = clamp(abs(maximum), 1.0, 1.0e20);
+    let tolerance = 1.0e-6 * comparison_scale;
+    let is_local_maximum = center >= maximum || maximum - center <= tolerance;
+    let selected = center >= 0.5 && is_local_maximum && textureLoad(original, point, 0).a >= 0.5;
     let value = select(0.0, 1.0, selected);
     textureStore(output, point, vec4<f32>(value,value,value,1.0));
 }

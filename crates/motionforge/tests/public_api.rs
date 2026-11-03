@@ -22,6 +22,277 @@ use std::time::{SystemTime, UNIX_EPOCH};
 const COPY_SHADER: &str = "test shader source";
 
 #[test]
+fn facade_exposes_shared_object_marker_out_of_core_budget() {
+    let budget = motionforge::graph::ObjectMarkerOutOfCoreResourceBudget::new(4096);
+    let shared = budget.clone();
+    let independent = motionforge::graph::ObjectMarkerOutOfCoreResourceBudget::new(4096);
+
+    assert_eq!(budget.maximum_bytes(), 4096);
+    assert_eq!(budget, shared);
+    assert_ne!(budget, independent);
+    assert_eq!(budget.reserved_bytes(), 0);
+}
+
+#[test]
+fn facade_exposes_validated_indirect_buffer_compute_pass() {
+    use motionforge::graph::{
+        Access, BufferBinding, BufferDesc, BufferUsage, IndirectBufferComputePass,
+        IndirectDispatch, Pass, RenderGraph, ShaderId,
+    };
+
+    let mut graph = RenderGraph::new();
+    let arguments = graph
+        .import_buffer(BufferDesc::new(
+            12,
+            BufferUsage::STORAGE | BufferUsage::INDIRECT,
+        ))
+        .unwrap();
+    let output = graph.create_buffer(BufferDesc::storage(64)).unwrap();
+    graph
+        .add_indirect_buffer_compute_pass(IndirectBufferComputePass {
+            label: "indirect facade contract".into(),
+            shader: ShaderId::new("test.indirect"),
+            reads: vec![],
+            writes: vec![output],
+            bindings: vec![BufferBinding::storage(0, output, Access::Write)],
+            dispatch: IndirectDispatch {
+                buffer: arguments,
+                offset: 0,
+            },
+            parameters: Vec::new(),
+        })
+        .unwrap();
+    let plan = graph.finish().unwrap();
+
+    assert!(matches!(plan.passes(), [Pass::IndirectBufferCompute(_)]));
+}
+
+#[test]
+fn facade_indirect_compute_accepts_explicit_readwrite_state_alias() {
+    use motionforge::graph::{
+        Access, BufferBinding, BufferDesc, BufferUsage, IndirectBufferComputePass,
+        IndirectDispatch, Pass, RenderGraph, ShaderId,
+    };
+
+    let mut graph = RenderGraph::new();
+    let arguments = graph
+        .import_buffer(BufferDesc::new(12, BufferUsage::INDIRECT))
+        .unwrap();
+    let state = graph
+        .create_buffer(BufferDesc::new(
+            16,
+            BufferUsage::STORAGE | BufferUsage::COPY_DST,
+        ))
+        .unwrap();
+    graph.add_buffer_upload(state, vec![0; 16]).unwrap();
+    graph
+        .add_indirect_buffer_compute_pass(IndirectBufferComputePass {
+            label: "facade explicit readwrite state".into(),
+            shader: ShaderId::new("test.indirect_readwrite_state"),
+            reads: vec![state],
+            writes: vec![state],
+            bindings: vec![BufferBinding::storage(0, state, Access::ReadWrite)],
+            dispatch: IndirectDispatch {
+                buffer: arguments,
+                offset: 0,
+            },
+            parameters: Vec::new(),
+        })
+        .expect("the facade must allow an explicit readwrite storage alias");
+
+    let plan = graph.finish().unwrap();
+    let Pass::IndirectBufferCompute(pass) = plan.passes().last().unwrap() else {
+        panic!("expected the indirect compute pass to be retained");
+    };
+    assert_eq!(pass.reads, [state], "the read dependency must be retained");
+    assert_eq!(
+        pass.writes,
+        [state],
+        "the write dependency must be retained"
+    );
+    assert_eq!(
+        pass.bindings.len(),
+        1,
+        "state must have one explicit binding"
+    );
+    assert_eq!(pass.bindings[0].buffer, state);
+    assert_eq!(pass.bindings[0].access, Access::ReadWrite);
+    assert_ne!(
+        pass.dispatch.buffer, state,
+        "dispatch args must stay separate"
+    );
+}
+
+#[test]
+fn facade_indirect_compute_rejects_mismatched_aliases_and_dispatch_arg_writes() {
+    use motionforge::graph::{
+        Access, BufferBinding, BufferDesc, BufferUsage, GraphError, IndirectBufferComputePass,
+        IndirectDispatch, RenderGraph, ShaderId,
+    };
+
+    for access in [Access::Read, Access::Write] {
+        let mut graph = RenderGraph::new();
+        let arguments = graph
+            .import_buffer(BufferDesc::new(12, BufferUsage::INDIRECT))
+            .unwrap();
+        let state = graph
+            .create_buffer(BufferDesc::new(
+                16,
+                BufferUsage::STORAGE | BufferUsage::COPY_DST,
+            ))
+            .unwrap();
+        graph.add_buffer_upload(state, vec![0; 16]).unwrap();
+        let error = graph
+            .add_indirect_buffer_compute_pass(IndirectBufferComputePass {
+                label: "facade mismatched state alias".into(),
+                shader: ShaderId::new("test.indirect_mismatched_state"),
+                reads: vec![state],
+                writes: vec![state],
+                bindings: vec![BufferBinding::storage(0, state, access)],
+                dispatch: IndirectDispatch {
+                    buffer: arguments,
+                    offset: 0,
+                },
+                parameters: Vec::new(),
+            })
+            .expect_err("aliased state requires exactly one ReadWrite binding");
+        assert!(
+            matches!(error, GraphError::ReadWriteBufferAlias { .. }),
+            "access {access:?} must reject the read/write alias, got {error:?}"
+        );
+    }
+
+    let mut graph = RenderGraph::new();
+    let arguments = graph
+        .import_buffer(BufferDesc::new(
+            12,
+            BufferUsage::INDIRECT | BufferUsage::STORAGE,
+        ))
+        .unwrap();
+    let output = graph.create_buffer(BufferDesc::storage(16)).unwrap();
+    let error = graph
+        .add_indirect_buffer_compute_pass(IndirectBufferComputePass {
+            label: "facade dispatch args write alias".into(),
+            shader: ShaderId::new("test.indirect_args_write"),
+            reads: Vec::new(),
+            writes: vec![arguments, output],
+            bindings: vec![
+                BufferBinding::storage(0, arguments, Access::Write),
+                BufferBinding::storage(1, output, Access::Write),
+            ],
+            dispatch: IndirectDispatch {
+                buffer: arguments,
+                offset: 0,
+            },
+            parameters: Vec::new(),
+        })
+        .expect_err("GPU dispatch argument storage must not be writable by its dispatch pass");
+    assert!(
+        matches!(error, GraphError::ReadWriteBufferAlias { .. }),
+        "dispatch argument write must be rejected, got {error:?}"
+    );
+}
+
+#[test]
+fn facade_fixed_buffer_compute_accepts_explicit_readwrite_alias() {
+    use motionforge::graph::{
+        Access, BufferBinding, BufferComputePass, BufferDesc, BufferUsage, Pass, RenderGraph,
+        ShaderId,
+    };
+
+    let mut graph = RenderGraph::new();
+    let state = graph
+        .create_buffer(BufferDesc::new(
+            16,
+            BufferUsage::STORAGE | BufferUsage::COPY_DST,
+        ))
+        .unwrap();
+    graph.add_buffer_upload(state, vec![0; 16]).unwrap();
+    graph
+        .add_buffer_compute_pass(BufferComputePass {
+            label: "facade fixed ReadWrite state".into(),
+            shader: ShaderId::new("test.facade_fixed_readwrite"),
+            reads: vec![state],
+            writes: vec![state],
+            bindings: vec![BufferBinding::storage(0, state, Access::ReadWrite)],
+            workgroups: [1, 1, 1],
+            parameters: Vec::new(),
+        })
+        .expect("the facade must allow fixed-dispatch ReadWrite state");
+
+    let plan = graph.finish().unwrap();
+    let Pass::BufferCompute(pass) = plan.passes().last().unwrap() else {
+        panic!("expected the fixed buffer compute pass to be retained");
+    };
+    assert_eq!(pass.reads, [state]);
+    assert_eq!(pass.writes, [state]);
+    assert_eq!(pass.bindings.len(), 1);
+    assert_eq!(pass.bindings[0].buffer, state);
+    assert_eq!(pass.bindings[0].access, Access::ReadWrite);
+}
+
+#[test]
+fn facade_fixed_buffer_compute_rejects_mismatched_alias_bindings() {
+    use motionforge::graph::{
+        Access, BufferBinding, BufferComputePass, BufferDesc, BufferUsage, GraphError, RenderGraph,
+        ShaderId,
+    };
+
+    for access in [Access::Read, Access::Write] {
+        let mut graph = RenderGraph::new();
+        let state = graph
+            .create_buffer(BufferDesc::new(
+                16,
+                BufferUsage::STORAGE | BufferUsage::COPY_DST,
+            ))
+            .unwrap();
+        graph.add_buffer_upload(state, vec![0; 16]).unwrap();
+        let error = graph
+            .add_buffer_compute_pass(BufferComputePass {
+                label: "facade fixed mismatched state".into(),
+                shader: ShaderId::new("test.facade_fixed_mismatched_state"),
+                reads: vec![state],
+                writes: vec![state],
+                bindings: vec![BufferBinding::storage(0, state, access)],
+                workgroups: [1, 1, 1],
+                parameters: Vec::new(),
+            })
+            .expect_err("state aliases must declare exactly one ReadWrite binding");
+        assert!(
+            matches!(error, GraphError::ReadWriteBufferAlias { .. }),
+            "binding access {access:?} must reject a state alias, got {error:?}"
+        );
+    }
+
+    let mut graph = RenderGraph::new();
+    let state = graph
+        .create_buffer(BufferDesc::new(
+            16,
+            BufferUsage::STORAGE | BufferUsage::COPY_DST,
+        ))
+        .unwrap();
+    graph.add_buffer_upload(state, vec![0; 16]).unwrap();
+    let error = graph
+        .add_buffer_compute_pass(BufferComputePass {
+            label: "facade fixed duplicate state bindings".into(),
+            shader: ShaderId::new("test.facade_fixed_duplicate_state_bindings"),
+            reads: vec![state],
+            writes: vec![state],
+            bindings: vec![
+                BufferBinding::storage(0, state, Access::Read),
+                BufferBinding::storage(1, state, Access::Write),
+            ],
+            workgroups: [1, 1, 1],
+            parameters: Vec::new(),
+        })
+        .expect_err("a state alias must use exactly one ReadWrite binding");
+    assert!(
+        matches!(error, GraphError::ReadWriteBufferAlias { .. }),
+        "separate Read/Write bindings must be rejected, got {error:?}"
+    );
+}
+
+#[test]
 fn lens_flare_is_available_through_the_public_facade() {
     let flare = LensFlare::new(
         FlareSource::new(0.5, 0.5).unwrap(),
@@ -228,6 +499,7 @@ fn facade_exposes_stabilization_as_a_graph_effect() {
         motionforge::Pass::Upload { .. }
         | motionforge::Pass::BufferUpload { .. }
         | motionforge::Pass::BufferCompute(_)
+        | motionforge::Pass::IndirectBufferCompute(_)
         | motionforge::Pass::MixedCompute(_)
         | motionforge::Pass::ExternalInference(_) => {
             panic!("stabilization must emit a compute pass")
@@ -576,6 +848,144 @@ fn gaussian_blur_executes_on_rgba32_float_without_clamping_hdr_values() {
 }
 
 #[test]
+fn public_wgpu_executor_preflights_dispatch_before_allocating_plan_textures() {
+    let backend = match motionforge::WgpuBackend::new() {
+        Ok(backend) => backend,
+        Err(error) => {
+            if std::env::var("MOTIONFORGE_REQUIRE_GPU").as_deref() == Ok("1") {
+                panic!("MOTIONFORGE_REQUIRE_GPU=1 but wgpu is unavailable: {error}");
+            }
+            eprintln!("skipping public dispatch preflight test: {error}");
+            return;
+        }
+    };
+    let maximum = backend
+        .adapter()
+        .limits()
+        .max_compute_workgroups_per_dimension;
+    let desc = TextureDesc::rgba8_2d(
+        1,
+        1,
+        TextureUsage::SAMPLED | TextureUsage::COPY_DST | TextureUsage::STORAGE,
+    );
+    let mut graph = RenderGraph::new();
+    let input = graph.import_texture(desc).unwrap();
+    graph.add_upload(input, vec![0, 0, 0, 255]).unwrap();
+    let output = graph.create_texture(desc).unwrap();
+    graph
+        .add_compute_pass(motionforge::ComputePass {
+            label: "over-limit dispatch through facade".into(),
+            shader: ShaderId::new("test.public-dispatch-limit"),
+            reads: vec![input],
+            writes: vec![output],
+            workgroups: [maximum + 1, 1, 1],
+            parameters: Vec::new(),
+        })
+        .unwrap();
+    let plan = graph.finish().unwrap();
+    let frame = FrameDesc {
+        image: desc,
+        color: ColorMetadata {
+            color_space: ColorSpace::Srgb,
+            alpha_mode: AlphaMode::Opaque,
+        },
+        timestamp: Timestamp(0.0),
+        index: 0,
+    };
+    let mut executor = Executor::new(backend);
+    let error = match executor.execute(&frame, &plan) {
+        Ok(_) => panic!("device-invalid dispatch must be rejected before resource allocation"),
+        Err(error) => error,
+    };
+    assert!(matches!(
+        error,
+        motionforge::WgpuBackendError::WorkgroupsTooLarge {
+            axis: 0,
+            requested,
+            maximum: actual_maximum,
+            ..
+        } if requested == maximum + 1 && actual_maximum == maximum
+    ));
+    assert_eq!(executor.backend().texture_count(), 0);
+}
+
+#[test]
+fn public_wgpu_executor_preflights_graph_buffer_limits() {
+    let backend = match motionforge::WgpuBackend::new() {
+        Ok(backend) => backend,
+        Err(error) => {
+            if std::env::var("MOTIONFORGE_REQUIRE_GPU").as_deref() == Ok("1") {
+                panic!("MOTIONFORGE_REQUIRE_GPU=1 but wgpu is unavailable: {error}");
+            }
+            eprintln!("skipping public graph buffer preflight test: {error}");
+            return;
+        }
+    };
+    let maximum = backend.storage_capabilities().max_storage_buffer_size;
+    let mut graph = RenderGraph::new();
+    let oversized = graph
+        .create_buffer(motionforge::BufferDesc::new(
+            maximum + 1,
+            motionforge::BufferUsage::STORAGE,
+        ))
+        .unwrap();
+    graph
+        .add_buffer_compute_pass(motionforge::BufferComputePass {
+            label: "over-limit graph buffer through facade".into(),
+            shader: ShaderId::new("test.public-buffer-limit"),
+            reads: Vec::new(),
+            writes: vec![oversized],
+            bindings: vec![motionforge::BufferBinding::storage(
+                0,
+                oversized,
+                motionforge::Access::Write,
+            )],
+            workgroups: [1, 1, 1],
+            parameters: Vec::new(),
+        })
+        .unwrap();
+    let plan = graph.finish().unwrap();
+    let image = TextureDesc::rgba8_2d(1, 1, TextureUsage::SAMPLED);
+    let frame = FrameDesc {
+        image,
+        color: ColorMetadata {
+            color_space: ColorSpace::Srgb,
+            alpha_mode: AlphaMode::Opaque,
+        },
+        timestamp: Timestamp(0.0),
+        index: 0,
+    };
+    let mut executor = Executor::new(backend);
+    assert!(matches!(
+        executor.execute(&frame, &plan),
+        Err(motionforge::WgpuBackendError::StorageBufferTooLarge {
+            size,
+            maximum: actual_maximum,
+        }) if size == maximum + 1 && actual_maximum == maximum
+    ));
+    assert_eq!(executor.backend().texture_count(), 0);
+}
+
+#[test]
+fn wgpu_idle_pool_budget_is_available_through_the_public_facade() {
+    let mut backend = match motionforge::WgpuBackend::new() {
+        Ok(backend) => backend,
+        Err(error) => {
+            if std::env::var("MOTIONFORGE_REQUIRE_GPU").as_deref() == Ok("1") {
+                panic!("MOTIONFORGE_REQUIRE_GPU=1 but wgpu is unavailable: {error}");
+            }
+            eprintln!("skipping public idle-pool budget API test: {error}");
+            return;
+        }
+    };
+
+    assert_eq!(backend.known_idle_pool_payload_bytes(), 0);
+    backend.set_idle_pool_budget_bytes(Some(0));
+    assert_eq!(backend.known_idle_pool_payload_bytes(), 0);
+    backend.set_idle_pool_budget_bytes(None);
+}
+
+#[test]
 fn exposure_executes_on_rgba32_float_without_unexpected_clamping() {
     let backend = match motionforge::WgpuBackend::new() {
         Ok(backend) => backend,
@@ -795,6 +1205,16 @@ fn semantic_data_model_is_available_through_the_public_facade() {
             .width,
         32
     );
+}
+
+#[test]
+fn scratch_io_counter_saturation_is_observable_through_the_public_facade() {
+    let counts = motionforge::algorithms::ScratchIoByteCounts::default();
+    counts.record_read(u64::MAX);
+    counts.record_read(1);
+
+    assert_eq!(counts.bytes_read(), u64::MAX);
+    assert!(counts.overflowed());
 }
 
 #[test]

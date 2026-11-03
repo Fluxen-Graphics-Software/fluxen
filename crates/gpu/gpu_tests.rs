@@ -1,6 +1,225 @@
 use super::*;
 use motionforge_core::{BorderPolicy, TileShape};
 
+#[test]
+fn indirect_buffer_compute_pass_validates_dispatch_args_and_tracks_dependencies() {
+    let mut first = RenderGraph::new();
+    let args = first
+        .import_buffer(BufferDesc::new(
+            32,
+            BufferUsage::STORAGE | BufferUsage::INDIRECT | BufferUsage::COPY_DST,
+        ))
+        .unwrap();
+    let output = first.create_buffer(BufferDesc::storage(64)).unwrap();
+    first.add_buffer_upload(args, vec![0; 32]).unwrap();
+    first
+        .add_indirect_buffer_compute_pass(IndirectBufferComputePass {
+            label: "indirect transform".into(),
+            shader: ShaderId::new("test.indirect_transform"),
+            reads: vec![],
+            writes: vec![output],
+            bindings: vec![BufferBinding::storage(0, output, Access::Write)],
+            dispatch: IndirectDispatch {
+                buffer: args,
+                offset: 4,
+            },
+            parameters: Vec::new(),
+        })
+        .unwrap();
+    let first = first.finish().unwrap();
+
+    assert!(matches!(first.passes()[0], Pass::BufferUpload { .. }));
+    assert!(matches!(first.passes()[1], Pass::IndirectBufferCompute(_)));
+
+    let mut second = first.clone();
+    let Pass::IndirectBufferCompute(pass) = &mut second.passes[1] else {
+        panic!("expected indirect buffer compute pass");
+    };
+    pass.dispatch.offset = 8;
+
+    assert_ne!(
+        first.cache_key(TraceBackend::new().capabilities()),
+        second.cache_key(TraceBackend::new().capabilities()),
+        "indirect dispatch buffer and byte offset must participate in plan identity"
+    );
+}
+
+#[test]
+fn indirect_buffer_compute_pass_accepts_explicit_readwrite_atomic_state() {
+    let mut graph = RenderGraph::new();
+    let args = graph
+        .import_buffer(BufferDesc::new(
+            12,
+            BufferUsage::STORAGE | BufferUsage::INDIRECT | BufferUsage::COPY_DST,
+        ))
+        .unwrap();
+    let state = graph.create_buffer(BufferDesc::storage(16)).unwrap();
+    graph.add_buffer_upload(args, vec![0; 12]).unwrap();
+    graph
+        .add_indirect_buffer_compute_pass(IndirectBufferComputePass {
+            label: "atomic readwrite state".into(),
+            shader: ShaderId::new("test.indirect_atomic_state"),
+            reads: vec![state],
+            writes: vec![state],
+            bindings: vec![BufferBinding::storage(0, state, Access::ReadWrite)],
+            dispatch: IndirectDispatch {
+                buffer: args,
+                offset: 0,
+            },
+            parameters: Vec::new(),
+        })
+        .expect("an explicit readwrite binding must permit atomics on indirect state");
+
+    let plan = graph.finish().unwrap();
+    let Pass::IndirectBufferCompute(pass) = &plan.passes()[1] else {
+        panic!("expected an indirect compute pass");
+    };
+    assert_eq!(pass.reads, [state]);
+    assert_eq!(pass.writes, [state]);
+    assert_eq!(pass.bindings[0].access, Access::ReadWrite);
+}
+
+#[test]
+fn buffer_compute_pass_accepts_only_explicit_readwrite_state_aliases() {
+    let mut graph = RenderGraph::new();
+    let state = graph
+        .create_buffer(BufferDesc::new(
+            16,
+            BufferUsage::STORAGE | BufferUsage::COPY_DST,
+        ))
+        .unwrap();
+    graph.add_buffer_upload(state, vec![0; 16]).unwrap();
+    graph
+        .add_buffer_compute_pass(BufferComputePass {
+            label: "fixed dispatch readwrite state".into(),
+            shader: ShaderId::new("test.fixed_readwrite_state"),
+            reads: vec![state],
+            writes: vec![state],
+            bindings: vec![BufferBinding::storage(0, state, Access::ReadWrite)],
+            workgroups: [1, 1, 1],
+            parameters: Vec::new(),
+        })
+        .expect("an explicit ReadWrite binding must permit fixed-dispatch state updates");
+    let plan = graph.finish().unwrap();
+    let Pass::BufferCompute(pass) = plan.passes().last().unwrap() else {
+        panic!("expected a fixed buffer compute pass");
+    };
+    assert_eq!(pass.reads, [state]);
+    assert_eq!(pass.writes, [state]);
+    assert_eq!(pass.bindings.len(), 1);
+    assert_eq!(pass.bindings[0].access, Access::ReadWrite);
+
+    for access in [Access::Read, Access::Write] {
+        let mut graph = RenderGraph::new();
+        let state = graph
+            .create_buffer(BufferDesc::new(
+                16,
+                BufferUsage::STORAGE | BufferUsage::COPY_DST,
+            ))
+            .unwrap();
+        graph.add_buffer_upload(state, vec![0; 16]).unwrap();
+        let error = graph
+            .add_buffer_compute_pass(BufferComputePass {
+                label: "fixed dispatch mismatched state".into(),
+                shader: ShaderId::new("test.fixed_mismatched_state"),
+                reads: vec![state],
+                writes: vec![state],
+                bindings: vec![BufferBinding::storage(0, state, access)],
+                workgroups: [1, 1, 1],
+                parameters: Vec::new(),
+            })
+            .expect_err("a read/write alias requires exactly one ReadWrite binding");
+        assert!(
+            matches!(error, GraphError::ReadWriteBufferAlias { .. }),
+            "binding access {access:?} must reject a state alias, got {error:?}"
+        );
+    }
+
+    let mut graph = RenderGraph::new();
+    let state = graph
+        .create_buffer(BufferDesc::new(
+            16,
+            BufferUsage::STORAGE | BufferUsage::COPY_DST,
+        ))
+        .unwrap();
+    graph.add_buffer_upload(state, vec![0; 16]).unwrap();
+    let error = graph
+        .add_buffer_compute_pass(BufferComputePass {
+            label: "fixed dispatch duplicate state aliases".into(),
+            shader: ShaderId::new("test.fixed_duplicate_state_aliases"),
+            reads: vec![state],
+            writes: vec![state],
+            bindings: vec![
+                BufferBinding::storage(0, state, Access::Read),
+                BufferBinding::storage(1, state, Access::Write),
+            ],
+            workgroups: [1, 1, 1],
+            parameters: Vec::new(),
+        })
+        .expect_err(
+            "a state alias must use one ReadWrite binding, not separate Read and Write bindings",
+        );
+    assert!(
+        matches!(error, GraphError::ReadWriteBufferAlias { .. }),
+        "separate Read/Write bindings must reject one aliased resource, got {error:?}"
+    );
+}
+
+#[test]
+fn indirect_buffer_compute_pass_rejects_missing_indirect_usage() {
+    let mut graph = RenderGraph::new();
+    let args = graph.import_buffer(BufferDesc::storage(12)).unwrap();
+    let output = graph.create_buffer(BufferDesc::storage(64)).unwrap();
+
+    let error = graph
+        .add_indirect_buffer_compute_pass(IndirectBufferComputePass {
+            label: "missing indirect usage".into(),
+            shader: ShaderId::new("test.indirect_transform"),
+            reads: vec![],
+            writes: vec![output],
+            bindings: vec![BufferBinding::storage(0, output, Access::Write)],
+            dispatch: IndirectDispatch {
+                buffer: args,
+                offset: 0,
+            },
+            parameters: Vec::new(),
+        })
+        .unwrap_err();
+
+    assert_eq!(
+        error,
+        GraphError::MissingBufferUsage {
+            buffer: args,
+            required: BufferUsage::INDIRECT,
+        }
+    );
+}
+
+#[test]
+fn indirect_buffer_compute_pass_rejects_unaligned_and_out_of_range_arguments() {
+    for (size, offset) in [(16, 2), (16, 8)] {
+        let mut graph = RenderGraph::new();
+        let args = graph
+            .import_buffer(BufferDesc::new(size, BufferUsage::INDIRECT))
+            .unwrap();
+        let output = graph.create_buffer(BufferDesc::storage(64)).unwrap();
+        let result = graph.add_indirect_buffer_compute_pass(IndirectBufferComputePass {
+            label: "invalid indirect range".into(),
+            shader: ShaderId::new("test.indirect_transform"),
+            reads: vec![],
+            writes: vec![output],
+            bindings: vec![BufferBinding::storage(0, output, Access::Write)],
+            dispatch: IndirectDispatch {
+                buffer: args,
+                offset,
+            },
+            parameters: Vec::new(),
+        });
+
+        assert!(result.is_err(), "accepted size={size}, offset={offset}");
+    }
+}
+
 fn texture(usage: TextureUsage) -> TextureDesc {
     TextureDesc::rgba8_2d(8, 8, usage)
 }
@@ -691,6 +910,181 @@ fn optimize_for_outputs_retains_texture_and_buffer_dependencies() {
 }
 
 #[test]
+fn optimize_for_outputs_preserves_indirect_runtime_repeat_dependencies() {
+    let mut graph = RenderGraph::new();
+    let storage = |size| BufferDesc::new(size, BufferUsage::STORAGE);
+    let state_a = graph.create_buffer(storage(16)).unwrap();
+    let state_b = graph.create_buffer(storage(16)).unwrap();
+    let condition = graph.create_buffer(storage(4)).unwrap();
+    let output = graph.create_buffer(storage(16)).unwrap();
+    let dispatch_args = graph
+        .create_buffer(BufferDesc::new(
+            12,
+            BufferUsage::STORAGE | BufferUsage::INDIRECT,
+        ))
+        .unwrap();
+
+    let args_producer = graph
+        .add_buffer_compute_pass(BufferComputePass {
+            label: "write runtime indirect arguments".into(),
+            shader: ShaderId::new("test.runtime-indirect-args"),
+            reads: vec![],
+            writes: vec![dispatch_args],
+            bindings: vec![BufferBinding::storage(0, dispatch_args, Access::Write)],
+            workgroups: [1, 1, 1],
+            parameters: Vec::new(),
+        })
+        .unwrap();
+    let initialize = graph
+        .add_buffer_compute_pass(BufferComputePass {
+            label: "initialize repeated state".into(),
+            shader: ShaderId::new("test.runtime-state-init"),
+            reads: vec![],
+            writes: vec![state_a],
+            bindings: vec![BufferBinding::storage(0, state_a, Access::Write)],
+            workgroups: [1, 1, 1],
+            parameters: Vec::new(),
+        })
+        .unwrap();
+    let initial_condition = graph
+        .add_buffer_compute_pass(BufferComputePass {
+            label: "initialize runtime condition".into(),
+            shader: ShaderId::new("test.runtime-condition-init"),
+            reads: vec![state_a],
+            writes: vec![condition],
+            bindings: vec![
+                BufferBinding::storage(0, state_a, Access::Read),
+                BufferBinding::storage(1, condition, Access::Write),
+            ],
+            workgroups: [1, 1, 1],
+            parameters: Vec::new(),
+        })
+        .unwrap();
+    let update_a_to_b = graph
+        .add_indirect_buffer_compute_pass(IndirectBufferComputePass {
+            label: "repeated indirect state A to B".into(),
+            shader: ShaderId::new("test.runtime-state-a-to-b"),
+            reads: vec![state_a],
+            writes: vec![state_b],
+            bindings: vec![
+                BufferBinding::storage(0, state_a, Access::Read),
+                BufferBinding::storage(1, state_b, Access::Write),
+            ],
+            dispatch: IndirectDispatch {
+                buffer: dispatch_args,
+                offset: 0,
+            },
+            parameters: Vec::new(),
+        })
+        .unwrap();
+    let update_b_to_a = graph
+        .add_buffer_compute_pass(BufferComputePass {
+            label: "repeated state B to A".into(),
+            shader: ShaderId::new("test.runtime-state-b-to-a"),
+            reads: vec![state_b],
+            writes: vec![state_a],
+            bindings: vec![
+                BufferBinding::storage(0, state_b, Access::Read),
+                BufferBinding::storage(1, state_a, Access::Write),
+            ],
+            workgroups: [1, 1, 1],
+            parameters: Vec::new(),
+        })
+        .unwrap();
+    let update_condition = graph
+        .add_buffer_compute_pass(BufferComputePass {
+            label: "write repeated runtime condition".into(),
+            shader: ShaderId::new("test.runtime-condition-update"),
+            reads: vec![state_a],
+            writes: vec![condition],
+            bindings: vec![
+                BufferBinding::storage(0, state_a, Access::Read),
+                BufferBinding::storage(1, condition, Access::Write),
+            ],
+            workgroups: [1, 1, 1],
+            parameters: Vec::new(),
+        })
+        .unwrap();
+    let output_pass = graph
+        .add_buffer_compute_pass(BufferComputePass {
+            label: "publish repeated state".into(),
+            shader: ShaderId::new("test.runtime-output"),
+            reads: vec![state_a],
+            writes: vec![output],
+            bindings: vec![
+                BufferBinding::storage(0, state_a, Access::Read),
+                BufferBinding::storage(1, output, Access::Write),
+            ],
+            workgroups: [1, 1, 1],
+            parameters: Vec::new(),
+        })
+        .unwrap();
+    graph
+        .register_runtime_repeat_region(RuntimeRepeatRegion {
+            initial_passes: vec![args_producer, initialize, initial_condition],
+            passes: vec![update_a_to_b, update_b_to_a, update_condition],
+            condition_buffer: condition,
+            condition_offset: 0,
+            rounds_per_chunk: 1,
+            chunks_per_submission: 1,
+            maximum_repeats: 7,
+        })
+        .unwrap();
+
+    let plan = graph.finish().unwrap();
+    let (optimized, _) = plan
+        .optimize_for_outputs(&[OutputResource::Buffer(output)])
+        .unwrap();
+
+    assert_eq!(
+        optimized.runtime_repeat_regions().len(),
+        1,
+        "output pruning must retain the executor-controlled convergence region"
+    );
+    let region = &optimized.runtime_repeat_regions()[0];
+    assert_eq!(region.condition_buffer, condition);
+    assert_eq!(
+        region.initial_passes,
+        [args_producer, initialize, initial_condition]
+    );
+    assert_eq!(
+        region.passes,
+        [update_a_to_b, update_b_to_a, update_condition]
+    );
+    assert!(optimized.passes().iter().any(|pass| matches!(
+        pass,
+        Pass::BufferCompute(pass) if pass.label == "write runtime indirect arguments"
+    )));
+    assert!(optimized.passes().iter().any(|pass| matches!(
+        pass,
+        Pass::IndirectBufferCompute(pass)
+            if pass.label == "repeated indirect state A to B"
+                && pass.dispatch.buffer == dispatch_args
+                && pass.dispatch.offset == 0
+    )));
+    assert!(optimized.passes().iter().any(|pass| matches!(
+        pass,
+        Pass::BufferCompute(pass) if pass.label == "write repeated runtime condition"
+    )));
+    assert!(optimized.passes().iter().any(|pass| matches!(
+        pass,
+        Pass::BufferCompute(pass) if pass.label == "publish repeated state"
+    )));
+    assert_eq!(
+        optimized.pass_ids(),
+        &[
+            args_producer,
+            initialize,
+            initial_condition,
+            update_a_to_b,
+            update_b_to_a,
+            update_condition,
+            output_pass
+        ]
+    );
+}
+
+#[test]
 fn optimize_for_outputs_accepts_external_tensor_outputs() {
     let mut graph = RenderGraph::new();
     let input = graph.import_tensor(tensor_resource("input")).unwrap();
@@ -998,6 +1392,7 @@ fn optimizer_removes_passes_unrelated_to_selected_output() {
         | Pass::BufferUpload { .. }
         | Pass::MixedCompute(_)
         | Pass::BufferCompute(_)
+        | Pass::IndirectBufferCompute(_)
         | Pass::ExternalInference(_) => {
             panic!("expected compute pass")
         }
@@ -1008,6 +1403,7 @@ fn optimizer_removes_passes_unrelated_to_selected_output() {
         | Pass::BufferUpload { .. }
         | Pass::MixedCompute(_)
         | Pass::BufferCompute(_)
+        | Pass::IndirectBufferCompute(_)
         | Pass::ExternalInference(_) => {
             panic!("expected compute pass")
         }
@@ -1925,6 +2321,304 @@ fn allocation_inspection_reports_non_overlapping_transient_alias_candidates() {
 }
 
 #[test]
+fn render_plan_known_payload_counts_texture_slots_and_each_declared_buffer() {
+    for (width, height) in [(1_u32, 1_u32), (17, 19)] {
+        let imported_desc = TextureDesc::rgba8_2d(width, height, TextureUsage::SAMPLED);
+        let transient_desc =
+            TextureDesc::rgba8_2d(width, height, TextureUsage::SAMPLED | TextureUsage::STORAGE);
+        let texture_bytes = imported_desc.byte_size().unwrap() as u64;
+        let mut graph = RenderGraph::new();
+        let imported = graph.import_texture(imported_desc).unwrap();
+        let first = graph.create_texture(transient_desc).unwrap();
+        let second = graph.create_texture(transient_desc).unwrap();
+        let third = graph.create_texture(transient_desc).unwrap();
+        let _unused = graph.create_texture(transient_desc).unwrap();
+        let first_buffer = graph
+            .create_buffer(BufferDesc::new(13, BufferUsage::STORAGE))
+            .unwrap();
+        let second_buffer = graph
+            .create_buffer(BufferDesc::new(13, BufferUsage::STORAGE))
+            .unwrap();
+
+        graph
+            .add_mixed_compute_pass(MixedComputePass {
+                label: "write first texture and buffer".into(),
+                shader: ShaderId::new("test.known_payload.first"),
+                reads: vec![imported],
+                writes: vec![first],
+                buffer_bindings: vec![BufferBinding::storage(2, first_buffer, Access::Write)],
+                buffer_reads: vec![],
+                buffer_writes: vec![first_buffer],
+                workgroups: [width.div_ceil(16), height.div_ceil(16), 1],
+                parameters: Vec::new(),
+            })
+            .unwrap();
+        graph
+            .add_mixed_compute_pass(MixedComputePass {
+                label: "consume first resources and write second texture".into(),
+                shader: ShaderId::new("test.known_payload.second"),
+                reads: vec![first],
+                writes: vec![second],
+                buffer_bindings: vec![BufferBinding::storage(2, first_buffer, Access::Read)],
+                buffer_reads: vec![first_buffer],
+                buffer_writes: vec![],
+                workgroups: [width.div_ceil(16), height.div_ceil(16), 1],
+                parameters: Vec::new(),
+            })
+            .unwrap();
+        graph
+            .add_mixed_compute_pass(MixedComputePass {
+                label: "write final texture and second buffer".into(),
+                shader: ShaderId::new("test.known_payload.third"),
+                reads: vec![second],
+                writes: vec![third],
+                buffer_bindings: vec![BufferBinding::storage(2, second_buffer, Access::Write)],
+                buffer_reads: vec![],
+                buffer_writes: vec![second_buffer],
+                workgroups: [width.div_ceil(16), height.div_ceil(16), 1],
+                parameters: Vec::new(),
+            })
+            .unwrap();
+
+        let plan = graph.finish().unwrap();
+        let allocation = plan.allocation_plan();
+        assert_eq!(
+            allocation.resource(first).unwrap().slot,
+            allocation.resource(third).unwrap().slot,
+            "non-overlapping exact-compatible transient textures share one logical slot"
+        );
+        assert_eq!(
+            allocation.resource(first_buffer).unwrap().slot,
+            allocation.resource(second_buffer).unwrap().slot,
+            "sequential identical buffers can share a planner slot even though the backend allocates each descriptor"
+        );
+
+        let estimate = plan
+            .known_payload_estimate()
+            .expect("small known-payload sums fit u64");
+        assert_eq!(estimate.transient_texture_slot_bytes, texture_bytes * 2);
+        assert_eq!(
+            estimate.non_slotted_texture_bytes,
+            texture_bytes * 2,
+            "count both imported and unused/non-slotted texture descriptors"
+        );
+        assert_eq!(
+            estimate.buffer_bytes, 26,
+            "count both buffer descriptors independently"
+        );
+        assert_eq!(estimate.total_bytes, texture_bytes * 4 + 26);
+        let pinned_estimate = plan
+            .known_execution_payload_estimate(&[third])
+            .expect("pinning a plan texture adds one physical handle");
+        assert_eq!(
+            pinned_estimate.total_bytes,
+            estimate.total_bytes + texture_bytes,
+            "pinning one output that shares a transient slot requires an additional handle"
+        );
+        assert_eq!(
+            pinned_estimate.transient_texture_slot_bytes,
+            estimate.transient_texture_slot_bytes + texture_bytes
+        );
+        assert_eq!(
+            pinned_estimate.non_slotted_texture_bytes,
+            estimate.non_slotted_texture_bytes
+        );
+        assert_eq!(pinned_estimate.buffer_bytes, estimate.buffer_bytes);
+        let both_slot_members_pinned = plan
+            .known_execution_payload_estimate(&[first, third])
+            .expect("each pinned alias gets one separate handle");
+        assert_eq!(
+            both_slot_members_pinned.total_bytes,
+            estimate.total_bytes + texture_bytes,
+            "pinning every member of a shared slot replaces one shared handle with two handles"
+        );
+        let duplicate_pin = plan
+            .known_execution_payload_estimate(&[third, third])
+            .expect("duplicate output selection does not allocate twice");
+        assert_eq!(duplicate_pin.total_bytes, pinned_estimate.total_bytes);
+        match (width, height) {
+            (1, 1) => assert_eq!(estimate.total_bytes, 42),
+            (17, 19) => assert_eq!(estimate.total_bytes, 5194),
+            _ => unreachable!("fixture extents are fixed above"),
+        }
+    }
+}
+
+#[test]
+fn render_plan_execution_payload_counts_aligned_uniform_parameters() {
+    fn plan_with_parameter_lengths(lengths: &[usize]) -> RenderPlan {
+        let input_desc =
+            TextureDesc::rgba8_2d(1, 1, TextureUsage::SAMPLED | TextureUsage::COPY_DST);
+        let output_desc =
+            TextureDesc::rgba8_2d(1, 1, TextureUsage::SAMPLED | TextureUsage::STORAGE);
+        let mut graph = RenderGraph::new();
+        let mut current = graph.import_texture(input_desc).unwrap();
+        graph.add_upload(current, vec![0; 4]).unwrap();
+        for (index, parameter_len) in lengths.iter().copied().enumerate() {
+            let output = graph.create_texture(output_desc).unwrap();
+            graph
+                .add_compute_pass(ComputePass {
+                    label: format!("uniform estimate pass {index}"),
+                    shader: ShaderId::new(format!("test.uniform-estimate.{index}")),
+                    reads: vec![current],
+                    writes: vec![output],
+                    workgroups: [1, 1, 1],
+                    parameters: vec![0; parameter_len],
+                })
+                .unwrap();
+            current = output;
+        }
+        graph.finish().unwrap()
+    }
+
+    let plan = plan_with_parameter_lengths(&[0, 1, 17]);
+    let estimate = plan
+        .known_execution_payload_estimate(&[])
+        .expect("aligned uniform payload estimate fits u64");
+
+    assert_eq!(
+        estimate.uniform_buffer_bytes, 64,
+        "zero, one-byte, and seventeen-byte Compute parameters occupy 16, 16, and 32 bytes"
+    );
+}
+
+#[test]
+fn render_plan_execution_payload_counts_runtime_replay_and_rejects_foreign_pins() {
+    let descriptor = TextureDesc::rgba8_2d(
+        1,
+        1,
+        TextureUsage::SAMPLED | TextureUsage::STORAGE | TextureUsage::COPY_DST,
+    );
+    let mut graph = RenderGraph::new();
+    let input = graph.import_texture(descriptor).unwrap();
+    graph.add_upload(input, vec![0; 4]).unwrap();
+    let first_output = graph.create_texture(descriptor).unwrap();
+    let initial_pass = graph
+        .add_compute_pass(ComputePass {
+            label: "runtime uniform initialization".into(),
+            shader: ShaderId::new("test.runtime-uniform.initial"),
+            reads: vec![input],
+            writes: vec![first_output],
+            workgroups: [1, 1, 1],
+            parameters: vec![1],
+        })
+        .unwrap();
+    let repeated_output = graph.create_texture(descriptor).unwrap();
+    let repeated_pass = graph
+        .add_compute_pass(ComputePass {
+            label: "runtime uniform replay".into(),
+            shader: ShaderId::new("test.runtime-uniform.replay"),
+            reads: vec![first_output],
+            writes: vec![repeated_output],
+            workgroups: [1, 1, 1],
+            parameters: vec![0; 17],
+        })
+        .unwrap();
+    let status = graph
+        .create_buffer(BufferDesc::new(4, BufferUsage::STORAGE))
+        .unwrap();
+    graph
+        .register_runtime_repeat_region(RuntimeRepeatRegion {
+            initial_passes: vec![initial_pass],
+            passes: vec![repeated_pass],
+            condition_buffer: status,
+            condition_offset: 0,
+            rounds_per_chunk: 1,
+            chunks_per_submission: 1,
+            maximum_repeats: 3,
+        })
+        .unwrap();
+    let plan = graph.finish().unwrap();
+    let estimate = plan
+        .known_execution_payload_estimate(&[repeated_output])
+        .expect("registered runtime passes belong to the plan");
+    assert_eq!(estimate.uniform_buffer_bytes, 16 + 32 + 3 * 32);
+
+    let mut foreign_graph = RenderGraph::new();
+    let foreign_texture = foreign_graph.import_texture(descriptor).unwrap();
+    assert_eq!(
+        plan.known_execution_payload_estimate(&[foreign_texture]),
+        Err(KnownPayloadEstimateError::UnknownPinnedTexture {
+            texture: foreign_texture,
+        })
+    );
+}
+
+#[test]
+fn render_plan_known_payload_separates_persistent_history_from_frame_textures() {
+    let descriptor = TextureDesc::rgba8_2d(
+        1,
+        1,
+        TextureUsage::SAMPLED | TextureUsage::STORAGE | TextureUsage::COPY_DST,
+    );
+    let mut graph = RenderGraph::new();
+    let input = graph.import_texture(descriptor).unwrap();
+    graph.add_upload(input, vec![0; 4]).unwrap();
+    let history = graph.import_history_texture(descriptor).unwrap();
+    let output = graph.create_texture(descriptor).unwrap();
+    graph
+        .add_compute_pass(ComputePass {
+            label: "consume temporal history".into(),
+            shader: ShaderId::new("test.payload.history"),
+            reads: vec![input, history],
+            writes: vec![output],
+            workgroups: [1, 1, 1],
+            parameters: Vec::new(),
+        })
+        .unwrap();
+    let estimate = graph
+        .finish()
+        .unwrap()
+        .known_payload_estimate()
+        .expect("small history payload estimate fits u64");
+
+    assert_eq!(estimate.non_slotted_texture_bytes, 4);
+    assert_eq!(estimate.history_texture_bytes, 4);
+    assert_eq!(estimate.transient_texture_slot_bytes, 4);
+    assert_eq!(estimate.total_bytes, 12);
+}
+
+#[test]
+fn render_plan_known_payload_rejects_checked_total_overflow() {
+    if usize::BITS < 64 {
+        eprintln!("skipping aggregate payload overflow fixture: requires a 64-bit usize");
+        return;
+    }
+    let desc = TextureDesc::rgba8_2d(1 << 31, (1 << 31) - 1, TextureUsage::SAMPLED);
+    let one_texture_bytes = desc.byte_size().expect("one large descriptor fits usize") as u64;
+    assert!(one_texture_bytes > u64::MAX / 2);
+    let mut graph = RenderGraph::new();
+    graph.import_texture(desc).unwrap();
+    graph.import_texture(desc).unwrap();
+    let plan = graph.finish().unwrap();
+
+    assert!(
+        plan.known_payload_estimate().is_err(),
+        "summing individually representable imported texture payloads must use checked arithmetic"
+    );
+}
+
+#[test]
+fn render_plan_known_payload_counts_mip_levels_and_array_layers() {
+    let mut desc = TextureDesc::rgba32_float_2d(4, 2, TextureUsage::SAMPLED);
+    desc.mip_levels = 3;
+    desc.array_layers = 2;
+    let mut graph = RenderGraph::new();
+    graph.import_texture(desc).unwrap();
+
+    let estimate = graph
+        .finish()
+        .unwrap()
+        .known_payload_estimate()
+        .expect("small mip texture payload fits u64");
+
+    assert_eq!(estimate.transient_texture_slot_bytes, 0);
+    assert_eq!(estimate.non_slotted_texture_bytes, 352);
+    assert_eq!(estimate.buffer_bytes, 0);
+    assert_eq!(estimate.total_bytes, 352);
+}
+
+#[test]
 fn plan_cache_key_ignores_upload_payload_but_keeps_upload_shape() {
     let mut first = RenderGraph::new();
     let output = first
@@ -2097,6 +2791,7 @@ fn schedules_a_reader_after_a_writer_added_later() {
             Pass::Compute(compute) => compute.label.as_str(),
             Pass::Upload { .. } | Pass::BufferUpload { .. } => "upload",
             Pass::BufferCompute(compute) => compute.label.as_str(),
+            Pass::IndirectBufferCompute(compute) => compute.label.as_str(),
             Pass::MixedCompute(compute) => compute.label.as_str(),
             Pass::ExternalInference(inference) => inference.label.as_str(),
         })

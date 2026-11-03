@@ -1,0 +1,3 @@
+struct Params { width:u32,height:u32,tile_columns:u32,tile_rows:u32,max_pairs:u32,dispatch_groups_x:u32, }
+@group(0) @binding(0) var<storage,read> roots:array<u32>;@group(0) @binding(1) var<storage,read> pairs:array<u32>;@group(0) @binding(2) var<storage,read_write> next:array<atomic<u32>>;@group(0) @binding(3) var<uniform> params:Params;
+@compute @workgroup_size(256) fn main(@builtin(global_invocation_id) id:vec3<u32>){let i=id.y*params.dispatch_groups_x*256u+id.x;let count=min(pairs[0],params.max_pairs);if(i<count){let a=pairs[2u+i*2u]-1u;let b=pairs[3u+i*2u]-1u;atomicMin(&next[a],roots[b]);atomicMin(&next[b],roots[a]);}}

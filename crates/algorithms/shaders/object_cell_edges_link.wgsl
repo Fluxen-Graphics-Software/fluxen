@@ -3,7 +3,10 @@
 @group(0) @binding(2) var<storage, read_write> output: array<u32>;
 @group(0) @binding(3) var<uniform> params: vec4<u32>;
 
-fn edge_active(slot: u32) -> bool { return (source[slot * 3u] >> 30u) == 1u; }
+const INACTIVE: u32 = 0xffffffffu;
+const ERROR: u32 = 0xfffffffdu;
+
+fn edge_active(slot: u32) -> bool { return source[slot] < params.z; }
 fn edge_direction(slot: u32) -> u32 { return slot % 4u; }
 
 fn successor(slot: u32, size: vec2<u32>) -> u32 {
@@ -15,7 +18,7 @@ fn successor(slot: u32, size: vec2<u32>) -> u32 {
         vec2<i32>(x + 1, y), vec2<i32>(x + 1, y + 1),
         vec2<i32>(x, y + 1), vec2<i32>(x, y)
     )[direction];
-    var best = 0xffffffffu;
+    var best = INACTIVE;
     var best_turn = 4u;
     for (var cell = 0u; cell < 4u; cell++) {
         let offsets = array<vec2<i32>, 4>(
@@ -40,14 +43,10 @@ fn successor(slot: u32, size: vec2<u32>) -> u32 {
 
 @compute @workgroup_size(256)
 fn main(@builtin(global_invocation_id) id: vec3<u32>) {
-    let edge_count = params.z;
-    if (id.x >= edge_count) { return; }
-    let base = id.x * 3u;
-    let state_next = source[base];
-    output[base] = state_next;
-    output[base + 1u] = source[base + 1u];
-    output[base + 2u] = 0u;
-    if ((state_next >> 30u) != 1u) { return; }
+    if (id.x >= params.z) { return; }
+    let current = source[id.x];
+    output[id.x] = current;
+    if (current >= params.z) { return; }
     let next = successor(id.x, textureDimensions(mask));
-    output[base] = select(next | 0x40000000u, 0x80000000u, next == 0xffffffffu);
+    output[id.x] = select(next, ERROR, next == INACTIVE);
 }

@@ -38,6 +38,9 @@ pub enum WgpuBackendError {
     ReadbackTooLarge { texture: TextureId },
     /// A frame slot or encoder is no longer available.
     NoActiveFrame,
+    /// A test-only hook rejected the next queue submission before it reached wgpu.
+    #[cfg(feature = "internal-candidate-tests")]
+    InjectedSubmitFailure,
     /// The backend reached its configured frame-slot limit.
     TooManyInFlightFrames { limit: usize },
     /// The backend was configured with an invalid frame-slot limit.
@@ -90,6 +93,28 @@ pub enum WgpuBackendError {
         /// Requested texture format.
         format: PixelFormat,
     },
+    /// A texture extent exceeds the limits enabled on the created wgpu device.
+    TextureTooLarge {
+        /// Requested texture dimensionality.
+        dimension: ResourceDimension,
+        /// Requested texture extent.
+        requested: Extent,
+        /// Maximum extent supported for the requested dimensionality.
+        maximum: Extent,
+    },
+    /// A compute dispatch exceeds the created device's workgroup limit on one axis.
+    WorkgroupsTooLarge {
+        /// Human-readable pass label.
+        label: String,
+        /// Zero-based workgroup axis (x, y, or z).
+        axis: usize,
+        /// Requested number of workgroups on this axis.
+        requested: u32,
+        /// Maximum number of workgroups supported on this axis.
+        maximum: u32,
+    },
+    /// An indirect dispatch command is unaligned or its 12-byte arguments exceed the buffer.
+    InvalidIndirectDispatch,
     /// No shader source is registered for a logical shader ID.
     UnknownShader(String),
     /// Readback mapping failed.
@@ -111,8 +136,17 @@ pub enum WgpuBackendError {
     },
     /// A storage-buffer allocation requested zero bytes.
     InvalidStorageBufferSize,
-    /// A storage-buffer allocation exceeds the adapter limit.
+    /// A storage-buffer allocation exceeds the created device's binding limit.
     StorageBufferTooLarge { size: u64, maximum: u64 },
+    /// A compute pass declares more storage buffers than the created device permits.
+    StorageBindingsTooLarge {
+        /// Human-readable pass label.
+        label: String,
+        /// Number of storage bindings requested by the pass.
+        requested: usize,
+        /// Maximum storage bindings supported per shader stage.
+        maximum: u32,
+    },
     /// A required storage-buffer usage flag was not declared.
     StorageBufferUsage { required: &'static str },
     /// A storage-buffer range is outside the allocation.
@@ -162,6 +196,10 @@ impl fmt::Display for WgpuBackendError {
                 write!(formatter, "readback for texture {texture:?} is too large")
             }
             Self::NoActiveFrame => formatter.write_str("no active frame resources are available"),
+            #[cfg(feature = "internal-candidate-tests")]
+            Self::InjectedSubmitFailure => {
+                formatter.write_str("injected queue submission rejection")
+            }
             Self::TooManyInFlightFrames { limit } => {
                 write!(formatter, "maximum in-flight frame count reached ({limit})")
             }
@@ -222,6 +260,25 @@ impl fmt::Display for WgpuBackendError {
             Self::UnsupportedTexture { dimension, format } => {
                 write!(formatter, "unsupported texture {dimension:?} {format:?}")
             }
+            Self::TextureTooLarge {
+                dimension,
+                requested,
+                maximum,
+            } => write!(
+                formatter,
+                "texture extent {requested:?} exceeds {dimension:?} device limit {maximum:?}"
+            ),
+            Self::WorkgroupsTooLarge {
+                label,
+                axis,
+                requested,
+                maximum,
+            } => write!(
+                formatter,
+                "compute pass `{label}` requests {requested} workgroups on axis {axis}, device limit is {maximum}"
+            ),
+            Self::InvalidIndirectDispatch => formatter
+                .write_str("indirect dispatch arguments must be aligned and fit in the buffer"),
             Self::UnknownShader(shader) => write!(formatter, "unknown shader: {shader}"),
             Self::Map(error) => write!(formatter, "readback mapping failed: {error}"),
             Self::Poll(error) => write!(formatter, "device polling failed: {error}"),
@@ -244,11 +301,16 @@ impl fmt::Display for WgpuBackendError {
                 formatter,
                 "storage-buffer size {size} exceeds adapter maximum {maximum}"
             ),
+            Self::StorageBindingsTooLarge {
+                label,
+                requested,
+                maximum,
+            } => write!(
+                formatter,
+                "pass {label:?} requests {requested} storage bindings, exceeding adapter maximum {maximum}"
+            ),
             Self::StorageBufferUsage { required } => {
-                write!(
-                    formatter,
-                    "storage buffer is missing required usage {required}"
-                )
+                write!(formatter, "GPU buffer is missing required usage {required}")
             }
             Self::StorageBufferRange => {
                 formatter.write_str("storage-buffer range is out of bounds")

@@ -21,6 +21,17 @@ fn facade_exposes_neutral_allocation_planning_contract() {
     let allocation_plan: AllocationPlan = plan.allocation_plan();
     let graph_allocation_plan: motionforge::graph::AllocationPlan = plan.allocation_plan();
     assert_eq!(allocation_plan, graph_allocation_plan);
+    let execution_estimate: motionforge::graph::KnownPayloadEstimate = plan
+        .known_execution_payload_estimate(&[output])
+        .expect("selected facade output is a valid graph texture");
+    assert!(execution_estimate.total_bytes >= execution_estimate.uniform_buffer_bytes);
+    assert_eq!(
+        execution_estimate.total_bytes,
+        execution_estimate.transient_texture_slot_bytes
+            + execution_estimate.non_slotted_texture_bytes
+            + execution_estimate.buffer_bytes
+            + execution_estimate.uniform_buffer_bytes
+    );
     let input_allocation: &ResourceAllocation = allocation_plan.resource(input).unwrap();
     assert_eq!(
         input_allocation.resource,

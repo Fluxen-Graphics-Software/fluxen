@@ -23,6 +23,10 @@ onnx-tensorrt = ["onnx", "motionforge-onnx/tensorrt"]
 onnx-webgpu = ["onnx", "motionforge-onnx/webgpu"]
 ome-tiff = ["scientific", "dep:motionforge-io", "motionforge-io/ome-tiff"]
 ome-zarr = ["scientific", "dep:motionforge-io", "motionforge-io/ome-zarr"]
+internal-candidate-tests = [
+    "motionforge-algorithms/internal-candidate-tests",
+    "motionforge-wgpu?/internal-candidate-tests",
+]
 
 [dependencies]
 motionforge-core.workspace = true
@@ -34,3 +38,6 @@ motionforge-gpu.workspace = true
 motionforge-io = { workspace = true, optional = true }
 motionforge-wgpu = { workspace = true, optional = true }
 motionforge-metal = { workspace = true, optional = true }
+
+[dev-dependencies]
+motionforge-algorithms = { workspace = true, features = ["internal-candidate-tests"] }
