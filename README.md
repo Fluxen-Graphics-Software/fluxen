@@ -15,7 +15,7 @@
 
 <p><strong>Temporal effects.</strong> <strong>Backend-neutral graphs.</strong> <strong>Static dispatch.</strong></p>
 
-[Overview](#overview) · [Quick start](#quick-start) · [Application API](#application-api) · [Effects](#built-in-capabilities) · [Benchmarks](#benchmarks) · [Examples](#examples) · [Architecture](#architecture)
+[Overview](#overview) · [Quick start](#quick-start) · [Application API](#application-api) · [Effects](#built-in-capabilities) · [Benchmarks](#benchmarks) · [Examples](#examples) · [Quality Gates](#quality-gates) · [Architecture](#architecture)
 
 </div>
 
@@ -359,17 +359,99 @@ dynamic dispatch.
 The target architecture and invariants are documented in [docs/architecture.md](docs/architecture.md).
 The public import policy is documented in [docs/public-api.md](docs/public-api.md).
 
-## Development quality gates
+## Quality Gates
+
+MotionForge checks changes at several levels: behavior and API contracts, Rust quality, GPU and
+media execution, example output, visual inspection, and performance. Gates apply when relevant to
+the change; a hardware or provider skip must be reported as a skip, never as a pass.
+
+### Standard automated checks
+
+Run the repository's standard local CI set inside the Nix development environment:
 
 ```sh
-nix develop --command cargo fmt --all -- --check
-nix develop --command cargo test --workspace --all-targets
-nix develop --command cargo clippy --workspace --all-targets -- -D warnings
-nix develop --command cargo run -p motionforge-examples --bin verify-examples
+nix develop --command make ci
 ```
 
-The repository uses test-first slices, deterministic CPU references, executable GPU checks,
-integration tests, example verification and visual-oracle review for image-processing changes.
+`make ci` runs:
+
+- `cargo fmt --all -- --check` to enforce formatting;
+- workspace Clippy with warnings denied;
+- all workspace tests and targets;
+- `make examples-quality` for runnable examples and decoded-pixel assertions;
+- `make check-external-consumer` to verify that a fresh downstream crate can use the public
+  `motionforge` facade.
+
+Behavior changes follow test-first development: add a focused failing contract test or reproducible
+fixture, observe the failure when the environment permits, implement the change, then rerun focused
+and workspace checks. Facade tests import MotionForge APIs only from `motionforge`. Graph tests
+check declared resources, dependencies, shader identity, parameters, workgroups, and metadata;
+backend tests compare execution with an independent CPU reference. IO round trips check decoded
+pixels, frame order, timestamps/rate, and produced artifacts. Temporal and streaming changes also
+check ordering, history, and reset behavior.
+
+### GPU and optional-provider checks
+
+GPU tests may skip when no compatible adapter is available in a normal developer run. Require GPU
+execution explicitly with:
+
+```sh
+nix develop --command make test-gpu-required
+```
+
+This target sets `MOTIONFORGE_REQUIRE_GPU=1` for the wgpu crate tests. The variable makes GPU
+availability mandatory: a missing adapter or skipped required execution fails the gate. Set the
+target backend when the test needs a specific adapter, for example `WGPU_BACKEND=metal` on macOS.
+For required GPU coverage across the whole workspace, run:
+
+```sh
+nix develop --command env MOTIONFORGE_REQUIRE_GPU=1 make test
+```
+
+FFmpeg, codec, platform, and ONNX Runtime prerequisites apply to their respective tests. Set
+`MOTIONFORGE_REQUIRE_ONNX=1` when ONNX Runtime execution is mandatory; otherwise report unavailable
+prerequisites as skips.
+
+### Example and visual checks
+
+Every public visual effect needs a runnable example with an effect-specific fixture and a semantic
+pixel check. Run the suite with:
+
+```sh
+nix develop --command make examples-quality
+```
+
+The verifier checks decoded input/output pixels and observable behavior, not merely process exit or
+file creation. For image, video, and temporal changes, automated pixel checks are followed by a
+visual-oracle review of representative input/output frames. Inspect edges, color and alpha,
+contrast, artifacts, and temporal consistency as applicable, and record the observed result in the
+handoff or audit. Visual review complements the automated tests; it does not replace them.
+
+### Performance and allocation checks
+
+Performance claims require reproducible release benchmarks on a named workload and machine, exact
+output/quality parity, and end-to-end timing. Report warmups, samples, latency distribution,
+backend, transfers, and relevant allocation/resource counters. A short counterbalanced pilot can
+reject a candidate but does not establish a production win; use the balanced release comparison for
+promotion. The benchmark harness and workload-specific commands are documented in
+[benchmarks/README.md](benchmarks/README.md).
+
+For each public effect or processing capability, the external comparison gate selects exactly one
+direct implementation from OpenCV or Halide, based on semantic and workload fit. Both sides must
+use speed-oriented release configurations on matched hardware. First require output/quality parity
+and no material MotionForge slowdown; then investigate credible opportunities for significant
+speedups. A new or materially changed public capability cannot close this gate without its direct
+benchmark. Do not benchmark both libraries for the same capability. Comparator coverage for
+existing capabilities is being added incrementally; there is not yet one command that runs a
+complete OpenCV/Halide comparison suite for every public capability, so current benchmark results
+must not be read as a library-wide performance-parity claim.
+
+### Documentation checks
+
+Public API changes update the facade guide and affected examples; behavior or architecture changes
+update the relevant stable documentation. Build API docs with
+`nix develop --command cargo doc --workspace --no-deps` when documentation or public signatures
+change. This documentation build is not part of `make ci`.
 
 ## Project status and roadmap
 
