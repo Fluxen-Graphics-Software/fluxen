@@ -38,7 +38,9 @@ ownership; those are integration contracts, not a third recommended processing m
 - `morphology/main.rs` — attach one direct `MorphologyNode` for binary dilate, erode, opening,
   closing, gradient, top-hat, and black-hat transforms and write GPU outputs;
 - `object_marker/main.rs` — run GPU HSL segmentation on a tracked 640x360 showcase image,
-  with separate tiny fixtures for autosplit, hole filling, and bounded polygon tracing;
+  stream RGBA8 and RGBA32Float autosplit labels with exact equality, demonstrate a red-channel
+  out-of-core mask against a green distractor, exercise independent watershed page sizing and
+  shared quota/scratch-I/O controls, and write transactional labels and contours;
 - `multifocus/main.rs` — register and fuse the checked-in 15-frame focus stack with one
   `MultifocusNode`, then write the image and registration report;
 - `panorama/main.rs` — shuffle nine overlapping captures, estimate all image-pair translations,
