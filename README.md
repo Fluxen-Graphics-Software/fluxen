@@ -15,7 +15,7 @@
 
 <p><strong>Temporal effects.</strong> <strong>Backend-neutral graphs.</strong> <strong>Static dispatch.</strong></p>
 
-[Overview](#overview) · [Quick start](#quick-start) · [API levels](#api-levels) · [Effects](#built-in-capabilities) · [Benchmarks](#benchmarks) · [Examples](#examples) · [Architecture](#architecture)
+[Overview](#overview) · [Quick start](#quick-start) · [Application API](#application-api) · [Effects](#built-in-capabilities) · [Benchmarks](#benchmarks) · [Examples](#examples) · [Architecture](#architecture)
 
 </div>
 
@@ -29,12 +29,16 @@ MotionForge is a Rust library for processing **sequences of frames** on the GPU.
 general-purpose computer-vision frameworks and 3D post-processing stacks: the input is a video or
 camera timeline, not a game-engine G-buffer, and temporal behavior is a first-class concern.
 
+Applications build one `RenderGraph`, compile it into an immutable `RenderPlan`, and run it
+through `GraphSession`. The graph is the composition API for linear effects, branching,
+compositing, temporal operations, and multi-input processing. The session owns execution state,
+uploads, bounded in-flight work, and readback.
+
 The library combines:
 
-- a graph-first API for application code;
-- a bounded `GraphSession` that automatically overlaps several GPU frames;
-- explicit graph and executor contracts for hosts that need custom scheduling;
-- a backend-neutral render graph for custom effects and runtimes;
+- a backend-neutral render graph for application pipelines and custom effects;
+- a bounded `GraphSession` that can overlap several GPU frames;
+- explicit executor contracts for advanced hosts that need custom scheduling;
 - wgpu and native Metal execution paths;
 - professional color, compositing, EXR, VFR and temporal-processing primitives.
 
@@ -65,16 +69,13 @@ reproducible environment through Nix:
 nix develop
 ```
 
-## API levels
+## Application API
 
 All examples and application code depend only on the `motionforge` facade. Internal workspace
 crates are implementation details.
 
-### High-level: graph plus session
-
-Build a `RenderGraph`, attach the effects and compositing nodes you need, then execute the compiled
-graph through `GraphSession`. The graph is the only composition model; the session owns uploads,
-bounded in-flight work, asynchronous readback and frame metadata.
+Build a `RenderGraph`, attach the effects and compositing nodes you need, then execute it through
+`GraphSession`. Use the same graph for a single frame, a sequence, or a temporal pipeline.
 
 ```rust,no_run
 use motionforge::algorithms::GaussianBlur;
@@ -105,14 +106,16 @@ let outputs = session.process_frames(input_frames)?;
 `process_stream` retain input order while using bounded GPU overlap. Temporal graphs use the same
 session and keep history state at the session boundary.
 
-The high-level engine automatically caches compiled graph plans, selects executable pointwise
-fusion where it is safe, reuses backend allocations, and invalidates cached state when the effect
-chain changes. Applications do not need to choose these optimizations manually.
+The session caches compiled graph plans, applies supported pointwise fusion, reuses backend
+allocations, and updates cached state when the graph changes. Applications do not need to choose
+these optimizations manually.
 
-### Mid-level and low-level: graph and backend contracts
+### Advanced backend integration
 
-Use `motionforge::graph` when implementing custom multi-pass effects, importing external resources,
-inspecting plans, controlling optimization, or integrating an application-owned backend.
+Most applications should use `GraphSession`. Use the lower-level executor surface only when
+integrating an application-owned backend or when direct control of plan execution is required.
+Graph construction, custom multi-pass effects, external resources, and plan inspection remain
+available through `motionforge::graph`.
 
 ```rust,no_run
 use motionforge::graph::RenderGraph;
@@ -131,10 +134,10 @@ executor.execute(&frame_descriptor, &plan)?;
 # Ok::<(), motionforge::WgpuBackendError>(())
 ```
 
-The session and graph APIs are additive: high-level applications use `GraphSession`, while
-backend integrations can execute the immutable `RenderPlan` directly through `Executor<B>`.
-`EffectChain` remains available only as an advanced unary-effect adapter; it is not a composition
-or execution API.
+`RenderGraph` is the single composition API and `GraphSession` is the standard execution/session
+API. Advanced integrations can execute the immutable `RenderPlan` directly through `Executor<B>`.
+`EffectChain` is only a reusable unary-effect adapter; it is not a separate pipeline or execution
+API.
 
 ## Built-in capabilities
 
@@ -291,6 +294,44 @@ make examples-quality
 The verifier checks semantic output behavior, not only whether an image file exists. It catches
 grayscale collapse, unexpected blur, channel swaps, temporal ordering errors, EXR topology
 changes and timestamp regressions.
+
+## Command-line tool
+
+The workspace CLI executable is `mforge` (package: `motionforge-cli`). Build it and inspect the
+commands and currently available filters without starting a GPU backend:
+
+```sh
+nix develop --command cargo build -p motionforge-cli --bin mforge
+nix develop --command cargo run -p motionforge-cli -- filters
+```
+
+The current video and image-sequence commands support Gaussian Blur and Sobel:
+
+```sh
+nix develop --command cargo run -p motionforge-cli -- video input.mp4 cache/stem \
+  --output output.mp4 --blur 2,1.2 --sobel
+```
+
+`mforge --help` lists the available commands. The filter catalogue lists only operations that this
+CLI build can currently execute.
+
+The root filtergraph options parse and validate a graph without opening its inputs or starting a
+backend when `--print-graph` is selected. The graph form accepts named inputs, FFmpeg-style chains,
+and explicit output maps:
+
+```sh
+nix develop --command cargo run -p motionforge-cli -- \
+  -i base=input.png \
+  -filter-complex '[base]blur=radius=3:sigma=1.25,sobel[edges]' \
+  -map '[edges]' --print-graph
+```
+
+An omitted intermediate label in an FFmpeg comma chain is generated in source order using the
+`node-NNNN.image` form. Generation skips bracketed labels already present in the expression, input
+labels, and maps; these labels are parse-time names rather than persistent IDs across graph edits.
+The `Mapped outputs` summary follows the graph text and lists outputs in `-map` order. The summary
+is CLI output metadata, not part of the graph syntax. This mode is for graph inspection; it does not
+render the graph.
 
 ## Architecture
 
