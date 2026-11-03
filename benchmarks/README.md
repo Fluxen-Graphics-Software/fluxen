@@ -36,13 +36,26 @@ Run the deterministic cell-edge contour workloads with a GPU from the Nix develo
 MOTIONFORGE_REQUIRE_GPU=1 nix develop --command cargo run -p motionforge-benchmarks --release --bin object_contours
 ```
 
-The harness reports graph construction/validation time, cold and warmed GPU submission plus final
-readback time, declared dispatch count, output ring and vertex counts, fixed readback bytes, and
-estimated storage bytes for a 640x360 rectangle, ring, checkerboard, island field, thin snake, and disk. Set
+The harness reports full-frame graph construction/validation time, cold and warmed GPU submission
+plus readback, decoder-only median and p95 over 31 samples of the same GPU readback, declared
+dispatch count, output ring and vertex counts, fixed readback bytes, and estimated storage bytes
+for a 640x360 rectangle, ring, checkerboard, island field, thin snake, and disk. It also runs the
+same masks through 256x256 core pages and reports full per-image page submission/readback/stitching
+median and p95, page count, readback bytes, estimated per-page GPU residency, and host edge budget. Set
 `MOTIONFORGE_CONTOUR_BENCH_FULL_HD=1` to repeat those workloads at 1920x1080; this can require
 substantial adapter memory and should be treated as an explicit stress run. Timings include
 readback and vary by adapter; compare runs on the same machine and retain each fixture's semantic
-validation alongside any performance change.
+validation alongside any performance change. On the 2026-10-31 Apple Metal release run, flat
+record sorting reduced checkerboard decoder median from 24.6 ms to 5.6 ms (115,200 rings,
+460,800 vertices); other fixture decoder medians remained near 0.3 ms. This local result is not a
+portable GPU or end-to-end speed claim. The full-frame and paged modes have different output
+contracts and should be compared as complete paths rather than shader timings alone. The compact
+page wire format stores one edge mask and label per pixel, reducing the 640x360 six-page readback
+from 12.58 MB to 3.15 MB and estimated per-page GPU residency from 4.79 MB to 1.65 MB. A release
+Metal run measured paged median/p95 at 4.1/6.2 ms for a rectangle with a hole, 7.1/11.8 ms for
+islands, 32.8/36.1 ms for a thin snake, and 145.8/148.4 ms for a checkerboard. The latter two remain
+slower than the full-frame path because host stitching dominates dense and high-perimeter masks;
+the page route is a bounded-memory option, not an unconditional speedup.
 
 The current two-word wire format measured 13.2–15.9 ms warm GPU submit plus readback at 640x360
 across six cases (five-sample medians). Each case reads back 7,372,800 bytes, estimates
@@ -51,6 +64,46 @@ back 11,059,200 bytes; the current format reduces fixed contour transfer by one 
 changing ordered rings. Before/after latency ranges overlap, so the demonstrated gain is lower
 transfer volume and removal of the redundant per-edge area buffer, not a portable latency claim.
 These numbers are machine-specific and are not a real-time guarantee.
+
+### Incremental full-width row-band contour path
+
+The opt-in row-band path runs the same deterministic masks through a GPU label-producing graph,
+`GraphSession`'s bounded label-buffer stream, `ObjectContourLabelBandAssembler`, the reusable GPU
+contour-page graph, and `ContourEdgeStitcher`. It is separate from the existing full-label
+`ObjectContourLabelPages` baseline. The label-producing graph writes the fixture's binary labels
+(2 for foreground, 0 for background); this measures streamed label output and contour extraction,
+not Object Marker's full CCL/watershed label-generation algorithm. The assembler uses full-width
+bands of 120 core rows so both 640x360 and 1920x1080 fixtures have complete, reusable page graph
+descriptors.
+
+Run a short strict-Metal smoke case:
+
+```sh
+MOTIONFORGE_REQUIRE_GPU=1 WGPU_BACKEND=metal \
+MOTIONFORGE_CONTOUR_BENCH_ROW_STREAM=1 \
+MOTIONFORGE_CONTOUR_BENCH_CASE=single_disk \
+MOTIONFORGE_CONTOUR_BENCH_WARMUPS=0 \
+MOTIONFORGE_CONTOUR_BENCH_SAMPLES=1 \
+  nix develop --command cargo run -p motionforge-benchmarks --bin object_contours
+```
+
+For the full row-stream set, omit `MOTIONFORGE_CONTOUR_BENCH_CASE`; add
+`MOTIONFORGE_CONTOUR_BENCH_FULL_HD=1` to include 1920x1080. `MOTIONFORGE_CONTOUR_BENCH_SAMPLES`
+and `MOTIONFORGE_CONTOUR_BENCH_WARMUPS` default to seven and two. The row-stream environment
+gate runs this mode instead of the all-fixture baselines. For every selected mask and dimension it
+first runs the existing 256x256 `contour_paged_sequential_baseline_non_interleaved` benchmark, then
+runs the row-stream case; the two paths are sequential and not interleaved to reduce cross-run
+interference. The paged baseline keeps its existing fixed nine iterations (two warmups plus seven
+measurements), while the row-stream sample controls apply only to the new path. On the FHD stress
+case this baseline may take noticeably longer.
+
+Output includes full-wall, label submit and label poll/readback, assembly, edge submit/readback,
+and stitch median/p95 timings; label/edge page, readback, and graph submission counts; transfer
+bytes; and declared page GPU, assembler host-payload, and stitcher budgets. The host-payload budget
+covers the owned input page, the row band plus its seam row, and the halo-padded output page. It
+excludes allocator overhead, output pages retained by consumers, and stitcher/GPU allocations. The
+stitcher budget is reported separately. These measurements make no speedup or end-to-end memory
+cap claim and remain device-specific.
 
 ## ONNX host-staged benchmark
 
@@ -236,21 +289,359 @@ remains a CPU API.
 
 ## Object Marker complete GPU pipeline
 
-Run the full graph and readback benchmark on an adapter:
+### Matched whole-label and range-stream routes
+
+Compare the synchronous `ObjectMarkerNode` range-stream constructor with the same node's
+whole-label `GraphSession` output on a deterministic 640x360 two-disk mask:
+
+```sh
+WGPU_BACKEND=metal MOTIONFORGE_REQUIRE_GPU=1 \
+MOTIONFORGE_OBJECT_MARKER_STREAM_WARMUPS=0 \
+MOTIONFORGE_OBJECT_MARKER_STREAM_SAMPLES=1 \
+  nix develop --command cargo run -p motionforge-benchmarks --bin object_marker_stream_compare
+```
+
+Both routes use the same node config, input, and reusable GPU contour-page session. They process
+labels into full-width 64-row bands and stitch the resulting contours. Paired timed runs alternate
+route order, and the streaming route drops each label page after bounded band processing rather
+than retaining a full-frame label vector. Exact bitwise labels and stitched-ring parity run in a
+separate untimed verification pair. Output reports complete label-readback plus contour-processing
+wall time, label range/readback counts and bytes, graph and continuation submission counts where
+the session exposes them, and contour page/readback counts and bytes. The whole-label session does
+not expose continuation count through its completion report, so that field is reported as
+unavailable. Defaults are five warmups and 31 measured pairs. The debug one-sample result recorded
+on 2026-11-01 predates this timing correction and is retained only as historical smoke evidence; it
+must not be used to compare route performance. This remains a focused 640x360 workload rather than
+the scale sweep in `bench-object-marker`.
+
+After the correction, one strict-Metal debug smoke on 2026-11-01 measured 271.614 ms whole-label
+and 305.846 ms range-stream; the separate untimed pair confirmed bitwise-identical labels and
+identical rings (two rings, 440 vertices). This validates execution and the parity path only; one
+debug sample is not performance evidence.
+
+A corrected release run on Apple M1 Pro / Darwin arm64 used five warmups and 31 alternating pairs.
+For the 640x360 sparse-disk fixture, whole-label median/p95 was 59.660/64.888 ms and range-stream
+was 61.066/64.553 ms. Every route pair had bitwise-identical labels and identical stitched rings
+(two rings, 440 vertices). Range streaming used six label reads rather than one, transferring the
+same 921,604 bytes, and it did not improve total latency on this fixture. It drops each page after
+band processing, but does not bound the upstream full-frame graph resources or caller-retained
+contour output. Run the full graph and readback benchmark on an adapter:
 
 ```sh
 make bench-object-marker
 ```
 
-The benchmark uses the public node's default 32-round component and 256-round watershed budgets. Set
+To compare the high-level scratch-backed paged lifecycle with the existing whole-frame graph,
+including exact contour rings and actual contour readback bytes, run the production adaptive route:
+
+```sh
+MOTIONFORGE_REQUIRE_GPU=1 nix develop --command cargo run --release -p motionforge-benchmarks --bin object_marker_paged
+```
+
+For Full HD-or-larger paged frames with contours, production automatically tries compact active
+edge slots when a sampled perimeter probe is sparse, the exact edge count is at most `P/1000`, and
+the compact descriptor is smaller than the fixed output. Otherwise it uses the fixed-capacity
+solver. The exact bounded count is authoritative; the sample only avoids collection work on
+obviously high-perimeter masks. To force the fixed baseline in a benchmark build, enable
+`--features compact-contour-candidate-bench` and set
+`MOTIONFORGE_OBJECT_MARKER_PAGED_FORCE_FIXED_CONTOURS=1`. Omit that variable to measure the
+production adaptive route. The benchmark alternates whole-frame and paged routes within each
+process, validates exact label and ring parity outside timed intervals, and reports median/p95
+submit-to-readback latency plus copied contour bytes. Defaults are 640×360, five warmups, and 31
+measured pairs. Set `MOTIONFORGE_OBJECT_MARKER_PAGED_WIDTH` / `_HEIGHT`, `_WARMUPS`, and `_SAMPLES`
+to select a workload; `MOTIONFORGE_OBJECT_MARKER_PAGED_SCRATCH_DIR` selects an existing scratch
+directory. `MOTIONFORGE_OBJECT_MARKER_PAGED_PATTERN` accepts `sparse_disks` (default), `dense_block`,
+`fragmented_grid`, or `checkerboard` to exercise adaptive selection and its fixed-path guardrails.
+The paged route requires exactly `8P` logical scratch bytes for its two generations.
+Results are device/filesystem-specific and are not a universal performance claim.
+
+A 31-pair strict-Metal run at 640×360 on Apple M1 Pro matched all labels. The adaptive rectangular
+page is the full 640×360 image, so this isolates the scratch-generation lifecycle without page
+splitting: paged median/p95 was 188.816/218.942 ms versus 60.228/71.587 ms whole-frame (3.14×
+slower by median). A 1920×1080 one-pair smoke also matched labels and measured 4,329.721 ms paged
+versus 280.844 ms whole-frame; this is a smoke, not a stable performance estimate. Historical
+129×97 runs with 16×16 and 64×64 square pages remain in the raw report. The current measurements
+show storage/barrier overhead, not a prediction for other images or filesystems. ### Full out-of-core session comparison
+
+Compare the ordinary whole-frame node with the session-owned raw-RGBA out-of-core route:
+
+```sh
+MOTIONFORGE_REQUIRE_GPU=1 WGPU_BACKEND=metal \
+  nix develop --command cargo run --release -p motionforge-benchmarks --no-default-features --bin object_marker_out_of_core_compare
+```
+
+The release harness alternates route order and checks exact canonical label arrays and contour
+rings outside each timed interval. It covers deterministic sparse disks, dense foreground,
+fragmented blocks, and 8x8 checkerboard islands. Defaults are 640x360, five warmups, and 31 measured
+pairs per case; `MOTIONFORGE_OBJECT_MARKER_OOC_WIDTH`, `_HEIGHT`, `_WARMUPS`, and `_SAMPLES` override
+those values. `MOTIONFORGE_OBJECT_MARKER_OOC_CASES` accepts a comma-separated subset of
+`sparse,dense,fragmented,checkerboard`. A bounded smoke can use one
+case, a smaller extent, zero warmups, and one sample. The input
+source reads page rows from a temporary raw RGBA file and the sink stages final labels/rings in
+memory. Each route includes session construction, submission/execution, output readback or sink
+publication, and contour decoding/stitching; graph construction and OOC preflight are outside the
+timed interval. The harness reports raw times, paired OOC/whole ratios, logical payload estimates,
+and known input/output byte counts. The harness also reports the process `ru_maxrss` high-water
+mark and `getrusage` read/write block deltas over measured OOC runs. RSS is a process high-water
+mark (not a per-run peak); block counters are process-wide OS block operations and cannot be
+attributed to scratch paths or converted into scratch bytes. When
+`ObjectMarkerOutOfCoreOptions::scratch_io_counts` is set, `scratch_io_read_bytes` and
+`scratch_io_written_bytes` count all successful byte transfers through the session's scratch-file
+handles, including algorithm temporary files, intermediate file-backed planes, and watershed
+generations. These are logical bytes requested from/to scratch handles; they exclude file sizing,
+metadata, flush amplification, filesystem caching, and physical device traffic. Counter collection
+is opt-in because it adds atomic operations to scratch transfers. Set
+`MOTIONFORGE_OBJECT_MARKER_OOC_SCRATCH_IO_COUNTS=1` to collect them; leave it unset for
+un-instrumented timing.
+Set `MOTIONFORGE_OBJECT_MARKER_OOC_CONTOURS=0` to measure labels-only output, and
+`MOTIONFORGE_OBJECT_MARKER_OOC_TRACE_STAGES=1` to print coarse wall-time deltas between observed
+progress phases. Stage traces include executor polling and are diagnostic only; they are not isolated
+GPU or scratch-I/O timings. Results include OS file-cache effects, in-memory result-sink behavior,
+GPU/device details from the runtime, and must not be generalized to other devices or filesystems.
+No speedup is implied by the benchmark itself.
+
+For one isolated OOC resource observation, set
+`MOTIONFORGE_OBJECT_MARKER_OOC_RESOURCE_SAMPLE=1`,
+`MOTIONFORGE_OBJECT_MARKER_OOC_WARMUPS=0`,
+`MOTIONFORGE_OBJECT_MARKER_OOC_SAMPLES=1`, and
+`MOTIONFORGE_OBJECT_MARKER_OOC_SCRATCH_IO_COUNTS=1`. This mode runs one whole-frame route and one
+OOC session for exactly one selected fixture, checks exact labels and rings, and reports the OOC
+duration, baseline resident bytes, sampled resident-set peak, growth, sampling interval, cumulative
+`ru_maxrss`, OS block deltas, and logical scratch-handle byte totals. On macOS it samples
+`proc_pidinfo` resident bytes;
+on Linux it samples resident pages from `/proc/self/statm`. The 2 ms sampler is opt-in and is not
+used by timing A/B modes; it can miss shorter peaks and its duration is diagnostic, not comparable
+to uninstrumented speed runs. Unsupported operating systems return an explicit error. The sampled
+peak is process-wide residency during that one run, not a hard resource limit or per-allocation
+attribution.
+For this isolated mode only, `MOTIONFORGE_OBJECT_MARKER_OOC_RESOURCE_SOURCE_PAGE_WIDTH` and
+`_HEIGHT` can set a non-default source-page shape; set both to positive values. For example, use
+240 and 128 for the measured Full HD candidate, then unset both to observe the 128x128 baseline.
+The override is rejected outside resource-sample mode and in resident-solver A/B mode. These runs
+are separate from the uninstrumented latency matrix, so RSS sampling and scratch counters do not
+contaminate its timings.
+
+For independent resource observations of the production full-frame auto route, build with
+`--features full-frame-hybrid-candidate-bench` and set both
+`MOTIONFORGE_OBJECT_MARKER_OOC_FULL_FRAME_HYBRID_AB=1` and
+`MOTIONFORGE_OBJECT_MARKER_OOC_FULL_FRAME_AUTO_ROUTE_AB=1`. Set
+`MOTIONFORGE_OBJECT_MARKER_OOC_FULL_FRAME_RESOURCE_VARIANT` to either `production_auto_baseline`
+or `production_auto`, enable resource sampling and scratch counters, and set
+`MOTIONFORGE_OBJECT_MARKER_OOC_RESOURCE_OUTPUT_PATH` to a distinct output path. Run each variant
+in a separate process, then compare the binary label-and-canonical-ring artifacts with `cmp`.
+This mode samples process RSS and counts successful scratch-handle transfers for only the selected
+route; its timing is instrumented and is not part of the release latency matrix. It also reports the
+existing OOC preflight estimate, which is shared by both variants and is not a route-specific peak
+measurement.
+
+`MOTIONFORGE_OBJECT_MARKER_WATERSHED_PAGE_WIDTH` and
+`MOTIONFORGE_OBJECT_MARKER_WATERSHED_PAGE_HEIGHT` select an explicit GPU page shape, each in
+`16..=2048`. To run a directly paired 1024-versus-2048 comparison, set
+`MOTIONFORGE_OBJECT_MARKER_OOC_PAGE_SIZE_AB=1`; this mode alternates execution order per pair,
+checks exact labels and rings outside timing, and reports per-variant median/p95 plus paired ratios.
+It runs the selected fixture set, so choose extent and sample count deliberately. Both variants are
+clipped to the input extent; the mode rejects inputs where that makes their actual shapes equal.
+Use a production extent such as 1920x1080 to compare the effective 1024x1024 and 1920x1080 pages.
+
+`MOTIONFORGE_OBJECT_MARKER_OOC_SOURCE_PAGE_SIZE_AB=1` compares the current 128x128 preprocessing/
+CCL/output page shape with a configurable candidate while keeping the watershed page policy fixed.
+`MOTIONFORGE_OBJECT_MARKER_OOC_SOURCE_PAGE_CANDIDATE_WIDTH` and `_HEIGHT` select the candidate
+(default 2048x2048, clipped to the frame). It alternates AB/BA order, checks exact labels and
+canonicalized rings on every pair, and reports both preflight estimates with per-route median/p95
+and paired ratios. Run at least five warmups and 31 pairs per selected case for release evidence.
+Scratch-byte counting and stage tracing are rejected in this mode so they do not perturb the
+timings. Larger source pages can raise host and contour scratch estimates; the mode is an experiment
+and does not change application defaults.
+
+At 1920x1080 on Apple M1 Pro / Metal, a balanced 128x128 vs 480x64 source-page comparison used
+five warmups and 31 pairs on sparse, dense, fragmented, checkerboard, and long_path inputs. Exact
+labels/rings matched in all 155 pairs. Paired median/p95 ratios were 0.489/0.515, 0.795/0.819,
+0.868/0.926, 0.908/0.949, and 0.452/0.472, respectively. Host/contour-scratch estimates rose by
+1.26/1.15 MB. This supports 480x64 as an explicit setting for these measured Full HD workloads on
+this device/backend only. It also passed a balanced 3840x2160 sparse matrix: 5,287.918/5,507.781 ms
+baseline versus 2,527.603/2,741.268 ms candidate median/p95, paired ratios 0.479/0.517 and exact
+labels/rings in all 31 pairs. A short dense 4K pilot also matched all three pairs and measured
+8,832.178 ms candidate versus 11,182.543 ms baseline median (paired ratio 0.788), but is exploratory,
+not release evidence. Fragmented/checkerboard/long-path 4K and sampled 4K RSS remain unverified. A
+separate resource-mode attempt cannot currently measure 4K because the whole-frame oracle exceeds
+the backend workgroup limit. Earlier 240x128 evidence remains useful for 640x360; it is superseded
+by 480x64 for the measured Full HD matrix. These are extent/device-specific explicit settings;
+they do not change the required caller-supplied page dimensions or prove a universal optimum. A required-Metal run with five warmups and 31 alternating pairs on sparse 1920x1080 input matched
+all labels and canonicalized rings. The 1024 page measured 4,318.239/4,437.354 ms median/p95;
+the frame-clipped 2048 page measured 2,754.031/2,871.327 ms. Paired 2048/1024 median/p95 ratios
+were 0.640/0.667. Declared GPU/transfer payload doubled from 8.4/8.4 MB to 16.6/16.6 MB. This
+supports the larger page for this workload on Apple M1 Pro / Metal, not a universal optimum or an
+OOC-versus-resident speedup. A second required-Metal run used a dense 1920x1080 mask, five warmups, and 31 alternating pairs.
+Every run produced exact labels. Contours and scratch-byte instrumentation were disabled so the
+timings isolate the page-shape comparison without atomic counter overhead. The 1024 page measured
+28,565.593/31,028.131 ms median/p95; the frame-clipped 2048 page measured 11,119.506/11,626.654
+ms. Paired 2048/1024 median/p95 ratios were 0.391/0.409. Declared scratch/host/GPU/transfer payload
+changed from 85.018/25.215/8.405/8.405 MB to 68.429/66.427/16.613/16.613 MB. This dense workload
+strongly favors the full-frame page on the tested M1 Pro / Metal configuration, at a higher declared
+host and GPU payload. It does not prove an OOC-versus-resident speedup or a physical memory cap.
+The feature-gated layered-frontier candidate can be compared with the default Jacobi watershed
+through the same full OOC worker:
+
+```sh
+MOTIONFORGE_REQUIRE_GPU=1 WGPU_BACKEND=metal \
+MOTIONFORGE_OBJECT_MARKER_OOC_FRONTIER_AB=1 \
+MOTIONFORGE_OBJECT_MARKER_OOC_WIDTH=640 MOTIONFORGE_OBJECT_MARKER_OOC_HEIGHT=360 \
+MOTIONFORGE_OBJECT_MARKER_OOC_CASES=sparse,dense,fragmented,checkerboard,long_path \
+  nix develop --command cargo run --release -p motionforge-benchmarks --no-default-features \
+  --features frontier-candidate-bench --bin object_marker_out_of_core_compare
+```
+
+The mode uses the same 256x256 watershed page for both routes, separate scratch directories,
+alternating AB/BA order, exact labels and canonicalized rings checked after every run, and reports
+per-route p50/p95 plus paired ratios. It measures end-to-end OOC session latency, including worker
+startup, page IO and sink publication. The `long_path` fixture is a deterministic connected
+serpentine foreground mask. Use at least five warmups and 31 pairs for performance evidence. This
+comparison establishes candidate-to-Jacobi parity, not independent correctness; generation-level
+independent-oracle coverage remains a separate gate. Do not promote the candidate based on parity
+alone, and keep results scoped to the recorded device and input families.
+
+The required-Metal release run at 640x360 used five warmups and 31 alternating pairs per case,
+with contours enabled and 256x256 watershed pages. All five cases matched exact labels and
+canonicalized rings on every pair. Paired frontier/Jacobi median and p95 ratios were:
+
+| Input | Median ratio | p95 ratio | Result |
+|---|---:|---:|---|
+| Sparse | 0.766 | 0.789 | Frontier faster |
+| Dense | 1.162 | 1.308 | Frontier slower |
+| Fragmented | 1.415 | 1.477 | Frontier slower |
+| Checkerboard | 1.100 | 1.160 | Frontier slower |
+| Serpentine long path | 1.085 | 1.198 | Frontier slower |
+
+The frontier estimate is 10,368,000 scratch bytes versus 9,446,400 for Jacobi and 1,056,816 GPU /
+1,056,800 transfer bytes versus 528,416 / 528,400. This workload matrix does not support promoting
+frontier as the default; the candidate remains opt-in for further profiling. The GPU-resident Jacobi route can also be compared with an explicitly forced paged baseline through
+the full OOC worker:
+
+```sh
+MOTIONFORGE_REQUIRE_GPU=1 WGPU_BACKEND=metal \
+MOTIONFORGE_OBJECT_MARKER_OOC_RESIDENT_JACOBI_AB=1 \
+MOTIONFORGE_OBJECT_MARKER_OOC_WIDTH=640 MOTIONFORGE_OBJECT_MARKER_OOC_HEIGHT=360 \
+MOTIONFORGE_OBJECT_MARKER_OOC_WARMUPS=5 MOTIONFORGE_OBJECT_MARKER_OOC_SAMPLES=31 \
+  nix develop --command cargo run --release -p motionforge-benchmarks --no-default-features \
+  --features resident-candidate-bench --bin object_marker_out_of_core_compare
+```
+
+The paged baseline uses a watershed page capped at 2048x2048; the resident candidate plans its full
+frame independently. The mode checks exact labels and canonicalized rings outside timing on every
+pair and measures end-to-end OOC latency. On the M1 Pro / Metal 640x360 contour
+matrix, paired resident/paged median ratios were 0.812 sparse, 0.440 dense, 0.779 fragmented, and
+1.015 checkerboard. A new 31-pair 1920x1080 dense run measured 10,070/10,393 ms paged and
+2,710/2,832 ms resident (median/p95; paired median ratio 0.273). Separate 31-pair Full HD runs
+measured ratios 0.665 sparse and 0.487 fragmented; a seven-pair checkerboard run measured 1.012,
+so checkerboard remains on the paged route. Exact labels and rings matched in every pair. The
+resident estimate uses about 3x the paged GPU payload and 2x the transfer staging. The production
+constructor now selects resident Jacobi only for measured profile classes after input preparation,
+and falls back to paging when quotas or device capabilities reject the candidate before dispatch.
+At 3840x2160, a five-warmup/31-pair sparse comparison measured 21,766/22,821 ms paged and
+5,458/5,678 ms resident (median/p95; paired ratio 0.250/0.256). A separate five-warmup/31-pair
+serpentine long-path comparison measured 7,506/7,678 ms paged and 6,562/6,921 ms resident
+(median/p95; paired ratio 0.877/0.935; maximum pair ratio 0.994). Exact labels and canonical rings
+matched on every pair in both runs. Dense 4K had an exploratory exact one-pair ratio of 0.071, but
+was then verified in a five-warmup/31-pair balanced comparison: paged median/p95 was
+160,138.500/167,442.572 ms and resident was 11,543.399/12,073.869 ms (paired ratio 0.072/0.075).
+Exact labels and canonical rings matched in all pairs. Production selection now admits measured
+dense (at least 80%) and medium-density 20–80% single-component masks through 4K, plus sparse
+1–20% masks with at most two components from Full HD through 4K; other size/topology classes remain
+paged. The resident plan uses about 5.9x the paged GPU payload and 4.0x the transfer staging at 4K;
+these are logical estimates, not physical memory guarantees.
+
+For internal repeat-group tuning, set
+`MOTIONFORGE_OBJECT_MARKER_OOC_RESIDENT_REPEAT_GROUP_CHUNKS` to `1`, `2`, or `4` (default `4`).
+This changes only how many 64-round Jacobi chunks run before the convergence status is checked.
+The balanced release sweep showed a strong group-1 dense/fragmented win at 640x360 but not a
+universal win at 256x256. Keep this control for candidate research; it does not select the candidate
+in the production constructor. The 640x360 `long_path` fixture was near break-even for group 1 and
+slower for groups 2/4. The contract and complete raw group matrix are in the audit above.
+
+To reduce between-process drift, set `MOTIONFORGE_OBJECT_MARKER_OOC_RESIDENT_GROUP_SWEEP=1`.
+This runs paged plus resident groups 1/2/4 in one process, rotating four counterbalanced orderings
+over 31 measured pairs per fixture, and checks exact labels/rings outside timing. On the M1 Pro /
+Metal 256x256 sweep, resident/paged median ratios (groups 1/2/4) were 1.028/1.030/1.027 sparse,
+0.350/0.404/0.477 dense, 0.811/0.798/0.812 fragmented, and 1.118/1.085/1.094 checkerboard.
+At 640x360 they were 0.818/0.813/0.807 sparse, 0.381/0.401/0.440 dense,
+0.668/0.720/0.808 fragmented, and 1.010/1.008/1.009 checkerboard. No single group wins every
+fixture. At 128x64 the ratios were 1.525/1.518/1.541 sparse, 0.612/0.624/0.610 dense,
+1.159/1.172/1.174 fragmented, and 1.334/1.339/1.340 checkerboard, confirming that the resident
+route is not a generally good small-frame choice. 
+On Apple M1 Pro / Metal, the initial 31-pair 640x360 comparison found OOC 8.601x–15.259x slower.
+Two test-first scratch-I/O changes then batched u32 page reads/writes and marker-statistics
+initialization. The latest 31-pair run still matches labels and canonicalized rings on every pair,
+and reports OOC/whole paired median ratios of 2.521x (sparse), 4.336x (dense), 3.727x
+(fragmented), and 1.802x (checkerboard). Compared with the initial OOC medians, elapsed time fell
+by 84%, 53%, 73%, and 84%, respectively. The OOC route remains slower for all four measured
+patterns, so this is a substantial reduction in the capacity-path penalty, not an acceleration
+claim. A follow-up skipped redundant seeks on contiguous watershed scratch writes and retained exact
+output. Its fresh 31-pair run measured 2.463x, 4.129x, 3.651x, and 1.777x; these values are within
+run-to-run variation of the preceding run and do not establish a measurable speedup.
+A one-pair labels-only trace after batching showed the dense watershed phase at about
+1.05 s; these progress deltas include executor polling and are diagnostic, not isolated stage
+benchmarks. 
+A one-pair full-contour 1920x1080 smoke also matched labels and canonicalized rings for all four
+patterns. Paired OOC/whole ratios were 10.782x sparse, 24.603x dense, 11.801x fragmented, and
+3.415x checkerboard. This verifies correctness at that extent for these fixtures, not stable
+performance or a memory bound; the benchmark still cannot observe actual scratch-I/O bytes or
+process RSS. The benchmark uses the public node's default 32-round component and 256-round watershed budgets. Set
 `MOTIONFORGE_OBJECT_MARKER_COMPONENT_ITERATIONS` and
 `MOTIONFORGE_OBJECT_MARKER_WATERSHED_ITERATIONS` independently to tune those stages. The legacy
 `MOTIONFORGE_OBJECT_MARKER_ITERATIONS` value remains a fallback for both; explicit per-stage values
-take precedence. Set `MOTIONFORGE_OBJECT_MARKER_COMPONENT_SOLVER=pointer-jump` to select the
-library-default exact-on-convergence component solver; `synchronous` selects the Jacobi baseline.
-The standalone benchmark defaults to `synchronous`, while the library defaults to `PointerJumping`.
-Always validate status and labels when changing solver or budget. The earlier baseline numbers
-below came from the pre-optimization implementation.
+take precedence. Set `MOTIONFORGE_OBJECT_MARKER_COMPONENT_SOLVER=pointer-jump` to benchmark the
+default exact-on-convergence component solver; `synchronous` selects the explicit Jacobi baseline.
+`PointerJumping` is the library default, while this paired benchmark defaults its baseline side to
+`Synchronous`. Always validate status and labels when changing solver or budget. The earlier
+baseline numbers below came from the pre-optimization implementation.
+
+### Direct-label Jacobi vs. active-pixel worklist
+
+This isolated experimental comparison runs the direct-label GPU Jacobi solver and the feature-gated
+active-pixel worklist through persistent `GraphSession` buffer-output streams. It excludes Object
+Marker preprocessing, connected components, out-of-core I/O, and contour extraction. Both routes
+receive identical RGBA foreground and marker/component buffers. The harness alternates AB/BA order,
+checks every full output word and zero status after each timed pair, and reports p50/p95, runtime
+continuation submissions and body chunks, a CPU BFS generation bound and idle-chunk estimate after
+convergence, plus an explicitly partial logical payload estimate. The estimate
+covers Jacobi's two pixel label generations (8P) or worklist's current labels plus two queues and
+proposal owners (16P); it excludes shared inputs, markers/components, output, control buffers,
+allocator overhead, and driver residency. It is not a physical GPU memory estimate or a production
+speed claim.
+
+```sh
+MOTIONFORGE_REQUIRE_GPU=1 \
+MOTIONFORGE_WORKLIST_BENCH_FIXTURE=sparse \
+  nix develop --command cargo run -p motionforge-benchmarks --release \
+    --no-default-features --features worklist-candidate-bench \
+    --bin object_marker_worklist_compare
+
+MOTIONFORGE_REQUIRE_GPU=1 \
+MOTIONFORGE_WORKLIST_BENCH_FIXTURE=long-path \
+  nix develop --command cargo run -p motionforge-benchmarks --release \
+    --no-default-features --features worklist-candidate-bench \
+    --bin object_marker_worklist_compare
+
+MOTIONFORGE_REQUIRE_GPU=1 MOTIONFORGE_WORKLIST_BENCH_WIDTH=3840 \
+MOTIONFORGE_WORKLIST_BENCH_HEIGHT=2160 MOTIONFORGE_WORKLIST_BENCH_FIXTURE=block-checkerboard \
+MOTIONFORGE_WORKLIST_BENCH_GROUP=4 MOTIONFORGE_WORKLIST_BENCH_WARMUPS=0 \
+MOTIONFORGE_WORKLIST_BENCH_SAMPLES=3 \
+  nix develop --command cargo run -p motionforge-benchmarks --release \
+    --no-default-features --features worklist-candidate-bench \
+    --bin object_marker_worklist_compare
+```
+
+The default fixture is 128x64, one warmup, and three measured pairs. Override those values with
+`MOTIONFORGE_WORKLIST_BENCH_WIDTH`, `MOTIONFORGE_WORKLIST_BENCH_HEIGHT`,
+`MOTIONFORGE_WORKLIST_BENCH_WARMUPS`, and `MOTIONFORGE_WORKLIST_BENCH_SAMPLES`. Set
+`MOTIONFORGE_WORKLIST_BENCH_GROUP` to tune the candidate's repeat group from 1 through 64; the
+default is 4, and Jacobi settings remain unchanged. Fixture names are `sparse`, `long-path`, and `block-checkerboard`; sparse needs at least 24x16
+pixels and long-path at least 2x2. The block-checkerboard alternates 8x8 foreground/background
+blocks and creates one seed per foreground island. Run a balanced release-scale profile
+only after these small exact-parity measurements show a useful result. No production routing
+changes are made by this benchmark. The 4K block-checkerboard pilot is rejection-only: it compares
+watershed labels/status through `GraphSession`, not the complete Object Marker preprocessing and
+contour path.
 
 The benchmark checks sparse disks and a grid of islands at 640x360 and 1920x1080. It reports graph
 build, session compilation, complete GPU plus readback, CPU contour decode, pass count, readback
@@ -259,8 +650,8 @@ and median CPU time spent inside `poll_outputs_completed`. Polling sleeps 500 mi
 attempts by default to avoid measuring a busy-spin loop; set
 `MOTIONFORGE_OBJECT_MARKER_BENCH_POLL_INTERVAL_US` to adjust the interval. Each workload has three
 warmups and eleven measured samples by default; set `MOTIONFORGE_OBJECT_MARKER_BENCH_SAMPLES` for
-longer runs. The configured propagation budget defaults to 256 and the component budget to 32. A
-small initial watershed setting can exercise runtime continuation, but those
+longer runs. The watershed propagation budget defaults to 256; the component budget defaults to 32.
+A small initial watershed setting can exercise runtime continuation, but those
 measurements must be compared with matched samples because the initial and repeated chunks perform
 different amounts of speculative work.
 
@@ -282,14 +673,101 @@ the propagation passes and now converges on these fixtures. These are local meas
 real-time guarantees. Keep strict GPU contract tests and independently checked contour output with
 any optimization.
 
-### PointerJumping paired release measurements (2026-11-03)
+For an interleaved full-node solver comparison, set
+`MOTIONFORGE_OBJECT_MARKER_COMPARE_SOLVERS=1` and run the same release benchmark command. It uses
+both solvers with identical component/watershed settings, contours, masks, and persistent sessions;
+alternates AB/BA order per warmup and sample; checks label and contour equality outside the timed
+interval; and prints raw per-route and paired-ratio samples with median/p95. Defaults are five
+warmups and 31 measured pairs for sparse/grid masks at 640x360 and 1920x1080. A one-fixture debug
+smoke can use `MOTIONFORGE_OBJECT_MARKER_COMPARE_SMOKE=1`, zero warmups, and one sample. No solver
+speed claim should be made from the smoke mode.
 
-Apple M1 Pro / Metal release run with five warmups, 31 counterbalanced pairs, contours enabled,
-and the public defaults (`component_iterations=32`, `watershed_iterations=256`). The timer covers
-complete `GraphSession` GPU execution plus readback; CPU contour decode is excluded. Exact labels
-and decoded rings matched in every workload. PointerJumping reduced median latency throughout this
-matrix. The 640x360 sparse paired p95 ratio is above 1, so its paired tail is noisy despite lower
-standalone median and p95.
+To isolate path propagation, add `MOTIONFORGE_OBJECT_MARKER_COMPARE_ADVERSARIAL=1`; this selects a
+129x97 single four-connected serpentine path. With candidate comparison enabled, it additionally
+measures fragmented 5x5 islands, dense foreground, and checkerboard 5x5 islands at the same extent. The full-node release comparison keeps the
+same paired ordering and exact labels/rings checks. One 31-pair M1 Pro run measured synchronous at
+50.089/53.520 ms median/p95 and pointer-jump at 48.158/53.624 ms, with a paired ratio of
+0.982/1.111. The overlapping tails do not establish a general path-adversarial speedup. The validation-only resident tiled CCL candidate can be compared against Synchronous with
+`MOTIONFORGE_OBJECT_MARKER_COMPARE_CANDIDATE=1`. The benchmark dependency enables the hidden
+`internal-candidate-tests` feature only for this binary; the normal library feature set and default
+Object Marker solver remain unchanged. The paired run covers the same complete-node masks and
+checks labels and rings outside timed sections. The recorded Apple M1 Pro / Darwin arm64 release
+run used five warmups and 31 AB/BA pairs per workload. All labels and decoded rings matched:
+
+| Fixture | Synchronous median / p95 (ms) | Tiled candidate median / p95 (ms) | Paired candidate/synchronous ratio median / p95 |
+|---|---:|---:|---:|
+| 640x360 sparse | 68.297 / 71.922 | 44.379 / 47.836 | 0.651 / 0.728 |
+| 640x360 grid | 93.849 / 96.754 | 38.952 / 42.595 | 0.417 / 0.441 |
+| 1920x1080 sparse | 292.907 / 300.171 | 210.717 / 214.429 | 0.720 / 0.734 |
+| 1920x1080 grid | 518.443 / 523.240 | 202.964 / 211.093 | 0.394 / 0.409 |
+
+With `MOTIONFORGE_OBJECT_MARKER_COMPARE_CANDIDATE=1` and
+`MOTIONFORGE_OBJECT_MARKER_COMPARE_ADVERSARIAL=1`, the 129x97 serpentine medians were 51.554 ms
+synchronous and 26.063 ms candidate (paired ratio median/p95 0.519/0.574). Fragmented-island
+medians were 52.686/26.979 ms (ratio 0.511/0.562); both produced exact labels/rings, with 140 rings
+and 1,680 vertices for fragmented islands. These are end-to-end GPU execution/readback timings on
+one device, not universal claims. On 2026-11-02 the same 129x97 matched release command was run with five warmups and 31 AB/BA pairs
+for all four adversarial patterns. Candidate/synchronous paired median ratios were 0.495 for the
+serpentine, 0.505 for fragmented islands, 0.670 for dense foreground, and 0.502 for checkerboard
+islands; labels and decoded rings matched exactly in every pair. The `MOTIONFORGE_OBJECT_MARKER_COMPARE_DENSE_CHECKERBOARD=1` mode runs dense and checkerboard
+fixtures at 640x360 and 1920x1080. The 2026-11-02 Apple M1 Pro release A/B used five warmups and 31
+pairs per case. Candidate/synchronous medians and paired ratios were 95.691/172.864 ms (0.553) and
+36.027/111.838 ms (0.321) at 640x360; 653.257/1923.517 ms (0.340) and 173.428/620.577 ms (0.280)
+at 1920x1080. Labels and decoded rings matched every pair.
+
+The same strict Vulkan run on the identified Apple M1 Pro / MoltenVK 1.4.2 device measured paired
+ratios 0.550/0.320 at 640x360 and 0.340/0.276 at 1920x1080, again with exact labels/rings. Full
+For isolated Metal allocation sampling, set
+`MOTIONFORGE_OBJECT_MARKER_MEASURE_SOLVER=synchronous|pointer-jump|resident-tiled` together with
+`MOTIONFORGE_OBJECT_MARKER_COMPARE_ADVERSARIAL=1`. This runs one solver per process on each of the
+four 129x97 fixtures. Metal System Trace's sampled `MTLDevice.currentAllocatedSize` maxima were
+5,619,712 bytes for Synchronous and 5,849,088 bytes for TiledCandidate. These application allocation
+samples are not total system GPU memory and may miss instantaneous peaks. On this host, the
+resident-tiled end-to-end speed win came with about 0.22 MiB more sampled Metal allocation. This is
+now a supported explicit opt-in solver. The component default was subsequently changed to
+`PointerJumping` based on the newer matched release evidence in
+These measurements do not support universal performance or physical-memory claims.
+
+The resident-tiled solver's exact declared buffer payload per CCL stage is `16P + 4T + 8M + 20` bytes: `P`
+pixels, `T` 16x16 tiles, and checked seam adjacency capacity `M`. A plan test verifies all buffer
+descriptors at 33x17, 640x360, and 1920x1080. Full Object Marker known-payload estimates compare
+synchronous/resident-tiled plans with contours disabled/enabled; e.g. 1920x1080 is 257,224,364 /
+285,895,764 bytes without contours and 522,645,164 / 551,316,564 bytes with contours. These are
+logical known descriptor payloads, not physical VRAM or RSS. The candidate remains internal pending
+broader backend evidence and independent promotion review. Apple M1 Pro / Darwin arm64, release mode, default 256 initial component and watershed rounds,
+five warmups and 31 AB/BA pairs per fixture produced this matched result. Every pair had bitwise
+equal labels and exactly equal decoded rings; timings include GraphSession GPU execution and
+readback, not graph construction or CPU contour decoding.
+
+| Fixture | Synchronous median / p95 (ms) | Pointer-jump median / p95 (ms) | Paired pointer/synchronous ratio median / p95 |
+|---|---:|---:|---:|
+| 640x360 sparse | 65.953 / 70.193 | 51.193 / 57.824 | 0.780 / 0.876 |
+| 640x360 grid | 93.770 / 97.275 | 63.535 / 66.234 | 0.678 / 0.710 |
+| 1920x1080 sparse | 300.003 / 301.983 | 177.257 / 181.907 | 0.591 / 0.608 |
+| 1920x1080 grid | 506.799 / 514.696 | 274.967 / 289.430 | 0.543 / 0.562 |
+
+Pointer-jump was faster on these workloads and device; this does not establish a universal gain or
+a logarithmic worst-case bound. The adversarial/path-family extension also ran on Apple M1 Pro / Darwin arm64, release mode, at
+129x97 with five warmups and 31 AB/BA pairs per fixture. Labels were bitwise identical and decoded
+rings matched for every pair. This supplies the fragmented/path-family evidence requested above;
+these small-frame results do not establish a universal speedup or convergence bound.
+
+| Fixture | Synchronous median / p95 (ms) | Pointer-jump median / p95 (ms) | Paired pointer/synchronous ratio median / p95 |
+|---|---:|---:|---:|
+| Serpentine path | 48.722 / 55.372 | 46.248 / 53.490 | 0.934 / 1.068 |
+| Fragmented islands | 54.951 / 69.811 | 51.082 / 75.715 | 0.962 / 1.189 |
+| Dense foreground | 49.125 / 54.922 | 43.221 / 46.976 | 0.886 / 0.983 |
+| Checkerboard islands | 48.731 / 56.063 | 47.505 / 57.540 | 0.961 / 1.127 |
+
+Pointer-jump improved median latency in these four cases, while paired p95 ratios exceeded 1.0
+for three fixtures, so tail latency remains workload-sensitive. ### PointerJumping default promotion measurements
+
+Fresh current-tree Apple M1 Pro / Metal release results (2026-11-03) used five warmups and 31
+counterbalanced pairs, the public defaults (`component_iterations=32`, `watershed_iterations=256`),
+contours enabled, and exact label/ring parity checks outside timed sections. The timer covers
+complete `GraphSession` GPU execution plus readback; CPU contour decode is reported separately and
+excluded. PointerJumping improved median latency for every measured workload. Its paired p95 ratio
+for 640x360 sparse is above 1, showing a noisy paired tail despite the lower standalone median/p95.
 
 | Fixture | Synchronous median / p95 (ms) | PointerJumping median / p95 (ms) | Paired ratio median / p95 |
 |---|---:|---:|---:|
@@ -298,35 +776,48 @@ standalone median and p95.
 | 1920x1080 sparse | 121.968 / 134.469 | 103.287 / 114.484 | 0.839 / 0.895 |
 | 1920x1080 grid | 154.800 / 171.479 | 117.105 / 126.986 | 0.756 / 0.778 |
 
-Run this paired solver comparison with:
-
-```sh
+Labels were bitwise identical and decoded rings equal in all cases. These are single-device
+observations, not portable performance guarantees. ```sh
 MOTIONFORGE_REQUIRE_GPU=1 WGPU_BACKEND=metal \
 MOTIONFORGE_OBJECT_MARKER_COMPARE_SOLVERS=1 \
 MOTIONFORGE_OBJECT_MARKER_BENCH_SAMPLES=31 \
   nix develop --command cargo run --release -p motionforge-benchmarks --bin object_marker_pipeline
 ```
 
-These are device-specific observations, not portable performance guarantees.
+A same-device Vulkan/MoltenVK smoke on dense/checkerboard in an earlier run returned paired ratios
+0.465/0.483 and 0.612/0.646. This exercises another backend path on the same physical GPU, not
+independent-vendor portability. The small 129x97 path-family p95 caveat above still applies. Earlier
+raw samples:
+`pointer-jump-current-release-ab-2026-11-02.txt`,
+`pointer-jump-dense-checkerboard-release-ab-2026-11-02.txt`, and
+`pointer-jump-vulkan-smoke-ab-2026-11-02.txt`.
 
-### 4K production auto-route A/B (2026-11-03)
+```sh
+WGPU_BACKEND=metal MOTIONFORGE_REQUIRE_GPU=1 \
+MOTIONFORGE_OBJECT_MARKER_COMPARE_SOLVERS=1 \
+  nix develop --command cargo run --release -p motionforge-benchmarks --bin object_marker_pipeline
+```
 
-Apple M1 Pro / Metal release run at 3840x2160 with 480x64 source pages, contours enabled, five
-warmups, and 31 measured pairs per fixture. This compares `ProductionAuto` with
-`ProductionAutoBaseline` using complete end-to-end `GraphSession` timings, including execution,
-readback, and contour processing. Exact labels and decoded rings matched in every pair; production
-auto selected `full_frame_hybrid` throughout both workloads.
+Use `MOTIONFORGE_OBJECT_MARKER_COMPARE_CANDIDATE=1` in place of
+`MOTIONFORGE_OBJECT_MARKER_COMPARE_SOLVERS=1` for the internal tiled candidate comparison. The
+same smoke controls apply; use the full 31-pair run for performance evidence.
+
+### 4K production auto-route A/B refresh
+
+Fresh Apple M1 Pro / Metal release measurements (2026-11-03) compare the production auto-route
+against `ProductionAutoBaseline` at 3840x2160, with 480x64 source pages, contours enabled, five
+warmups, and 31 measured pairs per fixture. The end-to-end `GraphSession` timing includes graph
+execution/readback and contour processing; both outputs were checked for exact labels and decoded
+rings on every pair. The production route selected `full_frame_hybrid` throughout both fixtures:
 
 | Fixture | Baseline median / p95 (ms) | Production auto median / p95 (ms) | Paired route ratio median / p95 |
 |---|---:|---:|---:|
 | 3840x2160 sparse | 2527.707 / 2590.322 | 410.356 / 467.773 | 0.164 / 0.185 |
 | 3840x2160 checkerboard | 8159.942 / 9279.637 | 688.420 / 852.987 | 0.082 / 0.098 |
 
-These are about 6.1x and 12.2x lower paired median latency on the measured fixtures. This is a
-benchmark-specific comparison, not a cross-device guarantee or a physical RSS/scratch-I/O
-measurement.
-
-```sh
+These correspond to about 6.1x and 12.2x lower paired median latency on the measured fixtures.
+This is a benchmark-specific comparison against the baseline route, not a cross-device claim or a
+physical RSS/scratch-I/O measurement. ```sh
 MOTIONFORGE_REQUIRE_GPU=1 WGPU_BACKEND=metal \
 MOTIONFORGE_OBJECT_MARKER_OOC_FULL_FRAME_HYBRID_AB=1 \
 MOTIONFORGE_OBJECT_MARKER_OOC_FULL_FRAME_AUTO_ROUTE_AB=1 \
@@ -342,6 +833,37 @@ MOTIONFORGE_OBJECT_MARKER_OOC_SOURCE_PAGE_HEIGHT=64 \
 
 ## Object Marker stage diagnostics
 
+### Multi-label contour release baseline
+
+Run the label-buffer-only contour graph on adjacent labels, many small objects, a label with a
+hole, and an extent with partial 16x16 workgroups:
+
+```sh
+nix develop --command env MOTIONFORGE_REQUIRE_GPU=1 WGPU_BACKEND=metal \
+  MOTIONFORGE_LABEL_CONTOUR_WIDTH=640 MOTIONFORGE_LABEL_CONTOUR_HEIGHT=360 \
+  MOTIONFORGE_LABEL_CONTOUR_WARMUPS=5 MOTIONFORGE_LABEL_CONTOUR_SAMPLES=31 \
+  cargo run --release -p motionforge-benchmarks --no-default-features \
+    --bin object_label_contours
+```
+
+`MOTIONFORGE_LABEL_CONTOUR_CASE` selects `adjacent_labels`, `many_small_components`,
+`label_with_hole`, or `partial_workgroup_extent`; width, height, warmups, and samples can be
+overridden with the corresponding `MOTIONFORGE_LABEL_CONTOUR_*` variables. The timer includes graph
+submission and label-buffer upload, GPU execution, contour and 1x1 anchor readbacks, and contour
+decode. The independent CPU reference enumerates per-label cell-boundary edges and runs the
+backend-neutral stitcher outside the timed interval. Every warmup and sample must match canonical
+cycle IDs, labels, vertices, winding, and area. Output includes selected-adapter probe identity, active-edge and
+fixed-capacity counts, p50/p95, and raw samples. Adapter data comes from a separate probe backend
+created under the same `WGPU_BACKEND` setting as the measured `GraphSession`; it is diagnostic and
+is not queried from the session's private executor. Only release runs with at least five warmups and
+31 samples set `performance_gate=true`; shorter runs are smoke checks. This full-frame graph benchmark covers
+partial workgroups, not page seams; cross-page contour stitching remains covered by the streaming
+integration tests. It establishes a device-specific current-path baseline and does not imply a
+speedup over a removed/alternate implementation or another GPU.
+
+The Apple M1 Pro / Metal 640x360 run measured p50/p95 of 7.429/12.037 ms for adjacent labels,
+7.462/10.575 ms for 576 small objects, 8.175/13.023 ms for a hole, and 8.402/15.622 ms for the
+partial-workgroup fixture. Every sample matched the independent CPU ring oracle.
 Run isolated public GPU algorithms on the required Metal backend:
 
 ```sh
@@ -456,6 +978,21 @@ Including output readback, those pairs were 2.651/11.727, 5.314/13.301, and 13.5
 workgroup implementation was therefore rejected for this adapter; these results do not predict
 other GPU designs or devices.
 
+## Object Marker out-of-core fallback reduction
+
+Run the isolated CPU/file-backed marker-fallback reduction with exact output checks against an
+independent CPU oracle:
+
+```sh
+nix develop --command cargo run --release -p motionforge-benchmarks --no-default-features --bin object_marker_ooc_fallback
+```
+
+It covers sparse, dense, fragmented, and checkerboard canonical-label maps at 640x360 and
+1920x1080 with 128x128 pages. Set `MOTIONFORGE_OOC_FALLBACK_EXTENTS` and
+`MOTIONFORGE_OOC_FALLBACK_PATTERNS` to comma-separated subsets for focused measurements; warmups
+and sample counts are configurable with `MOTIONFORGE_OOC_FALLBACK_WARMUPS` and
+`MOTIONFORGE_OOC_FALLBACK_SAMPLES`.
+
 ## Performance maximum follow-up: Panorama, ONNX, Object Marker, and Multifocus
 
 This section records matched or explicitly limited performance evidence for the current
@@ -471,8 +1008,7 @@ tie order, and one dispatch per pair. A matched sequential release run (11 sampl
 512² N=2/3/4/6/9 median latency by 16.7/20.6/29.5/28.2/26.9%; 1024² N=9 fell 62.6% from 1,625.767
 to 608.433 ms. All direct reducer controls matched the CPU oracle bitwise; strict Metal panorama
 tests passed. Timings read back placements, not final pixels; `make examples-quality` checks the
-rendered image and seams. See the [current performance audit](../docs/audits/2026-10-30/performance-max/findings.md)
-and [rejected matcher/layout experiments](../docs/audits/2026-10-30/panorama-coarse-ncc-layout/verification.md).
+rendered image and seams.
 
 ### ONNX
 
@@ -486,9 +1022,7 @@ HostStaging; provider-native I/O binding needs actual allocation, device, lifeti
 proof. The direct `InferenceNode::run` path now also avoids MotionForge materialization for aligned
 matching-layout F32 input. Strict ONNX Runtime tests pass; a new release run reported zero temporary
 input bytes, 0.765 ms provider-only median, and 7.464 ms full staged median. That full-path number
-was not measured against a paired old-code run, so it is not a time-speedup claim. See the
-[performance findings](../docs/audits/2026-10-30/performance-max/findings.md) and
-ONNX Runtime's [I/O Binding](https://onnxruntime.ai/docs/performance/tune-performance/iobinding.html)
+was not measured against a paired old-code run, so it is not a time-speedup claim. See ONNX Runtime's [I/O Binding](https://onnxruntime.ai/docs/performance/tune-performance/iobinding.html)
 documentation.
 
 The legacy graph adapter also borrows aligned F32 input bytes and moves the owned output byte
@@ -499,7 +1033,7 @@ baseline medians and 0.712/0.692/0.712 ms after the change; the median of run me
 fixture is local evidence, not a general ONNX or GPU speedup; provider internals and GPU
 HostStaging transfers remain unchanged. A subsequent strict release run measured 0.691 ms for this
 adapter and 5.218 ms for the complete staged path; the latter is unpaired and is not attributed to
-this change. See the [legacy host-copy audit](../docs/audits/2026-10-30/performance-max/onnx-legacy-host-copy.md).
+this change.
 
 ### Object Marker
 
@@ -511,10 +1045,8 @@ matched. Sharing one existing Gaussian blur removes two dispatches and one full-
 intermediate. Removing the distance-transform intermediate texture was rejected because its
 estimated 33.2 MiB saving did not give a repeatable complete-path win. The exact method is
 Felzenszwalb–Huttenlocher's linear-work transform
-([paper](https://doi.org/10.4086/toc.2012.v008a019)), not GPU PBA. See the
-[distance-transform design and measurements](../docs/audits/2026-10-30/performance-max/object-distance-design.md).
-Current 256-round baseline timings (3 warmups, 11 samples, full graph and readback) are recorded in
-the [Q-step watershed decision](../docs/audits/2026-10-30/performance-max/watershed-qstep-decision.md).
+([paper](https://doi.org/10.4086/toc.2012.v008a019)), not GPU PBA.
+
 An exact synchronous two-round workgroup candidate is under test; no speedup is claimed until its
 full-path A/B passes.
 
@@ -525,5 +1057,42 @@ score bit. A recent sequential release comparison reduced the direct 14-pair bat
 with one Rayon thread to 0.644 s with four, while full `MultifocusNode` preparation measured
 0.760 s versus 0.775 s. So the registration batch can improve, but a public-node median speedup is
 not established. A combined outer-pair and inner-candidate shared scheduler regressed node
-preparation to 1.202 s and was reverted. See the
-[Multifocus audit](../docs/audits/2026-10-30/multifocus-exact-scoring/verification.md).
+preparation to 1.202 s and was reverted.
+
+### Isolated out-of-core CCL remap
+
+Measure the CPU/file-backed CCL route without GPU preprocessing, watershed, or contours:
+
+```sh
+nix develop --command cargo run --release -p motionforge-benchmarks --no-default-features --bin object_marker_ooc_ccl_remap
+```
+
+The harness runs 640x360 and 1920x1080 sparse, fragmented, checkerboard, and serpentine masks
+through 128x128 pages, with three warmups and seven measured samples by default. It includes source
+page reads, seam resolution, canonical remapping, and sink writes, and validates every result
+against an independent whole-image 8-connected BFS. Override warmups and samples with
+`MOTIONFORGE_OOC_CCL_WARMUPS` and `MOTIONFORGE_OOC_CCL_SAMPLES`. The output reports the checked
+page-working-set quota alongside median, p95, and raw samples. This isolates CPU CCL from the GPU
+pipeline but remains end-to-end across CCL phases and filesystem scratch handles.
+
+### Certified tile-local watershed rejection pilot
+
+Compare resident Jacobi propagation with an experimental 16×16 workgroup-local recurrence on the
+deterministic 3840×2160 8×8 block-checkerboard fixture:
+
+```sh
+MOTIONFORGE_REQUIRE_GPU=1 WGPU_BACKEND=metal \
+MOTIONFORGE_TILE_LOCAL_BENCH_WARMUPS=1 \
+MOTIONFORGE_TILE_LOCAL_BENCH_SAMPLES=3 \
+  nix develop --command cargo run -p motionforge-benchmarks --release \
+    --no-default-features --features tile-local-candidate-bench \
+    --bin object_marker_tile_local_compare
+```
+
+The harness counterbalances route order, compares every returned label and status word, and reports
+complete GraphSession submit/readback latency. This is an isolated-stage, rejection-only pilot: its
+fixture certificate is computed on the host and excluded from timing, so the result does not
+establish a production selector or a full Object Marker speedup. Exact CPU parity and partial-tile,
+tie, long-path, and seam-crossing contracts are covered separately by the strict GPU test. Run a
+larger sample count and a complete-session comparison only if the short pilot clears its
+predeclared end-to-end promotion threshold.

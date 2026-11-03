@@ -4,14 +4,29 @@ This repository is a Rust workspace for backend-agnostic temporal GPU image proc
 
 Before changing code, read:
 
-1. `docs/status.md` for the active slice and blockers;
+1. `session/status.md`, when present, for the active slice and blockers;
 2. `docs/architecture.md` for crate boundaries and performance invariants;
-3. `docs/agent-workflow.md` for role scopes and handoff evidence;
+3. `session/agent-workflow.md`, when present, for local workflow notes;
 4. the relevant role file in `.agents/`.
+
+Because `session/` is local-only, it may not exist in a fresh checkout. In that case, use the
+roadmap and repository state for current work, and follow the delivery rules in this file and the
+relevant `.agents/` role.
 
 Use targeted search with `rg` and file discovery with `fd`; inspect structure with `tree`.
 Keep changes small and aligned with the active slice. Neutral crates must not depend on a
 concrete GPU backend. Effects must not submit GPU work independently of the executor.
+
+## Documentation ownership
+
+- Keep stable project documentation in `docs/`: user-facing API and usage contracts, architecture,
+  supported behavior, developer guidance, and a current roadmap.
+- Keep AI/agent working material in ignored `session/`: briefs, temporary plans, status logs, audit
+  trails, research notes, raw benchmark output, and handoff reports. Never add temporary reports to
+  `docs/` or link stable documentation to a file under `session/`.
+- Before and after a change, review the relevant stable docs. Update them when the implementation
+  changes a documented contract or makes a claim stale; only document behavior supported by code
+  and verification evidence. Agents should actively identify and correct documentation drift.
 
 ## Public crate boundary
 
@@ -64,6 +79,50 @@ or remove an obsolete compatibility layer. Each breaking change still requires a
 updated facade tests, and an explicit migration note. The repository's canonical implementation
 workflow uses Sapling (`sl`) for status, history, commits, and pushes. Do not commit or push unless
 the user explicitly requests it.
+
+## Commit policy
+
+Every explicitly authorized commit uses this subject format:
+
+```text
+<type>(<scope-or-#issue>): <short imperative description>
+```
+
+Use a lowercase type from `feat`, `fix`, `perf`, `refactor`, `test`, `docs`, `build`, `ci`,
+`chore`, or `revert`. Use exactly one value in parentheses: a concise lowercase scope when no
+tracker issue is assigned (for example, `object-marker`), or the issue number prefixed with `#`
+when one is assigned (for example, `#1234`). Never invent an issue number or combine scope and
+issue in the same parentheses. Keep the imperative subject concise (72 characters maximum) and
+omit the final period.
+
+Every commit must include a detailed body, even when the reason seems obvious. Use these headings:
+
+```text
+Context: <problem or goal and why it matters>
+
+Changes: <behavior and design changes included in this commit>
+
+Validation:
+- <exact command and result>
+- <skipped gate and concrete reason, if applicable>
+
+Risks: <remaining limitation or "None known">
+
+References: <issue, audit, ADR, or relevant path; use "None" when absent>
+```
+
+Examples:
+
+```text
+fix(object-marker): preserve typed cancellation errors
+perf(#1234): avoid a duplicate mask pass
+```
+
+For performance commits, `Validation` must include the workload, paired baseline/candidate
+latencies, sample method, output parity, and relevant resource counters; label pilots as exploratory.
+Split unrelated concerns into separate logical commits. Use Sapling and pass the complete message
+through `sl commit -l <message-file>` so the required body is preserved. This policy does not grant
+commit or push authorization; the user must still explicitly request those operations.
 
 The canonical application-facing import paths are the namespaces in `motionforge`: use
 `prelude` for common pipeline types, `algorithms` for reusable algorithms and shader sources,
@@ -160,7 +219,7 @@ what was observed, not a replacement for CPU references, GPU tests, or the examp
 
 Every non-trivial MotionForge task uses the pipeline below. A task is not complete because the
 code compiles or because one implementer reports success. The coordinator owns the handoffs and
-must keep the evidence trail in `docs/audits/YYYY-MM-DD/<task>/` when the task changes behavior,
+must keep the evidence trail in `session/audits/YYYY-MM-DD/<task>/` when the task changes behavior,
 architecture, shaders, media IO, or public API.
 
 ```text
@@ -182,8 +241,8 @@ brief
 
 Before proposing code changes, the coordinator must:
 
-- read `docs/status.md`, `docs/architecture.md`, `docs/agent-workflow.md`, the relevant role
-  files, and the current roadmap slice;
+- read `session/status.md` and `session/agent-workflow.md` when present, plus
+  `docs/architecture.md`, the relevant role files, and the current roadmap slice;
 - inspect the repository with `tree`, `fd`, and targeted `rg` searches;
 - write a concise brief containing the goal, non-goals, affected public contracts, risks, and
   acceptance criteria;
@@ -193,6 +252,43 @@ Before proposing code changes, the coordinator must:
 The analysis pass may use an economical model. It should produce evidence, code references,
 dependency impact, candidate tests, and questions rather than making irreversible architectural
 decisions. Cheap parallel analysis is encouraged when file scopes do not overlap.
+
+For non-trivial work, the coordinator should delegate at least one useful independent role pass
+when agent capacity is available, then integrate and verify the result. Prefer parallel read-only
+analysis, challenge, and test design when their scopes are disjoint. A simple one-step task may stay
+single-agent; inability to delegate must be stated rather than implying agents were used.
+
+For every algorithmic or performance task, the analyst identifies the measured local hotspot,
+workload, baseline, and phase share, then produces a ranked opportunity slate. Reuse evidence in
+the active audit across iterations. A local kernel/constant-factor candidate does not trigger a new
+literature search. For a new algorithmic mechanism, the researcher performs a targeted primary-
+source screen before the cheap local falsifier; complete the full multi-route, version-checked,
+citation-aware research protocol only when the candidate survives, the user asks for literature
+coverage, or the implementation choice depends on a literature claim. A screen must never be
+presented as literature-complete research. Keep paper-reported results separate from local
+measurements; literature findings only produce candidates with a local correctness oracle,
+regression workload, and falsification benchmark. Never substitute remembered claims or search
+snippets.
+
+For deep research, inspect live tool availability, query available broad-search routes, distinguish
+underlying indexes, resolve publication/version separately from discovery, and open publisher or
+legitimate repository full text before detailed claims. Record exact queries, URLs, evidence
+locations, exclusions, tool availability, and failures in
+`.agents/performance-research-report-template.md`. Search mechanism synonyms, measured cost,
+target scale/topology, and counterevidence; verify source versions and inspect citations for leading
+sources. Missing routes or texts remain explicit limitations, not inferred successes.
+
+For every optimization task, the analyst produces or updates a ranked opportunity slate before the
+architect selects implementation work; involve the researcher when the slate contains a new
+algorithmic mechanism or decision-relevant literature question. Prioritize lower algorithmic work bounds and
+removing dominant passes, iterations, synchronization, transfers, or materialization; consider
+local kernel and constant-factor tuning after higher-ceiling candidates have been tested, shown
+inapplicable, implemented, or blocked by a recorded contract. Each candidate names its measured
+target phase/workload, Amdahl-bounded end-to-end ceiling, expected work or traffic removed,
+confidence, cost, semantic risk, and cheapest falsification experiment. The challenger reviews the
+ordering, the architect selects from it, implementers stay within the selected candidate, and the
+verifier checks full-path evidence and dispositions of larger candidates. Do not infer a bottleneck
+without measurement or claim a qualitative performance jump without balanced local evidence.
 
 ### 2. Challenge and test design
 
@@ -206,6 +302,12 @@ Before implementation, run the relevant roles from `.agents/`:
 
 The challenger and test analyst must report concrete findings with severity, evidence, a smallest
 correction, and a falsifying test. They do not silently edit production code.
+
+For a continuing performance campaign, bundle these disjoint read-only reviews against one brief
+and return one decision packet rather than repeating sequential summaries. Use the cheapest exact
+falsifier first: by default, one warmup plus three counterbalanced release pairs for a GPU candidate.
+This pilot can reject but cannot prove a production win. Freeze parity, resource checks, and a
+material-gain threshold before running it.
 
 ### 3. Architecture decision and user checkpoint
 
@@ -240,6 +342,12 @@ implementation to the smallest owning role:
 Implementers must not widen the public boundary, add runtime backend dispatch, or submit GPU work
 from an effect without an explicit architecture decision. Parallel implementation is allowed only
 after contracts are written and file scopes are disjoint.
+
+Do not spend the full verification budget on a candidate that fails its cheap falsifier. For a
+surviving candidate, run focused correctness/lint/backend gates during implementation, the balanced
+release matrix after the code is stable, and broad workspace/example/oracle gates once after
+integration. The final handoff still reports every applicable verification layer; this staged order
+removes duplicate runs rather than waiving required evidence.
 
 ### 5. Required verification layers
 
@@ -283,8 +391,9 @@ is never sufficient evidence of visual correctness.
 
 The final report must include the goal, implementation summary, architectural changes, files
 changed, tests and commands with results, environmental skips, visual-oracle evidence, performance
-notes, remaining risks, and the next roadmap update. Update `docs/status.md`, `docs/roadmap.md`,
-or an ADR when the task changes the active slice or an architectural invariant.
+notes, remaining risks, and the next roadmap update. Update stable documentation in `docs/` when
+behavior, API contracts, architecture, examples, or performance claims change. Keep the local working status in `session/status.md`; update
+`docs/roadmap.md` or an ADR when the active slice or an architectural invariant changes.
 
 Do not commit or push unless the user explicitly asks. A clean handoff means the verifier and
 visual oracle have passed, or every blocker is explicitly documented with its reproduction and
@@ -322,10 +431,12 @@ documented with a reproducible capability probe.
 
 Use the least expensive model that can produce reliable evidence for the stage:
 
-- economical models: repository inventory, targeted code search, test classification, fixture
-  inspection, documentation consistency, and independent first-pass challenge;
-- stronger reasoning: architecture synthesis, public API changes, shader/resource lifetime
-  decisions, performance trade-offs, conflict resolution, and final verification judgment.
+- `gpt-6-luna` is the default economical model for repository inventory, targeted code search,
+  test classification, fixture inspection, documentation consistency, and independent first-pass
+  challenge;
+- `gpt-6.1-terra` is the default strong model for architecture synthesis, public API changes,
+  shader/resource lifetime decisions, performance trade-offs, conflict resolution, and final
+  verification judgment.
 
 Model tier never changes the quality gate. A cheap analysis is input to a stronger synthesis, not
 a substitute for tests, independent references, executable examples, or visual inspection.

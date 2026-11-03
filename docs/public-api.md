@@ -37,6 +37,41 @@ Use the focused namespaces below when a pipeline grows beyond a small example:
 - `testing` — deterministic trace backend for graph and effect contract tests.
 - `frame` — media-independent CPU-owned buffers for callers that supply their own pixels.
 
+## GPU-generated indirect dispatch
+
+Advanced graph algorithms can dispatch from a three-`u32` workgroup-count record produced by an
+earlier GPU pass. Declare the argument buffer with `BufferUsage::INDIRECT`; the graph validates
+four-byte alignment, the complete 12-byte record range, resource dependencies, and write aliases.
+When one storage buffer is both read and modified by an indirect or fixed-dispatch pass (for
+example, atomic state), declare it in both `reads` and `writes` and bind that buffer exactly once
+with `Access::ReadWrite`. An alias without that matching binding, or with additional bindings for
+the same resource, is rejected. The indirect dispatch-argument buffer itself remains read-only to
+that pass. The wgpu backend lowers indirect passes to native dispatch. Producers are responsible
+for clamping generated counts to device limits and the capacity of the resources they address.
+
+```rust
+use motionforge::graph::{
+    Access, BufferBinding, BufferDesc, BufferUsage, IndirectBufferComputePass,
+    IndirectDispatch, RenderGraph, ShaderId,
+};
+
+let mut graph = RenderGraph::new();
+let arguments = graph.import_buffer(BufferDesc::new(
+    12,
+    BufferUsage::STORAGE | BufferUsage::INDIRECT,
+))?;
+let output = graph.create_buffer(BufferDesc::storage(1024))?;
+graph.add_indirect_buffer_compute_pass(IndirectBufferComputePass {
+    label: "process active work items".into(),
+    shader: ShaderId::new("app.process-active-items"),
+    reads: vec![],
+    writes: vec![output],
+    bindings: vec![BufferBinding::storage(0, output, Access::Write)],
+    dispatch: IndirectDispatch { buffer: arguments, offset: 0 },
+    parameters: Vec::new(),
+})?;
+```
+
 ## Spatial graph effects
 
 Spatial image effects attach to `RenderGraph` with a graph-local input texture and a typed
@@ -140,6 +175,88 @@ CPU references. The `examples/multifocus/` fixture exercises the complete 15-fra
 
 ## GPU object marker autosplit
 
+The backend-neutral `motionforge::algorithms::ObjectMarkerOutOfCoreCclPlan` labels a caller-supplied
+binary mask through ordered page source and transactional label sink traits. It resolves all
+cross-page 4- or 8-neighbor equivalences before emitting canonical minimum-global-row-major IDs;
+source visitation may be row-major or reverse, while output is row-major. The caller supplies a
+scratch directory and separate persistent-payload and page-working-set budgets. Output is committed
+only after the scratch files are removed; after `begin` succeeds, errors and cancellation abort
+the sink transaction. The current operation covers page-supplied mask CCL only. It does not page the threshold/distance input,
+compute global marker fallback statistics, integrate watershed paging, or bound filesystem metadata,
+OS page cache, allocator slack, or a sink that retains page payloads.
+
+`motionforge::algorithms::ObjectMarkerOutOfCoreFallbackPlan` reduces canonical labels, finite
+distance samples, and binary explicit-peak flags through an ordered page source, then transactionally
+emits a binary marker mask. It reserves `17P` logical scratch bytes for retained labels, peak flags,
+and three words per possible canonical ID; working memory is separately bounded at `25Q` payload
+bytes for the configured maximum page size, including bounded per-page ID aggregation and lookup.
+Global statistics file access occurs once per distinct canonical ID on each page rather than once
+per foreground pixel. Negative finite distances clamp to zero, equal maxima choose the earliest global
+row-major pixel, and every explicit peak in a seeded component is preserved. A nonzero upstream CCL
+status returns a typed suppression error before source reads or sink begin. This remains a
+standalone host stage; the full GraphSession OOC operation composes it with preprocessing,
+watershed, and output streaming below rather than exposing it as a separate execution facade.
+
+`motionforge::algorithms::ObjectMarkerOutOfCoreCclFallbackPlan` composes page-supplied mask CCL and
+fallback-marker generation in one execution. Its source provides normalized binary mask bytes,
+finite distance samples, and normalized binary explicit-peak bytes exactly once per page. It emits
+canonical labels and marker pages row-major through one transactional sink; neither output plane is
+published until the shared `commit` succeeds. The plan checks the peak simultaneous logical scratch
+payload and internal page-working payload before reading the source or beginning the sink. For a
+33×17 image with 16×16 pages, these are 11,781 and 6,400 bytes respectively. Scratch payload is
+file-backed and does not bound filesystem metadata, physical disk reservation, OS cache, allocator
+slack, or memory retained by caller implementations. This remains a host CCL-plus-fallback
+primitive; the full Object Marker pipeline is available through the `GraphSession` OOC route below.
+
+`motionforge::algorithms::ObjectMarkerOutOfCoreDistancePlan` computes the exact separable Euclidean
+distance transform from normalized binary mask pages. It retains the foreground plane (matching
+the Object Marker distance texture's alpha) and emits final row-major distance/foreground pages
+after a global horizontal and vertical transform. The plan reserves `9P` logical scratch bytes and
+accounts for a peak line/page payload of `max(9Q, 5W, 8HC + 16H + 4C)` bytes, where `P=WH`, `Q`
+is maximum page pixels, and `C=min(page_width,W)`. The vertical working block grows with image
+height and page width; this is not a fixed-size RAM guarantee. The executor consumes each input mask
+page once, supports row-major or reverse input order, and validates exact `0|1` mask values. Its
+transaction covers distance pages only. The full GraphSession OOC operation composes it with raw
+RGBA thresholding, CCL, watershed, and contours through the private preprocessing pipeline below.
+It uses wider host envelope arithmetic and returns
+mathematical Euclidean distances; parity with the existing GPU shader is established only for tested
+ordinary extents because that shader currently has narrower signed/floating-point intermediates.
+
+`motionforge::algorithms::ObjectMarkerOutOfCoreMaskPlan` consumes tightly packed RGBA pages in one
+of the four Object Marker pixel formats, applies the current red or luminance threshold semantics,
+then runs clamped binary opening with rectangular or elliptical neighborhoods. It reads each source
+page once, accepts row-major or reverse input order, and emits normalized `0|1` mask pages in
+row-major order through a transaction. Its logical scratch payload is `2P` bytes and its accounted
+page working set is `max(Q*(S+1), B+Q+4*(Bx+1))` bytes (`Q`: maximum core pixels, `S`: input bytes
+per pixel, `B`: clipped halo pixels, `Bx`: clipped halo width). Row prefix sums reduce rectangle and
+ellipse neighborhood work to O(P*radius). Float RGB values outside `[0,1]` are clamped; non-finite RGB values are
+rejected, and alpha is ignored. RGBA8 luminance reproduces the shader's f32 operation order before
+quantizing to a byte; an integer weighted-sum shortcut differs at some RGB rounding ties. The quotas
+do not include caller-owned memory, filesystem metadata,
+OS cache, allocator slack, or physical disk guarantees. This remains a standalone preprocessing
+algorithm; the full GraphSession OOC operation composes it with the following stages.
+
+`motionforge::algorithms::ObjectMarkerOutOfCorePeaksPlan` consumes page-supplied f32 distances and
+normalized foreground flags, reproduces the Object Marker Gaussian blur (`radius=4`, `sigma=1.0`),
+and emits the rounded-ellipse local-peak mask for a configured radius in `1..=250`. It accepts
+positive-infinity distances produced by an all-foreground image; NaN, negative infinity, negative
+distances, and nonbinary foreground are rejected. All tied local maxima survive, and the original
+foreground flag gates the result. Source pages can be row-major or reverse; output is row-major and
+transactional. A sink may opt into Gaussian-smoothed distance pages with
+`wants_smoothed_distance()` and consume them through `write_smoothed_distance_page()` in the same
+transaction. Peak-only sinks keep the default opt-out, avoiding extra scratch reads and callbacks.
+The full Object Marker OOC pipeline uses this output for component fallback seed selection, which
+matches the resident node's use of the smoothed distance map.
+
+The plan reserves `9P` logical scratch bytes through sequential spool lifetimes. Its resident
+working budget includes `5Q + 4*page_width` bytes for input pages, up to `48W` bytes plus kernel
+weights for Gaussian row processing, and up to `26W + 4*(2*250+1)` bytes for peak reduction
+(`P=WH`, `Q` is maximum core-page pixels, `W` is image width). Thus host working memory still grows
+with image width; this is a checked logical quota, not a fixed-RAM guarantee. The peak reducer uses
+a monotone sliding maximum per ellipse row, O(P*r) work rather than O(P*r²). This standalone
+algorithm is composed by the full GraphSession OOC pipeline below; it does not by itself establish
+GPU bitwise parity or end-to-end performance.
+
 `motionforge::graph::ObjectMarkerNode` packages the existing graph-native binary-mask autosplit
 stages behind `RenderGraph::attach`:
 
@@ -148,42 +265,335 @@ use motionforge::graph::{ObjectMarkerNode, RenderGraph};
 
 let mut graph = RenderGraph::new();
 let result = graph.attach(ObjectMarkerNode::new(foreground_mask))?;
+let config = result.config;
 let labels_and_status = result.labels_and_status;
 let optional_contours = result.contours;
 ```
 
-The input is a 2D RGBA8 mask. Defaults match the example: threshold 128 on encoded luminance,
-elliptical opening with radius 1, peak radius 2, 256 iterations for component and watershed
-propagation, and label-separated contour edge output enabled. `ObjectMarkerConfig` can select the
-red channel instead of luminance and a rectangular opening instead of an ellipse, alongside the
-existing threshold, radius, iteration, contour, and component-solver settings. The default
-`ObjectMarkerComponentSolver::Synchronous` preserves the current finite-round intermediate labels.
-The opt-in `PointerJumping` solver propagates neighbor minima with parent-pointer jumps; converged
-labels match the canonical row-major components, but intermediate labels differ from synchronous
-mode. In both modes, nonzero output status means the component budget was exhausted and labels must
-not be consumed as complete. Invalid radius/budget values and
-contour extents over
-`MAX_GPU_OBJECT_CONTOUR_EDGE_PIXELS` (2,796,202 pixels) are rejected before graph mutation.
+`ObjectMarkerOutput::config` preserves the exact settings attached to the graph node so that
+session-owned execution modes can reuse the same semantics. Pre-0.1 migration: code constructing
+`ObjectMarkerOutput` with a struct literal must provide the `config` field; ordinary callers should
+obtain the value from `RenderGraph::attach(ObjectMarkerNode::...)`.
+
+The input is a 2D texture in any declared RGBA `PixelFormat`: RGBA8, unsigned RGBA16, RGBA16Float,
+or RGBA32Float. RGBA8 keeps the established path and exact threshold behavior. Unsigned RGBA16
+channels are normalized by 65535; floating-point channels are interpreted as encoded normalized
+values and clamped to `[0, 1]`. The byte-scale threshold remains in `0..=255`. Defaults are
+threshold 128 on encoded luminance, elliptical opening with radius 1, peak radius 2, an initial
+component chunk of 32 iterations, a watershed chunk of 256 iterations, and label-separated contour
+edge output enabled. `ObjectMarkerConfig` can select the red channel instead of luminance and a rectangular
+opening instead of an ellipse, alongside the existing threshold, radius, iteration, contour, and
+component-solver settings. The default `ObjectMarkerComponentSolver::PointerJumping` propagates
+neighbor minima with parent-pointer jumps and continues foreground and marker labeling through
+runtime status checks in `GraphSession`; the configured component iteration count is the initial
+chunk size, not a total convergence cap. Its converged labels match canonical row-major components,
+although intermediate labels differ from the `Synchronous` solver. Callers may select
+`Synchronous` explicitly when they need that recurrence. Matched release measurements show lower
+median and p95 on 640x360 sparse, grid, dense, and checkerboard fixtures and on 1920x1080 sparse/grid
+fixtures, with exact labels and contour rings. Small 129x97 adversarial profiles had occasional
+absolute p95 regressions, so these device-specific results do not promise universal latency.
+`ResidentTiled` remains a supported opt-in solver for 8-connected CCL. It uses fixed 16×16 tiles,
+cross-tile equivalence merging, and full-frame `O(P)` graph buffers; its per-stage graph-buffer
+payload is `16P + 4T + 8M + 20` bytes (`P` pixels, `T` tiles, `M` maximum cross-tile adjacencies).
+Its known complete-plan payload is higher than `Synchronous`, so select it explicitly when its
+measured workload benefits justify the additional resident resources. No automatic fallback occurs.
+In all modes, nonzero output status means the component budget was exhausted and labels must not be
+consumed as complete. Invalid radius/budget values, tiled resource-capacity overflow, and executor
+device-limit violations are reported through typed errors before graph mutation or resource
+allocation where the corresponding limits are knowable. These descriptor estimates are logical
+payload, not a physical VRAM cap. Contour index arithmetic overflow is also rejected before graph
+mutation.
+
+The execution envelope is route-specific. The ordinary whole-frame graph accepts the four RGBA
+formats above, subject to the selected adapter's texture, storage-buffer, workgroup, and allocation
+limits; it keeps extent-sized resources and provides no device-independent maximum extent. Contour
+index arithmetic supports at most `0x3fff_ffff` pixels, but this arithmetic ceiling is not an
+executable-capacity promise. Adapter capability preflight rejects unsupported plans with a typed
+backend error before resource allocation or dispatch. On the tested Metal adapter, a 3840x2160
+whole-frame contour pass requests 129,600 workgroups where the axis limit is 65,535. Use a paged or
+full OOC `GraphSession` route for large images when its own quotas and page constraints admit the
+input. Paged mode still retains O(P) upstream/readback/label payloads. OOC category quotas bound
+accounted logical payload, not physical RSS, VRAM, allocator overhead, filesystem reservation, OS
+page cache, or opaque driver staging. Unsupported formats, extents, dispatches, and resource plans
+fail preflight; they are not silently resized or guaranteed to fall back unless the selected session
+route explicitly documents that fallback.
+
+Pre-1.0 migration: replace the validation-only `TiledCandidate` variant with the supported
+`ObjectMarkerComponentSolver::ResidentTiled`; remove the `internal-candidate-tests` feature
+requirement for tiled CCL. The component solver default changed from `Synchronous` to
+`PointerJumping` on 2026-11-02. Existing struct literals that omit `component_solver` now build the
+pointer-jump graph; set `component_solver: ObjectMarkerComponentSolver::Synchronous` to retain the
+former schedule. Converged output labels remain canonical and exact. `ResidentTiled` remains an
+explicit opt-in because its resource and connectivity contracts differ.
+Contour successor scratch now uses direct-index full-width SoA fields; the legacy packed 30-bit
+successor ceiling is removed. The compact two-word edge record stores active `(cycle_id, rank)` with
+the full `u32` rank domain, inactive `(u32::MAX, 0)`, and errors under the reserved cycle ID
+`u32::MAX - 2`. The sentinel-safe edge-slot and signed-area domain supports at most 1,073,741,823
+pixels (four edge slots per pixel); larger extents return
+`ObjectThresholdError::ContourIndexLimit` before graph mutation. The selected executor must also
+support every declared storage buffer and dispatch. Pre-1.0 migration: callers that inspect the raw
+`GpuObjectContourEdges.buffer` must stop using rank bit 31 as the active flag and recognize the
+documented cycle-ID sentinels. `GpuObjectContourEdges::decode` and decoded ring values are unchanged.
+The wgpu executor preflights all plan texture
+and graph-buffer descriptors before allocating graph resources: texture dimension/mip/layer shape,
+adapter texture-format usages, texture extents, storage-buffer usage/size, dispatch dimensions, and
+per-pass storage-buffer binding counts. It returns typed errors such as `TextureTooLarge`,
+`StorageBufferTooLarge`, `StorageBindingsTooLarge`, and `WorkgroupsTooLarge`. This rejects known
+device-limit violations before partial graph allocation, but it is not an aggregate memory budget
+and cannot guarantee valid native allocations will succeed. The legacy
+`motionforge::wgpu::WgpuBackend::preflight_plan_capabilities(&RenderPlan)` exposes the same adapter
+dispatch and resource check without graph-resource allocation or submission, for runtimes that
+must establish device feasibility before beginning input or scratch I/O. The legacy
+full-frame contour path does not page its global working set
+or enforce an aggregate memory budget. Pre-0.1 migration: `MAX_GPU_OBJECT_CONTOUR_EDGE_PIXELS` and the
+`ContourExtentTooLarge` error variants were removed. Callers should build the graph from the image
+extent and handle the selected executor's resource-limit error when submitting it; the executor,
+not a MotionForge-wide pixel constant, now decides whether its device can run the plan.
+
+`GraphSession::new_object_marker_paged(graph, input, output, options)` opts an Object Marker node
+into one capacity-one upstream CCL → paged watershed → optional contour operation. It polls
+asynchronously through the existing `submit_outputs` / `poll_outputs_completed` surface and
+publishes only the final `labels_and_status` result and, when enabled on the node, `contours` after
+every phase succeeds. Call
+`cancel_object_marker_paged` to cancel; the session retires active work before returning a typed
+cancellation error and can then accept another frame. `object_marker_paged_progress()` exposes
+upstream, watershed, page-in-flight, contour, and ready phases for progress reporting and controlled
+cancellation. The options preflight the complete node plan and the conservative peak sum of
+simultaneously live upstream plus page/contour child-plan payloads (the complete node plan bounds
+the contour child estimate), along with readback-staging and host payload limits, before the first
+backend is created. This GPU figure is a logical known-payload
+reservation, not a physical VRAM cap; allocator slack and opaque driver allocations remain outside
+it. The
+host admission floor is `96P + 4096` bytes (`P = width × height`), followed by selected-output
+accounting; this is a logical estimate, not a full process-memory cap. The limits do not cap
+physical VRAM/RSS, allocator slack, driver-private staging, or opaque backend residency.
+`ObjectMarkerPagedOptions` requires an existing `scratch_directory` and a
+`maximum_scratch_payload_bytes` quota of at least `8P` for its two little-endian `u32` watershed
+generation files. The files are removed after completion, failure, cancellation, or drop. This is a
+logical file-length quota; it does not reserve physical disk blocks or bound OS page cache. The
+iterative generations are scratch-backed and page working buffers are fixed-size, but upstream
+readbacks, initial/final labels, and contour inputs remain O(P), so this mode is not fully out of
+core. Pre-0.1 migration: add the scratch directory and quota fields when constructing
+`ObjectMarkerPagedOptions`; `Copy` is no longer implemented because the options own a path. The
+graph-local resource IDs remain tied to the graph passed to
+the constructor. Ordinary `GraphSession` constructors continue to execute the default whole-frame
+graph unchanged. `known_payload_estimate()` returns typed `UnsupportedCapability::PagedObjectMarker`
+for this mode until it can account for every phase-owned session and host buffer; the idle-pool
+query includes the outer and current child session pools. The returned batch's `ExecutionReport`
+describes the terminal contour/labels readback session only, not aggregate upstream and page work.
+The paged contour suffix reads converged labels directly through
+`add_object_label_contour_edges_from_labels_to_graph`; it does not retain or re-upload the full
+foreground RGBA readback for contour extraction. This removes one full-frame host copy and texture
+upload from that phase. Upstream readbacks and final labels remain O(P), and contour edge buffers
+remain extent-sized, so this is a bounded payload reduction rather than full out-of-core execution.
+
+`GraphSession::new_object_marker_out_of_core(graph, input, output, descriptor, source, sink,
+options)` runs the complete Object Marker operation from tightly packed RGBA source pages to one
+transactional final label-page and optional contour-ring sink. It uses `output.config` exactly,
+accepts the same four RGBA formats as the graph API, retains preprocessing and watershed state in
+session-owned scratch, and writes labels in row-major order regardless of source page order. The
+`motionforge::graph::ObjectMarkerOutOfCorePageSource` fills tightly packed pages in the declared
+`Rgba8`, `Rgba16`, `Rgba16Float`, or `Rgba32Float` representation; page buffers have no row padding.
+The `motionforge::graph::ObjectMarkerOutOfCoreResultSink` receives final `u32` label pages and
+owned contour rings inside one transaction. The caller can call
+`poll_object_marker_out_of_core()` for coalesced progress and the terminal result,
+or `cancel_object_marker_out_of_core()` for cooperative cancellation. Source and sink calls must
+return in bounded time and honor the provided cancellation token; dropping the session cancels and
+joins its worker. Sink `begin` starts one unpublished transaction, every failure after a successful
+begin invokes `abort` once, and only a successful `commit` publishes results. A worker panic is
+reported as a typed error when panic unwinding is enabled; abort callbacks must not unwind.
+Paged watershed failures are preserved as `ObjectMarkerOutOfCoreSessionError::Watershed` with
+their typed `motionforge::algorithms::ObjectWatershedPagedSessionError` source, including scratch,
+readback, runtime-status, and convergence-exhaustion failures.
+Progress is a coalesced snapshot, not an event history. Preprocessing phases advance at stage
+boundaries because those CPU plans do not expose per-page completion callbacks; watershed counts
+advance after each completed GPU page readback, and output counts advance after each sink label-page
+write. During watershed, `total_pages` is a checked upper bound until convergence, then becomes the
+actual completed-page count.
+
+`ObjectMarkerOutOfCoreOptions::page_width` and `page_height` tune source, preprocessing, CCL, and
+final label pages independently of `watershed_page_shape`. Balanced Apple M1 Pro / Metal
+measurements found 240x128 faster than 128x128 at both 640x360 and 1920x1080 on sparse, dense,
+fragmented, and long-path fixtures, with checkerboard within the measured tail guard. At 1920x1080,
+the candidate added about 1.3 MB of estimated host and 1.1 MB of contour scratch; sampled physical
+RSS was effectively unchanged in the observed sparse/checkerboard runs. This is a device- and
+extent-specific explicit setting, not a default or universal optimum. A sparse 3840x2160 pilot showed
+only an 8.2% gain and was not advanced. The [full 640x360 comparison](audits/2026-10-31/object-marker-scale-and-input/ooc-source-page-240x128-balanced-640x360-plan-2026-11-03.md),
+[1920x1080 comparison and resource observations](audits/2026-10-31/object-marker-scale-and-input/ooc-source-page-240x128-balanced-1920x1080-2026-11-03.md),
+and [4K rejection pilot](audits/2026-10-31/object-marker-scale-and-input/ooc-source-page-240x128-pilot-3840x2160-2026-11-03.md)
+include exact ratios and measurement limits.
+
+`preflight_object_marker_out_of_core` computes checked quotas before worker creation. The worker
+then probes the adapter against the page graph before reading source pages, creating scratch, or
+beginning the sink transaction. `maximum_scratch_payload_bytes` caps aggregate scratch-file payload
+across overlapping stages; `maximum_host_payload_bytes` caps the known host working set for a phase;
+`maximum_gpu_payload_bytes` caps the possible watershed route's declared GPU resources;
+`maximum_transfer_staging_bytes` covers its upload and readback; `maximum_contour_scratch_bytes` covers contour edge
+records and stitch traversal state; and `maximum_contour_result_bytes` caps cumulative ring output.
+`maximum_total_known_payload_bytes` caps the checked sum of those six category maxima; the returned
+`ObjectMarkerOutOfCorePayloadEstimate::total_known_payload_bytes` reports that same value. Because
+category maxima are independently conservative and can describe overlapping buffers, this sum is
+a conservative logical admission bound and may double-count some live bytes. The returned estimate
+is an upper bound across paging and any resident Jacobi route that can be selected after mask
+preparation; when the resident estimate does not fit the caller's limits, the worker keeps the
+paged route. A resident candidate rejected by adapter capability checks or shared-budget admission
+falls back before resident dispatch. The estimate does not cap RSS,
+VRAM, OS page cache, or opaque driver staging. Direct struct-literal construction of
+`ObjectMarkerOutOfCoreOptions` must initialize the `watershed_page_shape`,
+`shared_resource_budget`, and `scratch_io_counts` fields; set them to `None` for automatic page
+sizing, independent-session admission, and uninstrumented scratch transfers. To coordinate
+admission across OOC sessions, construct one
+`motionforge::graph::ObjectMarkerOutOfCoreResourceBudget` and pass clones through this option. Each
+session reserves the paged estimate before worker startup. If preparation selects resident Jacobi,
+the worker reserves the additional route delta before GPU dispatch; if that reservation is denied,
+it continues with paging. Reservations are released when the worker exits, including cancellation
+and failure.
+The handle coordinates only sessions given clones of that same value: it does not account for
+ordinary `GraphSession`s, independently created budgets, other processes, allocator/RSS/VRAM usage,
+or opaque driver allocations. The category-sum limit can conservatively double-count overlapping
+payloads. Callers that want only the per-category quotas can set
+`maximum_total_known_payload_bytes` to `u64::MAX`.
+`ObjectMarkerOutOfCoreOptions::watershed_page_shape` can tune the iterative GPU stage separately
+from source/preprocessing/output pages. `None` selects a frame-sized page capped at 2048 per axis;
+an explicit `ObjectMarkerWatershedPageShape::new(width, height)` accepts dimensions in `16..=2048`
+and is clipped to the input extent (pages retain a 16-pixel minimum for smaller frames). The
+preflight estimate is calculated for the selected shape, and the worker uses the same shape. Larger
+pages may reduce page submissions while increasing GPU and transfer payload; benchmark the target
+device and workload before selecting them. When the resolved watershed page covers the full image,
+the Jacobi generation pair stays in host memory to avoid per-generation scratch-file transfers. Its
+8 bytes per pixel are included in the host-payload estimate and removed from the scratch estimate.
+Multi-page execution keeps the generation pair file-backed.
+For diagnostics, set `scratch_io_counts` to `Some(motionforge::algorithms::ScratchIoByteCounts::default())`.
+After completion, its `read_bytes()` and `written_bytes()` report successful logical transfers
+through scratch handles, including algorithm files, intermediate planes, and watershed generations.
+This opt-in adds atomic operations and does not measure physical device traffic, file sizing,
+metadata, flush amplification, or filesystem cache activity. The counters saturate at `u64::MAX`;
+`overflowed()` reports when either total ceased to be exact, so saturated values must not be used as
+exact traffic measurements.
+Host accounting includes preprocessing page buffers, pagewise initialization and its row buffer,
+watershed halo/dispatch/readback buffers, contour page records, and a conservative capacity bound
+for one active ring, including up to twice the maximum edge count in its vertex vector. `finish_with`
+transfers each completed ring immediately, so memory retained by the sink after transfer is excluded
+from the host quota; cumulative ring bytes remain enforced independently by the contour-result quota.
+Contour scratch counts the byte-per-entry visited and page-coverage vectors plus logical lookup
+entries; `HashMap` bucket/control storage, allocator metadata, and capacity slack remain excluded.
+These
+are logical payload caps and exclude allocator slack beyond the stated vector-capacity allowance,
+native driver allocations, physical disk reservation, and OS page cache. Source and sink
+implementations must return in bounded time and observe cancellation; drop cancels and joins the
+worker. Sink begin must be atomic on failure, every post-begin failure aborts once, and abort itself
+must not unwind. Worker panics are reported when panic unwinding is enabled; panic-abort builds do
+not provide that recovery. Out-of-core mode is one-shot and ordinary executor submit/readback
+operations return a typed unsupported-session error. Pre-0.1 migration: this is a new API with no
+migration path from the paged session, whose upstream stages retain O(P) state. The
+`GraphSession::set_idle_pool_budget_bytes` method now returns `Result`; standard sessions should
+propagate or handle it, while out-of-core mode returns a typed unsupported-capability error.
+
+`ObjectMarkerOutput::watershed_inputs` remains available for advanced callers that want to select
+the graph-local foreground and CCL resources directly. That lower-level route still requires
+caller-orchestrated sessions and is not the recommended application path for paged watershed.
+Advanced shader-graph users can declare a single immutable halo-page update with
+`motionforge::algorithms::add_object_watershed_jacobi_page_to_graph`; it declares one pass only and
+does not schedule generations or detect convergence.
+
+For the full-width contour-page route, create the node with
+`ObjectMarkerNode::for_contour_stream(input, config)`. It forces `include_contours = false` so the
+legacy full-frame contour buffers are not declared. `PointerJumping` is supported: both component
+solvers run in ordered, status-gated runtime regions before fallback and watershed, so the
+final output status remains the watershed status. The caller can stream `labels_and_status` through
+`GraphSession::new_buffer_output_stream`, separate
+the appended native-endian status word from the row-aligned labels, and accept contour rings only
+after status zero, complete range coverage, the `Complete` event, and successful
+`ContourEdgeStitcher::finish`. This bounds host label payloads and per-page contour GPU working
+memory; the input, distance, CCL, watershed, and stitcher state remain image-sized and subject to
+device and caller budget limits.
+
+An experimental GPU Jacobi page session is available only when compiling with the hidden
+`internal-candidate-tests` feature as
+`motionforge::algorithms::ObjectWatershedPagedSession`. It accepts an already initialized watershed
+label image and upstream component/marker status words, and requires an explicit host-payload cap
+and generation limit. Each GPU page reads immutable current labels and writes a separate next
+generation; output is returned only after full page coverage and convergence. This is bounded GPU
+page residency, not out-of-core processing: two full label generations remain in host memory, and
+boundary marking temporarily allocates a third full-frame result. Every page is uploaded/read back
+each generation, and the API is not yet integrated into `ObjectMarkerNode`. The feature is a
+validation surface and is not a supported production route. Device staging, allocator overhead, and
+driver residency are excluded from its host-payload estimate. The validation API also offers
+`new_from_upstream_readbacks`, which accepts RGBA8 foreground bytes and both `P + 1` CCL buffers
+including their status trailers, validates the lengths/statuses, and reproduces the watershed init
+shader's background, foreground, and marker-label encoding. This constructor does not execute or
+read back the upstream graph; callers still orchestrate those graph phases themselves, and the
+upstream readback allocations are outside the page session's host-payload budget.
+
+For contour extraction whose per-frame pointer-jump scratch exceeds a storage binding, use the
+bounded page API under `motionforge::algorithms`: `ObjectContourLabelPages` lazily packs little-endian
+`u32` labels into RGBA8 tiles with a one-pixel halo; attach each tile with
+`add_object_contour_edge_page_to_graph`; execute and read back pages through a reusable
+`GraphSession`; decode records with `GpuObjectContourEdgePage::decode`; then submit every aligned
+page to `ContourEdgeStitcher` with explicit scratch and result payload budgets. Scratch accounts for
+retained edge records, logical coordinate-lookup entries, and byte-per-entry `Vec<bool>` page
+coverage and traversal flags; result budget accounts cumulatively for returned ring headers and
+vertices. HashMap bucket/control allocation, allocator metadata, and capacity slack are excluded
+from the logical scratch estimate. Each page readback
+uses one four-direction edge mask and one label word per core pixel, then expands active bits into
+coordinate-based edge records on the host. The page builder
+checks the caller's estimated per-page GPU residency budget, including the input texture, a
+possible upload staging allocation with 256-byte row alignment, edge buffer, and readback staging.
+Backend allocator metadata and pool fragmentation are excluded from this estimate. Stitching
+preserves canonical order, diagonal-saddle separation, labels, winding,
+and exact `i128` twice-area. No rings are returned until the complete page grid is present and valid.
+This lowers contour working memory to one page but still requires the label array on the host, and
+does not remove the existing full-frame CCL/watershed label-buffer or device texture limits. The
+legacy single-buffer contour API remains available for callers whose full-frame graph fits.
+
+When a graph already produces its finalized labels in a storage buffer, use
+`GraphSession::new_buffer_output_stream` to read contiguous, aligned ranges after graph completion.
+Each `BufferOutputPage` owns its bytes and its drop lease; move the bytes into the
+backend-neutral `ObjectContourLabelBandAssembler::push_range` to release the session slot and
+incrementally assemble full-width contour bands with a one-row seam halo. The assembler interprets
+streamed GPU-buffer words in native endian, matching `BufferReadback::into_u32s`, and packs emitted
+page texels as little-endian `u32`. It requires strictly contiguous, row-aligned ranges, rejects a
+chunk larger than its configured input-page size, emits one band at a time, and requires `finish()`
+before it emits the final zero-bottom-halo band. Its checked logical payload budget is
+`input_page_bytes + 4 * width * (core_rows + 1) + 4 * (width + 2) * (core_rows + 2)`. This includes
+one input chunk, retained core rows plus a seam row, and one padded output band; allocator overhead,
+pages retained by the caller, stitcher state, and GPU allocations are excluded. Full-width bands
+still scale with image width and do not provide horizontal tiling or remove the upstream full-frame
+CCL/watershed resource limits. The streaming session's `cancel_buffer_output_stream` marks all
+pending frames; each emits a typed `Cancelled` terminal after its current submission/readback is
+retired. Unread terminal events continue to consume session capacity until polled.
 
 Component labeling (foreground and marker masks) and watershed propagation have independent
-iteration settings, both defaulting to 256 and each validated in `1..=4096`. The component setting
-is a finite-round cap. For `ObjectMarkerNode`, the watershed setting controls the initial chunk;
-`GraphSession` checks the GPU status and repeats bounded chunks until propagation is stable. The
-extent-derived universal round bound is `width * height`, so graph size stays bounded as image size
-grows. Direct low-level `add_object_watershed_to_graph` calls retain finite-budget behavior. The former
+iteration settings, with the component budget defaulting to 32 and the watershed budget defaulting
+to 256; each is validated in `1..=4096`. For either component
+solver, the component setting controls the initial chunk and `GraphSession` continues bounded chunks
+until labels stabilize. Both have a checked conservative maximum of `P` rounds for an image of `P`
+pixels. Since each round visits the image, conservative worst-case total work remains `O(P^2)`;
+graph size stays bounded as image size grows. Pointer jumping's direct-neighbor term proves this
+`P`-round convergence bound; parent-pointer jumps may improve particular masks but do not establish a
+logarithmic worst-case work guarantee. For watershed, the configured setting controls the initial
+chunk; `GraphSession`
+checks GPU status and repeats bounded chunks until propagation is stable. The extent-derived watershed
+bound is `width * height`. Direct low-level fixed-budget component and `add_object_watershed_to_graph`
+calls retain finite-budget behavior; `add_object_components_until_converged_to_graph` and
+`add_object_components_pointer_jump_until_converged_to_graph` provide runtime convergence for their
+respective component recurrences. The former
 `iteration_budget` field was replaced; migrate it to both new fields to preserve the previous
 behavior, or tune them independently when the output status confirms convergence.
 
 To try pointer jumping in the full example, run it with
-`MOTIONFORGE_OBJECT_MARKER_COMPONENT_SOLVER=pointer-jump`. Its default example budget is 64 rounds;
-override that with `MOTIONFORGE_OBJECT_MARKER_COMPONENT_ITERATIONS`. This mode is an opt-in
-performance candidate and has no logarithmic worst-case round guarantee; exhaustion remains
-observable through the existing status word.
+`MOTIONFORGE_OBJECT_MARKER_COMPONENT_SOLVER=pointer-jump`. Its configured iteration count sets the
+first chunk (the default is 64); override that with `MOTIONFORGE_OBJECT_MARKER_COMPONENT_ITERATIONS`.
+Runtime status continuation owns the total convergence budget. This mode remains an opt-in
+performance candidate and has no logarithmic worst-case work guarantee.
 
 The exact GPU distance transform always uses separable O(P) passes. Row and column batches reuse
 one scratch buffer sized to fit the portable 128 MiB storage binding limit. The graph remains GPU
 resident; explicit texture readback is still subject to the backend's maximum readback-buffer size.
-Contour output has its separate extent cap above.
+Contour output is bounded by checked indexing and the selected backend's resource limits. Input
+threshold conversion is also available as `motionforge::algorithms::add_object_input_mask_to_graph`
+for callers composing lower-level stages.
+It returns RGBA8 inputs unchanged and emits an opaque RGBA8 mask for the other declared formats.
 
 This node accepts a graph-local mask so callers can reuse graph resources and avoid an implicit
 upload. The convenience is in declaring the established stage sequence as one typed `GraphNode`;
@@ -241,8 +651,7 @@ remain available for custom compositions and staged exact-union output. That sta
 reads registration controls and reuploads source images into a later graph. The semantic node is
 translation-only; it does not provide SIFT/RANSAC, rotation, scale, perspective, exposure correction,
 Graph Cut, multiband blending, parallax correction, or arbitrary real-photo robustness. All-pairs
-registration costs O(N²) pair comparisons. See `examples/panorama/` and
-`docs/audits/2026-10-29/panorama-unordered/` for the shuffled fixture and acceptance evidence.
+registration costs O(N²) pair comparisons. See `examples/panorama/` for the shuffled fixture and its acceptance checks.
 
 The neutral allocation planner is available from both `motionforge::graph` and the facade root.
 `RenderPlan::allocation_plan()` returns typed `AllocationResource`, `ResourceAllocation`, and
@@ -250,6 +659,78 @@ The neutral allocation planner is available from both `motionforge::graph` and t
 values and `ResourceLifetime` intervals. The result is a backend-neutral scheduling contract: it
 identifies compatible non-overlapping transient resources, but does not claim physical GPU memory
 aliasing. Backends remain responsible for usage compatibility, synchronization, and ownership.
+
+`RenderPlan::known_payload_estimate()` provides a checked backend-neutral logical payload estimate
+through `motionforge::graph::KnownPayloadEstimate`. It counts each transient texture slot once,
+counts imported/history/unused textures individually, and sums every declared graph buffer because
+the current executor does not reuse graph-buffer descriptors through the neutral plan. The report
+is useful for caller budgets and preflight planning; it is not a hard VRAM/RSS estimate and excludes
+native texture layout, allocator overhead, and driver-managed memory. Overflow is reported as the
+typed `KnownPayloadEstimateError`.
+
+`RenderPlan::known_execution_payload_estimate(pinned_textures)` extends that estimate for a selected
+execution: it accounts for separate allocations required by readback-pinned textures that otherwise
+share a transient slot, and aligned per-pass uniform buffers including maximum runtime-repeat replay.
+It keeps graph-declared history in the descriptor total once, but does not model temporal ring
+ownership/lifetime or multiply history by session capacity. It excludes transfer staging,
+host-owned payloads, tile-lowering uniforms, allocator overhead, and driver-managed memory. Unknown
+graph-local texture IDs return `KnownPayloadEstimateError::UnknownPinnedTexture`.
+
+`GraphSession::preflight_with_plan_payload_budget` validates this total without creating a backend.
+`GraphSession::new_with_plan_payload_budget` enforces the same per-plan budget before wgpu backend
+creation and returns `ProcessingSessionError::PlanPayloadBudgetExceeded` with the limit and
+estimate. Both single-output texture budget paths use the execution estimate for their selected
+output. The in-flight variant multiplies its conservative execution estimate by capacity. These
+remain plan/execution preflights: they do not cap session input pools, transfer staging, pending
+host-owned outputs, all session constructors, or driver residency.
+
+`GraphSession::preflight_with_in_flight_plan_payload_budget` and
+`new_with_in_flight_plan_payload_budget` multiply the known optimized-plan GPU payload by the
+configured in-flight capacity using checked arithmetic. They return
+`ProcessingSessionError::InFlightPlanPayloadBudgetExceeded` or
+`InFlightPlanPayloadOverflow` before creating the backend. This remains a capacity-aware plan
+resource estimate, not a whole-session budget: uniforms, host input/output vectors, upload/readback
+staging, idle pools, temporal history, other sessions, and driver overhead are excluded.
+
+`GraphSession::known_payload_estimate()` exposes a broader partial snapshot as
+`motionforge::graph::KnownSessionPayloadEstimate`: in-flight plan resources, actual persistent
+temporal ring descriptors, retained upload `Vec::capacity`, active readback staging allocations,
+host output capacities retained by pending batches/pages, and the current idle-pool counter. The sum
+is checked, but it remains an estimate rather than admission control. Queue-write upload staging,
+allocator slack, and driver memory are not included. Host-staged sessions return a typed
+`UnsupportedCapability` because their external provider allocations are not observable here.
+
+`GraphSession::with_known_payload_budget(KnownPayloadBudget)` adds opt-in per-category admission
+for known active plan reservations, padded readback staging, retained host upload/output capacity,
+and the backend idle pool. It rejects incompatible host-staged sessions with a typed unsupported
+capability error. The plan reservation is conservative across session capacity and can overlap
+resources reusable from the idle pool, so it can reject a workload whose physical allocation would
+fit. Input-capacity rejection happens before replacing the plan upload. The idle-pool limit is
+enforced by dropping idle resources when needed. This is not a hard process-memory or VRAM cap:
+queue-write staging, driver allocations, allocator overhead, and caller-owned returned outputs are
+outside the observable categories.
+
+For selected texture and buffer outputs, `GraphSession::preflight_outputs_with_known_payload_budget`
+checks the optimized execution plan and output readback reservations without creating a backend.
+`new_outputs_with_known_payload_budget` applies the same validation before backend creation and
+configures the idle-pool cap. This supports Object Marker label and contour buffer selections using
+the concrete compiled descriptors, including textures, uniforms, runtime-repeat resources, and
+readback ranges. It remains a per-category known-payload policy, not a hard physical-memory cap.
+
+Temporal sessions that need rejection before native allocation should use
+`GraphSession::new_temporal_with_known_payload_budget`. It checks the selected plan, padded output
+readback, initial upload capacity, and one-slot GPU history reservation before creating the wgpu
+backend or history texture. The existing `new_temporal` constructor remains available without an
+explicit budget. Temporal execution currently requires one in-flight slot and one history texture.
+
+Concrete `WgpuBackend` users can separately call `set_idle_pool_budget_bytes(Some(limit))` to cap
+known payload retained by idle wgpu texture, graph-buffer, storage-buffer, uniform, and readback
+pools. `known_idle_pool_payload_bytes()` reports the aggregate descriptor-sized payload. The default
+is unlimited for compatibility. Lowering the finite limit below the currently pooled payload drops
+all idle resources; active frames and pending readback tickets remain valid and outside this cap.
+`GraphSession` exposes the same setter and counter for its owned wgpu backend.
+The estimate excludes host memory, alignment, and driver-private residency, so it is not a process
+or physical VRAM limit.
 
 Allocation evidence has three distinct levels and must not be collapsed into one reuse counter:
 
@@ -387,8 +868,12 @@ let output = graph.attach(EffectChainNode::new(composited).with_effect(sharpen))
 Graph construction records neutral resources and passes. `RenderPlan` is the immutable compiled
 graph. `GraphSession` owns the wgpu runtime concerns for a graph: upload replacement, bounded
 in-flight submissions, ordered asynchronous readback, and synchronous `process` convenience.
-The texture session accepts packed 2D RGBA8, RGBA16Float, and RGBA32Float resources, so HDR
+The texture session accepts packed 2D RGBA8, unsigned RGBA16, RGBA16Float, and RGBA32Float resources, so HDR
 processing does not require a separate execution API.
+Runtime repeat regions execute as ordered plan segments: the session checks each region before
+entering the next dependent stage and publishes requested outputs only after the final region
+converges. A status word of 0 means success, 1 requests another bounded chunk, and values greater
+than 1 return `ProcessingSessionError::RuntimeAlgorithmStatus` without publishing the batch.
 `RenderGraph` is the sole composition API. `GraphSession` is the high-level wgpu execution
 surface for uploads, bounded submissions, ordered readback, streaming, and temporal state.
 `EffectChain` remains available under `motionforge::advanced` only as a reusable unary-effect
@@ -406,6 +891,19 @@ Named `GraphInputs` and `GraphOutputs` store typed bindings in insertion order a
 duplicate names without relying on map iteration order. `OutputBinding::with_buffer_range` can bind
 a validated byte range of a buffer output when a graph produces a compact result inside a larger
 scratch allocation; range offsets and sizes must satisfy the buffer alignment contract.
+For large finalized storage-buffer outputs, `GraphSession::new_buffer_output_stream` executes the
+graph once and `poll_buffer_page` returns the selected byte range in bounded chunks. Each
+`BufferOutputPage` carries its absolute range and frame descriptor; keep it alive while consuming
+the bytes, then drop it to let the session schedule the next readback. The session retains the GPU
+frame slot until the final page copy completes and reports a separate `Complete` event.
+`new_buffer_output_stream_with_known_payload_budget` checks category limits before backend
+creation and reserves one page per in-flight slot rather than the entire selected range.
+An unread terminal event continues to occupy one session-capacity slot, so consume it before
+submitting another frame when the stream capacity is full.
+`cancel_buffer_output_stream` marks every pending frame for cancellation. An in-flight submission
+and page copy are retired before the stream emits `Cancelled { descriptor, pages_emitted,
+bytes_emitted }`; no later page is scheduled for that frame. The session can accept new frames
+after those terminal events have been polled.
 `ExecutionReport` uses `ReportValue` so
 an unavailable measurement is distinct from an observed zero. The neutral graph does not
 manufacture runtime metrics before an executor has actually run.
@@ -702,17 +1200,26 @@ single-invocation convergence reductions, have not been benchmarked for producti
 Runtime repeat chunks keep graph size independent of the full convergence bound; the matched
 performance impact of status readbacks has not been measured. `add_object_contour_edges_to_graph` emits directed
 pixel-cell boundary edges into a fixed-capacity GPU buffer, computes successor cycles, canonical
-IDs, ranks, and lossless corner compaction on GPU, and supports up to
-`MAX_GPU_OBJECT_CONTOUR_EDGE_PIXELS` (2,796,202) pixels under the current 128 MiB storage-binding
-budget. Internal ping-pong records pack edge state into successor indices and use three `u32` words
+IDs, ranks, and lossless corner compaction on GPU. The graph sizes its resources from the checked
+image extent; execution remains bounded by the selected backend's per-buffer and total memory
+limits. The wgpu backend reports a typed storage-limit error before creating an unsupported buffer.
+Internal ping-pong records pack edge state into successor indices and use three `u32` words
 per edge slot; the final two-word-per-slot wire format is unchanged. `add_object_label_contour_edges_to_graph` uses the same pipeline with a converged watershed
 label buffer and returns separate rings for each foreground label. Include the contour buffer and
 label buffer in one ordered graph output batch, then call
 `GpuObjectContourEdges::decode(edge_words, Some(label_words))`. Binary masks use
-`decode(edge_words, None)`. Decoding validates records and serializes GPU-computed geometry and
+`decode(edge_words, None)`. For finalized canonical watershed labels, the
+`add_object_label_contour_edges_from_labels_to_graph` variant omits the image texture and requires
+converged labels: background `1`, object labels greater than `1`, optional watershed-boundary
+sentinels `u32::MAX`, and a trailing zero status word. The builder validates descriptors, not label
+contents. Decoding validates records and serializes GPU-computed geometry and
 order, then computes signed integer area from the returned cell corners. It does not infer or repair
 geometry. Both paths include hole rings and use cell-corner
-coordinates; diagonal foreground cells remain separate rings. The old pixel-center external and
+coordinates; diagonal foreground cells remain separate rings. The decoder accepts the fixed-slot
+wire format and the versioned compact record format used by the paged session's sparse route when
+its host-known edge bound is below the fixed output capacity. Compact output
+keeps the same cycle/rank/slot semantics; `byte_len` remains the conservative maximum for caller
+preflight, while the actual readback can be shorter. The old pixel-center external and
 label polygon builders were removed. This pre-1.0 migration changes geometry and returns all rings
 instead of only external polygons; callers must migrate to the new graph builders and update
 expected winding/area semantics. OpenCV vertex parity and universal artifact freedom are not
@@ -722,6 +1229,16 @@ update their record stride. `GpuObjectContourEdges::decode` and `GpuContourRing`
 semantic contract. On the current adapter, the Object Marker full-HD examples complete at 377 ms
 (sparse objects) and 570 ms (grid islands) with contours enabled; see the benchmark section for
 readback sizes and measurement conditions. These local measurements are not real-time guarantees.
+
+Callers that already own finalized labels and have enumerated their boundary slots on the host may
+use `motionforge::algorithms::add_object_label_contour_edges_sparse_slots_to_graph`. It requires a
+strictly increasing list containing every directed boundary side for labels greater than one,
+excluding `u32::MAX` emitters, with four slots per pixel in up/right/down/left order. The descriptor
+and ordering are checked before graph mutation; GPU validation rejects incomplete lists as a typed
+edge-state error and the decoder publishes no partial rings. This route uses compact active-edge
+scratch and a versioned output record buffer. `ObjectMarkerPaged` applies the same route
+automatically only to Full HD-or-larger frames with a bounded low-perimeter list; other masks keep
+the fixed-capacity solver. Its high-level API and decoded contour semantics do not change.
 
 The low-level iterative component and watershed graph builders accept budgets of 1 through
 `MAX_OBJECT_GRAPH_ITERATIONS` (4096); larger or zero values return

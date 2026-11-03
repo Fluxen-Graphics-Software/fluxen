@@ -13,8 +13,7 @@ reduced nine-source unordered Panorama registration about 15.8x through per-sour
 reuse, and reduced default-budget full-HD Object Marker latency about 6x with tile-local component
 propagation and parallel status checks. `make ci` and strict-GPU workspace tests pass, but
 crates.io packaging currently requires unpublished sibling crates and no hosted CI workflow is
-configured. The detailed release plan and remaining gates are in
-`docs/plans/release-readiness-0.1.md`; this is not a published-release readiness claim.
+configured. This is not a published-release readiness claim; packaging and hosted CI remain open gates.
 
 This roadmap describes the implementation path from the current GPU video library to a
 reusable engine for professional ImageJ/Nuke-like applications. MotionForge remains an engine
@@ -113,9 +112,8 @@ The measured example builds 291 passes in one submission; 122 logical allocation
 live resources are planner evidence, not physical VRAM measurements. Current output passes the
 independent native CPU oracle (max channel error 5), edge-support 0.920, closure 1.747px, and
 detail-energy +80.1% gates. Strict GPU tests and `make examples-quality` pass. This estimator is not
-ITK parity and cannot remove parallax or subject motion. See
-`docs/audits/2026-10-29/multifocus-node-registration/verification.md` for commands, benchmarks,
-and visual review.
+ITK parity and cannot remove parallax or subject motion. The public contract is documented in `docs/public-api.md`; runnable behavior is covered by the
+Multifocus example and its verifier.
 
 ### Semantic graph-node APIs
 
@@ -128,6 +126,17 @@ warps and fusion. Panorama accepts graph-local textures in arbitrary order and r
 on GPU. Each capability's accepted inputs, failure results, and non-goals are documented in
 `docs/public-api.md` and its verification report.
 
+Object Marker also exposes `ObjectMarkerComponentSolver::ResidentTiled` as an explicit opt-in for
+8-connected CCL. It uses fixed 16×16 tiles and full-frame O(P) resources; `Synchronous` remains an
+explicit compatibility option; `PointerJumping` is the default and its configured initial component
+chunk is 32 rounds. Release parity and latency measurements justify the default and the tiled opt-in
+on tested workloads, but do not establish a cross-device speed or physical-memory guarantee. The
+public API also provides capacity-one paged watershed and complete OOC GraphSession routes. Paged
+mode retains O(P) upstream/readback/label payloads; OOC quotas bound accounted logical payload, not
+physical process/device memory or disk reservation. Every route remains constrained by checked
+index domains, descriptor limits, page constraints, adapter capabilities, and caller quotas. See
+`docs/public-api.md` for the route-specific envelope and typed preflight behavior.
+
 ### Panorama foundation (superseded by the unordered implementation)
 
 The original adjacent-capture description and seven-input fixture are historical. The current
@@ -138,8 +147,7 @@ output pixels, exclusive markers, and all six joins. Inputs must be same-size RG
 power-of-two dimensions of at least 8×8, a connected overlap graph, distinct translation matches,
 and at least 30% common area for accepted pairs. The caller supplies fixed canvas bounds; pair
 registration is O(N²). Rotation, scale, perspective, general-photo SIFT/RANSAC, parallax handling,
-exposure correction, Graph Cut, and multiband blending remain outside this slice. See
-`docs/audits/2026-10-29/panorama-unordered/verification.md`.
+exposure correction, Graph Cut, and multiband blending remain outside this slice. See `docs/public-api.md` and the runnable Panorama example for the supported contract and fixture.
 
 ## Phase 1 — Spatial dispatch contract
 
@@ -262,7 +270,7 @@ The `blur_rgba8_tiled` CPU correctness oracle now compares partial-grid output a
 frame reference and makes halo requirements explicit. `ColorConversion` now provides a tested
 RGBA8 reference and graph conversion node for explicit sRGB/linear and alpha-mode transitions,
 including semantic metadata updates. Native GPU tiled execution is implemented for the bounded
-wgpu/Metal contracts recorded in `docs/status.md`; ROI propagation, global reductions, broader
+wgpu/Metal execution contracts; ROI propagation, global reductions, broader
 format conversion, and serialized metadata remain open.
 
 ### Near-term track — Professional EXR IO
@@ -453,8 +461,7 @@ tracking, Dice/IoU/boundary-F1/Hausdorff metrics with explicit empty and spacing
 real 3D 6/18/26 connected components with calibrated volume measurements. The
 `scientific-workflow` example verifies thresholding, segmentation metrics, tracking, registration,
 and 3D measurements through JSON/CSV artifacts. It explicitly labels ONNX as an external staging
-boundary rather than a graph node. A CPU Euclidean distance transform is implemented; its
-scalability optimization is tracked in `docs/plans/release-readiness-0.1.md`. GPU lowering,
+boundary rather than a graph node. A CPU Euclidean distance transform is implemented; its scalability optimization remains a follow-up roadmap item. GPU lowering,
 affine/deformable registration, 3D morphology and watershed, deconvolution, surface extraction,
 Arrow/Parquet, and Python bindings remain follow-up work.
 
