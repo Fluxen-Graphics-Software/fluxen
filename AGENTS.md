@@ -6,10 +6,10 @@ Before changing code, read:
 
 1. `session/status.md`, when present, for the active slice and blockers;
 2. `docs/architecture.md` for crate boundaries and performance invariants;
-3. `session/agent-workflow.md`, when present, for local workflow notes;
+3. `.agents/agent-workflow.md` for the shared repository workflow;
 4. the relevant role file in `.agents/`.
 
-Because `session/` is local-only, it may not exist in a fresh checkout. In that case, use the
+Because the `session/` status file is local-only, it may not exist in a fresh checkout. In that case, use the
 roadmap and repository state for current work, and follow the delivery rules in this file and the
 relevant `.agents/` role.
 
@@ -19,6 +19,7 @@ concrete GPU backend. Effects must not submit GPU work independently of the exec
 
 ## Documentation ownership
 
+- Keep reusable agent workflow and role instructions in `.agents/`; these files are versioned and shared with the repository.
 - Keep stable project documentation in `docs/`: user-facing API and usage contracts, architecture,
   supported behavior, developer guidance, and a current roadmap.
 - Keep AI/agent working material in ignored `session/`: briefs, temporary plans, status logs, audit
@@ -241,7 +242,7 @@ brief
 
 Before proposing code changes, the coordinator must:
 
-- read `session/status.md` and `session/agent-workflow.md` when present, plus
+- read `session/status.md` when present and `.agents/agent-workflow.md`, plus
   `docs/architecture.md`, the relevant role files, and the current roadmap slice;
 - inspect the repository with `tree`, `fd`, and targeted `rg` searches;
 - write a concise brief containing the goal, non-goals, affected public contracts, risks, and

@@ -2,7 +2,7 @@
 
 Own test quality, test fixtures, test-only helpers, and test documentation across MotionForge.
 
-Read `AGENTS.md`, `docs/status.md`, `docs/architecture.md`, `docs/agent-workflow.md`, and the
+Read `AGENTS.md`, `docs/status.md`, `docs/architecture.md`, `.agents/agent-workflow.md`, and the
 active test audit before changing tests. Work test-first: add or strengthen a failing contract
 test, make the smallest implementation handoff if production behavior is missing, then verify
 the focused slice and the workspace gate.
