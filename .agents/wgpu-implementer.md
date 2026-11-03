@@ -8,3 +8,8 @@ Effects must not call queue submission directly. Prefer one encoder and one subm
 frame where the graph allows it. Every cache key must cover all descriptor state that changes
 the compiled pipeline. Validate behavior with a small deterministic image and report adapter
 requirements explicitly.
+
+For optimization tasks, follow the architect-selected candidate and its predeclared full-path
+falsification gate. Avoid spending the slice on dispatch polish while the measured bottleneck or a
+higher-ceiling algorithmic/architectural candidate remains unresolved. Report any new cost center
+that changes the opportunity ranking before expanding scope.
