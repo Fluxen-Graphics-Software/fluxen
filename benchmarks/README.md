@@ -242,12 +242,13 @@ Run the full graph and readback benchmark on an adapter:
 make bench-object-marker
 ```
 
-The benchmark uses the public node's default 256-round component and watershed budgets. Set
+The benchmark uses the public node's default 32-round component and 256-round watershed budgets. Set
 `MOTIONFORGE_OBJECT_MARKER_COMPONENT_ITERATIONS` and
 `MOTIONFORGE_OBJECT_MARKER_WATERSHED_ITERATIONS` independently to tune those stages. The legacy
 `MOTIONFORGE_OBJECT_MARKER_ITERATIONS` value remains a fallback for both; explicit per-stage values
-take precedence. Set `MOTIONFORGE_OBJECT_MARKER_COMPONENT_SOLVER=pointer-jump` to benchmark the
-alternate exact-on-convergence component solver; `synchronous` selects the default recurrence.
+take precedence. Set `MOTIONFORGE_OBJECT_MARKER_COMPONENT_SOLVER=pointer-jump` to select the
+library-default exact-on-convergence component solver; `synchronous` selects the Jacobi baseline.
+The standalone benchmark defaults to `synchronous`, while the library defaults to `PointerJumping`.
 Always validate status and labels when changing solver or budget. The earlier baseline numbers
 below came from the pre-optimization implementation.
 
@@ -257,9 +258,9 @@ bytes, rings, labels, watershed status, per-sample GPU submission, poll-call and
 and median CPU time spent inside `poll_outputs_completed`. Polling sleeps 500 microseconds between
 attempts by default to avoid measuring a busy-spin loop; set
 `MOTIONFORGE_OBJECT_MARKER_BENCH_POLL_INTERVAL_US` to adjust the interval. Each workload has three
-warmups and three measured samples by default; set `MOTIONFORGE_OBJECT_MARKER_BENCH_SAMPLES` for
-longer runs. The configured propagation budget
-defaults to 256. A small initial watershed setting can exercise runtime continuation, but those
+warmups and eleven measured samples by default; set `MOTIONFORGE_OBJECT_MARKER_BENCH_SAMPLES` for
+longer runs. The configured propagation budget defaults to 256 and the component budget to 32. A
+small initial watershed setting can exercise runtime continuation, but those
 measurements must be compared with matched samples because the initial and repeated chunks perform
 different amounts of speculative work.
 
@@ -280,6 +281,64 @@ baseline, full-HD execution is about 6x faster while the new default-budget grap
 the propagation passes and now converges on these fixtures. These are local measurements, not
 real-time guarantees. Keep strict GPU contract tests and independently checked contour output with
 any optimization.
+
+### PointerJumping paired release measurements (2026-11-03)
+
+Apple M1 Pro / Metal release run with five warmups, 31 counterbalanced pairs, contours enabled,
+and the public defaults (`component_iterations=32`, `watershed_iterations=256`). The timer covers
+complete `GraphSession` GPU execution plus readback; CPU contour decode is excluded. Exact labels
+and decoded rings matched in every workload. PointerJumping reduced median latency throughout this
+matrix. The 640x360 sparse paired p95 ratio is above 1, so its paired tail is noisy despite lower
+standalone median and p95.
+
+| Fixture | Synchronous median / p95 (ms) | PointerJumping median / p95 (ms) | Paired ratio median / p95 |
+|---|---:|---:|---:|
+| 640x360 sparse | 34.041 / 38.031 | 31.865 / 36.303 | 0.916 / 1.190 |
+| 640x360 grid | 37.551 / 40.623 | 32.386 / 35.336 | 0.870 / 0.967 |
+| 1920x1080 sparse | 121.968 / 134.469 | 103.287 / 114.484 | 0.839 / 0.895 |
+| 1920x1080 grid | 154.800 / 171.479 | 117.105 / 126.986 | 0.756 / 0.778 |
+
+Run this paired solver comparison with:
+
+```sh
+MOTIONFORGE_REQUIRE_GPU=1 WGPU_BACKEND=metal \
+MOTIONFORGE_OBJECT_MARKER_COMPARE_SOLVERS=1 \
+MOTIONFORGE_OBJECT_MARKER_BENCH_SAMPLES=31 \
+  nix develop --command cargo run --release -p motionforge-benchmarks --bin object_marker_pipeline
+```
+
+These are device-specific observations, not portable performance guarantees.
+
+### 4K production auto-route A/B (2026-11-03)
+
+Apple M1 Pro / Metal release run at 3840x2160 with 480x64 source pages, contours enabled, five
+warmups, and 31 measured pairs per fixture. This compares `ProductionAuto` with
+`ProductionAutoBaseline` using complete end-to-end `GraphSession` timings, including execution,
+readback, and contour processing. Exact labels and decoded rings matched in every pair; production
+auto selected `full_frame_hybrid` throughout both workloads.
+
+| Fixture | Baseline median / p95 (ms) | Production auto median / p95 (ms) | Paired route ratio median / p95 |
+|---|---:|---:|---:|
+| 3840x2160 sparse | 2527.707 / 2590.322 | 410.356 / 467.773 | 0.164 / 0.185 |
+| 3840x2160 checkerboard | 8159.942 / 9279.637 | 688.420 / 852.987 | 0.082 / 0.098 |
+
+These are about 6.1x and 12.2x lower paired median latency on the measured fixtures. This is a
+benchmark-specific comparison, not a cross-device guarantee or a physical RSS/scratch-I/O
+measurement.
+
+```sh
+MOTIONFORGE_REQUIRE_GPU=1 WGPU_BACKEND=metal \
+MOTIONFORGE_OBJECT_MARKER_OOC_FULL_FRAME_HYBRID_AB=1 \
+MOTIONFORGE_OBJECT_MARKER_OOC_FULL_FRAME_AUTO_ROUTE_AB=1 \
+MOTIONFORGE_OBJECT_MARKER_OOC_WIDTH=3840 MOTIONFORGE_OBJECT_MARKER_OOC_HEIGHT=2160 \
+MOTIONFORGE_OBJECT_MARKER_OOC_CASES=sparse,checkerboard \
+MOTIONFORGE_OBJECT_MARKER_OOC_WARMUPS=5 MOTIONFORGE_OBJECT_MARKER_OOC_SAMPLES=31 \
+MOTIONFORGE_OBJECT_MARKER_OOC_CONTOURS=1 \
+MOTIONFORGE_OBJECT_MARKER_OOC_SOURCE_PAGE_WIDTH=480 \
+MOTIONFORGE_OBJECT_MARKER_OOC_SOURCE_PAGE_HEIGHT=64 \
+  nix develop --command cargo run --release -p motionforge-benchmarks --no-default-features \
+    --features full-frame-hybrid-candidate-bench --bin object_marker_out_of_core_compare
+```
 
 ## Object Marker stage diagnostics
 
