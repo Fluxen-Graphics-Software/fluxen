@@ -1,7 +1,7 @@
 //! Contract tests for ONNX zero-copy negotiation hardening.
 
-use motionforge_core::{ScalarType, TensorLayout};
-use motionforge_gpu::{
+use fluxen_core::{ScalarType, TensorLayout};
+use fluxen_gpu::{
     BackendApi, DeviceIdentity, ExternalAllocationId, ExternalMemoryKind,
     ExternalProviderCapabilities, InferencePlacement, IoBindingCapabilities, IoBindingPlan,
     MemoryAccess, MemoryOwner, ProviderKind, ProviderPolicy, RenderGraph, SyncMechanism,
@@ -62,8 +62,8 @@ fn request(device: DeviceIdentity, strictness: ZeroCopyStrictness) -> ZeroCopyRe
 fn ready_lease(
     allocation: ExternalAllocationId,
     device: DeviceIdentity,
-) -> motionforge_gpu::ExternalMemoryLease {
-    motionforge_gpu::ExternalMemoryLease::new(
+) -> fluxen_gpu::ExternalMemoryLease {
+    fluxen_gpu::ExternalMemoryLease::new(
         allocation,
         MemoryOwner::MotionForge,
         device,
@@ -80,7 +80,7 @@ fn bound_input(
 ) -> IoBindingPlan {
     IoBindingPlan::new(
         name,
-        motionforge_gpu::TensorId::from_raw(1),
+        fluxen_gpu::TensorId::from_raw(1),
         descriptor(TensorMemory::SharedExternal),
         allocation,
         MemoryAccess::Read,
@@ -94,7 +94,7 @@ fn complete_request(device: DeviceIdentity) -> ZeroCopyRequest {
     let input = bound_input("input", ExternalAllocationId(1), device);
     let output = IoBindingPlan::new(
         "output",
-        motionforge_gpu::TensorId::from_raw(2),
+        fluxen_gpu::TensorId::from_raw(2),
         descriptor(TensorMemory::SharedExternal),
         ExternalAllocationId(2),
         MemoryAccess::Write,
@@ -125,7 +125,7 @@ fn empty_bindings_are_invalid_even_when_host_staging_is_preferred() {
 fn binding_without_allocation_identity_is_rejected() {
     let result = IoBindingPlan::new(
         "input",
-        motionforge_gpu::TensorId::from_raw(1),
+        fluxen_gpu::TensorId::from_raw(1),
         descriptor(TensorMemory::SharedExternal),
         ExternalAllocationId(0),
         MemoryAccess::Read,
@@ -141,7 +141,7 @@ fn binding_without_allocation_identity_is_rejected() {
 fn binding_without_lifetime_lease_cannot_negotiate_device_interop() {
     let binding = IoBindingPlan::new(
         "input",
-        motionforge_gpu::TensorId::from_raw(1),
+        fluxen_gpu::TensorId::from_raw(1),
         descriptor(TensorMemory::SharedExternal),
         ExternalAllocationId(1),
         MemoryAccess::Read,
@@ -165,7 +165,7 @@ fn binding_without_lifetime_lease_cannot_negotiate_device_interop() {
 fn preferred_missing_lease_reports_host_staging_fallback() {
     let binding = IoBindingPlan::new(
         "input",
-        motionforge_gpu::TensorId::from_raw(1),
+        fluxen_gpu::TensorId::from_raw(1),
         descriptor(TensorMemory::SharedExternal),
         ExternalAllocationId(1),
         MemoryAccess::Read,
@@ -212,7 +212,7 @@ fn complete_binding_evidence_is_required_for_device_interop() {
 fn mismatched_lease_allocation_is_typed_failure() {
     let binding = IoBindingPlan::new(
         "input",
-        motionforge_gpu::TensorId::from_raw(1),
+        fluxen_gpu::TensorId::from_raw(1),
         descriptor(TensorMemory::SharedExternal),
         ExternalAllocationId(1),
         MemoryAccess::Read,
@@ -229,7 +229,7 @@ fn mismatched_lease_allocation_is_typed_failure() {
 fn unleased_bindings_cannot_claim_zero_copy_in_execution_report() {
     let binding = IoBindingPlan::new(
         "input",
-        motionforge_gpu::TensorId::from_raw(1),
+        fluxen_gpu::TensorId::from_raw(1),
         descriptor(TensorMemory::SharedExternal),
         ExternalAllocationId(1),
         MemoryAccess::Read,
@@ -317,7 +317,7 @@ fn allocation_cannot_retire_before_provider_completion() {
         5,
         SyncMechanism::Timeline,
     );
-    let mut lease = motionforge_gpu::ExternalMemoryLease::new(
+    let mut lease = fluxen_gpu::ExternalMemoryLease::new(
         allocation,
         MemoryOwner::MotionForge,
         device(1),
@@ -341,7 +341,7 @@ fn provider_cannot_bind_before_gpu_completion() {
         SynchronizationToken::new(SyncProducer::Backend, device(1), 8, SyncMechanism::Timeline);
     let binding = IoBindingPlan::new(
         "input",
-        motionforge_gpu::TensorId::from_raw(1),
+        fluxen_gpu::TensorId::from_raw(1),
         descriptor(TensorMemory::SharedExternal),
         ExternalAllocationId(3),
         MemoryAccess::Read,
@@ -359,7 +359,7 @@ fn io_binding_preserves_allocation_identity_and_reports_zero_copies() {
     let allocation = ExternalAllocationId(11);
     let input = IoBindingPlan::new(
         "input",
-        motionforge_gpu::TensorId::from_raw(1),
+        fluxen_gpu::TensorId::from_raw(1),
         descriptor(TensorMemory::SharedExternal),
         allocation,
         MemoryAccess::Read,
@@ -385,7 +385,7 @@ fn io_binding_preserves_allocation_identity_and_reports_zero_copies() {
 fn io_binding_rejects_layout_or_shape_mismatch() {
     let result = IoBindingPlan::new(
         "input",
-        motionforge_gpu::TensorId::from_raw(1),
+        fluxen_gpu::TensorId::from_raw(1),
         TensorDescriptor {
             layout: TensorLayout::NCHW,
             ..descriptor(TensorMemory::SharedExternal)

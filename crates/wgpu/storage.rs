@@ -1,7 +1,7 @@
 use crate::{WgpuBackend, WgpuBackendError, WgpuEncoder, WgpuSubmission};
-use motionforge_algorithms::{GpuWatershedConfig, GpuWatershedReport};
-use motionforge_core::{BufferDesc, BufferUsage};
-use motionforge_gpu::{Access, Backend, BufferComputePass, BufferId, IndirectBufferComputePass};
+use fluxen_algorithms::{GpuWatershedConfig, GpuWatershedReport};
+use fluxen_core::{BufferDesc, BufferUsage};
+use fluxen_gpu::{Access, Backend, BufferComputePass, BufferId, IndirectBufferComputePass};
 use std::{collections::HashMap, ops::Range, sync::mpsc};
 
 /// Usage flags for a backend-owned storage buffer.
@@ -417,7 +417,7 @@ impl WgpuBackend {
         self.write_storage_buffer(&output, &vec![0_u8; 256 * 4])?;
         let pass = StorageComputePass::new(
             "rgba8 histogram",
-            motionforge_algorithms::GPU_RGBA8_HISTOGRAM_STORAGE_WGSL,
+            fluxen_algorithms::GPU_RGBA8_HISTOGRAM_STORAGE_WGSL,
             [
                 StorageBufferBinding::read_only(&input),
                 StorageBufferBinding::read_write(&output),
@@ -728,16 +728,14 @@ impl WgpuBackend {
     /// Executes a neutral graph and appends a logical buffer readback to that submission.
     pub fn execute_with_buffer_readback(
         &mut self,
-        frame: &motionforge_core::FrameDesc,
-        plan: &motionforge_gpu::RenderPlan,
+        frame: &fluxen_core::FrameDesc,
+        plan: &fluxen_gpu::RenderPlan,
         buffer: BufferId,
         range: Range<u64>,
     ) -> Result<(WgpuSubmission, BufferReadbackTicket), WgpuBackendError> {
-        let mut encoder = <Self as motionforge_gpu::Backend>::begin_frame(self, frame)?;
-        if let Err(error) =
-            <Self as motionforge_gpu::Backend>::execute_plan(self, plan, &mut encoder)
-        {
-            <Self as motionforge_gpu::Backend>::abort(self, encoder);
+        let mut encoder = <Self as fluxen_gpu::Backend>::begin_frame(self, frame)?;
+        if let Err(error) = <Self as fluxen_gpu::Backend>::execute_plan(self, plan, &mut encoder) {
+            <Self as fluxen_gpu::Backend>::abort(self, encoder);
             return Err(error);
         }
         let source = match self
@@ -747,16 +745,16 @@ impl WgpuBackend {
         {
             Some(source) => source.clone(),
             None => {
-                <Self as motionforge_gpu::Backend>::abort(self, encoder);
+                <Self as fluxen_gpu::Backend>::abort(self, encoder);
                 return Err(WgpuBackendError::UnknownBuffer { buffer });
             }
         };
         if let Err(error) = validate_range(source.size(), range.clone()) {
-            <Self as motionforge_gpu::Backend>::abort(self, encoder);
+            <Self as fluxen_gpu::Backend>::abort(self, encoder);
             return Err(error);
         }
         if !range.start.is_multiple_of(4) || !range.end.is_multiple_of(4) {
-            <Self as motionforge_gpu::Backend>::abort(self, encoder);
+            <Self as fluxen_gpu::Backend>::abort(self, encoder);
             return Err(WgpuBackendError::StorageBufferCopyAlignment);
         }
         let source_size = source.size();
@@ -767,11 +765,11 @@ impl WgpuBackend {
         let mut ticket = match self.prepare_buffer_readback(&mut encoder, &source, range) {
             Ok(ticket) => ticket,
             Err(error) => {
-                <Self as motionforge_gpu::Backend>::abort(self, encoder);
+                <Self as fluxen_gpu::Backend>::abort(self, encoder);
                 return Err(error);
             }
         };
-        let submission = <Self as motionforge_gpu::Backend>::submit(self, encoder)?;
+        let submission = <Self as fluxen_gpu::Backend>::submit(self, encoder)?;
         self.arm_buffer_readback(&mut ticket);
         Ok((submission, ticket))
     }

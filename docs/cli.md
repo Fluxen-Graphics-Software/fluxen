@@ -1,7 +1,7 @@
-# MotionForge CLI
+# Fluxen CLI
 
-`mforge` is the host application for composing and rendering MotionForge graphs. It parses media
-and graph options, lowers operations to `motionforge::graph::RenderGraph`, and reuses one
+`mforge` is the host application for composing and rendering Fluxen graphs. It parses media
+and graph options, lowers operations to `fluxen::graph::RenderGraph`, and reuses one
 `GraphSession` for the render. The CLI does not introduce a second processing API.
 
 Set `WGPU_BACKEND=metal` on macOS or `WGPU_BACKEND=vulkan` on a machine with Vulkan to
@@ -67,7 +67,7 @@ mforge -i plate=still:plate.png -i title=still:title.png -i matte=labels:regions
 
 The matte selects the nearest source label after fit and translation. Exact halfway positions
 select the pixel to the right or below. Pixels outside the fitted matte contribute zero coverage,
-including when class `0` is selected. MotionForge accepts successful version 1 label artifacts,
+including when class `0` is selected. Fluxen accepts successful version 1 label artifacts,
 with a combined label payload size up to 64 MiB. With the `blend` command, add
 `--mask regions.mflabel --mask-channel labels --mask-label 4294967295` to the two still inputs.
 
@@ -101,7 +101,7 @@ extends outside the input.
 
 ## Scientific region measurements
 
-Build the CLI with `cargo build -p motionforge-cli --features scientific` to enable CPU
+Build the CLI with `cargo build -p fluxen-cli --features scientific` to enable CPU
 region measurements.
 
 ```sh
@@ -118,7 +118,7 @@ and refuses to overwrite an existing destination.
 
 ## Model-bound ONNX tensors
 
-Build with `cargo build -p motionforge-cli --features onnx` and make a compatible ONNX Runtime
+Build with `cargo build -p fluxen-cli --features onnx` and make a compatible ONNX Runtime
 available. Set `MOTIONFORGE_ONNX_RUNTIME` to its dynamic library if it needs an explicit path.
 
 ```sh
@@ -457,7 +457,7 @@ are recorded in the task audit. Reproduce on macOS with Metal using:
 
 ```sh
 WGPU_BACKEND=metal MOTIONFORGE_REQUIRE_GPU=1 python3 scripts/run_with_timeout.py \
-  --timeout-seconds 1800 -- cargo run --release -p motionforge-benchmarks --bin session_roi_readback
+  --timeout-seconds 1800 -- cargo run --release -p fluxen-benchmarks --bin session_roi_readback
 ```
 
 For repeated TUI previews with exactly one `still:` PNG input, the TUI keeps a one-entry decoded

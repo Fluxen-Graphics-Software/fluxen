@@ -1,4 +1,4 @@
-use motionforge_core::{
+use fluxen_core::{
     CancellationToken, FrameContinuity, FrameTimeline, Progress, ProgressReporter, TimelineError,
 };
 
@@ -108,7 +108,7 @@ impl<S: FrameStream> FrameStream for TimelineStream<S> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use motionforge_core::{AlphaMode, ColorMetadata, ColorSpace};
+    use fluxen_core::{AlphaMode, ColorMetadata, ColorSpace};
 
     struct OneFrame;
 

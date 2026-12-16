@@ -1,13 +1,13 @@
 [package]
-name = "motionforge-onnx"
-description = "Optional ONNX inference adapter for MotionForge-owned tensors."
+name = "fluxen-onnx"
+description = "Optional ONNX inference adapter for Fluxen-owned tensors."
 version.workspace = true
 edition.workspace = true
 license.workspace = true
 repository.workspace = true
 
 [lib]
-name = "motionforge_onnx"
+name = "fluxen_onnx"
 path = "lib.rs"
 
 [features]
@@ -18,13 +18,13 @@ tensorrt = ["ort/tensorrt"]
 webgpu = ["ort/webgpu"]
 
 [dependencies]
-motionforge-core.workspace = true
-motionforge-gpu.workspace = true
+fluxen-core.workspace = true
+fluxen-gpu.workspace = true
 bytemuck.workspace = true
 ort = { version = "2.0.0-rc.15", default-features = false, features = ["std", "ndarray", "load-dynamic", "api-27"] }
 sha2 = "0.10"
 thiserror.workspace = true
 
 [dev-dependencies]
-motionforge-gpu.workspace = true
-motionforge-wgpu.workspace = true
+fluxen-gpu.workspace = true
+fluxen-wgpu.workspace = true

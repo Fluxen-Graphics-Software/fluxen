@@ -1,20 +1,20 @@
 [package]
-name = "motionforge-metal"
-description = "Native Metal backend for MotionForge on macOS."
+name = "fluxen-metal"
+description = "Native Metal backend for Fluxen on macOS."
 version.workspace = true
 edition.workspace = true
 license.workspace = true
 repository.workspace = true
 
 [lib]
-name = "motionforge_metal"
+name = "fluxen_metal"
 path = "backend.rs"
 
 [dependencies]
-motionforge-core.workspace = true
-motionforge-gpu.workspace = true
-motionforge-metal-sys.workspace = true
+fluxen-core.workspace = true
+fluxen-gpu.workspace = true
+fluxen-metal-sys.workspace = true
 naga.workspace = true
 
 [dev-dependencies]
-motionforge-algorithms.workspace = true
+fluxen-algorithms.workspace = true

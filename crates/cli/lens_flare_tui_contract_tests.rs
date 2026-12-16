@@ -6,9 +6,7 @@ use std::{
 };
 
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
-use motionforge::algorithms::{
-    FlareColor, FlareElement, FlareElementId, FlareElementSpec, FlareSource,
-};
+use fluxen::algorithms::{FlareColor, FlareElement, FlareElementId, FlareElementSpec, FlareSource};
 use ratatui::{Terminal, backend::TestBackend};
 
 use super::{App, CanvasViewport, draw};

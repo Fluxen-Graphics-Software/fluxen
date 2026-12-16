@@ -14,7 +14,7 @@ Test-only scope:
 - replace implementation-shape assertions with observable behavior and complete graph contracts;
 - add independent CPU references for GPU output checks, including non-aligned dimensions and
   alpha/color metadata cases;
-- keep public integration tests dependent on `motionforge` only;
+- keep public integration tests dependent on `fluxen` only;
 - make adapter, FFmpeg, and platform prerequisites explicit rather than silently treating an
   unexecuted quality gate as a pass;
 - use deterministic fixtures, bounded inputs, explicit tolerances, and failure messages.

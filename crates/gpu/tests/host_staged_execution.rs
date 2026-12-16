@@ -1,8 +1,8 @@
-use motionforge_core::{
+use fluxen_core::{
     AlphaMode, ColorMetadata, ColorSpace, FrameDesc, ScalarType, TensorLayout, TextureDesc,
     TextureUsage, Timestamp,
 };
-use motionforge_gpu::{
+use fluxen_gpu::{
     Backend, ComputePass, ExternalInferencePass, ExternalOperationIdentity, ExternalPassExecutor,
     ExternalResourceLease, ExternalTensorBinding, HostTensorBridge, HostTensorPayload,
     InferencePlacement as GraphInferencePlacement, PlanStep, ProviderKind, ProviderPolicy,
@@ -34,7 +34,7 @@ fn tensor_descriptor() -> TensorDescriptor {
     }
 }
 
-fn graph() -> motionforge_gpu::RenderPlan {
+fn graph() -> fluxen_gpu::RenderPlan {
     let mut graph = RenderGraph::new();
     let texture_desc = TextureDesc::rgba32_float_2d(
         2,
@@ -159,25 +159,25 @@ struct TestBridge {
 }
 
 impl HostTensorBridge<TraceBackend> for TestBridge {
-    type Error = motionforge_gpu::TraceError;
+    type Error = fluxen_gpu::TraceError;
 
     fn read_tensor(
         &mut self,
         _backend: &mut TraceBackend,
-        conversion: &motionforge_gpu::TensorConversionExecution,
+        conversion: &fluxen_gpu::TensorConversionExecution,
     ) -> Result<HostTensorPayload, Self::Error> {
         let bytes = (0..8_u32)
             .flat_map(|value| (value as f32).to_ne_bytes())
             .collect::<Vec<_>>();
         self.reads.push((conversion.label.clone(), bytes.clone()));
         HostTensorPayload::new(conversion.tensor, conversion.tensor_desc.clone(), bytes)
-            .map_err(|_error| motionforge_gpu::TraceError)
+            .map_err(|_error| fluxen_gpu::TraceError)
     }
 
     fn write_tensor(
         &mut self,
         _backend: &mut TraceBackend,
-        conversion: &motionforge_gpu::TensorConversionExecution,
+        conversion: &fluxen_gpu::TensorConversionExecution,
         payload: &HostTensorPayload,
         _encoder: &mut <TraceBackend as Backend>::Encoder,
     ) -> Result<(), Self::Error> {
@@ -191,7 +191,7 @@ impl HostTensorBridge<TraceBackend> for TestBridge {
 struct AddOneExecutor;
 
 impl ExternalPassExecutor for AddOneExecutor {
-    type Error = motionforge_gpu::TraceError;
+    type Error = fluxen_gpu::TraceError;
 
     fn execute(
         &mut self,
@@ -218,7 +218,7 @@ impl ExternalPassExecutor for AddOneExecutor {
             .collect::<Vec<_>>();
         Ok(vec![
             HostTensorPayload::from_binding(output_binding, bytes)
-                .map_err(|_error| motionforge_gpu::TraceError)?,
+                .map_err(|_error| fluxen_gpu::TraceError)?,
         ])
     }
 }

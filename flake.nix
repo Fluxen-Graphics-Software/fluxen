@@ -1,5 +1,5 @@
 {
-  description = "MotionForge — GPU-accelerated temporal video processing";
+  description = "Fluxen — GPU-accelerated temporal video processing";
 
   inputs.nixpkgs.url = "github:NixOS/nixpkgs/nixpkgs-unstable";
 
@@ -47,8 +47,8 @@
             if [ -z "''${ORT_DYLIB_PATH:-}" ] && [ -n "''${MOTIONFORGE_ONNX_RUNTIME:-}" ]; then
               export ORT_DYLIB_PATH="$MOTIONFORGE_ONNX_RUNTIME"
             fi
-            echo "motionforge ONNX Runtime: ''${MOTIONFORGE_ONNX_RUNTIME:-unavailable}"
-            echo "motionforge dev shell — ffmpeg $(pkg-config --modversion libavcodec 2>/dev/null || echo '?') (libavcodec)"
+            echo "fluxen ONNX Runtime: ''${MOTIONFORGE_ONNX_RUNTIME:-unavailable}"
+            echo "fluxen dev shell — ffmpeg $(pkg-config --modversion libavcodec 2>/dev/null || echo '?') (libavcodec)"
           '';
         };
       });

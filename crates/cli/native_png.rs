@@ -10,7 +10,7 @@ use std::{
 };
 
 use clap::Parser;
-use motionforge::{
+use fluxen::{
     GraphOutputValue, GraphSession,
     algorithms::BlendMode,
     graph::{GraphOutputs, GraphSessionInput, OutputBinding, OutputResource},

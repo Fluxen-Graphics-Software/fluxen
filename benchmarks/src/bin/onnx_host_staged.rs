@@ -1,4 +1,4 @@
-use motionforge::{
+use fluxen::{
     AlphaMode, ColorMetadata, ColorSpace, ComputePass, ExternalInferencePass, FrameDesc, OnnxModel,
     Pass, ProviderKind, ProviderPolicy, RenderGraph, RuntimeConfig, ScalarType, SegmentedExecutor,
     TensorConversionKind, TensorConversionPass, TensorConversionPlacement, TensorDescriptor,
@@ -12,7 +12,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-use motionforge::{
+use fluxen::{
     graph::HostTensorPayload,
     inference::{OnnxExternalExecutor, TensorBinding},
 };
@@ -87,7 +87,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
     let input_values = input_values();
     let node = InferenceNode::new(TensorBinding::new("input", TensorLayout::NHWC)?)
         .with_output(TensorBinding::new("output", TensorLayout::NHWC)?)
-        .with_placement(motionforge::inference::InferencePlacement::HostStaging)
+        .with_placement(fluxen::inference::InferencePlacement::HostStaging)
         .with_provider_policy(ProviderPolicy::required(ProviderKind::Cpu));
 
     benchmark_provider(&model, &node, &input_values)?;
@@ -309,9 +309,9 @@ fn build_graph(
     model: &OnnxModel,
 ) -> Result<
     (
-        motionforge::RenderPlan,
-        motionforge::TextureId,
-        motionforge::graph::TensorId,
+        fluxen::RenderPlan,
+        fluxen::TextureId,
+        fluxen::graph::TensorId,
     ),
     Box<dyn std::error::Error>,
 > {
@@ -324,7 +324,7 @@ fn build_graph(
     let output = graph.create_texture(image)?;
     let input_tensor = graph.create_tensor(TensorResource::new("input", tensor.clone()))?;
     let final_tensor = graph.create_tensor(TensorResource::new("final", tensor.clone()))?;
-    let prefix_shader = motionforge::ShaderId::new("motionforge.bench.onnx.prefix");
+    let prefix_shader = fluxen::ShaderId::new("motionforge.bench.onnx.prefix");
     graph.register_wgsl(prefix_shader.clone(), IDENTITY_SHADER)?;
     graph.add_compute_pass(ComputePass {
         label: "benchmark.prefix".into(),
@@ -363,7 +363,7 @@ fn build_graph(
             upload_copies: 1,
         },
     })?;
-    let suffix_shader = motionforge::ShaderId::new("motionforge.bench.onnx.suffix");
+    let suffix_shader = fluxen::ShaderId::new("motionforge.bench.onnx.suffix");
     graph.register_wgsl(suffix_shader.clone(), IDENTITY_SHADER)?;
     graph.add_compute_pass(ComputePass {
         label: "benchmark.suffix".into(),
@@ -389,7 +389,7 @@ fn build_graph(
 fn benchmark_graph_provider(
     executor: &mut OnnxExternalExecutor,
     pass: &ExternalInferencePass,
-    input: motionforge::graph::TensorId,
+    input: fluxen::graph::TensorId,
     descriptor: TensorDescriptor,
     values: &[f32],
 ) -> Result<(), Box<dyn std::error::Error>> {
@@ -455,7 +455,7 @@ fn checksum_bytes(bytes: &[u8]) -> u64 {
 }
 
 fn validate_outputs(
-    outputs: &[motionforge::graph::HostTensorPayload],
+    outputs: &[fluxen::graph::HostTensorPayload],
     input: &[f32],
 ) -> Result<(), Box<dyn std::error::Error>> {
     if outputs.len() != 2 {
@@ -562,7 +562,7 @@ fn median_u128(values: &mut [u128]) -> u128 {
     values[values.len() / 2]
 }
 
-fn checksum(outputs: &[motionforge::graph::HostTensorPayload]) -> u64 {
+fn checksum(outputs: &[fluxen::graph::HostTensorPayload]) -> u64 {
     outputs
         .iter()
         .flat_map(|output| output.bytes().iter())

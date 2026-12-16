@@ -3,12 +3,12 @@
 //! Algorithms in this crate describe work in terms of neutral MotionForge resources. They do
 //! not own a wgpu device and can provide a deterministic host reference for validation.
 
-use motionforge_core::{
+use fluxen_core::{
     AlphaMode, BorderPolicy, BufferDesc, BufferUsage, ColorMetadata, ColorSpace, Extent, ImageDesc,
     MotionFieldDesc, MotionVectorConvention, PixelFormat, ResourceDimension, TextureDesc,
     TextureUsage, TileGrid, TileGridError, TileShape,
 };
-use motionforge_gpu::{
+use fluxen_gpu::{
     Access, BufferBinding, BufferId, ComputePass, GraphError, MixedComputePass, RenderGraph,
     ShaderId, TextureId,
 };
@@ -186,7 +186,7 @@ impl DenseMotionField {
         MotionFieldDesc::new(
             Extent::new_2d(self.width, self.height),
             MotionVectorConvention::ReferenceToCurrent,
-            motionforge_core::MotionVectorUnits::PixelsPerFrame,
+            fluxen_core::MotionVectorUnits::PixelsPerFrame,
         )
         .expect("dense motion fields are created with non-zero extents")
     }
@@ -1187,7 +1187,7 @@ impl Sobel {
         {
             return Err(GraphError::UnsupportedTextureFormat { texture: input });
         }
-        let output = graph.create_texture(motionforge_core::TextureDesc::rgba8_2d(
+        let output = graph.create_texture(fluxen_core::TextureDesc::rgba8_2d(
             input_desc.extent.width,
             input_desc.extent.height,
             TextureUsage::SAMPLED | TextureUsage::STORAGE,

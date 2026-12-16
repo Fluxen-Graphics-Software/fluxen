@@ -1,15 +1,15 @@
-use motionforge_algorithms::{
+use fluxen_algorithms::{
     BrightnessContrast, ColorGrade, Curves, Exposure, Gamma, GaussianBlur, HueRotate, Levels,
     LiftGammaGain, Lut3d, Saturation, Sharpen, Vibrance, WhiteBalance,
 };
-use motionforge_core::{Extent, TextureDesc, TextureUsage};
-use motionforge_fx::{
+use fluxen_core::{Extent, TextureDesc, TextureUsage};
+use fluxen_fx::{
     BrightnessContrastEffect, ColorGradeEffect, CurvesEffect, DispatchShape, EffectChain,
     ExposureEffect, GammaEffect, GaussianBlurEffect, HueRotateEffect, LevelsEffect,
     LiftGammaGainEffect, Lut3dEffect, SaturationEffect, ShaderEffect, SharpenEffect,
     VibranceEffect, WhiteBalanceEffect,
 };
-use motionforge_gpu::{Pass, RenderGraph};
+use fluxen_gpu::{Pass, RenderGraph};
 
 #[test]
 fn color_effects_compose_as_portable_graph_nodes() {
@@ -208,14 +208,14 @@ fn shader_effect_builds_a_3d_dispatch_through_the_public_effect_contract() {
     assert_ne!(output, input);
     assert_eq!(plan.passes().len(), 1);
     let workgroups = match &plan.passes()[0] {
-        motionforge_gpu::Pass::Compute(pass) => pass.workgroups,
-        motionforge_gpu::Pass::Upload { .. }
-        | motionforge_gpu::Pass::BufferUpload { .. }
-        | motionforge_gpu::Pass::BufferCompute(_)
-        | motionforge_gpu::Pass::IndirectBufferCompute(_)
-        | motionforge_gpu::Pass::MixedCompute(_)
-        | motionforge_gpu::Pass::ExternalInference(_)
-        | motionforge_gpu::Pass::CopyTexture { .. } => panic!("expected a compute pass"),
+        fluxen_gpu::Pass::Compute(pass) => pass.workgroups,
+        fluxen_gpu::Pass::Upload { .. }
+        | fluxen_gpu::Pass::BufferUpload { .. }
+        | fluxen_gpu::Pass::BufferCompute(_)
+        | fluxen_gpu::Pass::IndirectBufferCompute(_)
+        | fluxen_gpu::Pass::MixedCompute(_)
+        | fluxen_gpu::Pass::ExternalInference(_)
+        | fluxen_gpu::Pass::CopyTexture { .. } => panic!("expected a compute pass"),
     };
     assert_eq!(workgroups, [3, 3, 3]);
 }

@@ -1,4 +1,4 @@
-use motionforge_core::{
+use fluxen_core::{
     Axis, AxisSet, AxisType, PhysicalCalibration, ScalarType, TensorDesc, TensorLayout, Unit,
 };
 

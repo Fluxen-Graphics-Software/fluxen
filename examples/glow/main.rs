@@ -1,16 +1,16 @@
 use std::path::{Path, PathBuf};
 
-use motionforge::algorithms::{Glow, GlowMode};
-use motionforge::graph::{
+use fluxen::algorithms::{Glow, GlowMode};
+use fluxen::graph::{
     GlowNode, GraphInputs, GraphOutputs, GraphSessionInput, InputBinding, InputResource,
     OutputBinding, OutputResource, RenderGraph,
 };
-use motionforge::io::{
+use fluxen::io::{
     Error, FrameEnvelope, FramePayload, FrameSink, FrameWriter, Output, PackedImage, Result,
     StillImageFormat,
 };
-use motionforge::prelude::{AlphaMode, ColorMetadata, ColorSpace};
-use motionforge::{GraphOutputValue, GraphSession};
+use fluxen::prelude::{AlphaMode, ColorMetadata, ColorSpace};
+use fluxen::{GraphOutputValue, GraphSession};
 
 fn main() -> Result<()> {
     let output = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("glow/output");

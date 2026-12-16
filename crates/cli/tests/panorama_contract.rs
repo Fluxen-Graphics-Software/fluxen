@@ -8,7 +8,7 @@ use std::{
     time::{SystemTime, UNIX_EPOCH},
 };
 
-use motionforge::io::{FrameRate, FrameSequence, FrameStream, Input};
+use fluxen::io::{FrameRate, FrameSequence, FrameStream, Input};
 
 struct TestDirectory(PathBuf);
 

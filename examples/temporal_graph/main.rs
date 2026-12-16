@@ -2,7 +2,7 @@
 
 use std::{fs, path::PathBuf};
 
-use motionforge::{
+use fluxen::{
     AlphaMode, ColorMetadata, ColorSpace, ComputePass, DiscontinuityPolicy, Error, FrameDesc,
     FrameEnvelope, FramePayload, FrameRate, FrameSink, FrameWriter, GraphSession, ImageBuffer,
     Output, RenderGraph, Result, SequenceFormat, ShaderId, TemporalRequirements, TextureDesc,

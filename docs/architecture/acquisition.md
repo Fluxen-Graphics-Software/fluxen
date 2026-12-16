@@ -1,6 +1,6 @@
 # Vendor Camera and Image Acquisition
 
-**Status: proposed host integration.** The MotionForge media IO currently supports file/video transport; no production camera or microscope acquisition API was found. Live controls in the supplied Python prototype are simulated.
+**Status: proposed host integration.** The Fluxen media IO currently supports file/video transport; no production camera or microscope acquisition API was found. Live controls in the supplied Python prototype are simulated.
 
 ## System boundary
 
@@ -20,7 +20,7 @@ flowchart LR
     Buffer -->|dropped-frame / backpressure events| UI
 ```
 
-MotionForge may receive captured images through existing explicit input/session contracts. It must not enumerate devices, load vendor SDKs or submit graph work from a camera callback.
+Fluxen may receive captured images through existing explicit input/session contracts. It must not enumerate devices, load vendor SDKs or submit graph work from a camera callback.
 
 ## Adapter responsibilities
 
@@ -70,4 +70,4 @@ For unreliable or closed vendor runtimes, prefer a worker process with a narrow 
 - Bounded-queue test: verify exact maximum resident frame/byte count and observable backpressure or declared drop events.
 - Lifecycle test: stop/restart releases resources once, increments capture generation, and does not merge clock domains.
 - Hardware qualification on named vendor/model, SDK, OS and driver: verify pixel formats, ordering, timestamps, acquisition metadata, loss counters, shutdown and error recovery.
-- End-to-end: captured frames bind into a composed MotionForge graph, output matches an independent reference, and acquisition metadata survives in a run manifest.
+- End-to-end: captured frames bind into a composed Fluxen graph, output matches an independent reference, and acquisition metadata survives in a run manifest.

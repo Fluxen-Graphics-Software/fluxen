@@ -3,9 +3,9 @@
 #[path = "../support.rs"]
 mod support;
 
-use motionforge::graph::WarpNode;
-use motionforge::io::Result;
-use motionforge::{
+use fluxen::graph::WarpNode;
+use fluxen::io::Result;
+use fluxen::{
     AffineWarp, BilinearTranslationWarp, ProjectiveWarp, TranslationWarp, warp_rgba8_affine,
     warp_rgba8_bilinear_translation, warp_rgba8_projective, warp_rgba8_translation,
 };

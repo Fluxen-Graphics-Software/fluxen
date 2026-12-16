@@ -15,4 +15,4 @@ path through one 896×896 synthetic scene:
 
 Every adjacent pair overlaps by 320 pixels. The deterministic texture makes translation
 registration observable; distinct colored markers identify scene corners, and high-contrast
-features cross all capture seams. The fixtures are synthetic and created for MotionForge.
+features cross all capture seams. The fixtures are synthetic and created for Fluxen.

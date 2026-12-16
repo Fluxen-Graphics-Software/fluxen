@@ -1,10 +1,10 @@
 //! Exact graph geometry for localized Viewer regional execution.
 
 use crate::graph_build::{GraphBuildError, Result};
-use motionforge::Roi;
-use motionforge::algorithms::AffineWarp;
-use motionforge::graph::{AffineWarpNode, RenderGraph, TextureId};
-use motionforge::prelude::{
+use fluxen::Roi;
+use fluxen::algorithms::AffineWarp;
+use fluxen::graph::{AffineWarpNode, RenderGraph, TextureId};
+use fluxen::prelude::{
     Extent, FrameDesc, PixelFormat, ResourceDimension, TextureDesc, TextureUsage,
 };
 
@@ -127,9 +127,9 @@ fn contained_end(region: Roi, extent: Extent) -> Option<(u32, u32)> {
 mod tests {
     use super::*;
     use crate::filtergraph::{self, Syntax};
-    use motionforge::algorithms::Exposure;
-    use motionforge::graph::{ExposureNode, Pass, RenderPlan, SobelNode};
-    use motionforge::prelude::{AlphaMode, ColorMetadata, ColorSpace, Timestamp};
+    use fluxen::algorithms::Exposure;
+    use fluxen::graph::{ExposureNode, Pass, RenderPlan, SobelNode};
+    use fluxen::prelude::{AlphaMode, ColorMetadata, ColorSpace, Timestamp};
 
     fn frame(width: u32, height: u32) -> FrameDesc {
         FrameDesc {

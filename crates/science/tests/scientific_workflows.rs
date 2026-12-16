@@ -1,5 +1,5 @@
-use motionforge_core::{PhysicalCalibration, Unit};
-use motionforge_science::{
+use fluxen_core::{PhysicalCalibration, Unit};
+use fluxen_science::{
     BinaryMask, Connectivity, LabelImage, RegionTable,
     metrics::{MetricConfig, MetricError, boundary_f1, dice, evaluate, hausdorff, iou},
     registration::{
@@ -657,8 +657,7 @@ fn volume_components_are_connectivity_and_spacing_aware() {
 #[test]
 fn two_dimensional_components_remain_available_to_workflow_inputs() {
     let labels =
-        motionforge_science::connected_components(&mask(2, 2, &[(0, 0)]), Connectivity::Four)
-            .unwrap();
+        fluxen_science::connected_components(&mask(2, 2, &[(0, 0)]), Connectivity::Four).unwrap();
     assert_eq!(labels.labels(), &[1, 0, 0, 0]);
 }
 
@@ -680,7 +679,7 @@ fn workflow_configuration_rejects_invalid_physical_inputs_with_typed_errors() {
 
 #[test]
 fn fill_holes_retains_border_connected_background() {
-    use motionforge_science::{BinaryMask, fill_holes};
+    use fluxen_science::{BinaryMask, fill_holes};
     let mask = BinaryMask::from_bools(
         5,
         5,
@@ -698,7 +697,7 @@ fn fill_holes_retains_border_connected_background() {
 
 #[test]
 fn fill_holes_uses_four_connected_background() {
-    use motionforge_science::{BinaryMask, fill_holes};
+    use fluxen_science::{BinaryMask, fill_holes};
     let mask = BinaryMask::from_bools(
         3,
         3,
@@ -715,7 +714,7 @@ fn fill_holes_uses_four_connected_background() {
 
 #[test]
 fn object_contours_trace_external_rectangle_and_reject_singleton() {
-    use motionforge_science::{BinaryMask, object_contours};
+    use fluxen_science::{BinaryMask, object_contours};
     let mut values = vec![false; 49];
     for y in 1..=4 {
         for x in 1..=4 {
@@ -733,7 +732,7 @@ fn object_contours_trace_external_rectangle_and_reject_singleton() {
 
 #[test]
 fn object_contours_ignore_holes() {
-    use motionforge_science::{BinaryMask, object_contours};
+    use fluxen_science::{BinaryMask, object_contours};
     let mut values = vec![false; 49];
     for y in 1..=5 {
         for x in 1..=5 {
@@ -749,7 +748,7 @@ fn object_contours_ignore_holes() {
 
 #[test]
 fn object_contours_ignore_components_nested_in_holes() {
-    use motionforge_science::{BinaryMask, object_contours};
+    use fluxen_science::{BinaryMask, object_contours};
     let mut values = vec![false; 121];
     for y in 1..10 {
         for x in 1..10 {
@@ -775,7 +774,7 @@ fn object_contours_ignore_components_nested_in_holes() {
 
 #[test]
 fn object_contour_tracing_terminates_on_all_three_by_three_masks() {
-    use motionforge_science::{BinaryMask, object_contours};
+    use fluxen_science::{BinaryMask, object_contours};
     for bits in 0_u32..512 {
         let values = (0..9).map(|index| bits & (1 << index) != 0).collect();
         let mask = BinaryMask::from_bools(3, 3, values).unwrap();
@@ -788,7 +787,7 @@ fn object_contour_tracing_terminates_on_all_three_by_three_masks() {
 
 #[test]
 fn contour_area_describes_the_simplified_polygon() {
-    use motionforge_science::{BinaryMask, object_contours};
+    use fluxen_science::{BinaryMask, object_contours};
     for bits in 0_u32..65536 {
         let values = (0..16).map(|index| bits & (1 << index) != 0).collect();
         let mask = BinaryMask::from_bools(4, 4, values).unwrap();

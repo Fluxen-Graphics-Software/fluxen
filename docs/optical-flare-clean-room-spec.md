@@ -1,19 +1,19 @@
-# MotionForge Lens Flare Clean-Room Specification
+# Fluxen Lens Flare Clean-Room Specification
 
-This document defines an independent MotionForge lens-flare system inspired by publicly
+This document defines an independent Fluxen lens-flare system inspired by publicly
 documented user-visible behavior of commercial compositing tools. It is a feature specification,
 not a compatibility claim and not a reproduction of proprietary implementation details.
 
 ## Clean-room boundary
 
-MotionForge may implement independently:
+Fluxen may implement independently:
 
 - behavior described in public product pages, manuals, and tutorials;
 - generic lens-flare mathematics and image-processing techniques;
 - a new public API, shader implementation, preset format, and asset set;
 - deterministic tests based on mathematical fixtures and observable invariants.
 
-MotionForge must not copy:
+Fluxen must not copy:
 
 - source code, binaries, shaders, serialized presets, textures, photographs, UI artwork, or
   documentation text from any commercial product;
@@ -36,7 +36,7 @@ public Nuke documentation:
 - <https://video-copilot.gitbook.io/opticalflaresnuke/using-optical-flares-for-nuke/dynamic-triggering-and-automatic-animation-of-lens-objects>
 - <https://video-copilot.gitbook.io/opticalflaresnuke/using-optical-flares-for-nuke/lens-flare-obscuration>
 
-## MotionForge model
+## Fluxen model
 
 The public API should expose a declarative flare scene rather than a monolithic effect with dozens
 of unrelated fields:
@@ -77,7 +77,7 @@ Initial generic elements:
 
 Every element has a stable ID, normalized position along the flare axis, scale, rotation, color,
 opacity, blend mode, and optional procedural animation. The element stack is user-owned and
-serializable in a MotionForge-native format.
+serializable in a Fluxen-native format.
 
 ### Occlusion and tracking
 
@@ -128,7 +128,7 @@ The graph should be structured as:
 6. Alpha/luminance occlusion and mask positioning.
 7. Seeded shimmer, flicker, and border-trigger animation.
 8. 3D light projection contract, without coupling the effect to a scene engine.
-9. Public preset serialization using a MotionForge-owned schema and original example presets.
+9. Public preset serialization using a Fluxen-owned schema and original example presets.
 10. GPU benchmarks and quality fixtures across wgpu and Metal.
 
 The first implementation must remain a normal EffectNode and must not submit GPU work or access

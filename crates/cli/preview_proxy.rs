@@ -1,9 +1,9 @@
 //! Graph-local processing for the Viewer half-resolution policy.
 
 use crate::graph_build::{GraphBuildError, Result};
-use motionforge::ChannelRole;
-use motionforge::graph::{ComputePass, RenderGraph, ShaderId, TextureId};
-use motionforge::prelude::{
+use fluxen::ChannelRole;
+use fluxen::graph::{ComputePass, RenderGraph, ShaderId, TextureId};
+use fluxen::prelude::{
     AlphaMode, FrameDesc, ImageDesc, ImageKind, PixelFormat, ResourceDimension, TextureDesc,
     TextureUsage,
 };
@@ -94,9 +94,9 @@ pub(crate) fn add_half_resolution(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use motionforge::algorithms::Exposure;
-    use motionforge::graph::{ExposureNode, Pass, SobelNode};
-    use motionforge::prelude::{ColorMetadata, ColorSpace, Extent, Timestamp};
+    use fluxen::algorithms::Exposure;
+    use fluxen::graph::{ExposureNode, Pass, SobelNode};
+    use fluxen::prelude::{ColorMetadata, ColorSpace, Extent, Timestamp};
 
     fn frame(width: u32, height: u32, alpha_mode: AlphaMode) -> FrameDesc {
         FrameDesc {

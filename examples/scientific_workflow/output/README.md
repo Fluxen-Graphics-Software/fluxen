@@ -1,6 +1,6 @@
 # Generated scientific workflow artifacts
 
-Run `cargo run -p motionforge-examples --bin scientific-workflow` to create:
+Run `cargo run -p fluxen-examples --bin scientific-workflow` to create:
 
 - `metrics.json`: machine-readable segmentation, registration, tracking, and 3D contract values;
 - `regions-reference.csv`: calibrated 2D region measurements;

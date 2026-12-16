@@ -1,7 +1,7 @@
 //! Deterministic backend-neutral morphology references for packed RGBA8 images.
 
-use motionforge_core::{BorderPolicy, PixelFormat, ResourceDimension, TextureDesc, TextureUsage};
-use motionforge_gpu::{ComputePass, GraphError, RenderGraph, ShaderId, TextureId};
+use fluxen_core::{BorderPolicy, PixelFormat, ResourceDimension, TextureDesc, TextureUsage};
+use fluxen_gpu::{ComputePass, GraphError, RenderGraph, ShaderId, TextureId};
 
 use crate::{MORPHOLOGY_ARITHMETIC_WGSL, MORPHOLOGY_WGSL};
 

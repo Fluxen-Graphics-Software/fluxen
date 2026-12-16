@@ -5,10 +5,8 @@ use std::path::{Path, PathBuf};
 #[cfg(feature = "ome-zarr")]
 use std::fs;
 
-use motionforge_core::scientific::{
-    Axis, AxisSet, AxisType, PhysicalCalibration, ScalarType, Unit,
-};
-use motionforge_science::{ChunkShape, DatasetDesc};
+use fluxen_core::scientific::{Axis, AxisSet, AxisType, PhysicalCalibration, ScalarType, Unit};
+use fluxen_science::{ChunkShape, DatasetDesc};
 
 /// A complete scalar scientific dataset accepted by the narrow file adapters.
 #[derive(Clone, Debug, PartialEq)]
@@ -180,18 +178,18 @@ impl OmeZarrDataset {
     /// Reads one full encoded Zarr chunk and validates its fixed padded size.
     pub fn read_chunk(
         &self,
-        coord: motionforge_science::ChunkCoord,
-    ) -> Result<motionforge_science::Chunk, ScientificFormatError> {
+        coord: fluxen_science::ChunkCoord,
+    ) -> Result<fluxen_science::Chunk, ScientificFormatError> {
         let request = self.descriptor.chunk_request(self.chunk_shape, coord)?;
         let bytes = fs::read(self.root.join("0").join(chunk_file_name(coord.as_array())))?;
         validate_chunk_bytes(self.chunk_shape, coord, bytes.len())?;
-        Ok(motionforge_science::Chunk::from_bytes(request, bytes))
+        Ok(fluxen_science::Chunk::from_bytes(request, bytes))
     }
 
     /// Writes one full encoded Zarr chunk after validating its coordinate and size.
     pub fn write_chunk(
         &mut self,
-        coord: motionforge_science::ChunkCoord,
+        coord: fluxen_science::ChunkCoord,
         bytes: &[u8],
     ) -> Result<(), ScientificFormatError> {
         self.descriptor.chunk_request(self.chunk_shape, coord)?;
@@ -212,7 +210,7 @@ impl OmeZarrDataset {
     ) -> Result<ZarrExecutionReport, ScientificFormatError>
     where
         F: FnMut(
-            motionforge_science::ChunkRequest,
+            fluxen_science::ChunkRequest,
             &[u8],
             &mut Vec<u8>,
         ) -> Result<(), ScientificFormatError>,
@@ -248,13 +246,11 @@ pub enum ScientificFormatError {
     #[error("filesystem error: {0}")]
     Io(#[from] std::io::Error),
     #[error("dataset contract error: {0}")]
-    Dataset(#[from] motionforge_science::DatasetError),
+    Dataset(#[from] fluxen_science::DatasetError),
     #[error("scientific descriptor error: {0}")]
-    Descriptor(#[from] motionforge_core::scientific::ScientificDescriptorError),
+    Descriptor(#[from] fluxen_core::scientific::ScientificDescriptorError),
     #[error("unsupported scientific scalar type {actual:?}; only U16 is supported")]
-    UnsupportedScalar {
-        actual: motionforge_core::ScalarType,
-    },
+    UnsupportedScalar { actual: fluxen_core::ScalarType },
     #[error("scientific payload contains {actual} bytes, expected {expected}")]
     PayloadLength { expected: usize, actual: usize },
     #[error("scientific metadata is missing or invalid: {0}")]
@@ -270,7 +266,7 @@ pub enum ScientificFormatError {
     Tiff(String),
     #[error("OME-Zarr chunk {coord:?} contains {actual} bytes, expected {expected}")]
     ChunkPayload {
-        coord: motionforge_science::ChunkCoord,
+        coord: fluxen_science::ChunkCoord,
         expected: usize,
         actual: usize,
     },
@@ -550,7 +546,7 @@ fn validate_zarr_descriptor(
 #[cfg(feature = "ome-zarr")]
 fn validate_chunk_bytes(
     chunk_shape: ChunkShape,
-    coord: motionforge_science::ChunkCoord,
+    coord: fluxen_science::ChunkCoord,
     actual: usize,
 ) -> Result<(), ScientificFormatError> {
     let expected = elements(chunk_shape.as_array())?

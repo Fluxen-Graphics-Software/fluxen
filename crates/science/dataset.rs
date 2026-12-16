@@ -1,6 +1,6 @@
 use std::collections::{BTreeMap, HashMap, VecDeque};
 
-use motionforge_core::scientific::{AxisSet, AxisType, PhysicalCalibration, ScalarType};
+use fluxen_core::scientific::{AxisSet, AxisType, PhysicalCalibration, ScalarType};
 
 /// Errors returned by the logical scientific dataset contracts.
 #[derive(Clone, Debug, PartialEq)]

@@ -6,7 +6,7 @@ use std::{
     hash::{Hash, Hasher},
 };
 
-use motionforge_core::{ScalarType, TensorLayout};
+use fluxen_core::{ScalarType, TensorLayout};
 
 use crate::{
     InferencePlacement, ProviderKind, ProviderPolicy, TensorDescriptor, TensorId, TensorMemory,

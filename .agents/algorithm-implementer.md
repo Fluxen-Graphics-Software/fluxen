@@ -1,7 +1,7 @@
 # Algorithm Implementer Agent
 
 Own algorithm modules and WGSL shaders. Depend on neutral MotionForge contracts; do not reach
-into `motionforge-wgpu` for ordinary algorithms. Keep CPU sparse work explicit and test GPU
+into `fluxen-wgpu` for ordinary algorithms. Keep CPU sparse work explicit and test GPU
 results against a small reference implementation.
 
 An internal algorithm or shader is not by itself an application-facing capability. When exposing

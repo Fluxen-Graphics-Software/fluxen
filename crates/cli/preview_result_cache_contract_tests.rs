@@ -328,7 +328,7 @@ fn failed_render_after_source_change_does_not_preserve_old_entries() {
 #[cfg(target_os = "macos")]
 #[test]
 fn required_metal_still_preview_result_hit_matches_cpu_oracle_without_resubmission() {
-    use motionforge::{Exposure, exposure_rgba8, sobel_rgba8};
+    use fluxen::{Exposure, exposure_rgba8, sobel_rgba8};
 
     struct TemporaryDirectory(PathBuf);
     impl TemporaryDirectory {

@@ -1,7 +1,7 @@
 //! Native Viewer contracts for graph-resident half-resolution preview.
 
 use super::*;
-use motionforge::algorithms::{Exposure, exposure_rgba8};
+use fluxen::algorithms::{Exposure, exposure_rgba8};
 use std::path::Path;
 
 const WIDTH: u32 = 17;

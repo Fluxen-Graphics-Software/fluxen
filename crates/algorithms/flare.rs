@@ -2,7 +2,7 @@
 
 use std::fmt;
 
-use motionforge_core::PixelFormat;
+use fluxen_core::PixelFormat;
 
 /// Maximum number of independently positioned sources in one procedural pass.
 pub const MAX_FLARE_SOURCES: usize = 8;

@@ -1,6 +1,6 @@
 //! Shared graph bindings and diagnostics for Panorama layout readback.
 
-use motionforge::{
+use fluxen::{
     GraphOutputBatch, GraphOutputValue,
     algorithms::{PanoramaDiagnostics, PanoramaReadback},
     graph::{OutputBinding, OutputResource},

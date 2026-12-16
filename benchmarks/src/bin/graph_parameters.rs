@@ -1,8 +1,8 @@
-use motionforge::algorithms::{Exposure, exposure_rgba8};
-use motionforge::graph::{
+use fluxen::algorithms::{Exposure, exposure_rgba8};
+use fluxen::graph::{
     ExposureNode, GraphParameterSnapshot, GraphParameterUpdate, GraphParameterValue,
 };
-use motionforge::{
+use fluxen::{
     AlphaMode, ColorMetadata, ColorSpace, FrameDesc, GraphSession, RenderGraph, TextureDesc,
     TextureUsage, Timestamp,
 };
@@ -21,7 +21,7 @@ struct SampleConfig<'a> {
     height: u32,
     pixels: &'a [u8],
     expected: &'a [u8],
-    parameter: motionforge::graph::GraphParameterId,
+    parameter: fluxen::graph::GraphParameterId,
 }
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {

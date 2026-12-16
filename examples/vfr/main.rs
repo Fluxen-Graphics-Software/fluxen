@@ -2,7 +2,7 @@
 
 use std::path::PathBuf;
 
-use motionforge::{
+use fluxen::{
     AlphaMode, ColorMetadata, ColorSpace, FrameEnvelope, FramePayload, PackedImage, Result,
     TimeBase, VideoCodec, VideoPacketWriter,
 };

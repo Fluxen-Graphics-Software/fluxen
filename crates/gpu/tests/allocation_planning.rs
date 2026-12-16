@@ -1,4 +1,4 @@
-use motionforge_gpu::{
+use fluxen_gpu::{
     Access, AllocationAliasError, AllocationCapability, AllocationResource, AllocationReuseLevel,
     BufferBinding, BufferComputePass, BufferDesc, BufferUsage, ComputePass, RenderGraph,
     ResourceLifetime, ShaderId, TextureDesc, TextureUsage,
@@ -41,7 +41,7 @@ fn allocation_plan_assigns_texture_and_buffer_slots_deterministically() {
         })
         .unwrap();
     graph
-        .add_mixed_compute_pass(motionforge_gpu::MixedComputePass {
+        .add_mixed_compute_pass(fluxen_gpu::MixedComputePass {
             label: "second texture and buffer producer".into(),
             shader: ShaderId::new("test.allocation.second"),
             reads: vec![first_texture],
@@ -352,11 +352,10 @@ fn logical_alias_validation_rejects_overlap_and_incompatible_descriptors() {
 
 #[test]
 fn allocation_capability_status_never_uses_zero_for_unavailable_memory_aliasing() {
-    let unavailable = AllocationCapability::Unavailable(
-        motionforge_gpu::AllocationCapabilityUnavailable::Unsupported,
-    );
+    let unavailable =
+        AllocationCapability::Unavailable(fluxen_gpu::AllocationCapabilityUnavailable::Unsupported);
     assert_eq!(
-        motionforge_gpu::AllocationCapabilities::unavailable().physical_memory_aliasing,
+        fluxen_gpu::AllocationCapabilities::unavailable().physical_memory_aliasing,
         unavailable
     );
 }

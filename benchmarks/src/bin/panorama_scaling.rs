@@ -3,7 +3,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-use motionforge::{
+use fluxen::{
     Extent, FrameDesc, FrameRate, FrameSequence, FrameStream, Input, PixelFormat, TextureDesc,
     TextureUsage, Timestamp,
     algorithms::{PanoramaCanvas, PanoramaDiagnostics, PanoramaReadback},
@@ -270,7 +270,7 @@ fn benchmark_case(
 fn execute_layout(
     backend: &mut WgpuBackend,
     descriptor: &FrameDesc,
-    plan: &motionforge::RenderPlan,
+    plan: &fluxen::RenderPlan,
     request: &[OutputReadbackRequest],
     count: usize,
 ) -> Result<(Duration, PanoramaReadback), Box<dyn std::error::Error>> {

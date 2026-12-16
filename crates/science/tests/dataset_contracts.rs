@@ -1,7 +1,5 @@
-use motionforge_core::scientific::{
-    Axis, AxisSet, AxisType, PhysicalCalibration, ScalarType, Unit,
-};
-use motionforge_science::{
+use fluxen_core::scientific::{Axis, AxisSet, AxisType, PhysicalCalibration, ScalarType, Unit};
+use fluxen_science::{
     ChunkShape, DatasetDesc, DatasetError, InMemoryDataset, LabelTile, SchedulerConfig,
     SpatialBounds, TileOverlap, canonicalize_label_tiles,
 };

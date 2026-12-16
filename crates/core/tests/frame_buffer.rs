@@ -1,4 +1,4 @@
-use motionforge_core::{AlphaMode, ColorMetadata, ColorSpace, ImageBuffer, PixelFormat};
+use fluxen_core::{AlphaMode, ColorMetadata, ColorSpace, ImageBuffer, PixelFormat};
 
 #[test]
 fn image_buffer_accepts_user_owned_rgba8_bytes_without_media_features() {

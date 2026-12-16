@@ -1,5 +1,5 @@
-use motionforge_core::{Extent, PixelFormat, ResourceDimension, Roi, TextureDesc};
-use motionforge_gpu::{
+use fluxen_core::{Extent, PixelFormat, ResourceDimension, Roi, TextureDesc};
+use fluxen_gpu::{
     BufferId, GraphParameterError, HostTensorPayloadError, TensorConversionExecutionError,
     TensorConversionKind, TensorDescriptorError, TensorId, TensorLayout, TextureId,
 };
@@ -11,13 +11,13 @@ pub enum WgpuBackendError {
     /// The wgpu context could not be created.
     Context(String),
     /// The input frame descriptor is invalid.
-    InvalidFrame(motionforge_core::DescriptorError),
+    InvalidFrame(fluxen_core::DescriptorError),
     /// The persistent history descriptor is invalid.
-    InvalidHistoryDescriptor(motionforge_core::DescriptorError),
+    InvalidHistoryDescriptor(fluxen_core::DescriptorError),
     /// A persistent history ring must contain at least one slot.
     InvalidHistoryCapacity,
     /// A graph buffer descriptor is invalid.
-    InvalidBufferDescriptor(motionforge_core::DescriptorError),
+    InvalidBufferDescriptor(fluxen_core::DescriptorError),
     /// A graph resource is not available to the backend.
     UnknownTexture { texture: TextureId },
     /// A transient texture shared its allocation slot with another logical texture and cannot

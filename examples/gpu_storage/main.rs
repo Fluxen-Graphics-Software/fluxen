@@ -1,6 +1,6 @@
 use std::{fs, path::PathBuf};
 
-use motionforge::{
+use fluxen::{
     BufferBinding, BufferDesc, BufferRange, BufferUsage, ColorMetadata, ColorSpace, GraphSession,
     ImageBuffer,
     graph::{Access, MixedComputePass, RenderGraph, ShaderId},
@@ -130,6 +130,6 @@ fn main() -> Result<(), String> {
 fn color() -> ColorMetadata {
     ColorMetadata {
         color_space: ColorSpace::Srgb,
-        alpha_mode: motionforge::AlphaMode::Opaque,
+        alpha_mode: fluxen::AlphaMode::Opaque,
     }
 }

@@ -1,6 +1,6 @@
 use std::time::Instant;
 
-use motionforge::scientific::{BinaryMask, distance_transform};
+use fluxen::scientific::{BinaryMask, distance_transform};
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let samples = std::env::var("MOTIONFORGE_EDT_BENCH_SAMPLES")

@@ -1,7 +1,7 @@
 # Multifocus focus stack
 
 This example decodes all 15 original 1280×960 microscope JPEGs and attaches one configured
-`motionforge::graph::MultifocusNode` to the render graph. The node estimates adjacent transforms,
+`fluxen::graph::MultifocusNode` to the render graph. The node estimates adjacent transforms,
 finds a shared crop, uploads the original pixels, adds crop-aware GPU warps and six-level focus
 fusion, then applies sharpening at 1.0. Automatic cropping is enabled with a 1.5% inward margin;
 contrast enhancement is disabled.
@@ -15,7 +15,7 @@ executor.
 Run with:
 
 ```sh
-cargo run -p motionforge-examples --bin multifocus
+cargo run -p fluxen-examples --bin multifocus
 ```
 
 The command writes the library output, `output/registration.csv`, and a second output from the CLI

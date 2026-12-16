@@ -1,16 +1,14 @@
-use motionforge_core::{
+use fluxen_core::{
     AlphaMode, ColorMetadata, ColorSpace, FrameDesc, ScalarType, TextureDesc, TextureUsage,
     Timestamp,
 };
-use motionforge_gpu::{
+use fluxen_gpu::{
     ComputePass, RenderGraph, SegmentedEvent, SegmentedExecutor, ShaderId, TensorConversionKind,
     TensorConversionPass, TensorConversionPlacement, TensorDescriptor, TensorMemory,
     TensorResource, TensorShape,
 };
-use motionforge_onnx::{
-    OnnxExternalExecutor, OnnxModel, ProviderPolicy, RuntimeConfig, TensorLayout,
-};
-use motionforge_wgpu::{WgpuBackend, WgpuHostTensorBridge};
+use fluxen_onnx::{OnnxExternalExecutor, OnnxModel, ProviderPolicy, RuntimeConfig, TensorLayout};
+use fluxen_wgpu::{WgpuBackend, WgpuHostTensorBridge};
 use std::{fs, path::PathBuf};
 
 fn fixture_path() -> PathBuf {
@@ -230,9 +228,7 @@ fn real_wgpu_host_staging_invokes_onnx_and_uploads_provider_bytes() {
         .input("input", input_tensor)
         .output("output", tensor.clone())
         .output("sum", tensor.clone())
-        .provider(ProviderPolicy::required(
-            motionforge_onnx::ProviderKind::Cpu,
-        ))
+        .provider(ProviderPolicy::required(fluxen_onnx::ProviderKind::Cpu))
         .attach(&mut graph)
         .unwrap();
     let output_tensor = inference_outputs.tensor("output").unwrap();

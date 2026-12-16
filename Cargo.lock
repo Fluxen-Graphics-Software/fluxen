@@ -776,6 +776,155 @@ dependencies = [
 ]
 
 [[package]]
+name = "fluxen"
+version = "0.1.0"
+dependencies = [
+ "fluxen-algorithms",
+ "fluxen-core",
+ "fluxen-fx",
+ "fluxen-gpu",
+ "fluxen-io",
+ "fluxen-metal",
+ "fluxen-onnx",
+ "fluxen-science",
+ "fluxen-wgpu",
+]
+
+[[package]]
+name = "fluxen-algorithms"
+version = "0.1.0"
+dependencies = [
+ "fluxen-core",
+ "fluxen-gpu",
+ "naga",
+ "rayon-core",
+]
+
+[[package]]
+name = "fluxen-benchmarks"
+version = "0.1.0"
+dependencies = [
+ "fluxen",
+ "libc",
+ "opencv",
+]
+
+[[package]]
+name = "fluxen-cli"
+version = "0.1.0"
+dependencies = [
+ "clap",
+ "crossterm",
+ "fluxen",
+ "image",
+ "png",
+ "ratatui",
+ "ratatui-image",
+ "rustix 1.1.6",
+ "serde",
+ "serde_json",
+ "sha2",
+]
+
+[[package]]
+name = "fluxen-core"
+version = "0.1.0"
+
+[[package]]
+name = "fluxen-examples"
+version = "0.1.0"
+dependencies = [
+ "fluxen",
+ "serde_json",
+]
+
+[[package]]
+name = "fluxen-exr-sys"
+version = "0.1.0"
+dependencies = [
+ "cc",
+ "pkg-config",
+]
+
+[[package]]
+name = "fluxen-fx"
+version = "0.1.0"
+dependencies = [
+ "fluxen-algorithms",
+ "fluxen-core",
+ "fluxen-gpu",
+]
+
+[[package]]
+name = "fluxen-gpu"
+version = "0.1.0"
+dependencies = [
+ "fluxen-core",
+]
+
+[[package]]
+name = "fluxen-io"
+version = "0.1.0"
+dependencies = [
+ "exr",
+ "ffmpeg-next",
+ "fluxen-core",
+ "fluxen-exr-sys",
+ "fluxen-science",
+ "thiserror 2.0.20",
+ "tiff",
+]
+
+[[package]]
+name = "fluxen-metal"
+version = "0.1.0"
+dependencies = [
+ "fluxen-algorithms",
+ "fluxen-core",
+ "fluxen-gpu",
+ "fluxen-metal-sys",
+ "naga",
+]
+
+[[package]]
+name = "fluxen-metal-sys"
+version = "0.1.0"
+dependencies = [
+ "cc",
+]
+
+[[package]]
+name = "fluxen-onnx"
+version = "0.1.0"
+dependencies = [
+ "bytemuck",
+ "fluxen-core",
+ "fluxen-gpu",
+ "fluxen-wgpu",
+ "ort",
+ "sha2",
+ "thiserror 2.0.20",
+]
+
+[[package]]
+name = "fluxen-science"
+version = "0.1.0"
+dependencies = [
+ "fluxen-core",
+]
+
+[[package]]
+name = "fluxen-wgpu"
+version = "0.1.0"
+dependencies = [
+ "fluxen-algorithms",
+ "fluxen-core",
+ "fluxen-gpu",
+ "pollster",
+ "wgpu",
+]
+
+[[package]]
 name = "fnv"
 version = "1.0.7"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1311,155 +1460,6 @@ dependencies = [
  "log",
  "wasi",
  "windows-sys 0.61.2",
-]
-
-[[package]]
-name = "motionforge"
-version = "0.1.0"
-dependencies = [
- "motionforge-algorithms",
- "motionforge-core",
- "motionforge-fx",
- "motionforge-gpu",
- "motionforge-io",
- "motionforge-metal",
- "motionforge-onnx",
- "motionforge-science",
- "motionforge-wgpu",
-]
-
-[[package]]
-name = "motionforge-algorithms"
-version = "0.1.0"
-dependencies = [
- "motionforge-core",
- "motionforge-gpu",
- "naga",
- "rayon-core",
-]
-
-[[package]]
-name = "motionforge-benchmarks"
-version = "0.1.0"
-dependencies = [
- "libc",
- "motionforge",
- "opencv",
-]
-
-[[package]]
-name = "motionforge-cli"
-version = "0.1.0"
-dependencies = [
- "clap",
- "crossterm",
- "image",
- "motionforge",
- "png",
- "ratatui",
- "ratatui-image",
- "rustix 1.1.6",
- "serde",
- "serde_json",
- "sha2",
-]
-
-[[package]]
-name = "motionforge-core"
-version = "0.1.0"
-
-[[package]]
-name = "motionforge-examples"
-version = "0.1.0"
-dependencies = [
- "motionforge",
- "serde_json",
-]
-
-[[package]]
-name = "motionforge-exr-sys"
-version = "0.1.0"
-dependencies = [
- "cc",
- "pkg-config",
-]
-
-[[package]]
-name = "motionforge-fx"
-version = "0.1.0"
-dependencies = [
- "motionforge-algorithms",
- "motionforge-core",
- "motionforge-gpu",
-]
-
-[[package]]
-name = "motionforge-gpu"
-version = "0.1.0"
-dependencies = [
- "motionforge-core",
-]
-
-[[package]]
-name = "motionforge-io"
-version = "0.1.0"
-dependencies = [
- "exr",
- "ffmpeg-next",
- "motionforge-core",
- "motionforge-exr-sys",
- "motionforge-science",
- "thiserror 2.0.20",
- "tiff",
-]
-
-[[package]]
-name = "motionforge-metal"
-version = "0.1.0"
-dependencies = [
- "motionforge-algorithms",
- "motionforge-core",
- "motionforge-gpu",
- "motionforge-metal-sys",
- "naga",
-]
-
-[[package]]
-name = "motionforge-metal-sys"
-version = "0.1.0"
-dependencies = [
- "cc",
-]
-
-[[package]]
-name = "motionforge-onnx"
-version = "0.1.0"
-dependencies = [
- "bytemuck",
- "motionforge-core",
- "motionforge-gpu",
- "motionforge-wgpu",
- "ort",
- "sha2",
- "thiserror 2.0.20",
-]
-
-[[package]]
-name = "motionforge-science"
-version = "0.1.0"
-dependencies = [
- "motionforge-core",
-]
-
-[[package]]
-name = "motionforge-wgpu"
-version = "0.1.0"
-dependencies = [
- "motionforge-algorithms",
- "motionforge-core",
- "motionforge-gpu",
- "pollster",
- "wgpu",
 ]
 
 [[package]]

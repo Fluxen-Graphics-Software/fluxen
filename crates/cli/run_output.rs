@@ -4,8 +4,8 @@ use std::{
     sync::atomic::{AtomicU64, Ordering},
 };
 
-use motionforge::CancellationToken;
-use motionforge::io::{
+use fluxen::CancellationToken;
+use fluxen::io::{
     Error, FrameEnvelope, FrameRate, FrameSink, FrameWriter, Output, VideoCodec, VideoPacketWriter,
 };
 
@@ -431,7 +431,7 @@ impl RunOutput {
     pub(crate) fn finish_and_publish_audio(
         &mut self,
         source: &Path,
-        window: motionforge::io::AudioCopyWindow,
+        window: fluxen::io::AudioCopyWindow,
         cancellation: Option<&CancellationToken>,
     ) -> Result<(), Error> {
         self.finish_writer_with(FrameWriter::finish)?;
@@ -444,11 +444,11 @@ impl RunOutput {
     pub(crate) fn stage_audio(
         &mut self,
         source: &Path,
-        window: motionforge::io::AudioCopyWindow,
+        window: fluxen::io::AudioCopyWindow,
         cancellation: Option<&CancellationToken>,
     ) -> Result<(), Error> {
         self.stage_muxed_audio(cancellation, |video, muxed| {
-            motionforge::io::copy_video_audio_with_cancellation(
+            fluxen::io::copy_video_audio_with_cancellation(
                 video,
                 source,
                 muxed,
@@ -462,7 +462,7 @@ impl RunOutput {
     pub(crate) fn finish_and_publish_mixed_audio(
         &mut self,
         sources: &[PathBuf],
-        window: motionforge::io::AudioCopyWindow,
+        window: fluxen::io::AudioCopyWindow,
         cancellation: Option<&CancellationToken>,
     ) -> Result<(), Error> {
         self.finish_writer_with(FrameWriter::finish)?;
@@ -475,11 +475,11 @@ impl RunOutput {
     pub(crate) fn stage_mixed_audio(
         &mut self,
         sources: &[PathBuf],
-        window: motionforge::io::AudioCopyWindow,
+        window: fluxen::io::AudioCopyWindow,
         cancellation: Option<&CancellationToken>,
     ) -> Result<(), Error> {
         self.stage_muxed_audio(cancellation, |video, muxed| {
-            motionforge::io::mix_video_audio(video, sources, muxed, window, cancellation)
+            fluxen::io::mix_video_audio(video, sources, muxed, window, cancellation)
         })
     }
 
@@ -993,10 +993,10 @@ mod tests {
         sync::atomic::{AtomicU64, Ordering},
     };
 
-    use motionforge::io::{
+    use fluxen::io::{
         Error, FrameEnvelope, FrameRate, Output, PackedImage, SequenceFormat, VideoCodec,
     };
-    use motionforge::prelude::{AlphaMode, ColorMetadata, ColorSpace};
+    use fluxen::prelude::{AlphaMode, ColorMetadata, ColorSpace};
 
     use super::{RunOutput, RunOutputGroup};
 

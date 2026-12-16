@@ -1,7 +1,7 @@
 //! Optional ONNX inference for MotionForge-owned tensors.
 //!
 //! The crate deliberately keeps `ort` private. Applications should use the re-exported
-//! MotionForge types through the `motionforge::inference` facade module.
+//! MotionForge types through the `fluxen::inference` facade module.
 
 mod inference;
 mod tensor;

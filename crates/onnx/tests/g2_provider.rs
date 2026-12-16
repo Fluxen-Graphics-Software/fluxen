@@ -1,11 +1,11 @@
-use motionforge_core::TensorLayout as CoreTensorLayout;
-use motionforge_gpu::{
+use fluxen_core::TensorLayout as CoreTensorLayout;
+use fluxen_gpu::{
     ExternalInferencePass, ExternalTensorBinding, HostTensorPayload,
     InferencePlacement as GraphPlacement, Pass, ProviderKind as GraphProvider,
     ProviderPolicy as GraphProviderPolicy, RenderGraph, TensorDescriptor, TensorMemory,
     TensorResource, TensorShape,
 };
-use motionforge_onnx::{
+use fluxen_onnx::{
     InferenceError, InferenceNode, InferencePlacement as OnnxPlacement, ModelDescriptor,
     OnnxExternalExecutor, OnnxModel, ProviderCapabilities, RuntimeConfig, Tensor, TensorBinding,
 };
@@ -28,7 +28,7 @@ fn fixture_path_with_bias(label: &str, bias: f32) -> PathBuf {
 
 fn graph_tensor_descriptor() -> TensorDescriptor {
     TensorDescriptor {
-        scalar: motionforge_core::ScalarType::F32,
+        scalar: fluxen_core::ScalarType::F32,
         shape: TensorShape::Static(vec![1, 1, 2, 1]),
         layout: CoreTensorLayout::NHWC,
         strides: vec![8, 8, 4, 4],
@@ -170,7 +170,7 @@ fn real_models_share_one_runtime_and_keep_independent_sessions() {
 
     let input = Tensor::f32(
         vec![1, 1, 2, 1],
-        motionforge_onnx::TensorLayout::NHWC,
+        fluxen_onnx::TensorLayout::NHWC,
         vec![-2.0, 2.0],
     )
     .unwrap();
@@ -190,29 +190,29 @@ fn real_models_share_one_runtime_and_keep_independent_sessions() {
 
 #[test]
 fn runtime_policy_is_explicit_and_cpu_is_not_claimed_without_a_loaded_runtime() {
-    let capabilities = ProviderCapabilities::unavailable([motionforge_onnx::ProviderKind::Cpu]);
+    let capabilities = ProviderCapabilities::unavailable([fluxen_onnx::ProviderKind::Cpu]);
     assert!(
         capabilities
             .supported()
-            .contains(&motionforge_onnx::ProviderKind::Cpu)
+            .contains(&fluxen_onnx::ProviderKind::Cpu)
     );
     assert!(capabilities.available().is_empty());
     assert_eq!(
         RuntimeConfig::from_env().unwrap().provider_policy,
-        motionforge_onnx::ProviderPolicy::Auto
+        fluxen_onnx::ProviderPolicy::Auto
     );
 }
 
 #[test]
 fn model_identity_includes_model_and_signature() {
     let model = ModelDescriptor::from_bytes("fixture", b"model");
-    let input = TensorBinding::new("input", motionforge_onnx::TensorLayout::NHWC).unwrap();
+    let input = TensorBinding::new("input", fluxen_onnx::TensorLayout::NHWC).unwrap();
     let node = InferenceNode::new(input)
-        .with_output(TensorBinding::new("output", motionforge_onnx::TensorLayout::NHWC).unwrap());
+        .with_output(TensorBinding::new("output", fluxen_onnx::TensorLayout::NHWC).unwrap());
     let identity = model.operation_identity(&node);
     assert_eq!(identity.model_hash, *model.model_hash().as_bytes());
     assert_ne!(identity.signature_hash, [0; 32]);
-    assert_eq!(identity.runtime_abi, motionforge_onnx::RUNTIME_ABI);
+    assert_eq!(identity.runtime_abi, fluxen_onnx::RUNTIME_ABI);
 }
 
 #[test]
@@ -220,9 +220,7 @@ fn provider_adapter_is_an_external_executor_and_preserves_host_staging() {
     let model_path = fixture_path("adapter");
     let config = RuntimeConfig {
         runtime_path: std::env::var_os("MOTIONFORGE_ONNX_RUNTIME").map(PathBuf::from),
-        provider_policy: motionforge_onnx::ProviderPolicy::required(
-            motionforge_onnx::ProviderKind::Cpu,
-        ),
+        provider_policy: fluxen_onnx::ProviderPolicy::required(fluxen_onnx::ProviderKind::Cpu),
         require_runtime: false,
     };
     let result = OnnxModel::load(&model_path, config);
@@ -230,13 +228,12 @@ fn provider_adapter_is_an_external_executor_and_preserves_host_staging() {
         let _ = fs::remove_file(model_path);
         return;
     };
-    let node = InferenceNode::new(
-        TensorBinding::new("input", motionforge_onnx::TensorLayout::NHWC).unwrap(),
-    )
-    .with_output(TensorBinding::new("output", motionforge_onnx::TensorLayout::NHWC).unwrap())
-    .with_placement(OnnxPlacement::HostStaging);
+    let node =
+        InferenceNode::new(TensorBinding::new("input", fluxen_onnx::TensorLayout::NHWC).unwrap())
+            .with_output(TensorBinding::new("output", fluxen_onnx::TensorLayout::NHWC).unwrap())
+            .with_placement(OnnxPlacement::HostStaging);
     let adapter = OnnxExternalExecutor::new(model, node).unwrap();
-    assert_eq!(adapter.provider(), motionforge_onnx::ProviderKind::Cpu);
+    assert_eq!(adapter.provider(), fluxen_onnx::ProviderKind::Cpu);
     assert_eq!(adapter.placement(), OnnxPlacement::HostStaging);
     let _ = fs::remove_file(model_path);
 }
@@ -254,14 +251,13 @@ fn direct_node_borrows_matching_f32_input_and_materializes_only_layout_conversio
         }
         Err(error) => panic!("MOTIONFORGE_REQUIRE_ONNX=1 requires direct inference: {error}"),
     };
-    let node = InferenceNode::new(
-        TensorBinding::new("input", motionforge_onnx::TensorLayout::NHWC).unwrap(),
-    )
-    .with_output(TensorBinding::new("output", motionforge_onnx::TensorLayout::NHWC).unwrap());
+    let node =
+        InferenceNode::new(TensorBinding::new("input", fluxen_onnx::TensorLayout::NHWC).unwrap())
+            .with_output(TensorBinding::new("output", fluxen_onnx::TensorLayout::NHWC).unwrap());
 
     let matching = Tensor::f32(
         vec![1, 1, 2, 1],
-        motionforge_onnx::TensorLayout::NHWC,
+        fluxen_onnx::TensorLayout::NHWC,
         vec![-2.0, 2.0],
     )
     .unwrap();
@@ -286,13 +282,12 @@ fn direct_node_materializes_differing_f32_layout_without_changing_values() {
         }
         Err(error) => panic!("MOTIONFORGE_REQUIRE_ONNX=1 requires direct inference: {error}"),
     };
-    let node = InferenceNode::new(
-        TensorBinding::new("input", motionforge_core::TensorLayout::NHWC).unwrap(),
-    )
-    .with_output(TensorBinding::new("output", motionforge_core::TensorLayout::NHWC).unwrap());
+    let node =
+        InferenceNode::new(TensorBinding::new("input", fluxen_core::TensorLayout::NHWC).unwrap())
+            .with_output(TensorBinding::new("output", fluxen_core::TensorLayout::NHWC).unwrap());
     let converted = Tensor::f32(
         vec![1, 1, 1, 2],
-        motionforge_core::TensorLayout::NCHW,
+        fluxen_core::TensorLayout::NCHW,
         vec![-2.0, 2.0],
     )
     .unwrap();
@@ -318,10 +313,9 @@ fn graph_segmented_executor_invokes_real_cpu_provider_with_typed_host_payloads()
         }
         Err(error) => panic!("MOTIONFORGE_REQUIRE_ONNX=1 requires graph inference: {error}"),
     };
-    let node = InferenceNode::new(
-        TensorBinding::new("input", motionforge_onnx::TensorLayout::NHWC).unwrap(),
-    )
-    .with_output(TensorBinding::new("output", motionforge_onnx::TensorLayout::NHWC).unwrap());
+    let node =
+        InferenceNode::new(TensorBinding::new("input", fluxen_onnx::TensorLayout::NHWC).unwrap())
+            .with_output(TensorBinding::new("output", fluxen_onnx::TensorLayout::NHWC).unwrap());
     let descriptor = graph_tensor_descriptor();
     let mut graph = RenderGraph::new();
     let input = graph
@@ -394,9 +388,7 @@ fn model_bound_builder_attaches_named_outputs_and_is_atomic_on_rejection() {
     let model_path = fixture_path("model-bound-builder");
     let config = RuntimeConfig {
         runtime_path: std::env::var_os("MOTIONFORGE_ONNX_RUNTIME").map(PathBuf::from),
-        provider_policy: motionforge_onnx::ProviderPolicy::required(
-            motionforge_onnx::ProviderKind::Cpu,
-        ),
+        provider_policy: fluxen_onnx::ProviderPolicy::required(fluxen_onnx::ProviderKind::Cpu),
         require_runtime: false,
     };
     let model = match OnnxModel::load(&model_path, config) {
@@ -425,9 +417,7 @@ fn model_bound_builder_attaches_named_outputs_and_is_atomic_on_rejection() {
         .unwrap_err();
     assert!(matches!(
         error,
-        motionforge_onnx::InferenceBuildError::Graph(
-            motionforge_gpu::GraphError::InvalidTensorDescriptor(_)
-        )
+        fluxen_onnx::InferenceBuildError::Graph(fluxen_gpu::GraphError::InvalidTensorDescriptor(_))
     ));
 
     let outputs = model
@@ -459,12 +449,12 @@ fn real_cpu_inference_runs_add_relu_when_runtime_is_supplied() {
     };
     let input = Tensor::f32(
         vec![1, 1, 2, 1],
-        motionforge_onnx::TensorLayout::NHWC,
+        fluxen_onnx::TensorLayout::NHWC,
         vec![-2.0, 2.0],
     )
     .unwrap();
     let (output, report) = model.run("input", &input).unwrap();
-    assert_eq!(report.provider, motionforge_onnx::ProviderKind::Cpu);
+    assert_eq!(report.provider, fluxen_onnx::ProviderKind::Cpu);
     assert_eq!(
         report.decision.actual_placement,
         GraphPlacement::HostStaging

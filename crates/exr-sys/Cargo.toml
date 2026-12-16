@@ -1,6 +1,6 @@
 [package]
-name = "motionforge-exr-sys"
-description = "Internal OpenEXR C++ bridge for MotionForge."
+name = "fluxen-exr-sys"
+description = "Internal OpenEXR C++ bridge for Fluxen."
 version.workspace = true
 edition.workspace = true
 license.workspace = true
@@ -8,7 +8,7 @@ repository.workspace = true
 build = "build.rs"
 
 [lib]
-name = "motionforge_exr_sys"
+name = "fluxen_exr_sys"
 path = "lib.rs"
 
 [build-dependencies]

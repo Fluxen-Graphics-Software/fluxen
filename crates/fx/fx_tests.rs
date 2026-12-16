@@ -1,9 +1,9 @@
 use super::*;
-use motionforge_algorithms::{
+use fluxen_algorithms::{
     BlendMode, FlareOutput, GrayscaleMorphologyConfig, MorphologyConfig, MorphologyOperation,
     MorphologyRadius,
 };
-use motionforge_core::{DiscontinuityPolicy, TextureDesc, TextureUsage};
+use fluxen_core::{DiscontinuityPolicy, TextureDesc, TextureUsage};
 
 struct TemporalTestEffect(TemporalRequirements);
 
@@ -82,7 +82,7 @@ fn morphology_effect_builds_binary_configuration_without_grayscale_fallback() {
         ))
         .unwrap();
     let mut effect = MorphologyEffect::new(
-        MorphologyConfig::from(motionforge_algorithms::BinaryMorphologyConfig::new(
+        MorphologyConfig::from(fluxen_algorithms::BinaryMorphologyConfig::new(
             128,
             MorphologyRadius::square(1).unwrap(),
         )),
@@ -181,18 +181,18 @@ fn affine_warp_effect_builds_a_graph_pass() {
 #[test]
 fn lens_flare_effect_declares_a_portable_shader_pass() {
     let flare = LensFlare::new(
-        motionforge_algorithms::FlareSource::new(0.65, 0.35).unwrap(),
+        fluxen_algorithms::FlareSource::new(0.65, 0.35).unwrap(),
         vec![
             FlareElement::Glow {
                 radius: 0.15,
                 intensity: 0.8,
-                color: motionforge_algorithms::FlareColor::WARM_WHITE,
+                color: fluxen_algorithms::FlareColor::WARM_WHITE,
             },
             FlareElement::Halo {
                 inner_radius: 0.18,
                 outer_radius: 0.24,
                 intensity: 0.3,
-                color: motionforge_algorithms::FlareColor::WARM_WHITE,
+                color: fluxen_algorithms::FlareColor::WARM_WHITE,
             },
         ],
     )
@@ -218,20 +218,20 @@ fn lens_flare_effect_declares_a_portable_shader_pass() {
     );
     assert!(matches!(
         &plan.passes()[0],
-        motionforge_gpu::Pass::Compute(ComputePass { reads, writes, parameters, .. })
+        fluxen_gpu::Pass::Compute(ComputePass { reads, writes, parameters, .. })
             if reads == &vec![input] && writes == &vec![output] && parameters.len() == 528
     ));
 }
 
 #[test]
 fn static_single_glow_uses_the_specialized_lens_flare_pass() {
-    let source = motionforge_algorithms::FlareSource::new(0.625, 0.375).unwrap();
+    let source = fluxen_algorithms::FlareSource::new(0.625, 0.375).unwrap();
     let flare = LensFlare::new(
         source,
         vec![FlareElement::Glow {
             radius: 0.24,
             intensity: 0.8,
-            color: motionforge_algorithms::FlareColor::WARM_WHITE,
+            color: fluxen_algorithms::FlareColor::WARM_WHITE,
         }],
     )
     .unwrap();
@@ -268,8 +268,8 @@ fn static_single_glow_uses_the_specialized_lens_flare_pass() {
 
         let plan = graph.finish().unwrap();
         let [
-            motionforge_gpu::Pass::Compute(static_pass),
-            motionforge_gpu::Pass::Compute(dynamic_pass),
+            fluxen_gpu::Pass::Compute(static_pass),
+            fluxen_gpu::Pass::Compute(dynamic_pass),
         ] = plan.passes()
         else {
             panic!("each Lens Flare output must have exactly one compute pass");
@@ -308,13 +308,13 @@ fn static_single_glow_uses_the_specialized_lens_flare_pass() {
 
 #[test]
 fn lens_flare_single_source_uniform_keeps_source_y_and_alpha_policy_separate() {
-    let source = motionforge_algorithms::FlareSource::new(0.62, 0.35).unwrap();
+    let source = fluxen_algorithms::FlareSource::new(0.62, 0.35).unwrap();
     let flare = LensFlare::new(
         source,
         vec![FlareElement::Glow {
             radius: 0.15,
             intensity: 0.8,
-            color: motionforge_algorithms::FlareColor::WARM_WHITE,
+            color: fluxen_algorithms::FlareColor::WARM_WHITE,
         }],
     )
     .unwrap();
@@ -346,7 +346,7 @@ fn lens_flare_single_source_uniform_keeps_source_y_and_alpha_policy_separate() {
             .build(&mut EffectContext::new(&mut graph), input)
             .unwrap();
         let plan = graph.finish().unwrap();
-        let motionforge_gpu::Pass::Compute(pass) = &plan.passes()[0] else {
+        let fluxen_gpu::Pass::Compute(pass) = &plan.passes()[0] else {
             panic!("lens flare must compile to one compute pass");
         };
         let header: [f32; 4] = std::array::from_fn(|index| {
@@ -369,18 +369,18 @@ fn lens_flare_single_source_uniform_keeps_source_y_and_alpha_policy_separate() {
 #[test]
 fn lens_flare_batches_multiple_sources_in_one_graph_pass() {
     let flare = LensFlare::new(
-        motionforge_algorithms::FlareSource::new(0.5, 0.5).unwrap(),
+        fluxen_algorithms::FlareSource::new(0.5, 0.5).unwrap(),
         vec![FlareElement::Glow {
             radius: 0.2,
             intensity: 0.5,
-            color: motionforge_algorithms::FlareColor::WARM_WHITE,
+            color: fluxen_algorithms::FlareColor::WARM_WHITE,
         }],
     )
     .unwrap()
     .with_sources(
-        motionforge_algorithms::FlareSourceSet::new(vec![
-            motionforge_algorithms::FlareSource::new(0.25, 0.25).unwrap(),
-            motionforge_algorithms::FlareSource::new(0.75, 0.75).unwrap(),
+        fluxen_algorithms::FlareSourceSet::new(vec![
+            fluxen_algorithms::FlareSource::new(0.25, 0.25).unwrap(),
+            fluxen_algorithms::FlareSource::new(0.75, 0.75).unwrap(),
         ])
         .unwrap(),
     );
@@ -405,7 +405,7 @@ fn lens_flare_batches_multiple_sources_in_one_graph_pass() {
     );
     assert!(matches!(
         &plan.passes()[0],
-        motionforge_gpu::Pass::Compute(ComputePass { reads, writes, parameters, .. })
+        fluxen_gpu::Pass::Compute(ComputePass { reads, writes, parameters, .. })
             if reads == &vec![input]
                 && writes == &vec![output]
                 && parameters.len() == 656
@@ -415,18 +415,18 @@ fn lens_flare_batches_multiple_sources_in_one_graph_pass() {
 #[test]
 fn lens_flare_composes_multi_source_occlusion_in_one_render_pass() {
     let flare = LensFlare::new(
-        motionforge_algorithms::FlareSource::new(0.5, 0.5).unwrap(),
+        fluxen_algorithms::FlareSource::new(0.5, 0.5).unwrap(),
         vec![FlareElement::Glow {
             radius: 0.2,
             intensity: 0.5,
-            color: motionforge_algorithms::FlareColor::WARM_WHITE,
+            color: fluxen_algorithms::FlareColor::WARM_WHITE,
         }],
     )
     .unwrap()
     .with_sources(
-        motionforge_algorithms::FlareSourceSet::new(vec![
-            motionforge_algorithms::FlareSource::new(0.25, 0.25).unwrap(),
-            motionforge_algorithms::FlareSource::new(0.75, 0.75).unwrap(),
+        fluxen_algorithms::FlareSourceSet::new(vec![
+            fluxen_algorithms::FlareSource::new(0.25, 0.25).unwrap(),
+            fluxen_algorithms::FlareSource::new(0.75, 0.75).unwrap(),
         ])
         .unwrap(),
     );
@@ -459,7 +459,7 @@ fn lens_flare_composes_multi_source_occlusion_in_one_render_pass() {
     );
     assert!(matches!(
         &plan.passes()[0],
-        motionforge_gpu::Pass::Compute(ComputePass { reads, writes, parameters, .. })
+        fluxen_gpu::Pass::Compute(ComputePass { reads, writes, parameters, .. })
             if reads == &vec![input, matte]
                 && writes == &vec![output]
                 && parameters.len() == 656
@@ -469,18 +469,18 @@ fn lens_flare_composes_multi_source_occlusion_in_one_render_pass() {
 #[test]
 fn lens_flare_reduces_source_confidence_before_multi_source_rendering() {
     let flare = LensFlare::new(
-        motionforge_algorithms::FlareSource::new(0.5, 0.5).unwrap(),
+        fluxen_algorithms::FlareSource::new(0.5, 0.5).unwrap(),
         vec![FlareElement::Glow {
             radius: 0.2,
             intensity: 0.5,
-            color: motionforge_algorithms::FlareColor::WARM_WHITE,
+            color: fluxen_algorithms::FlareColor::WARM_WHITE,
         }],
     )
     .unwrap()
     .with_sources(
-        motionforge_algorithms::FlareSourceSet::new(vec![
-            motionforge_algorithms::FlareSource::new(0.25, 0.25).unwrap(),
-            motionforge_algorithms::FlareSource::new(0.75, 0.75).unwrap(),
+        fluxen_algorithms::FlareSourceSet::new(vec![
+            fluxen_algorithms::FlareSource::new(0.25, 0.25).unwrap(),
+            fluxen_algorithms::FlareSource::new(0.75, 0.75).unwrap(),
         ])
         .unwrap(),
     );
@@ -506,12 +506,12 @@ fn lens_flare_reduces_source_confidence_before_multi_source_rendering() {
     assert_eq!(plan.passes().len(), 2);
     assert!(matches!(
         &plan.passes()[0],
-        motionforge_gpu::Pass::Compute(ComputePass { reads, parameters, .. })
+        fluxen_gpu::Pass::Compute(ComputePass { reads, parameters, .. })
             if reads == &vec![confidence] && parameters.len() == 9 * 16
     ));
     assert!(matches!(
         &plan.passes()[1],
-        motionforge_gpu::Pass::Compute(ComputePass { reads, writes, parameters, .. })
+        fluxen_gpu::Pass::Compute(ComputePass { reads, writes, parameters, .. })
             if reads.len() == 2
                 && reads[0] == input
                 && writes == &vec![output]
@@ -522,11 +522,11 @@ fn lens_flare_reduces_source_confidence_before_multi_source_rendering() {
 #[test]
 fn lens_flare_can_request_float_output_precision() {
     let flare = LensFlare::new(
-        motionforge_algorithms::FlareSource::new(0.5, 0.5).unwrap(),
+        fluxen_algorithms::FlareSource::new(0.5, 0.5).unwrap(),
         vec![FlareElement::Glow {
             radius: 0.2,
             intensity: 2.0,
-            color: motionforge_algorithms::FlareColor::WARM_WHITE,
+            color: fluxen_algorithms::FlareColor::WARM_WHITE,
         }],
     )
     .unwrap()
@@ -552,11 +552,11 @@ fn lens_flare_can_request_float_output_precision() {
 #[test]
 fn lens_flare_animation_changes_only_the_declared_frame_payload() {
     let flare = LensFlare::new(
-        motionforge_algorithms::FlareSource::new(0.5, 0.5).unwrap(),
+        fluxen_algorithms::FlareSource::new(0.5, 0.5).unwrap(),
         vec![FlareElement::Glow {
             radius: 0.2,
             intensity: 1.0,
-            color: motionforge_algorithms::FlareColor::WARM_WHITE,
+            color: fluxen_algorithms::FlareColor::WARM_WHITE,
         }],
     )
     .unwrap();
@@ -594,8 +594,8 @@ fn lens_flare_animation_changes_only_the_declared_frame_payload() {
         .unwrap();
     let second_plan = second_graph.finish().unwrap();
 
-    let parameters = |plan: &motionforge_gpu::RenderPlan| match &plan.passes()[0] {
-        motionforge_gpu::Pass::Compute(pass) => pass.parameters.clone(),
+    let parameters = |plan: &fluxen_gpu::RenderPlan| match &plan.passes()[0] {
+        fluxen_gpu::Pass::Compute(pass) => pass.parameters.clone(),
         _ => panic!("lens flare animation must emit a compute pass"),
     };
     assert_ne!(parameters(&first_plan), parameters(&second_plan));
@@ -604,11 +604,11 @@ fn lens_flare_animation_changes_only_the_declared_frame_payload() {
 #[test]
 fn lens_flare_rejects_build_time_and_frame_scoped_animation_modes_together() {
     let flare = LensFlare::new(
-        motionforge_algorithms::FlareSource::new(0.5, 0.5).unwrap(),
+        fluxen_algorithms::FlareSource::new(0.5, 0.5).unwrap(),
         vec![FlareElement::Glow {
             radius: 0.2,
             intensity: 1.0,
-            color: motionforge_algorithms::FlareColor::WARM_WHITE,
+            color: fluxen_algorithms::FlareColor::WARM_WHITE,
         }],
     )
     .unwrap();
@@ -634,11 +634,11 @@ fn lens_flare_rejects_build_time_and_frame_scoped_animation_modes_together() {
 #[test]
 fn lens_flare_can_read_a_graph_local_occlusion_matte() {
     let flare = LensFlare::new(
-        motionforge_algorithms::FlareSource::new(0.5, 0.5).unwrap(),
+        fluxen_algorithms::FlareSource::new(0.5, 0.5).unwrap(),
         vec![FlareElement::Glow {
             radius: 0.2,
             intensity: 1.0,
-            color: motionforge_algorithms::FlareColor::WARM_WHITE,
+            color: fluxen_algorithms::FlareColor::WARM_WHITE,
         }],
     )
     .unwrap();
@@ -666,11 +666,11 @@ fn lens_flare_can_read_a_graph_local_occlusion_matte() {
 
     assert_eq!(
         plan.shader_source(&ShaderId::new("motionforge.lens_flare.occluded")),
-        Some(motionforge_algorithms::LENS_FLARE_OCCLUDED_WGSL)
+        Some(fluxen_algorithms::LENS_FLARE_OCCLUDED_WGSL)
     );
     assert!(matches!(
         &plan.passes()[0],
-        motionforge_gpu::Pass::Compute(ComputePass { reads, writes, parameters, .. })
+        fluxen_gpu::Pass::Compute(ComputePass { reads, writes, parameters, .. })
             if reads == &vec![input, matte]
                 && writes == &vec![output]
                 && parameters.len() == 544
@@ -701,7 +701,7 @@ fn projective_warp_effect_builds_a_graph_pass() {
 fn portable_shader_effect_preserves_semantic_image_metadata() {
     let mut graph = RenderGraph::new();
     let input = graph
-        .import_image(motionforge_core::ImageDesc::rgba8_color(16, 16).unwrap())
+        .import_image(fluxen_core::ImageDesc::rgba8_color(16, 16).unwrap())
         .unwrap();
     let mut effect = ShaderEffect::new(
         "metadata-preserving-test",
@@ -767,7 +767,7 @@ fn temporal_blend_builds_a_pass_with_history_input() {
     assert_eq!(plan.passes().len(), 1);
     assert!(matches!(
         &plan.passes()[0],
-        motionforge_gpu::Pass::Compute(pass)
+        fluxen_gpu::Pass::Compute(pass)
             if pass.reads == vec![input, history] && pass.writes == vec![output]
     ));
 }
@@ -818,7 +818,7 @@ fn blend_effect_composes_two_layer_inputs_without_backend_types() {
     assert!(
         matches!(
             &plan.passes()[0],
-            motionforge_gpu::Pass::Compute(pass)
+            fluxen_gpu::Pass::Compute(pass)
                 if pass.reads == vec![background, foreground, foreground]
                     && pass.writes == vec![output]
         ),

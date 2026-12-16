@@ -4,7 +4,7 @@ members = [
     "crates/core",
     "crates/science",
     "crates/onnx",
-    "crates/motionforge",
+    "crates/fluxen",
     "crates/gpu",
     "crates/wgpu",
     "crates/metal",
@@ -22,21 +22,21 @@ members = [
 version = "0.1.0"
 edition = "2024"
 license = "GPL-3.0-or-later"
-repository = "https://codeberg.org/sacrilegewastaken/motionforge"
+repository = "https://codeberg.org/sacrilegewastaken/fluxen"
 
 [workspace.dependencies]
-motionforge = { path = "crates/motionforge", version = "0.1.0" }
-motionforge-core = { path = "crates/core", version = "0.1.0" }
-motionforge-science = { path = "crates/science", version = "0.1.0" }
-motionforge-onnx = { path = "crates/onnx", version = "0.1.0" }
-motionforge-gpu = { path = "crates/gpu", version = "0.1.0" }
-motionforge-wgpu = { path = "crates/wgpu", version = "0.1.0" }
-motionforge-metal = { path = "crates/metal", version = "0.1.0" }
-motionforge-metal-sys = { path = "crates/metal-sys", version = "0.1.0" }
-motionforge-exr-sys = { path = "crates/exr-sys", version = "0.1.0" }
-motionforge-algorithms = { path = "crates/algorithms", version = "0.1.0" }
-motionforge-fx = { path = "crates/fx", version = "0.1.0" }
-motionforge-io = { path = "crates/io", version = "0.1.0" }
+fluxen = { path = "crates/fluxen", version = "0.1.0" }
+fluxen-core = { path = "crates/core", version = "0.1.0" }
+fluxen-science = { path = "crates/science", version = "0.1.0" }
+fluxen-onnx = { path = "crates/onnx", version = "0.1.0" }
+fluxen-gpu = { path = "crates/gpu", version = "0.1.0" }
+fluxen-wgpu = { path = "crates/wgpu", version = "0.1.0" }
+fluxen-metal = { path = "crates/metal", version = "0.1.0" }
+fluxen-metal-sys = { path = "crates/metal-sys", version = "0.1.0" }
+fluxen-exr-sys = { path = "crates/exr-sys", version = "0.1.0" }
+fluxen-algorithms = { path = "crates/algorithms", version = "0.1.0" }
+fluxen-fx = { path = "crates/fx", version = "0.1.0" }
+fluxen-io = { path = "crates/io", version = "0.1.0" }
 wgpu = "30.0.1"
 pollster = "0.4"
 ffmpeg-next = { version = "9.0", default-features = false, features = ["codec", "format", "software-scaling"] }

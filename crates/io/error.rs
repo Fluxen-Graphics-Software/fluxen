@@ -1,7 +1,7 @@
 use std::path::PathBuf;
 
 use crate::PixelFormat;
-use motionforge_core::BufferError;
+use fluxen_core::BufferError;
 
 /// Errors returned by MotionForge media input and cache operations.
 #[derive(Debug, thiserror::Error)]

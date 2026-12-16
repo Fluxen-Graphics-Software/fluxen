@@ -1,5 +1,5 @@
-use motionforge_core::{ScalarType, TensorLayout};
-use motionforge_gpu::{
+use fluxen_core::{ScalarType, TensorLayout};
+use fluxen_gpu::{
     HostTensorPayload, RenderGraph, TensorDescriptor, TensorMemory, TensorResource, TensorShape,
 };
 

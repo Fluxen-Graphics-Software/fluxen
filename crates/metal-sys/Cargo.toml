@@ -1,6 +1,6 @@
 [package]
-name = "motionforge-metal-sys"
-description = "C ABI bridge to Apple's Metal framework for MotionForge."
+name = "fluxen-metal-sys"
+description = "C ABI bridge to Apple's Metal framework for Fluxen."
 version.workspace = true
 edition.workspace = true
 license.workspace = true
@@ -8,7 +8,7 @@ repository.workspace = true
 build = "build.rs"
 
 [lib]
-name = "motionforge_metal_sys"
+name = "fluxen_metal_sys"
 path = "lib.rs"
 
 [build-dependencies]

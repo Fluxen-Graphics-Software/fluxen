@@ -7,7 +7,7 @@ use std::{
 };
 
 use clap::Parser;
-use motionforge::io::{Error, FrameRate, FrameRateSpec, Result};
+use fluxen::io::{Error, FrameRate, FrameRateSpec, Result};
 
 use crate::{
     RunControl,

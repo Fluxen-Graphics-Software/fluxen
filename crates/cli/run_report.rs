@@ -8,7 +8,7 @@ use std::{
     time::Duration,
 };
 
-use motionforge::{
+use fluxen::{
     graph::{ExecutionReport, ReportValue},
     io::{Error as IoError, FrameRate},
     prelude::Extent,
@@ -295,7 +295,7 @@ impl RunMeasurements {
 
     pub(crate) fn observe_adapter(
         &mut self,
-        identity: Option<motionforge::graph::GraphAdapterIdentity>,
+        identity: Option<fluxen::graph::GraphAdapterIdentity>,
     ) {
         if let Some(identity) = identity {
             let device = identity.device.trim();

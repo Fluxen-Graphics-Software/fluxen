@@ -6,7 +6,7 @@ use std::{
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
-use motionforge::algorithms::{
+use fluxen::algorithms::{
     ObjectMarkerOutOfCoreFallbackOptions, ObjectMarkerOutOfCoreFallbackPlan,
     ObjectMarkerOutOfCorePageOrder, ObjectMarkerOutOfCoreStatsPageSink,
     ObjectMarkerOutOfCoreStatsPageSource,

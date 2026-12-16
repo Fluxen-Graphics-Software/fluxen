@@ -1,13 +1,13 @@
 //! Graph-native color selection for object segmentation.
 use crate::{OBJECT_MARKER_THRESHOLD_FLOAT_WGSL, OBJECT_MARKER_THRESHOLD_UINT_WGSL};
-use motionforge_core::{
+use fluxen_core::{
     BufferDesc, BufferUsage, PixelFormat, ResourceDimension, TextureDesc, TextureUsage,
 };
-use motionforge_gpu::{
+use fluxen_gpu::{
     Access, BufferBinding, BufferComputePass, BufferId, ComputePass, GraphError, MixedComputePass,
     RenderGraph, ShaderId, TextureId,
 };
-use motionforge_gpu::{GraphNode, RuntimeRepeatRegion};
+use fluxen_gpu::{GraphNode, RuntimeRepeatRegion};
 const MAX_OBJECT_DISTANCE_STORAGE_BUFFER_BYTES: u64 = 128 * 1024 * 1024;
 const MAX_LINEAR_WORKGROUPS_PER_DIMENSION: u32 = 65_535;
 
@@ -537,7 +537,7 @@ pub fn add_object_components_to_graph(
     graph: &mut RenderGraph,
     mask: TextureId,
     iterations: u32,
-) -> Result<motionforge_gpu::BufferId, ObjectThresholdError> {
+) -> Result<fluxen_gpu::BufferId, ObjectThresholdError> {
     add_object_components_with_connectivity(graph, mask, iterations, 8, false, false)
 }
 
@@ -553,7 +553,7 @@ pub fn add_object_components_until_converged_to_graph(
     graph: &mut RenderGraph,
     mask: TextureId,
     initial_iterations: u32,
-) -> Result<motionforge_gpu::BufferId, ObjectThresholdError> {
+) -> Result<fluxen_gpu::BufferId, ObjectThresholdError> {
     add_object_components_with_connectivity(graph, mask, initial_iterations, 8, false, true)
 }
 
@@ -569,7 +569,7 @@ pub fn add_object_components_pointer_jump_to_graph(
     graph: &mut RenderGraph,
     mask: TextureId,
     max_rounds: u32,
-) -> Result<motionforge_gpu::BufferId, ObjectThresholdError> {
+) -> Result<fluxen_gpu::BufferId, ObjectThresholdError> {
     add_object_components_with_connectivity(graph, mask, max_rounds, 8, true, false)
 }
 
@@ -585,7 +585,7 @@ pub fn add_object_components_pointer_jump_until_converged_to_graph(
     graph: &mut RenderGraph,
     mask: TextureId,
     initial_rounds: u32,
-) -> Result<motionforge_gpu::BufferId, ObjectThresholdError> {
+) -> Result<fluxen_gpu::BufferId, ObjectThresholdError> {
     add_object_components_with_connectivity(graph, mask, initial_rounds, 8, true, true)
 }
 
@@ -650,7 +650,7 @@ pub struct ObjectComponentsTiled {
     /// Canonical per-pixel labels followed by the final zero status word.
     pub labels_and_status: BufferId,
     /// Input extent shared by tiled outputs.
-    pub extent: motionforge_core::Extent,
+    pub extent: fluxen_core::Extent,
     /// Maximum number of cross-tile 8-neighbor pixel adjacencies.
     pub max_seam_pair_count: u64,
 }
@@ -735,7 +735,7 @@ impl GraphNode for ObjectComponentsTiledNode {
     type Error = ObjectComponentsTiledError;
 
     fn attach(self, graph: &mut RenderGraph) -> Result<Self::Output, Self::Error> {
-        use motionforge_core::{BufferDesc, BufferUsage};
+        use fluxen_core::{BufferDesc, BufferUsage};
 
         const TILE: u32 = 16;
         const LOCAL_ROUNDS_PER_PASS: u32 = 30;
@@ -1000,7 +1000,7 @@ impl GraphNode for ObjectComponentsTiledNode {
              current: BufferId,
              next: BufferId,
              round_index: u32|
-             -> Result<[motionforge_gpu::PassId; 2], ObjectComponentsTiledError> {
+             -> Result<[fluxen_gpu::PassId; 2], ObjectComponentsTiledError> {
                 let copy = graph.add_mixed_compute_pass(MixedComputePass {
                     label: format!("copy tiled component roots for round {round_index}"),
                     shader: root_copy.clone(),
@@ -1139,9 +1139,9 @@ fn add_object_components_with_connectivity(
     connectivity: u32,
     pointer_jump: bool,
     runtime_convergence: bool,
-) -> Result<motionforge_gpu::BufferId, ObjectThresholdError> {
-    use motionforge_core::{BufferDesc, BufferUsage};
-    use motionforge_gpu::{Access, BufferBinding, BufferComputePass, MixedComputePass};
+) -> Result<fluxen_gpu::BufferId, ObjectThresholdError> {
+    use fluxen_core::{BufferDesc, BufferUsage};
+    use fluxen_gpu::{Access, BufferBinding, BufferComputePass, MixedComputePass};
     if !(1..=MAX_OBJECT_GRAPH_ITERATIONS).contains(&iterations) {
         return Err(ObjectThresholdError::InvalidIterationBudget {
             iterations,
@@ -1315,7 +1315,7 @@ fn add_object_components_with_connectivity(
         })?;
         repeat_passes.extend([repeat_check, repeat_reduce]);
         let pixel_count = u64::from(count - 1);
-        graph.register_runtime_repeat_region(motionforge_gpu::RuntimeRepeatRegion {
+        graph.register_runtime_repeat_region(fluxen_gpu::RuntimeRepeatRegion {
             initial_passes: vec![initial_check, initial_reduce],
             passes: repeat_passes,
             condition_buffer: output,
@@ -1342,10 +1342,10 @@ pub fn add_object_marker_fallback_to_graph(
     graph: &mut RenderGraph,
     distance: TextureId,
     peaks: TextureId,
-    components: motionforge_gpu::BufferId,
+    components: fluxen_gpu::BufferId,
 ) -> Result<TextureId, ObjectThresholdError> {
-    use motionforge_core::{BufferDesc, BufferUsage};
-    use motionforge_gpu::{Access, BufferBinding, BufferComputePass, MixedComputePass};
+    use fluxen_core::{BufferDesc, BufferUsage};
+    use fluxen_gpu::{Access, BufferBinding, BufferComputePass, MixedComputePass};
     let dist = graph
         .texture_desc(distance)
         .ok_or(GraphError::UnknownTexture { texture: distance })?;
@@ -1473,10 +1473,10 @@ pub fn add_object_marker_fallback_to_graph(
 pub fn add_object_watershed_to_graph(
     graph: &mut RenderGraph,
     foreground: TextureId,
-    markers: motionforge_gpu::BufferId,
-    components: motionforge_gpu::BufferId,
+    markers: fluxen_gpu::BufferId,
+    components: fluxen_gpu::BufferId,
     iterations: u32,
-) -> Result<motionforge_gpu::BufferId, ObjectThresholdError> {
+) -> Result<fluxen_gpu::BufferId, ObjectThresholdError> {
     add_object_watershed_internal(
         graph, foreground, markers, components, iterations, false, 4, 1,
     )
@@ -1627,10 +1627,10 @@ pub fn add_object_watershed_frontier_page_to_graph(
 pub fn add_object_watershed_to_graph_until_converged(
     graph: &mut RenderGraph,
     foreground: TextureId,
-    markers: motionforge_gpu::BufferId,
-    components: motionforge_gpu::BufferId,
+    markers: fluxen_gpu::BufferId,
+    components: fluxen_gpu::BufferId,
     chunk_iterations: u32,
-) -> Result<motionforge_gpu::BufferId, ObjectThresholdError> {
+) -> Result<fluxen_gpu::BufferId, ObjectThresholdError> {
     add_object_watershed_internal(
         graph,
         foreground,
@@ -1651,11 +1651,11 @@ pub fn add_object_watershed_to_graph_until_converged(
 pub fn add_object_watershed_to_graph_until_converged_with_submission_group(
     graph: &mut RenderGraph,
     foreground: TextureId,
-    markers: motionforge_gpu::BufferId,
-    components: motionforge_gpu::BufferId,
+    markers: fluxen_gpu::BufferId,
+    components: fluxen_gpu::BufferId,
     chunk_iterations: u32,
     chunks_per_submission: std::num::NonZeroU32,
-) -> Result<motionforge_gpu::BufferId, ObjectThresholdError> {
+) -> Result<fluxen_gpu::BufferId, ObjectThresholdError> {
     add_object_watershed_internal(
         graph,
         foreground,
@@ -1677,11 +1677,11 @@ pub fn add_object_watershed_to_graph_until_converged_with_submission_group(
 pub fn add_object_watershed_to_graph_with_temporal_block(
     graph: &mut RenderGraph,
     foreground: TextureId,
-    markers: motionforge_gpu::BufferId,
-    components: motionforge_gpu::BufferId,
+    markers: fluxen_gpu::BufferId,
+    components: fluxen_gpu::BufferId,
     iterations: u32,
     temporal_steps: u32,
-) -> Result<motionforge_gpu::BufferId, ObjectThresholdError> {
+) -> Result<fluxen_gpu::BufferId, ObjectThresholdError> {
     if temporal_steps != 2 {
         return Err(ObjectThresholdError::InvalidRange);
     }
@@ -1703,12 +1703,12 @@ pub fn add_object_watershed_to_graph_with_temporal_block(
 pub fn add_object_watershed_to_graph_until_converged_with_temporal_block(
     graph: &mut RenderGraph,
     foreground: TextureId,
-    markers: motionforge_gpu::BufferId,
-    components: motionforge_gpu::BufferId,
+    markers: fluxen_gpu::BufferId,
+    components: fluxen_gpu::BufferId,
     chunk_iterations: u32,
     chunks_per_submission: std::num::NonZeroU32,
     temporal_steps: u32,
-) -> Result<motionforge_gpu::BufferId, ObjectThresholdError> {
+) -> Result<fluxen_gpu::BufferId, ObjectThresholdError> {
     if temporal_steps != 2 {
         return Err(ObjectThresholdError::InvalidRange);
     }
@@ -1728,15 +1728,15 @@ pub fn add_object_watershed_to_graph_until_converged_with_temporal_block(
 fn add_object_watershed_internal(
     graph: &mut RenderGraph,
     foreground: TextureId,
-    markers: motionforge_gpu::BufferId,
-    components: motionforge_gpu::BufferId,
+    markers: fluxen_gpu::BufferId,
+    components: fluxen_gpu::BufferId,
     iterations: u32,
     runtime_convergence: bool,
     chunks_per_submission: u32,
     temporal_steps: u32,
-) -> Result<motionforge_gpu::BufferId, ObjectThresholdError> {
-    use motionforge_core::{BufferDesc, BufferUsage};
-    use motionforge_gpu::{Access, BufferBinding, BufferComputePass, MixedComputePass};
+) -> Result<fluxen_gpu::BufferId, ObjectThresholdError> {
+    use fluxen_core::{BufferDesc, BufferUsage};
+    use fluxen_gpu::{Access, BufferBinding, BufferComputePass, MixedComputePass};
     if ![1, 2].contains(&temporal_steps)
         || !(1..=MAX_OBJECT_GRAPH_ITERATIONS).contains(&iterations)
         || !iterations.is_multiple_of(temporal_steps)
@@ -1829,8 +1829,8 @@ fn add_object_watershed_internal(
         },
     )?;
     let add_round = |graph: &mut RenderGraph,
-                     current: motionforge_gpu::BufferId,
-                     previous: motionforge_gpu::BufferId,
+                     current: fluxen_gpu::BufferId,
+                     previous: fluxen_gpu::BufferId,
                      iteration: u32|
      -> Result<_, ObjectThresholdError> {
         graph
@@ -1910,7 +1910,7 @@ fn add_object_watershed_internal(
         )?;
         repeat_passes.extend(repeated_status_passes);
         let pixel_count = u64::from(count - 1);
-        graph.register_runtime_repeat_region(motionforge_gpu::RuntimeRepeatRegion {
+        graph.register_runtime_repeat_region(fluxen_gpu::RuntimeRepeatRegion {
             initial_passes: initial_status_passes.to_vec(),
             passes: repeat_passes,
             condition_buffer: output,
@@ -1937,7 +1937,7 @@ fn add_object_watershed_status_passes(
     check: &ShaderId,
     reduce: &ShaderId,
     phase: &str,
-) -> Result<[motionforge_gpu::PassId; 2], ObjectThresholdError> {
+) -> Result<[fluxen_gpu::PassId; 2], ObjectThresholdError> {
     let check_pass = graph.add_buffer_compute_pass(BufferComputePass {
         label: format!("{phase} object watershed convergence check"),
         shader: check.clone(),
@@ -1981,9 +1981,9 @@ pub fn add_object_fill_holes_to_graph(
     graph: &mut RenderGraph,
     mask: TextureId,
     iterations: u32,
-) -> Result<(TextureId, motionforge_gpu::BufferId), ObjectThresholdError> {
-    use motionforge_core::{BufferDesc, BufferUsage};
-    use motionforge_gpu::{Access, BufferBinding, BufferComputePass, MixedComputePass};
+) -> Result<(TextureId, fluxen_gpu::BufferId), ObjectThresholdError> {
+    use fluxen_core::{BufferDesc, BufferUsage};
+    use fluxen_gpu::{Access, BufferBinding, BufferComputePass, MixedComputePass};
     if !(1..=MAX_OBJECT_GRAPH_ITERATIONS).contains(&iterations) {
         return Err(ObjectThresholdError::InvalidIterationBudget {
             iterations,

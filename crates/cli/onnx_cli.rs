@@ -8,7 +8,7 @@ use std::{
 };
 
 use clap::Subcommand;
-use motionforge::{
+use fluxen::{
     ScalarType,
     graph::{
         HostTensorPayload, Pass, RenderGraph, TensorDescriptor, TensorMemory, TensorResource,

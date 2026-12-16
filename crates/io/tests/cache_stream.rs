@@ -1,5 +1,5 @@
-use motionforge_core::{AlphaMode, ColorMetadata, ColorSpace};
-use motionforge_io::{
+use fluxen_core::{AlphaMode, ColorMetadata, ColorSpace};
+use fluxen_io::{
     CachePaths, CacheReader, CachingFrameStream, ExrSampleType, FrameEnvelope, FramePayload,
     FrameStream, ImageChannel, ImageDocument, ImageLayer, PackedImage, PixelFormat,
 };
@@ -12,7 +12,7 @@ struct SyntheticStream {
 struct DocumentStream;
 
 impl FrameStream for DocumentStream {
-    fn next_envelope(&mut self) -> motionforge_io::Result<Option<FrameEnvelope>> {
+    fn next_envelope(&mut self) -> fluxen_io::Result<Option<FrameEnvelope>> {
         Ok(Some(FrameEnvelope::new(
             0,
             0.0,
@@ -31,7 +31,7 @@ impl FrameStream for DocumentStream {
 }
 
 impl FrameStream for SyntheticStream {
-    fn next_envelope(&mut self) -> motionforge_io::Result<Option<FrameEnvelope>> {
+    fn next_envelope(&mut self) -> fluxen_io::Result<Option<FrameEnvelope>> {
         if self.next == self.count {
             return Ok(None);
         }
@@ -55,7 +55,7 @@ impl FrameStream for SyntheticStream {
 }
 
 #[test]
-fn cache_roundtrip_preserves_stream_order_and_pixels() -> motionforge_io::Result<()> {
+fn cache_roundtrip_preserves_stream_order_and_pixels() -> fluxen_io::Result<()> {
     let stem = std::env::temp_dir().join(format!(
         "motionforge-cache-integration-{}",
         std::process::id()
@@ -91,14 +91,14 @@ fn cache_roundtrip_preserves_stream_order_and_pixels() -> motionforge_io::Result
 }
 
 #[test]
-fn packed_cache_rejects_document_envelopes_without_flattening() -> motionforge_io::Result<()> {
+fn packed_cache_rejects_document_envelopes_without_flattening() -> fluxen_io::Result<()> {
     let stem =
         std::env::temp_dir().join(format!("motionforge-document-cache-{}", std::process::id()));
     let paths = CachePaths::from_stem(&stem);
     let mut stream = CachingFrameStream::new(DocumentStream, &paths)?;
     assert!(matches!(
         stream.next_envelope(),
-        Err(motionforge_io::Error::PackedFrameRequired)
+        Err(fluxen_io::Error::PackedFrameRequired)
     ));
     Ok(())
 }

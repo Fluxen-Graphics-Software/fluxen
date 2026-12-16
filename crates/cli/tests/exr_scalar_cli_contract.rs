@@ -7,7 +7,7 @@ use std::{
     sync::atomic::{AtomicU64, Ordering},
 };
 
-use motionforge::{
+use fluxen::{
     io::{ExrSampleType, ImageChannel, ImageDocument, ImageLayer, ImageMetadata, PlaneSelection},
     prelude::PixelFormat,
 };

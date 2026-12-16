@@ -1,8 +1,8 @@
 use std::hint::black_box;
 use std::time::{Duration, Instant};
 
-use motionforge::scientific::volume::{VolumeLabelImage, VolumeRegionRecord, VolumeRegionTable};
-use motionforge::scientific::{LabelImage, RegionRecord, RegionTable};
+use fluxen::scientific::volume::{VolumeLabelImage, VolumeRegionRecord, VolumeRegionTable};
+use fluxen::scientific::{LabelImage, RegionRecord, RegionTable};
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let warmups = env_count("MOTIONFORGE_REGION_TABLE_WARMUPS", 2);

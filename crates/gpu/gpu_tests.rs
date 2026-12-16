@@ -1,5 +1,5 @@
 use super::*;
-use motionforge_core::{BorderPolicy, TileShape};
+use fluxen_core::{BorderPolicy, TileShape};
 
 #[test]
 fn indirect_buffer_compute_pass_validates_dispatch_args_and_tracks_dependencies() {
@@ -1942,7 +1942,7 @@ fn tile_lowering_preserves_halo_and_roi_selection() {
     let plan = graph.finish().unwrap();
     let grid = TileGrid::new(
         Extent::new_2d(8, 8),
-        motionforge_core::TileShape::new(4, 4, 1).unwrap(),
+        fluxen_core::TileShape::new(4, 4, 1).unwrap(),
     )
     .unwrap();
     let lowered = plan
@@ -1975,7 +1975,7 @@ fn tile_lowering_rejects_global_and_barrier_passes() {
     let plan = graph.finish().unwrap();
     let grid = TileGrid::new(
         Extent::new_2d(8, 8),
-        motionforge_core::TileShape::new(4, 4, 1).unwrap(),
+        fluxen_core::TileShape::new(4, 4, 1).unwrap(),
     )
     .unwrap();
 
@@ -2014,7 +2014,7 @@ fn tile_lowering_rejects_barrier_and_unknown_compute_shaders() {
         let plan = graph.finish().unwrap();
         let grid = TileGrid::new(
             Extent::new_2d(8, 8),
-            motionforge_core::TileShape::new(4, 4, 1).unwrap(),
+            fluxen_core::TileShape::new(4, 4, 1).unwrap(),
         )
         .unwrap();
 
@@ -2048,7 +2048,7 @@ fn tile_lowering_preserves_setup_and_explicitly_tileable_scheduling() {
     let plan = graph.finish().unwrap();
     let grid = TileGrid::new(
         Extent::new_2d(8, 8),
-        motionforge_core::TileShape::new(4, 4, 1).unwrap(),
+        fluxen_core::TileShape::new(4, 4, 1).unwrap(),
     )
     .unwrap();
 

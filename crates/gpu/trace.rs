@@ -1,6 +1,6 @@
 use std::{error::Error, fmt};
 
-use motionforge_core::{BorderPolicy, PixelFormat, ResourceDimension, TileWindow};
+use fluxen_core::{BorderPolicy, PixelFormat, ResourceDimension, TileWindow};
 
 use crate::{
     Backend, BackendCapabilities, ExternalInferencePass, ExternalPassExecutor,

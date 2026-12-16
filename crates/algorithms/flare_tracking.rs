@@ -1,8 +1,8 @@
 //! Deterministic luminance-based source detection for procedural lens flares.
 
 use crate::{FlareError, FlareSource, LUMINANCE_SOURCE_REDUCTION_WGSL, LUMINANCE_SOURCE_WGSL};
-use motionforge_core::{PixelFormat, ResourceDimension, TextureDesc, TextureUsage};
-use motionforge_gpu::{ComputePass, GraphError, RenderGraph, ShaderId, TextureId};
+use fluxen_core::{PixelFormat, ResourceDimension, TextureDesc, TextureUsage};
+use fluxen_gpu::{ComputePass, GraphError, RenderGraph, ShaderId, TextureId};
 
 /// A GPU luminance extraction pass that produces confidence and luminance channels.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -505,7 +505,7 @@ mod tests {
         assert_eq!(plan.passes().len(), 1);
         assert!(matches!(
             &plan.passes()[0],
-            motionforge_gpu::Pass::Compute(pass)
+            fluxen_gpu::Pass::Compute(pass)
                 if pass.shader.as_str() == "motionforge.lens_flare.source_extraction"
                     && pass.reads == vec![input]
                     && pass.writes == vec![output]
@@ -540,7 +540,7 @@ mod tests {
         assert_eq!(output_resource.desc.format, PixelFormat::Rgba8);
         assert!(matches!(
             &plan.passes()[0],
-            motionforge_gpu::Pass::Compute(pass)
+            fluxen_gpu::Pass::Compute(pass)
                 if pass.shader.as_str() == "motionforge.lens_flare.source_confidence_reduction"
                     && pass.reads == vec![confidence]
                     && pass.writes == vec![output]

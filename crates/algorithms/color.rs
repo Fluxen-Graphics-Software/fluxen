@@ -806,7 +806,7 @@ impl ColorConversion {
             return Err(GraphError::UnsupportedTextureFormat { texture: input });
         }
         let output_image = graph.image_desc(input).map(|image| ImageDesc {
-            texture: motionforge_core::TextureDesc::rgba8_2d(
+            texture: fluxen_core::TextureDesc::rgba8_2d(
                 input_desc.extent.width,
                 input_desc.extent.height,
                 TextureUsage::SAMPLED | TextureUsage::STORAGE,
@@ -824,7 +824,7 @@ impl ColorConversion {
         });
         let output = match output_image {
             Some(image) => graph.create_image(image)?,
-            None => graph.create_texture(motionforge_core::TextureDesc::rgba8_2d(
+            None => graph.create_texture(fluxen_core::TextureDesc::rgba8_2d(
                 input_desc.extent.width,
                 input_desc.extent.height,
                 TextureUsage::SAMPLED | TextureUsage::STORAGE,

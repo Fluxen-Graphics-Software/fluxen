@@ -3,8 +3,8 @@
 #[path = "../support.rs"]
 mod support;
 
-use motionforge::graph::{FftNode, StabilizationNode};
-use motionforge::{
+use fluxen::graph::{FftNode, StabilizationNode};
+use fluxen::{
     RenderGraph, Result, StabilizationConfig, StabilizationCrop, StabilizationTransform,
     TextureDesc, TextureUsage, cross_correlate_rgba8, dense_optical_flow_rgba8,
     stabilization_corrections, trajectory_from_dense_motion,

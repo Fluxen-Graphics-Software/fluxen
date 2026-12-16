@@ -1,7 +1,7 @@
 //! Native Viewer contracts for frame-domain and presentation-time animation.
 
 use super::*;
-use motionforge::algorithms::{Blend, BlendMode, Exposure, blend_rgba8, exposure_rgba8};
+use fluxen::algorithms::{Blend, BlendMode, Exposure, blend_rgba8, exposure_rgba8};
 use std::path::Path;
 
 const WIDTH: u32 = 17;

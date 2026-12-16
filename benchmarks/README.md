@@ -1,11 +1,11 @@
-# MotionForge benchmark harness
+# Fluxen benchmark harness
 
-Run `make bench` or `cargo run -p motionforge-benchmarks --release` inside the Nix development
+Run `make bench` or `cargo run -p fluxen-benchmarks --release` inside the Nix development
 shell. Set `MOTIONFORGE_BENCH_ITERATIONS` to control the measured frame count, for example:
 
 ```sh
 MOTIONFORGE_BENCH_ITERATIONS=128 \
-  nix develop --command cargo run -p motionforge-benchmarks --release
+  nix develop --command cargo run -p fluxen-benchmarks --release
 ```
 
 The harness emits five measurements for the same `1920x1080` RGBA8 frame and nine-effect chain:
@@ -74,7 +74,7 @@ This selects OpenCV `core::mix_channels` as the one external comparator because 
 channels from multiple image arrays into an output array ([OpenCV Rust API](https://docs.rs/opencv/0.101.1/opencv/core/index.html)). The deterministic RGBA8 mapping is
 `[secondary.B, primary.A, black, white]`; each sample checks every output byte exactly before its
 latency is accepted. Workloads are 640x360 and 1920x1080. OpenCV uses preallocated source,
-constant, and destination Mats with its optimized path enabled. MotionForge measures a warmed
+constant, and destination Mats with its optimized path enabled. Fluxen measures a warmed
 `GraphSession` submission including copying both borrowed inputs into the session pool, GPU upload,
 one Shuffle dispatch, asynchronous readback, and returned host pixels. Graph/session setup is timed
 and reported separately. The OpenCV timing covers only the `mix_channels` call over already
@@ -93,16 +93,16 @@ The harness also measures a graph-resident chain, `ShuffleNode` followed by a cu
 bitwise-not `ShaderNode`, against OpenCV `mix_channels` followed by `bitwise_not`. Both operations
 preserve the same channel-level semantics, and each completed sample is compared byte-for-byte
 against the deterministic CPU result. OpenCV reports each preallocated host stage and a separately
-measured two-stage total. MotionForge performs one submission and one final readback for the whole
+measured two-stage total. Fluxen performs one submission and one final readback for the whole
 two-dispatch graph; its public session result does not expose per-node GPU timings, so only the
 complete path is reported. Graph construction is excluded from steady-state GPU timing and included
 in the separate graph/session setup measurement.
 
 On the 2026-11-04 Apple M1 Pro / Metal release run, the chained outputs were exact (0 differing
 bytes) at both sizes. At 640x360, OpenCV shuffle / bitwise-not / two-stage total medians were
-0.190 / 0.023 / 0.213 ms; MotionForge's two-dispatch upload-to-final-readback median was 1.229 ms.
-At 1920x1080, those OpenCV medians were 1.696 / 0.254 / 1.952 ms; MotionForge measured 6.024 ms.
-MotionForge has one final readback, while OpenCV keeps both intermediates resident in host Mats;
+0.190 / 0.023 / 0.213 ms; Fluxen's two-dispatch upload-to-final-readback median was 1.229 ms.
+At 1920x1080, those OpenCV medians were 1.696 / 0.254 / 1.952 ms; Fluxen measured 6.024 ms.
+Fluxen has one final readback, while OpenCV keeps both intermediates resident in host Mats;
 these are not equivalent hardware boundaries, and the data does not pass host-to-host performance
 parity. It does establish exact pixel semantics for this simple composed workload and provides the
 graph-resident GPU cost including the user-facing upload/readback boundary. Per-node GPU timing is
@@ -119,9 +119,9 @@ MOTIONFORGE_REQUIRE_GPU=1 WGPU_BACKEND=metal nix develop --command make bench-bl
 OpenCV 4.13.0 is the selected external comparator because its optimized CPU image operations can
 implement the same RGBA8 Normal source-over contract with alpha-only matte sampling. The benchmark
 uses `imgproc::remap` with bilinear interpolation and constant-zero borders, then vectorized
-per-channel source-over operations. MotionForge measures `GraphSession` upload, GPU execution, and
+per-channel source-over operations. Fluxen measures `GraphSession` upload, GPU execution, and
 readback on the Apple M1 Pro Metal backend. Both paths are checked against the independent f64
-fit/bilinear oracle plus MotionForge's CPU `blend_rgba8`; every accepted output differs by at most
+fit/bilinear oracle plus Fluxen's CPU `blend_rgba8`; every accepted output differs by at most
 one byte/channel. The matched matte sizes are half the output size (320x180 for 640x360 and
 960x540 for 1920x1080), with `contain` and offset `(40,-12)`. Matte alpha is the only sampled
 channel. Setup is reported separately. Each run has five warmups and 31 alternating samples; raw
@@ -179,28 +179,28 @@ against a rational destination-space oracle with exact decoded RGBA8 equality. F
 generation, output verification, and compilation are outside the sample boundary.
 
 The benchmark emits all timings in alternating order, distribution summaries, and encoded
-sizes. A median paired MotionForge/OpenCV ratio above 1.05 fails the materiality gate and
+sizes. A median paired Fluxen/OpenCV ratio above 1.05 fails the materiality gate and
 returns exit 2 with `--require-parity`. Use `--cpu-only --warmups 0 --samples 1` without
 the parity flag for a comparator-only correctness check.
 
 On Apple M1 Pro with Metal and OpenCV 4.13.0, all 31 pairs matched decoded pixels exactly.
-Both paths produced 78,098-byte PNGs. MotionForge measured 278.39 ms median and 286.22 ms
+Both paths produced 78,098-byte PNGs. Fluxen measured 278.39 ms median and 286.22 ms
 p95, while OpenCV measured 102.36 ms median and 108.31 ms p95. The median paired ratio was
-2.723, above the 1.05 gate. Five equivalent instrumented MotionForge renders reported median
+2.723, above the 1.05 gate. Five equivalent instrumented Fluxen renders reported median
 decode, graph preparation, and encode times of 86, 22, and 85 ms respectively. Full process time
 also includes startup, report writing, teardown, and work outside those scopes.
 
 The release build with explicit FFmpeg dependency features and in-process single-image PNG
-encoding reduced MotionForge's median to 218.60 ms and p95 to 248.13 ms. OpenCV measured
+encoding reduced Fluxen's median to 218.60 ms and p95 to 248.13 ms. OpenCV measured
 104.22 ms median and 108.80 ms p95 in the same run. All decoded pixels and encoded file sizes
 still matched. The median paired ratio was 2.105, so this configuration still missed parity.
 In a separate five-run profile, native PNG encoding reduced the median encode scope to 28 ms.
 
-Decoding the two still plates in parallel reduced MotionForge's median to 172.69 ms and p95
+Decoding the two still plates in parallel reduced Fluxen's median to 172.69 ms and p95
 to 177.17 ms. OpenCV measured 103.46 ms median and 106.61 ms p95. The median paired ratio was
 1.665. Every decoded frame was still exact, and the file-to-file parity gate remains open.
 
-Skipping redundant stream discovery for eligible standalone PNG inputs reduced MotionForge's
+Skipping redundant stream discovery for eligible standalone PNG inputs reduced Fluxen's
 median to 146.43 ms and p95 to 149.16 ms, with exact decoded output in all 31 pairs. OpenCV
 measured 101.33 ms median and 103.70 ms p95. The paired ratio of 1.441 missed the 1.05
 threshold. The equivalent instrumented runs have a median 91 ms worker time and 152.75 ms
@@ -208,10 +208,10 @@ process wall time. Those boundaries include different work, so worker time is no
 file-to-file comparison.
 
 After the CLI began enforcing `WGPU_BACKEND=metal`, all 31 fresh pairs again produced exact
-decoded RGBA8 and 78,098-byte PNGs. MotionForge measured 148.89 ms median and 158.42 ms p95.
+decoded RGBA8 and 78,098-byte PNGs. Fluxen measured 148.89 ms median and 158.42 ms p95.
 OpenCV measured 102.03 ms median and 107.39 ms p95. The paired ratio of 1.459 still exceeded
 the 1.05 threshold. The final release retest measured 147.77 ms median and 152.36 ms p95 for
-MotionForge, with 102.19 ms median and 103.38 ms p95 for OpenCV. All outputs remained exact and
+Fluxen, with 102.19 ms median and 103.38 ms p95 for OpenCV. All outputs remained exact and
 the paired ratio of 1.452 still failed the gate.
 
 On the same host, seven instrumented samples put the host submit-to-readback scope at 15 ms
@@ -233,13 +233,13 @@ OpenCV measured 77.15 ms median and 80.38 ms p95. The paired ratio was 0.915, pa
 gate. The new output sizes were 162,392 bytes and 121,698 bytes respectively.
 
 With matched file synchronization and the current fdeflate encoder, the 31 measured pairs again
-matched decoded pixels and metadata exactly. MotionForge measured 158.39 ms median and 223.72 ms
+matched decoded pixels and metadata exactly. Fluxen measured 158.39 ms median and 223.72 ms
 p95, while OpenCV measured 174.88 ms median and 249.60 ms p95. The paired ratio was 0.881. Output
 sizes were 908,805 bytes and 121,698 bytes respectively.
 The integrated release repeat measured a paired ratio of 0.772 across 31 pairs with the same
 exact pixel and metadata checks.
 With file synchronization matched across the two in-process encoders, the latest 31-pair
-categorical run measured 115.13 ms for MotionForge and 152.94 ms for OpenCV. The paired ratio
+categorical run measured 115.13 ms for Fluxen and 152.94 ms for OpenCV. The paired ratio
 of 0.779 passed with exact pixels and metadata. Report absolute times with the selected
 publication policy since sync latency varied across samples.
 
@@ -269,18 +269,18 @@ error for either method. The ratio of 1.443 exceeded the 1.05 gate. The workload
 scene and does not measure animation or multi-element scenes.
 The equivalent pilot with both processes synchronizing the private PNG before publication
 measured 76.14 ms versus 59.24 ms and had a paired ratio of 1.240. It also exceeded the gate.
-Across 31 follow-up pairs with the same synchronization contract, MotionForge measured
+Across 31 follow-up pairs with the same synchronization contract, Fluxen measured
 34.45 ms median and OpenCV measured 26.94 ms. Both stayed within one RGB level of the scalar
 reference with exact alpha and metadata. The paired ratio of 1.288 remained above 1.05.
 The specialized single-Glow kernel reduced the median paired time by 3.5% over six alternating
-MotionForge build pairs, using the same native PNG encoder. The following 31 pairs against OpenCV
-measured 64.91 ms median and 83.97 ms p95 for MotionForge, and 51.53 ms median and 67.31 ms p95
+Fluxen build pairs, using the same native PNG encoder. The following 31 pairs against OpenCV
+measured 64.91 ms median and 83.97 ms p95 for Fluxen, and 51.53 ms median and 67.31 ms p95
 for OpenCV. The median paired ratio of 1.257 remained above 1.05. Both paths retained exact alpha
 and metadata and stayed within one RGB level of the scalar reference.
 
 Preparing the private PNG while retiring the completed GPU session reduced the median paired time
-by 5.4% over six alternating MotionForge build pairs with exact decoded RGBA. The next 31-pair
-OpenCV run used the same sync and publication checks. It measured 69.53 ms median for MotionForge
+by 5.4% over six alternating Fluxen build pairs with exact decoded RGBA. The next 31-pair
+OpenCV run used the same sync and publication checks. It measured 69.53 ms median for Fluxen
 and 53.78 ms for OpenCV, with paired ratio 1.171. Both stayed within one RGB level of the scalar
 oracle with exact alpha and color metadata. The integrated release repeat measured 1.167 across
 31 pairs with the same pixel oracle. A separate exact direct-Metal experiment measured a 1.132
@@ -315,23 +315,23 @@ OpenCV check measured 288.14 ms versus 72.32 ms, with exact positions and opaque
 pairs. The ratio of 3.984 still exceeded 1.05.
 
 The native-assisted path reduced an alternating three-pair median from 291.19 ms to 140.00 ms.
-The following independent OpenCV pilot measured 204.82 ms for MotionForge and 172.20 ms for
+The following independent OpenCV pilot measured 204.82 ms for Fluxen and 172.20 ms for
 OpenCV under different host load. Both passed the full layout, pixel, alpha, and artifact
 checks. The paired ratio of 1.344 exceeded the threshold.
 
-After pair transport fusion and batched coarse registration, the next alternating MotionForge
+After pair transport fusion and batched coarse registration, the next alternating Fluxen
 build comparison reduced 128.52 ms to 116.03 ms with exact pixels and layout. The following
-OpenCV pilot measured 113.08 ms for MotionForge and 72.17 ms for OpenCV. The paired ratio
+OpenCV pilot measured 113.08 ms for Fluxen and 72.17 ms for OpenCV. The paired ratio
 of 1.576 remained above 1.05. The batched GPU control records matched their unbatched counterparts
 bit-for-bit on the colored synthetic test, while the larger-plan fixture retained per-pair control.
 
 Batching full-resolution pair refinement and using the faster native PNG encoder reduced the
-alternating MotionForge build comparison from 279.50 ms to 150.46 ms with exact positions and
+alternating Fluxen build comparison from 279.50 ms to 150.46 ms with exact positions and
 pixels. The following 31-pair OpenCV check measured 118.46 ms median and 262.71 ms p95 for
-MotionForge, and 135.45 ms median and 195.01 ms p95 for OpenCV. The median paired ratio was 0.947,
+Fluxen, and 135.45 ms median and 195.01 ms p95 for OpenCV. The median paired ratio was 0.947,
 within the 1.05 gate on Apple M1 Pro with Metal and four OpenCV threads. Both outputs matched the
 opaque pixel oracle exactly and were within one byte level on the padded alpha control. The PNG
-sizes were 1,606,920 bytes for MotionForge and 1,016,585 bytes for OpenCV.
+sizes were 1,606,920 bytes for Fluxen and 1,016,585 bytes for OpenCV.
 The integrated release repeat measured a paired ratio of 0.851 across 31 pairs and retained the
 same layout, alpha, pixel, metadata and rejection controls.
 
@@ -358,26 +358,26 @@ capture, and applies six-level focus fusion and sharpen. The harness checks ever
 the verified example and compares decoded RGBA and PNG metadata. The initial OpenCV result
 matched the 1208×906 crop, stayed within 0.017 native pixels on the transform controls, and
 differed by at most four RGB levels, with exact alpha and PNG metadata. Three measured pairs
-gave 3265.23 ms median for MotionForge and 2906.96 ms for OpenCV. The paired ratio of 1.123
+gave 3265.23 ms median for Fluxen and 2906.96 ms for OpenCV. The paired ratio of 1.123
 exceeded 1.05.
 The subsequent 31-pair measurement kept that output accuracy and measured 2142.55 ms versus
 2069.56 ms, with paired ratio 1.064. A bounded parallel decoder reduced the measured input stage
 but did not materially reduce total time, so the default scheduling remains unchanged.
 
 Reusing exact axis coordinates reduced the median paired time by 4.5% against the prior
-MotionForge build. Visiting only supported row spans then reduced paired time by 6.6% over eight
+Fluxen build. Visiting only supported row spans then reduced paired time by 6.6% over eight
 alternating build pairs. The following independent 31-pair OpenCV run measured 3,051.71 ms median
-and 4,044.17 ms p95 for MotionForge, and 2,801.89 ms median and 3,648.35 ms p95 for OpenCV.
-The paired ratio of 1.084 exceeded 1.05. MotionForge matched all decoded fixture pixels exactly.
+and 4,044.17 ms p95 for Fluxen, and 2,801.89 ms median and 3,648.35 ms p95 for OpenCV.
+The paired ratio of 1.084 exceeded 1.05. Fluxen matched all decoded fixture pixels exactly.
 OpenCV stayed within four RGB levels and matched all alpha and metadata.
 
 Skipping stationary duplicate refinement reduced the median paired build-to-build time by 6.5%.
 The 31-pair OpenCV comparison then gave 2,768.15 ms versus 2,629.29 ms and a paired ratio of 1.0592.
 Reusing exact score overlap between moving stencils reduced the paired build-to-build time by
-8.9% in eight further pairs, with every decoded MotionForge result matching the verified example.
+8.9% in eight further pairs, with every decoded Fluxen result matching the verified example.
 The following 31 cold OpenCV pairs met the 1.05 threshold with a median paired ratio of 0.954.
-MotionForge measured 3,804.83 ms median and 4,969.16 ms p95. OpenCV measured 3,955.14 ms median
-and 4,953.70 ms p95. Both pair orders met the threshold. MotionForge matched the verified example
+Fluxen measured 3,804.83 ms median and 4,969.16 ms p95. OpenCV measured 3,955.14 ms median
+and 4,953.70 ms p95. Both pair orders met the threshold. Fluxen matched the verified example
 exactly, and OpenCV stayed within four RGB levels with exact alpha and color metadata.
 
 ## Object contour baseline
@@ -385,7 +385,7 @@ exactly, and OpenCV stayed within four RGB levels with exact alpha and color met
 Run the deterministic cell-edge contour workloads with a GPU from the Nix development shell:
 
 ```sh
-MOTIONFORGE_REQUIRE_GPU=1 nix develop --command cargo run -p motionforge-benchmarks --release --bin object_contours
+MOTIONFORGE_REQUIRE_GPU=1 nix develop --command cargo run -p fluxen-benchmarks --release --bin object_contours
 ```
 
 The harness reports full-frame graph construction/validation time, cold and warmed GPU submission
@@ -436,7 +436,7 @@ MOTIONFORGE_CONTOUR_BENCH_ROW_STREAM=1 \
 MOTIONFORGE_CONTOUR_BENCH_CASE=single_disk \
 MOTIONFORGE_CONTOUR_BENCH_WARMUPS=0 \
 MOTIONFORGE_CONTOUR_BENCH_SAMPLES=1 \
-  nix develop --command cargo run -p motionforge-benchmarks --bin object_contours
+  nix develop --command cargo run -p fluxen-benchmarks --bin object_contours
 ```
 
 For the full row-stream set, omit `MOTIONFORGE_CONTOUR_BENCH_CASE`; add
@@ -464,7 +464,7 @@ GPU-prefix/readback/provider/upload/GPU-suffix route:
 
 ```sh
 MOTIONFORGE_REQUIRE_ONNX=1 MOTIONFORGE_REQUIRE_GPU=1 \
-  nix develop --command cargo run -p motionforge-benchmarks --release --bin onnx_host_staged
+  nix develop --command cargo run -p fluxen-benchmarks --release --bin onnx_host_staged
 ```
 
 The benchmark reports model load and backend initialization separately from warm processing, plus
@@ -492,7 +492,7 @@ Measure CPU registration on the checked-in 15-frame multifocus fixture in an opt
 
 ```sh
 MOTIONFORGE_REGISTRATION_BENCH_SAMPLES=5 \
-  nix develop --command cargo run --release -p motionforge-benchmarks --bin similarity_registration
+  nix develop --command cargo run --release -p fluxen-benchmarks --bin similarity_registration
 ```
 
 The benchmark separates fixture decode and proxy creation from repeated estimates of all 14 pairs
@@ -519,7 +519,7 @@ without measuring time-to-final-output and preserving transform quality.
 Measure the current CPU implementation against a separate direct-window reference:
 
 ```sh
-nix develop --command cargo run --release -p motionforge-benchmarks --bin dense_optical_flow
+nix develop --command cargo run --release -p fluxen-benchmarks --bin dense_optical_flow
 ```
 
 The deterministic translated-texture cases cover 320x240 at radii 1, 2, 3, 4, 5, and 9, plus
@@ -532,7 +532,7 @@ output, and row-ring scratch bytes. These CPU measurements make no GPU speed cla
 
 On the current Apple M1 Pro development host, the direct route remained selected through radius 4.
 The separable CPU row-ring path at radius 5 measured 17.03 ms → 0.608 ms at 320x240 and 53.02 ms
-→ 1.850 ms at 640x360 (direct reference → MotionForge), with maximum dx/dy/confidence errors of
+→ 1.850 ms at 640x360 (direct reference → Fluxen), with maximum dx/dy/confidence errors of
 `1.30e-4 / 1.51e-4 / 1.55e-5` and `2.28e-4 / 3.30e-4 / 2.09e-5`, respectively. No singular
 classification flips occurred. Scratch was 90 KiB and 180 KiB. At 320x240 radius 9, latency was
 46.40 ms → 0.593 ms with 150 KiB scratch. A radius-4 candidate was rejected: its 640x360 `dy`
@@ -547,7 +547,7 @@ densities:
 
 ```sh
 MOTIONFORGE_EDT_BENCH_SAMPLES=5 \
-  nix develop --command cargo run --release -p motionforge-benchmarks --bin scientific_distance_transform
+  nix develop --command cargo run --release -p fluxen-benchmarks --bin scientific_distance_transform
 ```
 
 The deterministic cases are a single background seed, a sparse background grid, and a checkerboard
@@ -566,11 +566,11 @@ f64 buffer. The timings are local baselines, not portable guarantees.
 
 ## Scientific segmentation metrics
 
-Measure pairwise reference and MotionForge Hausdorff, Boundary F1, and combined evaluation across
+Measure pairwise reference and Fluxen Hausdorff, Boundary F1, and combined evaluation across
 empty, sparse, blob, moderate-density, and checkerboard masks:
 
 ```sh
-nix develop --command cargo run --release -p motionforge-benchmarks --bin scientific_metrics
+nix develop --command cargo run --release -p fluxen-benchmarks --bin scientific_metrics
 ```
 
 The matched direct oracle is capped at 20 million estimated comparisons. Above that bound, the
@@ -590,7 +590,7 @@ changing the 24-comparisons-per-pixel dispatch threshold.
 Compare the exact pairwise oracle with the production row-indexed lookup and dispatch fallback:
 
 ```sh
-nix develop --command cargo run --release -p motionforge-benchmarks --bin scientific_boundary_f1
+nix develop --command cargo run --release -p fluxen-benchmarks --bin scientific_boundary_f1
 ```
 
 Each case checks exact score equality before timing and includes boundary extraction and index
@@ -606,7 +606,7 @@ Run the 2D and 3D measurements against the previous per-label scan reference:
 
 ```sh
 MOTIONFORGE_REGION_TABLE_WARMUPS=1 MOTIONFORGE_REGION_TABLE_SAMPLES=7 \
-  nix develop --command cargo run --release -p motionforge-benchmarks --bin region_tables
+  nix develop --command cargo run --release -p fluxen-benchmarks --bin region_tables
 ```
 
 The benchmark compares complete records before timing and reports baseline and one-pass median/p95
@@ -628,7 +628,7 @@ Measure 2D connected-component labeling for dense, checkerboard, and determinist
 plus 3D 26-connectivity on a deterministic-noise volume:
 
 ```sh
-nix develop --command cargo run --release -p motionforge-benchmarks --bin science_components
+nix develop --command cargo run --release -p fluxen-benchmarks --bin science_components
 ```
 
 The old allocating-neighbor traversal is retained only as a benchmark reference; each case asserts
@@ -650,7 +650,7 @@ whole-label `GraphSession` output on a deterministic 640x360 two-disk mask:
 WGPU_BACKEND=metal MOTIONFORGE_REQUIRE_GPU=1 \
 MOTIONFORGE_OBJECT_MARKER_STREAM_WARMUPS=0 \
 MOTIONFORGE_OBJECT_MARKER_STREAM_SAMPLES=1 \
-  nix develop --command cargo run -p motionforge-benchmarks --bin object_marker_stream_compare
+  nix develop --command cargo run -p fluxen-benchmarks --bin object_marker_stream_compare
 ```
 
 Both routes use the same node config, input, and reusable GPU contour-page session. They process
@@ -687,7 +687,7 @@ To compare the high-level scratch-backed paged lifecycle with the existing whole
 including exact contour rings and actual contour readback bytes, run the production adaptive route:
 
 ```sh
-MOTIONFORGE_REQUIRE_GPU=1 nix develop --command cargo run --release -p motionforge-benchmarks --bin object_marker_paged
+MOTIONFORGE_REQUIRE_GPU=1 nix develop --command cargo run --release -p fluxen-benchmarks --bin object_marker_paged
 ```
 
 For Full HD-or-larger paged frames with contours, production automatically tries compact active
@@ -721,7 +721,7 @@ Compare the ordinary whole-frame node with the session-owned raw-RGBA out-of-cor
 
 ```sh
 MOTIONFORGE_REQUIRE_GPU=1 WGPU_BACKEND=metal \
-  nix develop --command cargo run --release -p motionforge-benchmarks --no-default-features --bin object_marker_out_of_core_compare
+  nix develop --command cargo run --release -p fluxen-benchmarks --no-default-features --bin object_marker_out_of_core_compare
 ```
 
 The release harness alternates route order and checks exact canonical label arrays and contour
@@ -841,7 +841,7 @@ MOTIONFORGE_REQUIRE_GPU=1 WGPU_BACKEND=metal \
 MOTIONFORGE_OBJECT_MARKER_OOC_FRONTIER_AB=1 \
 MOTIONFORGE_OBJECT_MARKER_OOC_WIDTH=640 MOTIONFORGE_OBJECT_MARKER_OOC_HEIGHT=360 \
 MOTIONFORGE_OBJECT_MARKER_OOC_CASES=sparse,dense,fragmented,checkerboard,long_path \
-  nix develop --command cargo run --release -p motionforge-benchmarks --no-default-features \
+  nix develop --command cargo run --release -p fluxen-benchmarks --no-default-features \
   --features frontier-candidate-bench --bin object_marker_out_of_core_compare
 ```
 
@@ -876,7 +876,7 @@ MOTIONFORGE_REQUIRE_GPU=1 WGPU_BACKEND=metal \
 MOTIONFORGE_OBJECT_MARKER_OOC_RESIDENT_JACOBI_AB=1 \
 MOTIONFORGE_OBJECT_MARKER_OOC_WIDTH=640 MOTIONFORGE_OBJECT_MARKER_OOC_HEIGHT=360 \
 MOTIONFORGE_OBJECT_MARKER_OOC_WARMUPS=5 MOTIONFORGE_OBJECT_MARKER_OOC_SAMPLES=31 \
-  nix develop --command cargo run --release -p motionforge-benchmarks --no-default-features \
+  nix develop --command cargo run --release -p fluxen-benchmarks --no-default-features \
   --features resident-candidate-bench --bin object_marker_out_of_core_compare
 ```
 
@@ -966,13 +966,13 @@ speed claim.
 ```sh
 MOTIONFORGE_REQUIRE_GPU=1 \
 MOTIONFORGE_WORKLIST_BENCH_FIXTURE=sparse \
-  nix develop --command cargo run -p motionforge-benchmarks --release \
+  nix develop --command cargo run -p fluxen-benchmarks --release \
     --no-default-features --features worklist-candidate-bench \
     --bin object_marker_worklist_compare
 
 MOTIONFORGE_REQUIRE_GPU=1 \
 MOTIONFORGE_WORKLIST_BENCH_FIXTURE=long-path \
-  nix develop --command cargo run -p motionforge-benchmarks --release \
+  nix develop --command cargo run -p fluxen-benchmarks --release \
     --no-default-features --features worklist-candidate-bench \
     --bin object_marker_worklist_compare
 
@@ -980,7 +980,7 @@ MOTIONFORGE_REQUIRE_GPU=1 MOTIONFORGE_WORKLIST_BENCH_WIDTH=3840 \
 MOTIONFORGE_WORKLIST_BENCH_HEIGHT=2160 MOTIONFORGE_WORKLIST_BENCH_FIXTURE=block-checkerboard \
 MOTIONFORGE_WORKLIST_BENCH_GROUP=4 MOTIONFORGE_WORKLIST_BENCH_WARMUPS=0 \
 MOTIONFORGE_WORKLIST_BENCH_SAMPLES=3 \
-  nix develop --command cargo run -p motionforge-benchmarks --release \
+  nix develop --command cargo run -p fluxen-benchmarks --release \
     --no-default-features --features worklist-candidate-bench \
     --bin object_marker_worklist_compare
 ```
@@ -1135,7 +1135,7 @@ observations, not portable performance guarantees. ```sh
 MOTIONFORGE_REQUIRE_GPU=1 WGPU_BACKEND=metal \
 MOTIONFORGE_OBJECT_MARKER_COMPARE_SOLVERS=1 \
 MOTIONFORGE_OBJECT_MARKER_BENCH_SAMPLES=31 \
-  nix develop --command cargo run --release -p motionforge-benchmarks --bin object_marker_pipeline
+  nix develop --command cargo run --release -p fluxen-benchmarks --bin object_marker_pipeline
 ```
 
 A same-device Vulkan/MoltenVK smoke on dense/checkerboard in an earlier run returned paired ratios
@@ -1149,7 +1149,7 @@ raw samples:
 ```sh
 WGPU_BACKEND=metal MOTIONFORGE_REQUIRE_GPU=1 \
 MOTIONFORGE_OBJECT_MARKER_COMPARE_SOLVERS=1 \
-  nix develop --command cargo run --release -p motionforge-benchmarks --bin object_marker_pipeline
+  nix develop --command cargo run --release -p fluxen-benchmarks --bin object_marker_pipeline
 ```
 
 Use `MOTIONFORGE_OBJECT_MARKER_COMPARE_CANDIDATE=1` in place of
@@ -1181,7 +1181,7 @@ MOTIONFORGE_OBJECT_MARKER_OOC_WARMUPS=5 MOTIONFORGE_OBJECT_MARKER_OOC_SAMPLES=31
 MOTIONFORGE_OBJECT_MARKER_OOC_CONTOURS=1 \
 MOTIONFORGE_OBJECT_MARKER_OOC_SOURCE_PAGE_WIDTH=480 \
 MOTIONFORGE_OBJECT_MARKER_OOC_SOURCE_PAGE_HEIGHT=64 \
-  nix develop --command cargo run --release -p motionforge-benchmarks --no-default-features \
+  nix develop --command cargo run --release -p fluxen-benchmarks --no-default-features \
     --features full-frame-hybrid-candidate-bench --bin object_marker_out_of_core_compare
 ```
 
@@ -1196,7 +1196,7 @@ hole, and an extent with partial 16x16 workgroups:
 nix develop --command env MOTIONFORGE_REQUIRE_GPU=1 WGPU_BACKEND=metal \
   MOTIONFORGE_LABEL_CONTOUR_WIDTH=640 MOTIONFORGE_LABEL_CONTOUR_HEIGHT=360 \
   MOTIONFORGE_LABEL_CONTOUR_WARMUPS=5 MOTIONFORGE_LABEL_CONTOUR_SAMPLES=31 \
-  cargo run --release -p motionforge-benchmarks --no-default-features \
+  cargo run --release -p fluxen-benchmarks --no-default-features \
     --bin object_label_contours
 ```
 
@@ -1287,7 +1287,7 @@ Run the strict matched direct-versus-production GPU benchmark on an available ad
 
 ```sh
 MOTIONFORGE_REQUIRE_GPU=1 \
-  nix develop --command cargo run --release -p motionforge-benchmarks --bin gpu_dense_optical_flow
+  nix develop --command cargo run --release -p fluxen-benchmarks --bin gpu_dense_optical_flow
 ```
 
 The default sweep checks 640x360 radii 1, 3, 5, 9, and 16 on translated textured and low-contrast
@@ -1338,7 +1338,7 @@ Run the isolated CPU/file-backed marker-fallback reduction with exact output che
 independent CPU oracle:
 
 ```sh
-nix develop --command cargo run --release -p motionforge-benchmarks --no-default-features --bin object_marker_ooc_fallback
+nix develop --command cargo run --release -p fluxen-benchmarks --no-default-features --bin object_marker_ooc_fallback
 ```
 
 It covers sparse, dense, fragmented, and checkerboard canonical-label maps at 640x360 and
@@ -1373,14 +1373,14 @@ per sample, about 9.4%). A separate complete staged Add-plus-ReLU call measured 
 two GPU submissions, 7,372,800 readback bytes, 3,686,400 upload bytes, and three host copies; it is
 not paired with the old serializer and is not an end-to-end speedup claim. The graph adapter remains
 HostStaging; provider-native I/O binding needs actual allocation, device, lifetime, and synchronization
-proof. The direct `InferenceNode::run` path now also avoids MotionForge materialization for aligned
+proof. The direct `InferenceNode::run` path now also avoids Fluxen materialization for aligned
 matching-layout F32 input. Strict ONNX Runtime tests pass; a new release run reported zero temporary
 input bytes, 0.765 ms provider-only median, and 7.464 ms full staged median. That full-path number
 was not measured against a paired old-code run, so it is not a time-speedup claim. See ONNX Runtime's [I/O Binding](https://onnxruntime.ai/docs/performance/tune-performance/iobinding.html)
 documentation.
 
 The legacy graph adapter also borrows aligned F32 input bytes and moves the owned output byte
-buffer into its host payload, removing two MotionForge-side full-tensor clones per invocation. Its
+buffer into its host payload, removing two Fluxen-side full-tensor clones per invocation. Its
 isolated 640x360 Add+ReLU benchmark (5 warmups, 31 samples, CPU provider) measured 0.824/0.933 ms
 baseline medians and 0.712/0.692/0.712 ms after the change; the median of run medians fell from
 0.879 ms to 0.712 ms (about 18.9%). Each run returned the same checksum. This small synthetic CPU
@@ -1418,7 +1418,7 @@ preparation to 1.202 s and was reverted.
 Measure the CPU/file-backed CCL route without GPU preprocessing, watershed, or contours:
 
 ```sh
-nix develop --command cargo run --release -p motionforge-benchmarks --no-default-features --bin object_marker_ooc_ccl_remap
+nix develop --command cargo run --release -p fluxen-benchmarks --no-default-features --bin object_marker_ooc_ccl_remap
 ```
 
 The harness runs 640x360 and 1920x1080 sparse, fragmented, checkerboard, and serpentine masks
@@ -1438,7 +1438,7 @@ deterministic 3840×2160 8×8 block-checkerboard fixture:
 MOTIONFORGE_REQUIRE_GPU=1 WGPU_BACKEND=metal \
 MOTIONFORGE_TILE_LOCAL_BENCH_WARMUPS=1 \
 MOTIONFORGE_TILE_LOCAL_BENCH_SAMPLES=3 \
-  nix develop --command cargo run -p motionforge-benchmarks --release \
+  nix develop --command cargo run -p fluxen-benchmarks --release \
     --no-default-features --features tile-local-candidate-bench \
     --bin object_marker_tile_local_compare
 ```
@@ -1461,7 +1461,7 @@ MOTIONFORGE_REQUIRE_GPU=1 WGPU_BACKEND=metal make bench-exposure
 
 `exposure_compare` checks the optimized OpenCV 4.13.0 RGB `convert_to` plus RGBA reassembly against
 the independent `exposure_rgba8` reference for 0.5 and 1.0 stops before timing. It requires exact
-OpenCV byte parity; the MotionForge GPU output must preserve alpha exactly and stay within one RGB
+OpenCV byte parity; the Fluxen GPU output must preserve alpha exactly and stay within one RGB
 byte of the CPU result. The run uses an Apple M1 Pro with Metal, release mode, OpenCV optimized
 execution enabled with eight threads, five warmups, and 31 alternating pairs. It reports medians,
 p95, raw samples, setup time, dispatch count, logical transfer/payload estimates, and device/runtime
@@ -1469,11 +1469,11 @@ identity. Raw output is retained in
 the local ignored session audit and is not a stable benchmark archive.
 
 This run is **exploratory only**. OpenCV measures resident host conversion, RGBA reassembly, and
-output copy; MotionForge measures one `GraphSession` upload, GPU dispatch, and readback. The paths
+output copy; Fluxen measures one `GraphSession` upload, GPU dispatch, and readback. The paths
 are not equivalent production frame pipelines, and payload values are descriptor-derived estimates,
 not runtime allocation counters. Do not treat these numbers as external performance parity:
 
-| Workload | Stops | OpenCV median | MotionForge median | Paired median delta |
+| Workload | Stops | OpenCV median | Fluxen median | Paired median delta |
 |---|---:|---:|---:|---:|
 | 640×360 | 1.0 | 0.282 ms | 0.622 ms | +0.341 ms |
 | 640×360 | 0.5 | 0.282 ms | 0.620 ms | +0.337 ms |
@@ -1496,13 +1496,13 @@ Run the matched comparison in the development shell with a required GPU:
 ```sh
 MOTIONFORGE_REQUIRE_GPU=1 WGPU_BACKEND=metal nix develop --command \
   python3 scripts/run_with_timeout.py --timeout-seconds 1500 -- \
-  cargo run --release -p motionforge-benchmarks --features opencv-glow-bench --bin glow_compare
+  cargo run --release -p fluxen-benchmarks --features opencv-glow-bench --bin glow_compare
 ```
 
 Set `MOTIONFORGE_GLOW_COMPARE_PILOT=1` for one warmup and three alternating pairs.
 The pilot can reject a workload. The default five warmups and 31 alternating measured pairs
 provide the release parity evidence. Each workload must have a paired median
-MotionForge/OpenCV latency ratio of 1.05 or less. The harness also reports p95 without
+Fluxen/OpenCV latency ratio of 1.05 or less. The harness also reports p95 without
 treating it as a pass threshold.
 
 Both sides process the same host RGBA8 pixels into complete host RGBA8 output. Workloads are
@@ -1512,7 +1512,7 @@ Screen, intensity 1.25, and a linear luminance gate of 0.3. OpenCV applies optim
 radius/3 and replicated borders. The comparator includes seed extraction, convolution,
 linear compositing and sRGB encoding. It reuses its float Mats, output buffer and transfer
 lookup tables. The inverse transfer table uses 65,536 equally spaced linear samples.
-MotionForge timing includes submitting borrowed host pixels to the warmed GraphSession and
+Fluxen timing includes submitting borrowed host pixels to the warmed GraphSession and
 waiting for packed output readback. Session and OpenCV buffer setup are reported separately.
 Raw sample timings, median and p95, OpenCV CPU stages, GPU adapter and execution report,
 and declared resource byte estimates appear in the output.
@@ -1524,10 +1524,10 @@ the source exactly. The harness assumes straight-alpha sRGB input and does not e
 results for a different color contract, backend or effect.
 
 On Apple M1 Pro (Metal, macOS arm64, OpenCV 4.13.0 optimized with eight CPU threads), the
-comparison included the MotionForge upload and readback and passed the paired median threshold in all four workloads. RGB
+comparison included the Fluxen upload and readback and passed the paired median threshold in all four workloads. RGB
 differed by at most one byte per channel and alpha and hidden RGB were exact.
 
-| Workload | OpenCV median (ms) | MotionForge median (ms) | Paired median ratio | MotionForge p95 (ms) |
+| Workload | OpenCV median (ms) | Fluxen median (ms) | Paired median ratio | Fluxen p95 (ms) |
 | --- | ---: | ---: | ---: | ---: |
 | 640×360 Add | 2.164 | 1.690 | 0.798 | 10.838 |
 | 640×360 Screen | 2.636 | 2.056 | 0.747 | 11.317 |
@@ -1542,12 +1542,12 @@ median advantage did not extend to those p95 values.
 ```sh
 MOTIONFORGE_REQUIRE_GPU=1 WGPU_BACKEND=metal nix develop --command \
   python3 scripts/run_with_timeout.py --timeout-seconds 1500 -- \
-  cargo run --release -p motionforge-benchmarks --features opencv-bloom-bench --bin bloom_compare
+  cargo run --release -p fluxen-benchmarks --features opencv-bloom-bench --bin bloom_compare
 ```
 
 Set `MOTIONFORGE_BLOOM_COMPARE_PILOT=1` for one warmup and three alternating pairs. This is a
 rejection pilot. The default run uses five warmups and 31 counterbalanced measured pairs.
-The required paired median MotionForge/OpenCV latency ratio is at most 1.05 in each workload.
+The required paired median Fluxen/OpenCV latency ratio is at most 1.05 in each workload.
 Raw samples and p95 are reported separately.
 
 Both sides process matching host RGBA8 to completed host RGBA8 at 640×360 with radius 8 and at
@@ -1559,7 +1559,7 @@ For restoration it uses `resize` with linear interpolation to exactly double eac
 crops the result to the parent extent while adding the next finer band. The final composite
 uses equal weights across all actual levels and a 65,536-entry inverse sRGB transfer table.
 Scratch is preallocated. OpenCV timing includes all CPU processing and host result assembly.
-The MotionForge timing includes the warmed GraphSession submission, execution and readback.
+The Fluxen timing includes the warmed GraphSession submission, execution and readback.
 Setup, CPU processing stages, actual available runtime counters and logical payload estimates
 are separate fields in the output.
 
@@ -1571,7 +1571,7 @@ hidden RGB. The results describe this straight-alpha sRGB workload and the selec
 On the same Apple M1 Pro/Metal configuration, the release run met the paired median threshold
 at both extents. RGB differed by at most one byte per channel and alpha and hidden RGB were exact.
 
-| Workload | OpenCV median (ms) | MotionForge median (ms) | Paired median ratio | OpenCV / MotionForge p95 (ms) |
+| Workload | OpenCV median (ms) | Fluxen median (ms) | Paired median ratio | OpenCV / Fluxen p95 (ms) |
 | --- | ---: | ---: | ---: | ---: |
 | 640×360, radius 8 | 1.815 | 1.690 | 0.924 | 1.889 / 1.944 |
 | 1920×1080, radius 32 | 15.339 | 5.826 | 0.376 | 16.629 / 6.289 |

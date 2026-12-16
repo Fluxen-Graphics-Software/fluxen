@@ -9,7 +9,7 @@ use crate::{
     Error, FrameDecoder, FrameEnvelope, FramePayload, FrameStream, Input, PackedImage, PixelFormat,
     Result,
 };
-use motionforge_core::{AlphaMode, ColorMetadata, ColorSpace};
+use fluxen_core::{AlphaMode, ColorMetadata, ColorSpace};
 
 const CACHE_MAGIC: [u8; 8] = *b"MFCACHE\0";
 const CACHE_VERSION: u32 = 4;

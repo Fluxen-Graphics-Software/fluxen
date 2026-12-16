@@ -2,7 +2,7 @@
 
 use std::{fs, path::PathBuf};
 
-use motionforge::scientific::{
+use fluxen::scientific::{
     BinaryMask, Connectivity, PhysicalCalibration, RegionTable, Unit, connected_components,
     distance_transform,
 };
@@ -10,8 +10,8 @@ use motionforge::scientific::{
 #[derive(Debug)]
 enum ExampleError {
     Io(std::io::Error),
-    Science(motionforge::scientific::ScienceError),
-    Descriptor(motionforge::scientific::ScientificDescriptorError),
+    Science(fluxen::scientific::ScienceError),
+    Descriptor(fluxen::scientific::ScientificDescriptorError),
 }
 
 impl From<std::io::Error> for ExampleError {
@@ -20,14 +20,14 @@ impl From<std::io::Error> for ExampleError {
     }
 }
 
-impl From<motionforge::scientific::ScienceError> for ExampleError {
-    fn from(error: motionforge::scientific::ScienceError) -> Self {
+impl From<fluxen::scientific::ScienceError> for ExampleError {
+    fn from(error: fluxen::scientific::ScienceError) -> Self {
         Self::Science(error)
     }
 }
 
-impl From<motionforge::scientific::ScientificDescriptorError> for ExampleError {
-    fn from(error: motionforge::scientific::ScientificDescriptorError) -> Self {
+impl From<fluxen::scientific::ScientificDescriptorError> for ExampleError {
+    fn from(error: fluxen::scientific::ScientificDescriptorError) -> Self {
         Self::Descriptor(error)
     }
 }

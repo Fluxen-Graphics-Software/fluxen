@@ -8,7 +8,7 @@ sample counts without routing the file through the packed video path.
 Run it with:
 
 ```text
-cargo run -p motionforge-examples --bin exr
+cargo run -p fluxen-examples --bin exr
 ```
 
 The deterministic input and output files are placed in `input/` and `output/`.

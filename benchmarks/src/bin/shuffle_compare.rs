@@ -2,14 +2,14 @@ use std::error::Error;
 use std::hint::black_box;
 use std::time::{Duration, Instant};
 
-use motionforge::graph::{
+use fluxen::graph::{
     GraphInputs, GraphSessionInput, InputBinding, InputResource, OutputBinding, OutputResource,
     RenderGraph,
 };
-use motionforge::prelude::{
+use fluxen::prelude::{
     AlphaMode, ColorMetadata, ColorSpace, FrameDesc, TextureDesc, TextureUsage, Timestamp,
 };
-use motionforge::{
+use fluxen::{
     GraphOutputValue, GraphOutputs, GraphSession,
     algorithms::{ChannelShuffle, RgbaChannel, ShuffleSource},
     effects::ShaderEffect,
@@ -41,7 +41,7 @@ fn main() -> Result<(), Box<dyn Error>> {
 
     core::set_use_optimized(true)?;
     let opencv_version = core::get_version_string()?;
-    let adapter_probe = motionforge::wgpu::WgpuBackend::new()?;
+    let adapter_probe = fluxen::wgpu::WgpuBackend::new()?;
     let adapter = adapter_probe.adapter().get_info();
     drop(adapter_probe);
     println!(
@@ -361,7 +361,7 @@ fn make_session_with_chain(
     let primary = graph.import_texture(descriptor)?;
     let secondary = graph.import_texture(descriptor)?;
     let output = graph.attach(
-        motionforge::graph::ShuffleNode::new(
+        fluxen::graph::ShuffleNode::new(
             primary,
             ChannelShuffle::identity()
                 .with_red(ShuffleSource::Secondary(RgbaChannel::Blue))
@@ -376,7 +376,7 @@ fn make_session_with_chain(
         InputBinding::new("secondary", InputResource::Texture(secondary)),
     ])?;
     let output = if invert {
-        graph.attach(motionforge::graph::ShaderNode::new(
+        graph.attach(fluxen::graph::ShaderNode::new(
             output,
             ShaderEffect::new("bench.shuffle_compare.rgba_bitwise_not", INVERT_SHADER)
                 .with_parameters(vec![0; 16])

@@ -429,7 +429,7 @@ fn execute_benchmark_render_recreates_outputs_and_matches_independent_cpu_oracle
         time::{SystemTime, UNIX_EPOCH},
     };
 
-    use motionforge::{CancellationToken, Exposure, exposure_rgba8, sobel_rgba8};
+    use fluxen::{CancellationToken, Exposure, exposure_rgba8, sobel_rgba8};
 
     static DIRECTORY_COUNTER: AtomicU64 = AtomicU64::new(0);
 
@@ -556,7 +556,7 @@ fn execute_benchmark_render_recreates_outputs_and_matches_independent_cpu_oracle
 fn benchmark_range_writes_exact_timed_packets_and_uses_original_animation_pts() {
     use std::process::Command;
 
-    use motionforge::{
+    use fluxen::{
         CancellationToken,
         algorithms::{Exposure, exposure_rgba8},
         io::{

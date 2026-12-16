@@ -2,8 +2,8 @@
 
 use std::path::PathBuf;
 
-use motionforge::graph::TemporalNode;
-use motionforge::{
+use fluxen::graph::TemporalNode;
+use fluxen::{
     CachePaths, DiscontinuityPolicy, Error, FrameDesc, FrameHistory, FrameRate, FrameSequence,
     FrameSink, FrameStream, FrameWriter, Input, Output, RenderGraph, Result, SequenceFormat,
     TemporalBlend, TemporalBlendEffect, TemporalFrameAction, TemporalRequirements,
@@ -66,9 +66,9 @@ fn main() -> Result<()> {
 fn frame_desc(image: TextureDesc, index: u64, timestamp: f64) -> FrameDesc {
     FrameDesc {
         image,
-        color: motionforge::ColorMetadata {
-            color_space: motionforge::ColorSpace::Srgb,
-            alpha_mode: motionforge::AlphaMode::Straight,
+        color: fluxen::ColorMetadata {
+            color_space: fluxen::ColorSpace::Srgb,
+            alpha_mode: fluxen::AlphaMode::Straight,
         },
         timestamp: Timestamp(timestamp),
         index,
@@ -109,10 +109,10 @@ fn write_temporal_sequence() -> Result<()> {
             packed.pixels.clone()
         };
         history = Some(pixels.clone());
-        let frame = motionforge::FrameEnvelope::new(
+        let frame = fluxen::FrameEnvelope::new(
             frame.index,
             frame.pts_seconds,
-            motionforge::FramePayload::Packed(motionforge::PackedImage {
+            fluxen::FramePayload::Packed(fluxen::PackedImage {
                 pixels,
                 ..packed.clone()
             }),

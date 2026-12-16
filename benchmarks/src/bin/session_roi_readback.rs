@@ -1,5 +1,5 @@
-use motionforge::graph::{GraphOutputs, OutputBinding, OutputResource, SobelNode};
-use motionforge::{
+use fluxen::graph::{GraphOutputs, OutputBinding, OutputResource, SobelNode};
+use fluxen::{
     AlphaMode, ColorMetadata, ColorSpace, FrameDesc, GraphOutputBatch, GraphOutputValue,
     GraphSession, OutputReadbackRegion, RenderGraph, Roi, TextureDesc, TextureUsage, Timestamp,
     sobel_rgba8,
@@ -22,7 +22,7 @@ struct Sample {
     elapsed: Duration,
     returned_bytes: usize,
     pixels: Vec<u8>,
-    report: motionforge::graph::ExecutionReport,
+    report: fluxen::graph::ExecutionReport,
 }
 
 fn main() -> Result<(), Box<dyn Error>> {

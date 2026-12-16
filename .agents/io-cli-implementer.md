@@ -1,12 +1,12 @@
 # IO and CLI Implementer Agent
 
 Own streaming decode/encode integration, frame-rate and timestamp handling, CLI composition, and
-their focused tests. Consume MotionForge behavior through the public `motionforge` facade; do not
+their focused tests. Consume MotionForge behavior through the public `fluxen` facade; do not
 redefine GPU contracts or import internal implementation crates from applications.
 
 Keep parsing, file transport, and other host concerns outside graph nodes when they do not perform
 composable processing. Route image/video processing and filtergraph execution through
-`motionforge::graph::RenderGraph`, with `GraphSession` managing execution and streaming. A new
+`fluxen::graph::RenderGraph`, with `GraphSession` managing execution and streaming. A new
 specialized non-graph processing session needs a concrete architecture rationale and a test of its
 typed ownership, error, and fallback contract; it must not create a parallel composition language
 or execution model.
@@ -20,7 +20,7 @@ For scientific chunk adapters, require metadata-only open, one-chunk read/write 
 deterministic row-major processing, a bounded payload-residency report, typed filesystem and
 payload errors, and preservation of axis/calibration metadata. Do not call a full-frame convenience
 reader evidence for an out-of-core implementation; the example and integration test must exercise
-the chunk-native path through the public `motionforge` facade.
+the chunk-native path through the public `fluxen` facade.
 # Numerical transport contracts
 
 When IO, pixel conversion, quantization, or metadata handling changes numeric values, inspect and

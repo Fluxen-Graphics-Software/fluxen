@@ -1,15 +1,15 @@
-# MotionForge Core and Scientific Processing Model
+# Fluxen Core and Scientific Processing Model
 
-**Status:** describes the current library architecture and its limits. The UI, project store, package installer, camera acquisition host, and ruler calibration editor are application systems, not MotionForge core responsibilities.
+**Status:** describes the current library architecture and its limits. The UI, project store, package installer, camera acquisition host, and ruler calibration editor are application systems, not Fluxen core responsibilities.
 
 ## Library dependency boundary
 
-Applications import MotionForge APIs from the `motionforge` facade. Implementation crates and backend SDKs stay behind it. The current workspace package names and the facade namespaces are listed in [`crates/motionforge/lib.rs`](../../crates/motionforge/lib.rs).
+Applications import Fluxen APIs from the `fluxen` facade. Implementation crates and backend SDKs stay behind it. The current workspace package names and the facade namespaces are listed in [`crates/fluxen/lib.rs`](../../crates/fluxen/lib.rs).
 
 ```mermaid
 flowchart TB
     App[Desktop app / CLI / service]
-    Facade[motionforge public facade]
+    Facade[fluxen public facade]
     Core[core data contracts]
     Graph[neutral graph / plan]
     Algo[algorithms and shader sources]
@@ -128,7 +128,7 @@ Each node remains downstream-composable and appears in `RenderPlan`. Application
 | ONNX Runtime/provider adapter | External tensor processing integrated by a declared graph boundary | Optional and provider-specific; host staging and interop remain distinct |
 | Python graph-authoring context | Proposed application authoring bridge that builds typed native nodes/primitives | Not implemented; Python must not become a hidden per-pixel graph executor |
 | Python report script | Proposed post-run consumer of immutable result tables/manifests | Separate host process/permission boundary; not graph processing |
-| Vendor camera adapter | Proposed acquisition source producing frames for a host/session | Not a MotionForge compute backend or current IO feature |
+| Vendor camera adapter | Proposed acquisition source producing frames for a host/session | Not a Fluxen compute backend or current IO feature |
 
 ## Current gaps relevant to a scientific application
 
@@ -142,7 +142,7 @@ Each node remains downstream-composable and appears in `RenderPlan`. Application
 
 ## Library design invariants for future work
 
-- Keep `motionforge` the sole application-facing crate.
+- Keep `fluxen` the sole application-facing crate.
 - Processing expected to compose must declare graph inputs, outputs, resources and dependencies in `RenderGraph`.
 - Keep provider/vendor/window-system types out of neutral graph and data contracts.
 - Distinguish data conversion from display conversion and data metadata from processing values.

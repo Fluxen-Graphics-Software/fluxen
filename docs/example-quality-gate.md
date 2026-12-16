@@ -5,7 +5,7 @@
 It performs two independent checks:
 
 1. builds and runs every registered example binary;
-2. decodes each input/output sequence through the public `motionforge` IO API and validates the
+2. decodes each input/output sequence through the public `fluxen` IO API and validates the
    behavior declared by `examples/verify.rs`.
 
 The verifier checks dimensions, frame counts, changed-pixel coverage, effect-specific properties,

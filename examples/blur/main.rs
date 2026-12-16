@@ -1,9 +1,9 @@
 #[path = "../support.rs"]
 mod support;
 
-use motionforge::graph::BlurNode;
-use motionforge::io::Result;
-use motionforge::{Error, GaussianBlur};
+use fluxen::graph::BlurNode;
+use fluxen::io::Result;
+use fluxen::{Error, GaussianBlur};
 
 fn main() -> Result<()> {
     let blur =

@@ -2,7 +2,7 @@
 
 use std::{fs, path::PathBuf};
 
-use motionforge::dataset::{
+use fluxen::dataset::{
     Axis, AxisSet, AxisType, ChunkShape, DatasetDesc, InMemoryDataset, LabelTile,
     PhysicalCalibration, ScalarType, SchedulerConfig, SpatialBounds, Unit,
     canonicalize_label_tiles_with_metrics,
@@ -11,8 +11,8 @@ use motionforge::dataset::{
 #[derive(Debug)]
 enum ExampleError {
     Io(std::io::Error),
-    Dataset(motionforge::dataset::DatasetError),
-    Descriptor(motionforge::dataset::ScientificDescriptorError),
+    Dataset(fluxen::dataset::DatasetError),
+    Descriptor(fluxen::dataset::ScientificDescriptorError),
 }
 
 impl From<std::io::Error> for ExampleError {
@@ -21,14 +21,14 @@ impl From<std::io::Error> for ExampleError {
     }
 }
 
-impl From<motionforge::dataset::DatasetError> for ExampleError {
-    fn from(error: motionforge::dataset::DatasetError) -> Self {
+impl From<fluxen::dataset::DatasetError> for ExampleError {
+    fn from(error: fluxen::dataset::DatasetError) -> Self {
         Self::Dataset(error)
     }
 }
 
-impl From<motionforge::dataset::ScientificDescriptorError> for ExampleError {
-    fn from(error: motionforge::dataset::ScientificDescriptorError) -> Self {
+impl From<fluxen::dataset::ScientificDescriptorError> for ExampleError {
+    fn from(error: fluxen::dataset::ScientificDescriptorError) -> Self {
         Self::Descriptor(error)
     }
 }

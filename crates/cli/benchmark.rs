@@ -1177,7 +1177,7 @@ fn create_staging_path(parent: &Path, file_name: &std::ffi::OsStr) -> io::Result
 #[cfg(test)]
 mod adapter_identity_tests {
     use super::*;
-    use motionforge::graph::GraphAdapterIdentity;
+    use fluxen::graph::GraphAdapterIdentity;
 
     fn measurements(backend: &str, device: &str) -> RunMeasurements {
         let mut metrics = RunMeasurements::default();

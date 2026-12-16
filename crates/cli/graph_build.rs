@@ -5,15 +5,15 @@ use std::{
     fmt,
 };
 
-use motionforge::algorithms::GpuObjectContourEdges;
-use motionforge::graph::{
+use fluxen::algorithms::GpuObjectContourEdges;
+use fluxen::graph::{
     BlendNode, BloomNode, BlurNode, ExposureNode, GammaNode, GlowNode, GraphInputs, InputBinding,
     InputResource, LevelsNode, MultifocusNode, ObjectMarkerConfig, ObjectMarkerNode,
     OpticalFlareNode, PanoramaNode, RenderGraph, SaturationNode, SharpenNode, ShuffleNode,
     SobelNode, VibranceNode, WarpNode, WhiteBalanceNode,
 };
-use motionforge::prelude::{FrameDesc, ImageBuffer};
-use motionforge::{BufferId, Roi};
+use fluxen::prelude::{FrameDesc, ImageBuffer};
+use fluxen::{BufferId, Roi};
 
 use crate::{
     categorical_matte,
@@ -66,7 +66,7 @@ pub(crate) struct ObjectMarkerBufferOutput {
     pub(crate) output_label: String,
     pub(crate) buffer: BufferId,
     pub(crate) byte_len: u64,
-    pub(crate) extent: motionforge::Extent,
+    pub(crate) extent: fluxen::Extent,
     pub(crate) kind: ObjectMarkerBufferKind,
     pub(crate) contours: Option<GpuObjectContourEdges>,
 }
@@ -74,7 +74,7 @@ pub(crate) struct ObjectMarkerBufferOutput {
 pub(crate) type RenderGraphBuild = (
     RenderGraph,
     GraphInputs,
-    HashMap<String, motionforge::TextureId>,
+    HashMap<String, fluxen::TextureId>,
     Vec<PanoramaLayoutOutput>,
     Vec<ObjectMarkerBufferOutput>,
 );
@@ -82,9 +82,9 @@ pub(crate) type RenderGraphBuild = (
 pub(crate) struct BlendMatteBinding<'a> {
     pub(crate) output_label: &'a str,
     pub(crate) input_label: &'a str,
-    pub(crate) output: motionforge::TextureId,
-    pub(crate) source_extent: motionforge::Extent,
-    pub(crate) output_extent: motionforge::Extent,
+    pub(crate) output: fluxen::TextureId,
+    pub(crate) source_extent: fluxen::Extent,
+    pub(crate) output_extent: fluxen::Extent,
     pub(crate) settings: filtergraph::BlendSettings,
 }
 
@@ -359,7 +359,7 @@ pub(crate) fn build_render_graph_with_options<'a>(
                             .map(|descriptor| descriptor.extent);
                     }
                     let mask = if settings.mask_channel == filtergraph::BlendMaskChannel::Gray {
-                        use motionforge::algorithms::{ChannelShuffle, RgbaChannel, ShuffleSource};
+                        use fluxen::algorithms::{ChannelShuffle, RgbaChannel, ShuffleSource};
                         let gray_to_alpha = ChannelShuffle::identity()
                             .with_alpha(ShuffleSource::Primary(RgbaChannel::Red));
                         graph
@@ -493,10 +493,10 @@ fn validate_halo_source_colors(graph: &FilterGraph, descriptors: &[FrameDesc]) -
         .color_inputs()
         .zip(descriptors)
         .filter(|(_, descriptor)| {
-            descriptor.color.color_space == motionforge::ColorSpace::Srgb
+            descriptor.color.color_space == fluxen::ColorSpace::Srgb
                 && matches!(
                     descriptor.color.alpha_mode,
-                    motionforge::AlphaMode::Straight | motionforge::AlphaMode::Opaque
+                    fluxen::AlphaMode::Straight | fluxen::AlphaMode::Opaque
                 )
         })
         .map(|(input, _)| input.label.as_str())

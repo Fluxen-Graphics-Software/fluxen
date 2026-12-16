@@ -1,8 +1,8 @@
-use motionforge_core::{FrameDesc, TextureDesc, TextureUsage, Timestamp};
+use fluxen_core::{FrameDesc, TextureDesc, TextureUsage, Timestamp};
 
 use crate::{Error, ImageDocument, Result};
-pub use motionforge_core::PixelFormat as CorePixelFormat;
-pub use motionforge_core::frame::ImageBuffer as PackedImage;
+pub use fluxen_core::PixelFormat as CorePixelFormat;
+pub use fluxen_core::frame::ImageBuffer as PackedImage;
 
 /// A frame payload that preserves either packed video data or professional image documents.
 #[derive(Debug, Clone, PartialEq)]
@@ -93,8 +93,8 @@ impl FrameEnvelope {
         let packed = self.packed()?;
         Ok(FrameDesc {
             image: TextureDesc {
-                dimension: motionforge_core::ResourceDimension::D2,
-                extent: motionforge_core::Extent::new_2d(packed.width, packed.height),
+                dimension: fluxen_core::ResourceDimension::D2,
+                extent: fluxen_core::Extent::new_2d(packed.width, packed.height),
                 format: packed.pixel_format,
                 usage: TextureUsage::COPY_DST | TextureUsage::SAMPLED,
                 mip_levels: 1,
@@ -110,7 +110,7 @@ impl FrameEnvelope {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use motionforge_core::{AlphaMode, ColorMetadata, ColorSpace, PixelFormat};
+    use fluxen_core::{AlphaMode, ColorMetadata, ColorSpace, PixelFormat};
 
     fn frame() -> FrameEnvelope {
         FrameEnvelope::new(

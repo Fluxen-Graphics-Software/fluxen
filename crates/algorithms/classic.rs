@@ -5,7 +5,7 @@
 //! resamples the image. Bilinear resampling interpolates premultiplied color to avoid transparent
 //! color fringes and returns straight-alpha RGBA8 pixels.
 
-use motionforge_core::BorderPolicy;
+use fluxen_core::BorderPolicy;
 
 /// An owned, tightly packed RGBA8 result whose extent may differ from its input.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -636,7 +636,7 @@ fn copy_pixel(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use motionforge_core::BorderPolicy;
+    use fluxen_core::BorderPolicy;
 
     fn fixture(width: u32, height: u32) -> Vec<u8> {
         let mut pixels = Vec::with_capacity(width as usize * height as usize * 4);

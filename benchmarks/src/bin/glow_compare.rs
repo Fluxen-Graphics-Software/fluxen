@@ -4,7 +4,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-use motionforge::{
+use fluxen::{
     GraphInputs, GraphOutputValue, GraphOutputs, GraphSession, GraphSessionInput,
     algorithms::{Glow, GlowMode},
     graph::{
@@ -532,7 +532,7 @@ fn main() -> BenchResult<()> {
                 .join(" ")
         })
         .unwrap_or_else(|| "unreported".into());
-    let backend = motionforge::wgpu::WgpuBackend::new()?;
+    let backend = fluxen::wgpu::WgpuBackend::new()?;
     let adapter = backend.adapter().get_info();
     drop(backend);
 

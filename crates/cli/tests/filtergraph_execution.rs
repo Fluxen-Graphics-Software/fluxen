@@ -10,10 +10,10 @@ use std::{
     time::{Duration, Instant},
 };
 
-use motionforge::algorithms::{Blend, BlendMode, Exposure, blend_rgba8, exposure_rgba8};
-use motionforge::graph::BlendMaskFit;
-use motionforge::io::{FrameDecoder, FrameRate, FrameSequence, FrameStream, Input, PixelFormat};
-use motionforge::{GaussianBlur, blur_rgba8, sobel_rgba8};
+use fluxen::algorithms::{Blend, BlendMode, Exposure, blend_rgba8, exposure_rgba8};
+use fluxen::graph::BlendMaskFit;
+use fluxen::io::{FrameDecoder, FrameRate, FrameSequence, FrameStream, Input, PixelFormat};
+use fluxen::{GaussianBlur, blur_rgba8, sobel_rgba8};
 
 static TEST_DIRECTORY_COUNTER: AtomicU64 = AtomicU64::new(0);
 

@@ -8,15 +8,15 @@ use std::{
 use serde::{Deserialize, Serialize};
 use std::{fmt::Display, str::FromStr};
 
-use motionforge::algorithms::{Bloom, BloomError, Glow, GlowError, GlowMode, TranslationWarp};
-use motionforge::algorithms::{
+use fluxen::algorithms::{Bloom, BloomError, Glow, GlowError, GlowMode, TranslationWarp};
+use fluxen::algorithms::{
     ChannelShuffle, Exposure, FlareColor, FlareElement, FlareElementId, FlareElementSpec,
     FlareSource, FlareSourceSet, Gamma, GaussianBlur, LensFlare, Levels, MAX_FLARE_SOURCES,
     MAX_GPU_FLARE_ELEMENTS, PanoramaCanvas, RgbaChannel, Saturation, ShuffleSource,
 };
-use motionforge::color::{Sharpen, Vibrance, WhiteBalance};
-use motionforge::graph::{BlendMaskFit, ObjectMarkerConfig};
-use motionforge::prelude::Extent;
+use fluxen::color::{Sharpen, Vibrance, WhiteBalance};
+use fluxen::graph::{BlendMaskFit, ObjectMarkerConfig};
+use fluxen::prelude::Extent;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Syntax {
@@ -767,7 +767,7 @@ impl PanoramaSettings {
         origin_x: i32,
         origin_y: i32,
         feather_width: u32,
-    ) -> Result<Self, motionforge::algorithms::PanoramaError> {
+    ) -> Result<Self, fluxen::algorithms::PanoramaError> {
         Ok(Self {
             canvas: PanoramaCanvas::new(Extent::new_2d(width, height), (origin_x, origin_y))?,
             feather_width,
@@ -777,7 +777,7 @@ impl PanoramaSettings {
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct BlendSettings {
-    pub config: motionforge::algorithms::Blend,
+    pub config: fluxen::algorithms::Blend,
     pub mask_fit: BlendMaskFit,
     pub(crate) mask_channel: BlendMaskChannel,
     pub(crate) mask_label: Option<u32>,
@@ -792,7 +792,7 @@ pub(crate) enum BlendMaskChannel {
 }
 
 impl BlendSettings {
-    pub const fn new(config: motionforge::algorithms::Blend) -> Self {
+    pub const fn new(config: fluxen::algorithms::Blend) -> Self {
         Self {
             config,
             mask_fit: BlendMaskFit::Contain,
@@ -2689,7 +2689,7 @@ fn parse_blend(
     syntax: Syntax,
     matte_default_fit: Option<BlendMaskFit>,
 ) -> Result<FilterOperation, GraphError> {
-    use motionforge::algorithms::Blend;
+    use fluxen::algorithms::Blend;
 
     let mut mode = None;
     let mut opacity = 1.0_f32;
@@ -2922,8 +2922,8 @@ fn parse_blend(
     }))
 }
 
-fn parse_blend_mode(value: &str) -> Option<motionforge::algorithms::BlendMode> {
-    use motionforge::algorithms::BlendMode as M;
+fn parse_blend_mode(value: &str) -> Option<fluxen::algorithms::BlendMode> {
+    use fluxen::algorithms::BlendMode as M;
     Some(match value {
         "normal" => M::Normal,
         "dissolve" => M::Dissolve,
@@ -2960,8 +2960,8 @@ fn parse_blend_mode(value: &str) -> Option<motionforge::algorithms::BlendMode> {
     })
 }
 
-fn blend_mode_name(mode: motionforge::algorithms::BlendMode) -> &'static str {
-    use motionforge::algorithms::BlendMode as M;
+fn blend_mode_name(mode: fluxen::algorithms::BlendMode) -> &'static str {
+    use fluxen::algorithms::BlendMode as M;
     match mode {
         M::Normal => "normal",
         M::Dissolve => "dissolve",
@@ -2997,7 +2997,7 @@ fn blend_mode_name(mode: motionforge::algorithms::BlendMode) -> &'static str {
     }
 }
 
-pub(crate) fn append_blend(text: &mut String, config: motionforge::algorithms::Blend) {
+pub(crate) fn append_blend(text: &mut String, config: fluxen::algorithms::Blend) {
     text.push_str("blend=mode=");
     text.push_str(blend_mode_name(config.mode));
     text.push_str(":opacity=");

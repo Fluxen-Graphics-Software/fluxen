@@ -8,8 +8,8 @@ use std::{
     time::{SystemTime, UNIX_EPOCH},
 };
 
-use motionforge::algorithms::{Exposure, exposure_rgba8};
-use motionforge::io::{FrameRate, FrameSequence, FrameStream, Input, PixelFormat};
+use fluxen::algorithms::{Exposure, exposure_rgba8};
+use fluxen::io::{FrameRate, FrameSequence, FrameStream, Input, PixelFormat};
 
 struct TestDirectory(PathBuf);
 

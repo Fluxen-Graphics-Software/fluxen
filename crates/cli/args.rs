@@ -1,7 +1,7 @@
 use std::{ffi::OsString, path::PathBuf};
 
 use clap::{Args, Parser, Subcommand};
-use motionforge::algorithms::GaussianBlur;
+use fluxen::algorithms::GaussianBlur;
 
 pub(crate) use crate::graph_args::{GraphCli, GraphOptions, normalize_graph_option_tokens};
 
@@ -206,7 +206,7 @@ pub enum Command {
         #[arg(long, value_name = "PATH")]
         contours: Option<PathBuf>,
         /// Foreground threshold in 0..=255.
-        #[arg(long, value_name = "VALUE", default_value_t = motionforge::graph::ObjectMarkerConfig::default().threshold)]
+        #[arg(long, value_name = "VALUE", default_value_t = fluxen::graph::ObjectMarkerConfig::default().threshold)]
         threshold: u8,
     },
     /// Decode a video file and write a processed video.
@@ -511,7 +511,7 @@ mod tests {
         assert!(effects.sobel);
         assert_eq!(
             effects.blur,
-            Some(motionforge::algorithms::GaussianBlur::new(2, 1.2).unwrap())
+            Some(fluxen::algorithms::GaussianBlur::new(2, 1.2).unwrap())
         );
     }
 
@@ -539,7 +539,7 @@ mod tests {
         .unwrap();
 
         assert!(
-            matches!(cli.command, Command::Exr { effects, .. } if effects.blur == Some(motionforge::algorithms::GaussianBlur::new(2, 1.2).unwrap()))
+            matches!(cli.command, Command::Exr { effects, .. } if effects.blur == Some(fluxen::algorithms::GaussianBlur::new(2, 1.2).unwrap()))
         );
     }
 

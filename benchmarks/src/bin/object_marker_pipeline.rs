@@ -1,6 +1,6 @@
 use std::{collections::BTreeSet, error::Error, time::Instant};
 
-use motionforge::{
+use fluxen::{
     AlphaMode, ColorMetadata, ColorSpace, FrameDesc, GraphOutputValue, GraphSession, Timestamp,
     algorithms::GpuContourRing,
     graph::{
@@ -317,7 +317,7 @@ fn benchmark_solver_pair_case(
 struct SolverBenchmarkSession {
     session: GraphSession,
     descriptor: FrameDesc,
-    contours: Option<motionforge::algorithms::GpuObjectContourEdges>,
+    contours: Option<fluxen::algorithms::GpuObjectContourEdges>,
     last_rings: usize,
     last_vertices: usize,
 }
@@ -336,7 +336,7 @@ fn build_mode_session(
     if let Some(contour) = contour_output {
         bindings.push(
             OutputBinding::new("contours", OutputResource::Buffer(contour.buffer))
-                .with_buffer_range(motionforge::BufferRange::new(0, contour.byte_len)),
+                .with_buffer_range(fluxen::BufferRange::new(0, contour.byte_len)),
         );
     }
     bindings.push(OutputBinding::new(
@@ -568,7 +568,7 @@ fn benchmark_mode(
     if let Some(contour) = contour_output {
         bindings.push(
             OutputBinding::new("contours", OutputResource::Buffer(contour.buffer))
-                .with_buffer_range(motionforge::BufferRange::new(0, contour.byte_len)),
+                .with_buffer_range(fluxen::BufferRange::new(0, contour.byte_len)),
         );
     }
     bindings.push(OutputBinding::new(
@@ -670,7 +670,7 @@ fn execute_sample(
     session: &mut GraphSession,
     descriptor: FrameDesc,
     pixels: &[u8],
-    contours: Option<motionforge::algorithms::GpuObjectContourEdges>,
+    contours: Option<fluxen::algorithms::GpuObjectContourEdges>,
     poll_interval: std::time::Duration,
 ) -> Result<SampleResult, Box<dyn Error>> {
     let execution_start = Instant::now();
@@ -689,14 +689,14 @@ fn execute_sample(
     };
     let execution_time = execution_start.elapsed();
     let submissions = match batch.report.submissions {
-        motionforge::ReportValue::Available(value) => value,
-        motionforge::ReportValue::Unavailable(_) => {
+        fluxen::ReportValue::Available(value) => value,
+        fluxen::ReportValue::Unavailable(_) => {
             return Err("GraphSession did not report GPU submission count".into());
         }
     };
     let gpu_copy_count = match batch.report.gpu_copy_count {
-        motionforge::ReportValue::Available(value) => value,
-        motionforge::ReportValue::Unavailable(_) => {
+        fluxen::ReportValue::Available(value) => value,
+        fluxen::ReportValue::Unavailable(_) => {
             return Err("GraphSession did not report GPU copy count".into());
         }
     };
@@ -757,8 +757,8 @@ fn build_graph(
 ) -> Result<
     (
         RenderGraph,
-        motionforge::TextureId,
-        motionforge::graph::ObjectMarkerOutput,
+        fluxen::TextureId,
+        fluxen::graph::ObjectMarkerOutput,
         FrameDesc,
     ),
     Box<dyn Error>,

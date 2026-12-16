@@ -1,8 +1,8 @@
 use std::alloc::{GlobalAlloc, Layout, System};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
-use motionforge_core::{BufferDesc, BufferUsage, TextureDesc, TextureUsage};
-use motionforge_gpu::{GraphError, GraphNode, RenderGraph, ShaderId};
+use fluxen_core::{BufferDesc, BufferUsage, TextureDesc, TextureUsage};
+use fluxen_gpu::{GraphError, GraphNode, RenderGraph, ShaderId};
 
 struct AllocationTracker;
 

@@ -3,8 +3,8 @@
 use std::num::NonZeroU32;
 
 use crate::ObjectThresholdError;
-use motionforge_core::{BufferDesc, BufferUsage, PixelFormat, ResourceDimension};
-use motionforge_gpu::{
+use fluxen_core::{BufferDesc, BufferUsage, PixelFormat, ResourceDimension};
+use fluxen_gpu::{
     Access, BufferBinding, BufferComputePass, BufferId, IndirectBufferComputePass,
     IndirectDispatch, MixedComputePass, RenderGraph, RuntimeRepeatRegion, ShaderId, TextureId,
 };
@@ -53,12 +53,11 @@ pub fn add_object_watershed_worklist_to_graph_until_converged_with_submission_gr
     if chunks_per_submission.get() > MAX_CHUNKS_PER_SUBMISSION {
         return Err(ObjectThresholdError::InvalidRange);
     }
-    let image =
-        graph
-            .texture_desc(foreground)
-            .ok_or(motionforge_gpu::GraphError::UnknownTexture {
-                texture: foreground,
-            })?;
+    let image = graph
+        .texture_desc(foreground)
+        .ok_or(fluxen_gpu::GraphError::UnknownTexture {
+            texture: foreground,
+        })?;
     if image.dimension != ResourceDimension::D2 || image.format != PixelFormat::Rgba8 {
         return Err(ObjectThresholdError::UnsupportedInput);
     }
@@ -78,10 +77,10 @@ pub fn add_object_watershed_worklist_to_graph_until_converged_with_submission_gr
         .ok_or(ObjectThresholdError::InvalidRange)?;
     let marker_desc = graph
         .buffer_desc(markers)
-        .ok_or(motionforge_gpu::GraphError::UnknownBuffer { buffer: markers })?;
+        .ok_or(fluxen_gpu::GraphError::UnknownBuffer { buffer: markers })?;
     let component_desc = graph
         .buffer_desc(components)
-        .ok_or(motionforge_gpu::GraphError::UnknownBuffer { buffer: components })?;
+        .ok_or(fluxen_gpu::GraphError::UnknownBuffer { buffer: components })?;
     if marker_desc.size != label_bytes
         || !marker_desc.usage.contains(BufferUsage::STORAGE)
         || component_desc.size != label_bytes

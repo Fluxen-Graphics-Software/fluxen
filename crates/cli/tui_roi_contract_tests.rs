@@ -4,7 +4,7 @@ use super::{
 };
 use crate::{PreviewFrame, PreviewTimings};
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers, MouseButton, MouseEventKind};
-use motionforge::Roi;
+use fluxen::Roi;
 use ratatui::layout::Rect;
 
 #[test]

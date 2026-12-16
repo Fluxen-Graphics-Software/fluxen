@@ -1,16 +1,16 @@
 [package]
-name = "motionforge-fx"
-description = "Effect graph and effect implementations for MotionForge."
+name = "fluxen-fx"
+description = "Effect graph and effect implementations for Fluxen."
 version.workspace = true
 edition.workspace = true
 license.workspace = true
 repository.workspace = true
 
 [lib]
-name = "motionforge_fx"
+name = "fluxen_fx"
 path = "lib.rs"
 
 [dependencies]
-motionforge-core.workspace = true
-motionforge-gpu.workspace = true
-motionforge-algorithms.workspace = true
+fluxen-core.workspace = true
+fluxen-gpu.workspace = true
+fluxen-algorithms.workspace = true

@@ -1,6 +1,6 @@
 use std::path::PathBuf;
 
-use motionforge::{
+use fluxen::{
     DeepImageChannel, DeepImageLayer, Error, ExrBlock, ExrPartSpec, ExrSampleType, ImageChannel,
     ImageDocument, ImageLayer, ImagePart, MultipartImageDocument, Result,
 };
@@ -114,7 +114,7 @@ fn main() -> Result<()> {
             },
         }),
     ])?
-    .with_metadata(motionforge::ImageMetadata {
+    .with_metadata(fluxen::ImageMetadata {
         owner: Some("MotionForge".into()),
         comments: Some("complete supported EXR matrix".into()),
         pixel_aspect: 1.25,

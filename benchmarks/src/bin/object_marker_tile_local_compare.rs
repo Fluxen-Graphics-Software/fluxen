@@ -1,6 +1,6 @@
 use std::{error::Error, time::Instant};
 
-use motionforge::{
+use fluxen::{
     AlphaMode, BufferDesc, BufferRange, BufferUsage, ColorMetadata, ColorSpace, FrameDesc,
     GraphSession, RenderGraph, Timestamp,
     algorithms::{
@@ -174,7 +174,7 @@ fn build_session(
     components: &[u32],
     output_bytes: u64,
     solver: Solver,
-    certificate: Option<motionforge::algorithms::ObjectWatershedTileIndependenceCertificate>,
+    certificate: Option<fluxen::algorithms::ObjectWatershedTileIndependenceCertificate>,
 ) -> Result<GraphSession, Box<dyn Error>> {
     let descriptor = TextureDesc::rgba8_2d(
         width,

@@ -1,7 +1,7 @@
 //! Deterministic segmentation validation metrics with physical-distance semantics.
 
 use crate::{BinaryMask, distance_transform};
-use motionforge_core::Unit;
+use fluxen_core::Unit;
 
 const HAUSDORFF_PAIRWISE_COMPARISONS_PER_PIXEL_LIMIT: u128 = 24;
 const BOUNDARY_RANGE_INDEX_MIN_COMPARISONS: u128 = 4_096;

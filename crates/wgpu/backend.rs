@@ -1,16 +1,16 @@
 use crate::GraphicsContext;
 use crate::WgpuBackendError;
 use crate::storage::{BufferReadback, BufferReadbackTicket, StorageRuntime};
-use motionforge_algorithms::{
+use fluxen_algorithms::{
     GAUSSIAN_HORIZONTAL_TILED_WGSL, GAUSSIAN_HORIZONTAL_WGSL, GAUSSIAN_VERTICAL_TILED_WGSL,
     GAUSSIAN_VERTICAL_WGSL, SOBEL_WGSL,
 };
-use motionforge_core::{
+use fluxen_core::{
     BorderPolicy, Extent, FrameDesc, PixelFormat, ResourceDimension, Roi, TemporalFrameAction,
     TemporalRequirements, TemporalScheduleError, TemporalScheduler, TextureDesc, TileWindow,
     TimelineError,
 };
-use motionforge_gpu::{
+use fluxen_gpu::{
     Access, AllocationCapabilities, AllocationReport, AllocationSlotId, Backend, BufferId,
     BufferUsage, GraphParameterSnapshot, HostTensorBridge, HostTensorPayload, MixedComputePass,
     Pass, PassId, PlanStep, RenderPlan, ReportUnavailable, ReportValue, ShaderId, SubmissionStatus,
@@ -45,14 +45,14 @@ fn plan_texture(
 
 fn runtime_region_initial_end(
     plan: &RenderPlan,
-    region: &motionforge_gpu::RuntimeRepeatRegion,
+    region: &fluxen_gpu::RuntimeRepeatRegion,
 ) -> Result<usize, WgpuBackendError> {
     runtime_region_pass_end(plan, &region.initial_passes, "initial")
 }
 
 fn runtime_region_repeat_end(
     plan: &RenderPlan,
-    region: &motionforge_gpu::RuntimeRepeatRegion,
+    region: &fluxen_gpu::RuntimeRepeatRegion,
 ) -> Result<usize, WgpuBackendError> {
     runtime_region_pass_end(plan, &region.passes, "repeat")
 }
@@ -135,28 +135,22 @@ fn wgpu_sample_type(format: PixelFormat) -> wgpu::TextureSampleType {
 
 fn wgpu_texture_usages(desc: TextureDesc) -> wgpu::TextureUsages {
     let mut usages = wgpu::TextureUsages::empty();
-    if desc.usage.contains(motionforge_core::TextureUsage::SAMPLED) {
+    if desc.usage.contains(fluxen_core::TextureUsage::SAMPLED) {
         usages |= wgpu::TextureUsages::TEXTURE_BINDING;
     }
-    if desc.usage.contains(motionforge_core::TextureUsage::STORAGE) {
+    if desc.usage.contains(fluxen_core::TextureUsage::STORAGE) {
         usages |= wgpu::TextureUsages::STORAGE_BINDING;
     }
     if desc
         .usage
-        .contains(motionforge_core::TextureUsage::COLOR_ATTACHMENT)
+        .contains(fluxen_core::TextureUsage::COLOR_ATTACHMENT)
     {
         usages |= wgpu::TextureUsages::RENDER_ATTACHMENT;
     }
-    if desc
-        .usage
-        .contains(motionforge_core::TextureUsage::COPY_DST)
-    {
+    if desc.usage.contains(fluxen_core::TextureUsage::COPY_DST) {
         usages |= wgpu::TextureUsages::COPY_DST;
     }
-    if desc
-        .usage
-        .contains(motionforge_core::TextureUsage::COPY_SRC)
-    {
+    if desc.usage.contains(fluxen_core::TextureUsage::COPY_SRC) {
         usages |= wgpu::TextureUsages::COPY_SRC;
     }
     usages | wgpu::TextureUsages::COPY_SRC
@@ -462,7 +456,7 @@ impl Error for TemporalSessionError {}
 pub(crate) struct FrameResources {
     textures: HashMap<TextureId, wgpu::Texture>,
     pub(crate) buffers: HashMap<BufferId, wgpu::Buffer>,
-    buffer_descs: HashMap<BufferId, motionforge_core::BufferDesc>,
+    buffer_descs: HashMap<BufferId, fluxen_core::BufferDesc>,
     views: HashMap<TextureId, wgpu::TextureView>,
     texture_descs: HashMap<TextureId, TextureDesc>,
     texture_owners: HashMap<TextureId, TextureId>,
@@ -503,7 +497,7 @@ impl ReadbackTicket {
 
 struct PendingHostTensorReadback {
     tensor: TensorId,
-    descriptor: motionforge_gpu::TensorDescriptor,
+    descriptor: fluxen_gpu::TensorDescriptor,
     ticket: ReadbackTicket,
     armed: bool,
 }
@@ -625,8 +619,8 @@ impl HostTensorBridge<WgpuBackend> for WgpuHostTensorBridge {
         }
         if payload.descriptor() != &conversion.tensor_desc {
             return Err(WgpuBackendError::HostTensorPayload(
-                motionforge_gpu::HostTensorPayloadError::InvalidDescriptor(
-                    motionforge_gpu::TensorDescriptorError::NonContiguousStrides {
+                fluxen_gpu::HostTensorPayloadError::InvalidDescriptor(
+                    fluxen_gpu::TensorDescriptorError::NonContiguousStrides {
                         expected: conversion.tensor_desc.strides.clone(),
                         actual: payload.descriptor().strides.clone(),
                     },
@@ -2177,7 +2171,7 @@ impl WgpuBackend {
             return Err(WgpuBackendError::ReadbackExtent {
                 texture,
                 expected: desc.extent,
-                actual: motionforge_core::Extent::new_3d(width, height, depth),
+                actual: fluxen_core::Extent::new_3d(width, height, depth),
             });
         }
         self.allocate_readback_for_slot(slot_id, texture, desc.format, width, height, depth)
@@ -2196,7 +2190,7 @@ impl WgpuBackend {
             return Err(WgpuBackendError::ReadbackExtent {
                 texture,
                 expected: desc.extent,
-                actual: motionforge_core::Extent::new_2d(source_width, source_height),
+                actual: fluxen_core::Extent::new_2d(source_width, source_height),
             });
         }
         let (end_x, end_y) =
@@ -2583,7 +2577,7 @@ impl WgpuBackend {
 
     fn ensure_pipeline(
         &mut self,
-        shader: &motionforge_gpu::ShaderId,
+        shader: &fluxen_gpu::ShaderId,
         plan_source: Option<&str>,
         dimension: ResourceDimension,
         input_format: PixelFormat,
@@ -2616,7 +2610,7 @@ impl WgpuBackend {
 
     fn ensure_pipeline_source(
         &mut self,
-        shader: &motionforge_gpu::ShaderId,
+        shader: &fluxen_gpu::ShaderId,
         source: &str,
         dimension: ResourceDimension,
         input_format: PixelFormat,
@@ -2820,7 +2814,7 @@ impl WgpuBackend {
 
     fn tile_uniform(
         window: TileWindow,
-        image_extent: motionforge_core::Extent,
+        image_extent: fluxen_core::Extent,
         compatibility: TilePassCompatibility,
         border_policy: BorderPolicy,
         shader: &ShaderId,
@@ -3045,7 +3039,7 @@ impl Backend for WgpuBackend {
     type Encoder = WgpuEncoder;
     type Submission = WgpuSubmission;
 
-    fn capabilities(&self) -> motionforge_gpu::BackendCapabilities {
+    fn capabilities(&self) -> fluxen_gpu::BackendCapabilities {
         const DIMENSIONS: &[ResourceDimension] = &[ResourceDimension::D2, ResourceDimension::D3];
         const FORMATS: &[PixelFormat] = &[
             PixelFormat::Rgba8,
@@ -3055,7 +3049,7 @@ impl Backend for WgpuBackend {
             PixelFormat::R16Float,
             PixelFormat::R32Float,
         ];
-        motionforge_gpu::BackendCapabilities {
+        fluxen_gpu::BackendCapabilities {
             dimensions: DIMENSIONS,
             formats: FORMATS,
             max_additional_sampled_resources: 4,

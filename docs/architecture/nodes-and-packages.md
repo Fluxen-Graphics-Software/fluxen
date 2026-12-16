@@ -15,10 +15,10 @@ Installing a workflow template and installing code are different actions with di
 
 | Tier | Contents | Execution and policy |
 |---|---|---|
-| Built-in MotionForge operation | Facade-backed graph node, domain algorithm or semantic optimized operation | Installed with the app/library; node declares work through `RenderGraph` where composition applies |
+| Built-in Fluxen operation | Facade-backed graph node, domain algorithm or semantic optimized operation | Installed with the app/library; node declares work through `RenderGraph` where composition applies |
 | Graph composite | Versioned graph definition and promoted parameters | Expanded/compiled by the host; dependency nodes must resolve; no arbitrary code execution |
 | Portable WGSL node | Declared shader, resource layout, parameters and dispatch constraints | Validated and compiled by selected backend; capability/resource limits and timeouts/failure behavior required; it still runs as graph work |
-| Python graph-authoring helper | Script/API used to construct typed nodes and settings through app bindings | Authoring-time bridge; output is an ordinary saved application graph lowered to native MotionForge nodes/primitives. Python is not an opaque per-pixel node |
+| Python graph-authoring helper | Script/API used to construct typed nodes and settings through app bindings | Authoring-time bridge; output is an ordinary saved application graph lowered to native Fluxen nodes/primitives. Python is not an opaque per-pixel node |
 | Python report script | Post-run consumer of immutable result tables, measurement values and a run manifest | Separate host subprocess with read-only inputs, explicit output directory, dependency lock, timeout and bounded resources |
 | Native Rust extension | Backend-neutral implementation or adapter built for a specific host ABI | High-trust future tier only. Rust crate compilation/build scripts and native ABI are not sandboxed by a manifest |
 
@@ -30,7 +30,7 @@ A distributable package needs, at minimum:
 
 - immutable package ID, semantic version and artifact/source digest;
 - package kind and contained node schema IDs/versions;
-- minimum/maximum application and MotionForge facade API versions;
+- minimum/maximum application and Fluxen facade API versions;
 - dependency constraints plus resolved transitive versions and digests;
 - platform, architecture, required backend features, shader/resource capabilities and runtime requirements;
 - license, origin, publisher identity/signature and declared permissions;
@@ -63,7 +63,7 @@ The context should expose only typed builders and stable node schemas, for examp
 
 ### Report scripts (proposed)
 
-A report script receives an immutable `RunManifest` plus explicitly selected tables/artifact references. It writes only to its declared output directory. It cannot update source images, the project graph, calibration profiles or MotionForge session state. Pin dependencies and interpreter version, limit filesystem/network access, bound execution time/memory, and record script digest and outputs.
+A report script receives an immutable `RunManifest` plus explicitly selected tables/artifact references. It writes only to its declared output directory. It cannot update source images, the project graph, calibration profiles or Fluxen session state. Pin dependencies and interpreter version, limit filesystem/network access, bound execution time/memory, and record script digest and outputs.
 
 ### Prototype status
 

@@ -3,10 +3,10 @@
 Run from the workspace root with the existing FFmpeg and GPU prerequisites.
 
 ```sh
-python3 scripts/run_with_timeout.py --timeout-seconds 300 -- cargo run -p motionforge-examples --bin glow
+python3 scripts/run_with_timeout.py --timeout-seconds 300 -- cargo run -p fluxen-examples --bin glow
 ```
 
-The executable creates and renders both deterministic fixtures through the public MotionForge
+The executable creates and renders both deterministic fixtures through the public Fluxen
 facade. Glow uses a 12-pixel Gaussian radius, linear intensity 1.1 and a linear luminance
 minimum of 0.4.
 

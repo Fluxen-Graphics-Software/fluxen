@@ -3,7 +3,7 @@
 use super::object_marker_out_of_core::ObjectMarkerOutOfCorePageOrder;
 use super::scratch_io::{ScratchIoByteCounts, create_counted_scratch_file};
 use crate::ObjectMaskChannel;
-use motionforge_core::PixelFormat;
+use fluxen_core::PixelFormat;
 use std::{
     error::Error,
     fmt,

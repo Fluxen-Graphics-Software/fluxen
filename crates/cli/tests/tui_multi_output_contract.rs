@@ -10,7 +10,7 @@ use std::{
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
-use motionforge::{Exposure, exposure_rgba8, sobel_rgba8};
+use fluxen::{Exposure, exposure_rgba8, sobel_rgba8};
 
 struct TestDirectory(PathBuf);
 

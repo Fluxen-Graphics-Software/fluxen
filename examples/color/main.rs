@@ -1,9 +1,9 @@
 #[path = "../support.rs"]
 mod support;
 
-use motionforge::graph::{ColorGradeNode, CurvesNode};
-use motionforge::io::Result;
-use motionforge::{
+use fluxen::graph::{ColorGradeNode, CurvesNode};
+use fluxen::io::Result;
+use fluxen::{
     BrightnessContrast, ColorGrade, Curves, Error, Exposure, Gamma, HueRotate, ImageDesc, Levels,
     LiftGammaGain, MemoryBudget, Saturation, Vibrance, WhiteBalance,
 };

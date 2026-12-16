@@ -1,7 +1,7 @@
 use std::hint::black_box;
 use std::time::{Duration, Instant};
 
-use motionforge::scientific::{
+use fluxen::scientific::{
     BinaryMask, Connectivity, connected_components,
     volume::{VolumeConnectivity, VolumeMask, connected_components_3d},
 };

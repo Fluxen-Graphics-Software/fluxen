@@ -1,6 +1,6 @@
-use motionforge_algorithms::{GaussianBlur, Sobel, blur_rgba8, sobel_rgba8};
-use motionforge_core::{Extent, TextureDesc, TextureUsage};
-use motionforge_gpu::RenderGraph;
+use fluxen_algorithms::{GaussianBlur, Sobel, blur_rgba8, sobel_rgba8};
+use fluxen_core::{Extent, TextureDesc, TextureUsage};
+use fluxen_gpu::RenderGraph;
 
 #[test]
 fn reference_algorithms_preserve_image_shape_and_alpha() {

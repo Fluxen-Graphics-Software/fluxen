@@ -532,7 +532,7 @@ fn run_series_rejects_unsafe_workload_metadata_before_invoking_worker() {
 fn benchmark_measurements_round_trip_partial_samples_without_adding_to_statistics() {
     use std::time::Duration;
 
-    use motionforge::graph::{ExecutionReport, ReportValue};
+    use fluxen::graph::{ExecutionReport, ReportValue};
     use serde_json::json;
 
     use crate::{

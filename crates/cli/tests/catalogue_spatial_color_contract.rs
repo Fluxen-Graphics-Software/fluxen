@@ -7,7 +7,7 @@ use std::{
     sync::atomic::{AtomicU64, Ordering},
 };
 
-use motionforge::{
+use fluxen::{
     algorithms::{TranslationWarp, warp_rgba8_translation},
     color::{Sharpen, Vibrance, WhiteBalance, vibrance_rgba8, white_balance_rgba8},
     io::{FrameSequence, FrameStream, Input, PixelFormat},

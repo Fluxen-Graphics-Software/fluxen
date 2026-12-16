@@ -67,17 +67,17 @@ A profile stores the source identity/fingerprint, scope, ruler endpoints, known 
 
 The project may have several profiles (per image, series, channel or plane). Resolution follows an explicit precedence rule and returns an unresolved result when no unique applicable profile exists. Unit conversions use an explicit dimension-aware unit registry; incompatible dimensions fail with a typed diagnostic.
 
-## Boundary with MotionForge core
+## Boundary with Fluxen core
 
 The manual ruler/profile registry and annotation UI are app-only. They are not passed to `RenderGraph`, stored in `Frame`, or used to mutate processing parameters. For manual annotations, the app converts pixel geometry after the pixel measurement is produced.
 
 There is a real current-code distinction to preserve:
 
-- `PhysicalCalibration` is exported from `motionforge::scientific`/`motionforge::dataset` and currently lives in `motionforge-core` (`crates/core/scientific.rs`).
+- `PhysicalCalibration` is exported from `fluxen::scientific`/`fluxen::dataset` and currently lives in `fluxen-core` (`crates/core/scientific.rs`).
 - `DatasetDesc`, `RegionTable`, volume region tables, registration and spacing-aware scientific algorithms may consume explicit physical spacing/calibration values.
 - The user-requested ruler profile is not currently implemented and should not be conflated with these source/algorithm values.
 
-Do not claim that MotionForge currently knows nothing about calibration. If the product requirement later means removing every calibration type from the library, that is a separate breaking pre-1.0 architecture migration: move source metadata ownership to adapters/host, make core object geometry pixel-domain, revise spacing-aware algorithm contracts, update numerical evidence/tests and provide migration notes. This document only sets the application ruler boundary; it does not silently deprecate current public APIs.
+Do not claim that Fluxen currently knows nothing about calibration. If the product requirement later means removing every calibration type from the library, that is a separate breaking pre-1.0 architecture migration: move source metadata ownership to adapters/host, make core object geometry pixel-domain, revise spacing-aware algorithm contracts, update numerical evidence/tests and provide migration notes. This document only sets the application ruler boundary; it does not silently deprecate current public APIs.
 
 For algorithmic measurements intended to compose with downstream operations, a future capability must declare its graph input/output boundary and resource type. A manual viewer measurement remains application support. Do not invent a fake GPU node for a host-only table helper.
 

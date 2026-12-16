@@ -1,7 +1,7 @@
 # Morphology graph example
 
 This example builds every supported RGBA8 binary morphology transform as a direct
-`motionforge::graph::RenderGraph` operation and executes it through `GraphSession`:
+`fluxen::graph::RenderGraph` operation and executes it through `GraphSession`:
 
 - dilation and erosion;
 - opening and closing;

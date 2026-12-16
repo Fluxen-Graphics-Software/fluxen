@@ -1,7 +1,7 @@
-use motionforge_core::ScalarType;
+use fluxen_core::ScalarType;
 use thiserror::Error;
 
-pub use motionforge_core::TensorLayout;
+pub use fluxen_core::TensorLayout;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Axis {

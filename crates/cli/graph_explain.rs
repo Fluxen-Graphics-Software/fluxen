@@ -5,9 +5,9 @@ use std::collections::HashSet;
 use serde::Serialize;
 use serde_json::{Value, json};
 
-use motionforge::graph::{BlendMaskFit, OutputBinding, OutputResource, Pass, TextureId};
-use motionforge::io::{Error, FrameStream, Output, Result};
-use motionforge::{BufferId, Extent};
+use fluxen::graph::{BlendMaskFit, OutputBinding, OutputResource, Pass, TextureId};
+use fluxen::io::{Error, FrameStream, Output, Result};
+use fluxen::{BufferId, Extent};
 
 use crate::keyframes::AnimationSet;
 use crate::{
@@ -214,7 +214,7 @@ fn pass_summary(pass: &Pass) -> PassSummary {
             )
         }
         Pass::ExternalInference(pass) => {
-            let tensor = |id: motionforge::graph::TensorId| format!("tensor:{}", id.index());
+            let tensor = |id: fluxen::graph::TensorId| format!("tensor:{}", id.index());
             (
                 "external_inference",
                 pass.label.as_str(),

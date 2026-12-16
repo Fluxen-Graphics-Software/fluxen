@@ -748,9 +748,7 @@ mod tests {
         );
         assert_eq!(
             first.graph.nodes[0].operation,
-            FilterOperation::GaussianBlur(
-                motionforge::algorithms::GaussianBlur::new(3, 1.25).unwrap()
-            )
+            FilterOperation::GaussianBlur(fluxen::algorithms::GaussianBlur::new(3, 1.25).unwrap())
         );
         assert_eq!(first.graph.nodes[1].inputs, ["soft"]);
         assert_eq!(output_labels(&first), ["mask", "edges"]);

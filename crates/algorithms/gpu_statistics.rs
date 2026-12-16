@@ -1,7 +1,7 @@
-use motionforge_core::{
+use fluxen_core::{
     BufferDesc, BufferUsage, Extent, PixelFormat, ResourceDimension, TextureDesc, TextureUsage,
 };
-use motionforge_gpu::{
+use fluxen_gpu::{
     Access, BufferBinding, BufferComputePass, GraphError, MixedComputePass, RenderGraph,
     RenderPlan, ShaderId, TextureId,
 };
@@ -221,9 +221,9 @@ impl From<GraphError> for StatisticsGraphError {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct GpuHistogramGraphOutput {
     /// Final 256-bin brightness histogram.
-    pub histogram: motionforge_gpu::BufferId,
+    pub histogram: fluxen_gpu::BufferId,
     /// Per-workgroup partial histogram consumed by the reduction pass.
-    pub partials: motionforge_gpu::BufferId,
+    pub partials: fluxen_gpu::BufferId,
 }
 
 /// Resources produced by a graph-local GPU equalization operation.
@@ -232,11 +232,11 @@ pub struct GpuEqualizationGraphOutput {
     /// Equalized RGBA8 image.
     pub image: TextureId,
     /// Final 256-bin brightness histogram.
-    pub histogram: motionforge_gpu::BufferId,
+    pub histogram: fluxen_gpu::BufferId,
     /// Per-workgroup partial histogram.
-    pub partials: motionforge_gpu::BufferId,
+    pub partials: fluxen_gpu::BufferId,
     /// Transfer LUT applied to the output image.
-    pub lut: motionforge_gpu::BufferId,
+    pub lut: fluxen_gpu::BufferId,
 }
 
 /// A complete backend-neutral GPU statistics plan.
@@ -291,7 +291,7 @@ impl GpuStatisticsPlan {
         self.validate_graph_input(graph, input)?;
         if self.dispatches.len() < 3 {
             return Err(StatisticsGraphError::Graph(GraphError::InvalidDescriptor(
-                motionforge_core::DescriptorError::ZeroBufferSize,
+                fluxen_core::DescriptorError::ZeroBufferSize,
             )));
         }
         let (histogram, partials, _groups) = self.add_histogram_passes(graph, input)?;
@@ -354,7 +354,7 @@ impl GpuStatisticsPlan {
         self.validate_graph_input(graph, input)?;
         if self.dispatches.len() != StatisticsStage::ALL.len() {
             return Err(StatisticsGraphError::Graph(GraphError::InvalidDescriptor(
-                motionforge_core::DescriptorError::ZeroBufferSize,
+                fluxen_core::DescriptorError::ZeroBufferSize,
             )));
         }
         let (histogram, partials, groups) = self.add_histogram_passes(graph, input)?;
@@ -431,14 +431,7 @@ impl GpuStatisticsPlan {
         &self,
         graph: &mut RenderGraph,
         input: TextureId,
-    ) -> Result<
-        (
-            motionforge_gpu::BufferId,
-            motionforge_gpu::BufferId,
-            [u32; 3],
-        ),
-        GraphError,
-    > {
+    ) -> Result<(fluxen_gpu::BufferId, fluxen_gpu::BufferId, [u32; 3]), GraphError> {
         let groups = [
             self.extent.width.div_ceil(16),
             self.extent.height.div_ceil(16),
@@ -448,7 +441,7 @@ impl GpuStatisticsPlan {
             .checked_mul(u64::from(groups[1]))
             .and_then(|groups| groups.checked_mul(256 * 4))
             .ok_or(GraphError::InvalidDescriptor(
-                motionforge_core::DescriptorError::ZeroBufferSize,
+                fluxen_core::DescriptorError::ZeroBufferSize,
             ))?;
         let histogram = graph.create_buffer(BufferDesc::new(
             256 * 4,
@@ -540,7 +533,7 @@ impl GpuStatisticsPlan {
             .checked_mul(u64::from(groups[1]))
             .and_then(|groups| groups.checked_mul(256 * 4))
             .ok_or(GraphError::InvalidDescriptor(
-                motionforge_core::DescriptorError::ZeroBufferSize,
+                fluxen_core::DescriptorError::ZeroBufferSize,
             ))?;
         let histogram = graph.create_buffer(BufferDesc::storage(256 * 4))?;
         let partials = graph.create_buffer(BufferDesc::storage(partial_bytes))?;

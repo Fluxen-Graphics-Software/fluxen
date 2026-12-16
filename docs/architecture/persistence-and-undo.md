@@ -60,7 +60,7 @@ Multi-user/cloud editing is outside the first local-first contract. If two proce
 
 ## Undo/redo system
 
-Undo is an application document service, not a MotionForge graph/session feature. Each user-visible edit is one transaction with an inverse:
+Undo is an application document service, not a Fluxen graph/session feature. Each user-visible edit is one transaction with an inverse:
 
 - add/remove node, including its settings, view position and incident connections;
 - add/remove/replace a typed connection;

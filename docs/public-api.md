@@ -1,17 +1,17 @@
 # Public API guide
 
-Applications depend on the `motionforge` crate only. Workspace crate names such as
-`motionforge-algorithms` and `motionforge-wgpu` are implementation details and must not appear in
+Applications depend on the `fluxen` crate only. Workspace crate names such as
+`fluxen-algorithms` and `fluxen-wgpu` are implementation details and must not appear in
 application, CLI, or example manifests.
 
 The canonical imports are grouped by responsibility:
 
 ```rust
-use motionforge::algorithms::GaussianBlur;
-use motionforge::effects::GaussianBlurEffect;
-use motionforge::graph::{Executor, RenderGraph};
-use motionforge::prelude::{FrameDesc, TextureDesc, TextureUsage};
-use motionforge::frame::{Frame, ImageBuffer};
+use fluxen::algorithms::GaussianBlur;
+use fluxen::effects::GaussianBlurEffect;
+use fluxen::graph::{Executor, RenderGraph};
+use fluxen::prelude::{FrameDesc, TextureDesc, TextureUsage};
+use fluxen::frame::{Frame, ImageBuffer};
 ```
 
 Use the focused namespaces below when a pipeline grows beyond a small example:
@@ -39,16 +39,16 @@ Use the focused namespaces below when a pipeline grows beyond a small example:
 
 ## Standalone Bloom
 
-Attach `motionforge::graph::BloomNode::new(input, config)` to a `RenderGraph`. Configure the
-bounded pyramid with `motionforge::algorithms::Bloom`. Radius controls the scale budget, and the
+Attach `fluxen::graph::BloomNode::new(input, config)` to a `RenderGraph`. Configure the
+bounded pyramid with `fluxen::algorithms::Bloom`. Radius controls the scale budget, and the
 threshold and knee apply to linear luminance before Gaussian filtering at successive scales.
 Input and output use sRGB RGBA8 with straight or opaque alpha; the output retains source alpha
 and hidden RGB at zero coverage. See [the Bloom example](../examples/bloom/README.md).
 
 ## Standalone Glow
 
-Attach `motionforge::graph::GlowNode::new(input, config)` to a `RenderGraph`. Construct
-`motionforge::algorithms::Glow` with a Gaussian radius in source pixels, linear intensity, optional
+Attach `fluxen::graph::GlowNode::new(input, config)` to a `RenderGraph`. Construct
+`fluxen::algorithms::Glow` with a Gaussian radius in source pixels, linear intensity, optional
 linear Rec.709 luminance gate, and `GlowMode::Add` or `GlowMode::Screen`. The supported input is
 single-layer sRGB RGBA8 with straight or opaque alpha. The node interprets a plain RGBA8 texture
 as straight-alpha sRGB and validates semantic metadata when present. The graph retains linear
@@ -57,7 +57,7 @@ the input texture identity. See [the Glow example](../examples/glow/README.md).
 
 ## Media stream timing
 
-`motionforge::io::FrameStream::source_end_pts_seconds()` reports an absolute source end PTS in
+`fluxen::io::FrameStream::source_end_pts_seconds()` reports an absolute source end PTS in
 seconds when the decoder can read it from stream metadata. It uses the same timestamp coordinate as
 `FrameEnvelope::pts_seconds`; it returns `None` when the source end is unknown. The decoder prefers
 the video stream's duration and uses the FFmpeg container endpoint only when the container has a
@@ -66,11 +66,11 @@ not offset by the video stream's start PTS. Multi-stream inputs without video st
 unknown because container duration may include a longer audio stream. Cached streams do not preserve source
 duration metadata and therefore report `None`. Hosts must not infer a precise source end from decoder
 EOF or a nominal frame rate. Decoded media frames without a presentation timestamp return
-`motionforge::io::Error::MissingFrameTimestamp` instead of being assigned PTS zero.
+`fluxen::io::Error::MissingFrameTimestamp` instead of being assigned PTS zero.
 
 ### Exact variable-rate video output
 
-Use `motionforge::io::VideoPacketWriter::open_timed_ffv1(path, nominal_frame_rate)` for a
+Use `fluxen::io::VideoPacketWriter::open_timed_ffv1(path, nominal_frame_rate)` for a
 streaming lossless FFV1 Matroska (`.mkv`) output with explicit presentation intervals.
 For each packed RGBA8 envelope, pass the absolute end of its presentation interval to
 `write_envelope_with_end(&envelope, end_seconds)`. Starts and ends must be on the
@@ -99,7 +99,7 @@ responsible for source-file identity and invalidation.
 
 ### Copying encoded audio alongside an encoded video
 
-Use `motionforge::io::has_audio_stream(path)` to inspect a local media source before rendering.
+Use `fluxen::io::has_audio_stream(path)` to inspect a local media source before rendering.
 `AudioCopyWindow::new(input_origin_seconds, output_origin_seconds, duration_seconds)` defines
 the interval to keep on the audio source clock and its placement on the encoded video clock.
 Use `AudioCopyWindow::with_cfr_duration(input_origin_seconds, output_origin_seconds, frame_rate,
@@ -108,7 +108,7 @@ duration for packet containment, including a packet ending on the boundary at 24
 `copy_video_audio(encoded_video, audio_source, destination, window)` maps the video from the
 first file and all audio tracks from the second. Supply a video-only encoded stage and a separate
 destination that is absent or reserved as an empty regular file. Use
-`copy_video_audio_with_cancellation` to pass an optional `motionforge::CancellationToken`.
+`copy_video_audio_with_cancellation` to pass an optional `fluxen::CancellationToken`.
 The caller owns staging, cleanup and publication after success.
 
 The operation keeps complete audio packets inside the requested interval and shifts their PTS
@@ -134,7 +134,7 @@ packet timestamps it reads. A timed FFV1 stage uses the exact variable-rate writ
 
 ### Mixing named PCM audio sources
 
-Use `motionforge::io::validate_audio_mix_inputs(sources, destination)` to preflight two
+Use `fluxen::io::validate_audio_mix_inputs(sources, destination)` to preflight two
 through sixteen distinct source files for a Matroska (`.mkv`) mix. The mixer uses each file's
 default-marked audio stream or its first audio stream. Every selected track must be native
 mono S16LE PCM at the same sample rate. Pass the same ordered paths to
@@ -158,7 +158,7 @@ file on return. The caller owns the separate Matroska stage and publishes it aft
 
 ### Still-image input
 
-`motionforge::io::read_still_rgba8(path, cancellation)` reads one image frame into an owned packed
+`fluxen::io::read_still_rgba8(path, cancellation)` reads one image frame into an owned packed
 RGBA8 `FrameEnvelope`. It preserves the media decoder's presentation timestamp and color metadata
 with straight alpha, and checks end of stream before returning. An empty source or one that
 decodes to multiple frames is rejected. The optional `CancellationToken` is checked before opening
@@ -167,14 +167,14 @@ the image without a separate stream discovery pass. Other inputs and failed shor
 the ordinary media decoder.
 
 ```rust
-let image_frame = motionforge::io::read_still_rgba8("plate.png", None)?;
+let image_frame = fluxen::io::read_still_rgba8("plate.png", None)?;
 let image = image_frame.packed()?;
 println!("{}x{}", image.width, image.height);
 ```
 
 ### Still-image output
 
-`motionforge::io::Output::Image { path, format }` and `FrameWriter` provide one-frame PNG output
+`fluxen::io::Output::Image { path, format }` and `FrameWriter` provide one-frame PNG output
 from a packed RGBA8 frame. `StillImageFormat::Png` requires a `.png` extension; the writer rejects a
 second frame and `finish()` rejects a writer that received no frame. The linked FFmpeg PNG codec
 encodes stills in process when available. PNG still and sequence outputs use lossless Up filtering
@@ -199,7 +199,7 @@ that pass. The wgpu backend lowers indirect passes to native dispatch. Producers
 for clamping generated counts to device limits and the capacity of the resources they address.
 
 ```rust
-use motionforge::graph::{
+use fluxen::graph::{
     Access, BufferBinding, BufferDesc, BufferUsage, IndirectBufferComputePass,
     IndirectDispatch, RenderGraph, ShaderId,
 };
@@ -228,9 +228,9 @@ operation config. The graph derives input format and extent from that texture; b
 translation, bilinear warp, and projective warp preserve the input extent. For example:
 
 ```rust
-use motionforge::algorithms::{AffineWarp, GaussianBlur};
-use motionforge::graph::{AffineWarpNode, BlurNode, RenderGraph, SobelNode};
-use motionforge::prelude::{Extent, TextureDesc, TextureUsage};
+use fluxen::algorithms::{AffineWarp, GaussianBlur};
+use fluxen::graph::{AffineWarpNode, BlurNode, RenderGraph, SobelNode};
+use fluxen::prelude::{Extent, TextureDesc, TextureUsage};
 
 let mut graph = RenderGraph::new();
 let input = graph.import_texture(TextureDesc::rgba8_2d(
@@ -254,12 +254,12 @@ let cropped = graph.attach(
 
 The explicit output extent changes only the declared output descriptor, workgroups, and warp
 parameters; it does not add an intermediate image or a graph pass. Host-buffer references such as
-`motionforge::algorithms::warp_rgba8_affine_to_extent` and CPU geometry such as `crop_rgba8` and
+`fluxen::algorithms::warp_rgba8_affine_to_extent` and CPU geometry such as `crop_rgba8` and
 `resize_rgba8` remain direct algorithm calls and do not submit GPU work.
 
 ## Scientific distance images
 
-`motionforge::scientific::distance_transform` returns a `DistanceImage2d` containing the image
+`fluxen::scientific::distance_transform` returns a `DistanceImage2d` containing the image
 extent, validated `[x, y]` spacing, and row-major distance values. Read pixels through `values()`;
 use `into_values()` to move the existing allocation into an API that accepts a `Vec<f64>`.
 Spacing retains the caller's units, and distances are reported in those same units.
@@ -272,22 +272,22 @@ returned value directly. `distance_transform_with_config` returns the same typed
 
 ## GPU focus stacking
 
-`motionforge::algorithms::FocusStack` adds a multiscale focus-stack pipeline to an existing
+`fluxen::algorithms::FocusStack` adds a multiscale focus-stack pipeline to an existing
 `RenderGraph`. It accepts two or more D2 RGBA8 textures with matching extents. The graph converts
 them to float, builds Gaussian pyramids, computes Laplacian bands, derives local focus weights,
 accumulates the weighted bands, and reconstructs an RGBA8 result. All image processing passes run
 through the selected graph executor; inputs are not read back between pyramid stages. Use
-`motionforge::algorithms::focus_stack_rgba8` as a deterministic CPU reference for validation.
+`fluxen::algorithms::focus_stack_rgba8` as a deterministic CPU reference for validation.
 The output alpha channel is preserved from the first input frame.
 
 The input textures must already be aligned and describe a static scene. `FocusStack` remains the
 low-level fusion primitive for callers that already own graph-local textures.
 
 For owned RGBA8 frames that need registration, crop, fusion, and post-processing, attach one
-`motionforge::graph::MultifocusNode`:
+`fluxen::graph::MultifocusNode`:
 
 ```rust
-use motionforge::graph::{MultifocusNode, RenderGraph};
+use fluxen::graph::{MultifocusNode, RenderGraph};
 
 let mut graph = RenderGraph::new();
 let output = graph.attach(
@@ -343,7 +343,7 @@ are omitted, attachment copies borrowed pixels into graph-owned uploads before t
 
 ## GPU object marker autosplit
 
-The backend-neutral `motionforge::algorithms::ObjectMarkerOutOfCoreCclPlan` labels a caller-supplied
+The backend-neutral `fluxen::algorithms::ObjectMarkerOutOfCoreCclPlan` labels a caller-supplied
 binary mask through ordered page source and transactional label sink traits. It resolves all
 cross-page 4- or 8-neighbor equivalences before emitting canonical minimum-global-row-major IDs;
 source visitation may be row-major or reverse, while output is row-major. The caller supplies a
@@ -353,7 +353,7 @@ the sink transaction. The current operation covers page-supplied mask CCL only. 
 compute global marker fallback statistics, integrate watershed paging, or bound filesystem metadata,
 OS page cache, allocator slack, or a sink that retains page payloads.
 
-`motionforge::algorithms::ObjectMarkerOutOfCoreFallbackPlan` reduces canonical labels, finite
+`fluxen::algorithms::ObjectMarkerOutOfCoreFallbackPlan` reduces canonical labels, finite
 distance samples, and binary explicit-peak flags through an ordered page source, then transactionally
 emits a binary marker mask. It reserves `17P` logical scratch bytes for retained labels, peak flags,
 and three words per possible canonical ID; working memory is separately bounded at `25Q` payload
@@ -365,7 +365,7 @@ status returns a typed suppression error before source reads or sink begin. This
 standalone host stage; the full GraphSession OOC operation composes it with preprocessing,
 watershed, and output streaming below rather than exposing it as a separate execution facade.
 
-`motionforge::algorithms::ObjectMarkerOutOfCoreCclFallbackPlan` composes page-supplied mask CCL and
+`fluxen::algorithms::ObjectMarkerOutOfCoreCclFallbackPlan` composes page-supplied mask CCL and
 fallback-marker generation in one execution. Its source provides normalized binary mask bytes,
 finite distance samples, and normalized binary explicit-peak bytes exactly once per page. It emits
 canonical labels and marker pages row-major through one transactional sink; neither output plane is
@@ -376,7 +376,7 @@ file-backed and does not bound filesystem metadata, physical disk reservation, O
 slack, or memory retained by caller implementations. This remains a host CCL-plus-fallback
 primitive; the full Object Marker pipeline is available through the `GraphSession` OOC route below.
 
-`motionforge::algorithms::ObjectMarkerOutOfCoreDistancePlan` computes the exact separable Euclidean
+`fluxen::algorithms::ObjectMarkerOutOfCoreDistancePlan` computes the exact separable Euclidean
 distance transform from normalized binary mask pages. It retains the foreground plane (matching
 the Object Marker distance texture's alpha) and emits final row-major distance/foreground pages
 after a global horizontal and vertical transform. The plan reserves `9P` logical scratch bytes and
@@ -390,7 +390,7 @@ It uses wider host envelope arithmetic and returns
 mathematical Euclidean distances; parity with the existing GPU shader is established only for tested
 ordinary extents because that shader currently has narrower signed/floating-point intermediates.
 
-`motionforge::algorithms::ObjectMarkerOutOfCoreMaskPlan` consumes tightly packed RGBA pages in one
+`fluxen::algorithms::ObjectMarkerOutOfCoreMaskPlan` consumes tightly packed RGBA pages in one
 of the four Object Marker pixel formats, applies the current red or luminance threshold semantics,
 then runs clamped binary opening with rectangular or elliptical neighborhoods. It reads each source
 page once, accepts row-major or reverse input order, and emits normalized `0|1` mask pages in
@@ -404,7 +404,7 @@ do not include caller-owned memory, filesystem metadata,
 OS cache, allocator slack, or physical disk guarantees. This remains a standalone preprocessing
 algorithm; the full GraphSession OOC operation composes it with the following stages.
 
-`motionforge::algorithms::ObjectMarkerOutOfCorePeaksPlan` consumes page-supplied f32 distances and
+`fluxen::algorithms::ObjectMarkerOutOfCorePeaksPlan` consumes page-supplied f32 distances and
 normalized foreground flags, reproduces the Object Marker Gaussian blur (`radius=4`, `sigma=1.0`),
 and emits the rounded-ellipse local-peak mask for a configured radius in `1..=250`. It accepts
 positive-infinity distances produced by an all-foreground image; NaN, negative infinity, negative
@@ -425,11 +425,11 @@ a monotone sliding maximum per ellipse row, O(P*r) work rather than O(P*r²). Th
 algorithm is composed by the full GraphSession OOC pipeline below; it does not by itself establish
 GPU bitwise parity or end-to-end performance.
 
-`motionforge::graph::ObjectMarkerNode` packages the existing graph-native binary-mask autosplit
+`fluxen::graph::ObjectMarkerNode` packages the existing graph-native binary-mask autosplit
 stages behind `RenderGraph::attach`:
 
 ```rust
-use motionforge::graph::{ObjectMarkerNode, RenderGraph};
+use fluxen::graph::{ObjectMarkerNode, RenderGraph};
 
 let mut graph = RenderGraph::new();
 let result = graph.attach(ObjectMarkerNode::new(foreground_mask))?;
@@ -509,14 +509,14 @@ per-pass storage-buffer binding counts. It returns typed errors such as `Texture
 `StorageBufferTooLarge`, `StorageBindingsTooLarge`, and `WorkgroupsTooLarge`. This rejects known
 device-limit violations before partial graph allocation, but it is not an aggregate memory budget
 and cannot guarantee valid native allocations will succeed. The legacy
-`motionforge::wgpu::WgpuBackend::preflight_plan_capabilities(&RenderPlan)` exposes the same adapter
+`fluxen::wgpu::WgpuBackend::preflight_plan_capabilities(&RenderPlan)` exposes the same adapter
 dispatch and resource check without graph-resource allocation or submission, for runtimes that
 must establish device feasibility before beginning input or scratch I/O. The legacy
 full-frame contour path does not page its global working set
 or enforce an aggregate memory budget. Pre-0.1 migration: `MAX_GPU_OBJECT_CONTOUR_EDGE_PIXELS` and the
 `ContourExtentTooLarge` error variants were removed. Callers should build the graph from the image
 extent and handle the selected executor's resource-limit error when submitting it; the executor,
-not a MotionForge-wide pixel constant, now decides whether its device can run the plan.
+not a Fluxen-wide pixel constant, now decides whether its device can run the plan.
 
 `GraphSession::new_object_marker_paged(graph, input, output, options)` opts an Object Marker node
 into one capacity-one upstream CCL → paged watershed → optional contour operation. It polls
@@ -560,9 +560,9 @@ options)` runs the complete Object Marker operation from tightly packed RGBA sou
 transactional final label-page and optional contour-ring sink. It uses `output.config` exactly,
 accepts the same four RGBA formats as the graph API, retains preprocessing and watershed state in
 session-owned scratch, and writes labels in row-major order regardless of source page order. The
-`motionforge::graph::ObjectMarkerOutOfCorePageSource` fills tightly packed pages in the declared
+`fluxen::graph::ObjectMarkerOutOfCorePageSource` fills tightly packed pages in the declared
 `Rgba8`, `Rgba16`, `Rgba16Float`, or `Rgba32Float` representation; page buffers have no row padding.
-The `motionforge::graph::ObjectMarkerOutOfCoreResultSink` receives final `u32` label pages and
+The `fluxen::graph::ObjectMarkerOutOfCoreResultSink` receives final `u32` label pages and
 owned contour rings inside one transaction. The caller can call
 `poll_object_marker_out_of_core()` for coalesced progress and the terminal result,
 or `cancel_object_marker_out_of_core()` for cooperative cancellation. Source and sink calls must
@@ -571,7 +571,7 @@ joins its worker. Sink `begin` starts one unpublished transaction, every failure
 begin invokes `abort` once, and only a successful `commit` publishes results. A worker panic is
 reported as a typed error when panic unwinding is enabled; abort callbacks must not unwind.
 Paged watershed failures are preserved as `ObjectMarkerOutOfCoreSessionError::Watershed` with
-their typed `motionforge::algorithms::ObjectWatershedPagedSessionError` source, including scratch,
+their typed `fluxen::algorithms::ObjectWatershedPagedSessionError` source, including scratch,
 readback, runtime-status, and convergence-exhaustion failures.
 Progress is a coalesced snapshot, not an event history. Preprocessing phases advance at stage
 boundaries because those CPU plans do not expose per-page completion callbacks; watershed counts
@@ -611,7 +611,7 @@ VRAM, OS page cache, or opaque driver staging. Direct struct-literal constructio
 `shared_resource_budget`, and `scratch_io_counts` fields; set them to `None` for automatic page
 sizing, independent-session admission, and uninstrumented scratch transfers. To coordinate
 admission across OOC sessions, construct one
-`motionforge::graph::ObjectMarkerOutOfCoreResourceBudget` and pass clones through this option. Each
+`fluxen::graph::ObjectMarkerOutOfCoreResourceBudget` and pass clones through this option. Each
 session reserves the paged estimate before worker startup. If preparation selects resident Jacobi,
 the worker reserves the additional route delta before GPU dispatch; if that reservation is denied,
 it continues with paging. Reservations are released when the worker exits, including cancellation
@@ -631,7 +631,7 @@ device and workload before selecting them. When the resolved watershed page cove
 the Jacobi generation pair stays in host memory to avoid per-generation scratch-file transfers. Its
 8 bytes per pixel are included in the host-payload estimate and removed from the scratch estimate.
 Multi-page execution keeps the generation pair file-backed.
-For diagnostics, set `scratch_io_counts` to `Some(motionforge::algorithms::ScratchIoByteCounts::default())`.
+For diagnostics, set `scratch_io_counts` to `Some(fluxen::algorithms::ScratchIoByteCounts::default())`.
 After completion, its `read_bytes()` and `written_bytes()` report successful logical transfers
 through scratch handles, including algorithm files, intermediate planes, and watershed generations.
 This opt-in adds atomic operations and does not measure physical device traffic, file sizing,
@@ -658,7 +658,7 @@ migration path from the paged session, whose upstream stages retain O(P) state. 
 propagate or handle it, while out-of-core mode returns a typed unsupported-capability error.
 
 `GraphSession::adapter_identity()` returns the backend API and device name reported by the
-session's selected runtime adapter as `motionforge::graph::GraphAdapterIdentity`. It queries the
+session's selected runtime adapter as `fluxen::graph::GraphAdapterIdentity`. It queries the
 adapter already owned by the session. Out-of-core sessions without a local executor return
 `None`. Use the returned names for diagnostics.
 
@@ -685,7 +685,7 @@ ROI and the original-coordinate rectangle represented by the selected texture. T
 checks that the latter contains the former and reads back the corresponding texture-local ROI.
 The output is named `preview`, and the batch preserves the primary input's frame metadata.
 Build resizing and cropping operations explicitly in the graph before creating the session.
-An interactive host can store successful readbacks in `motionforge::graph::GraphPreviewCache`.
+An interactive host can store successful readbacks in `fluxen::graph::GraphPreviewCache`.
 Include the selected dependency revision, input identity, frame time, and preview geometry in
 the exact key. The cache owns its results and evicts least recent entries under the host's
 configured entry limit and logical byte charges. File identity, cancellation, and display remain
@@ -695,7 +695,7 @@ the host's responsibility.
 the graph-local foreground and CCL resources directly. That lower-level route still requires
 caller-orchestrated sessions and is not the recommended application path for paged watershed.
 Advanced shader-graph users can declare a single immutable halo-page update with
-`motionforge::algorithms::add_object_watershed_jacobi_page_to_graph`; it declares one pass only and
+`fluxen::algorithms::add_object_watershed_jacobi_page_to_graph`; it declares one pass only and
 does not schedule generations or detect convergence.
 
 For the full-width contour-page route, create the node with
@@ -712,7 +712,7 @@ device and caller budget limits.
 
 An experimental GPU Jacobi page session is available only when compiling with the hidden
 `internal-candidate-tests` feature as
-`motionforge::algorithms::ObjectWatershedPagedSession`. It accepts an already initialized watershed
+`fluxen::algorithms::ObjectWatershedPagedSession`. It accepts an already initialized watershed
 label image and upstream component/marker status words, and requires an explicit host-payload cap
 and generation limit. Each GPU page reads immutable current labels and writes a separate next
 generation; output is returned only after full page coverage and convergence. This is bounded GPU
@@ -728,7 +728,7 @@ read back the upstream graph; callers still orchestrate those graph phases thems
 upstream readback allocations are outside the page session's host-payload budget.
 
 For contour extraction whose per-frame pointer-jump scratch exceeds a storage binding, use the
-bounded page API under `motionforge::algorithms`: `ObjectContourLabelPages` lazily packs little-endian
+bounded page API under `fluxen::algorithms`: `ObjectContourLabelPages` lazily packs little-endian
 `u32` labels into RGBA8 tiles with a one-pixel halo; attach each tile with
 `add_object_contour_edge_page_to_graph`; execute and read back pages through a reusable
 `GraphSession`; decode records with `GpuObjectContourEdgePage::decode`; then submit every aligned
@@ -793,14 +793,14 @@ The exact GPU distance transform always uses separable O(P) passes. Row and colu
 one scratch buffer sized to fit the portable 128 MiB storage binding limit. The graph remains GPU
 resident; explicit texture readback is still subject to the backend's maximum readback-buffer size.
 Contour output is bounded by checked indexing and the selected backend's resource limits. Input
-threshold conversion is also available as `motionforge::algorithms::add_object_input_mask_to_graph`
+threshold conversion is also available as `fluxen::algorithms::add_object_input_mask_to_graph`
 for callers composing lower-level stages.
 It returns RGBA8 inputs unchanged and emits an opaque RGBA8 mask for the other declared formats.
 
 This node accepts a graph-local mask so callers can reuse graph resources and avoid an implicit
 upload. The convenience is in declaring the established stage sequence as one typed `GraphNode`;
 composition, execution, and readback still use `RenderGraph` and `GraphSession`. Existing callers of
-individual `motionforge::algorithms` builders need no migration and can keep composing custom stages.
+individual `fluxen::algorithms` builders need no migration and can keep composing custom stages.
 
 `labels_and_status` is a GPU buffer containing one `u32` per pixel and a trailing watershed status
 word. The component-labeling status is consumed by later GPU stages; the final watershed status
@@ -810,7 +810,7 @@ the contour buffer range and labels/status buffer in explicit outputs, then call
 `GpuObjectContourEdges::decode` after readback. Intermediate masks, distances, peaks, and labels stay
 GPU-resident, with no implicit submission or readback. This is the deterministic synchronous
 wavefront implementation, not OpenCV watershed parity; callers must treat a nonzero status as an
-incomplete or failed segmentation. Low-level functions remain available under `motionforge::algorithms`.
+incomplete or failed segmentation. Low-level functions remain available under `fluxen::algorithms`.
 
 ## GPU translation panorama
 
@@ -855,7 +855,7 @@ translation-only; it does not provide SIFT/RANSAC, rotation, scale, perspective,
 Graph Cut, multiband blending, parallax correction, or arbitrary real-photo robustness. All-pairs
 registration costs O(N²) pair comparisons. See `examples/panorama/` for the shuffled fixture and its acceptance checks.
 
-The neutral allocation planner is available from both `motionforge::graph` and the facade root.
+The neutral allocation planner is available from both `fluxen::graph` and the facade root.
 `RenderPlan::allocation_plan()` returns typed `AllocationResource`, `ResourceAllocation`, and
 `AllocationSlot` records grouped by `AllocationClass`, with deterministic `AllocationSlotId`
 values and `ResourceLifetime` intervals. The result is a backend-neutral scheduling contract: it
@@ -869,7 +869,7 @@ a submitted texture without adding a logical copy-source usage to its graph desc
 backend-owned readback capability does not grant any additional sampled, storage, or render usage.
 
 `RenderPlan::known_payload_estimate()` provides a checked backend-neutral logical payload estimate
-through `motionforge::graph::KnownPayloadEstimate`. It counts each transient texture slot once,
+through `fluxen::graph::KnownPayloadEstimate`. It counts each transient texture slot once,
 counts imported/history/unused textures individually, and sums every declared graph buffer because
 the current executor does not reuse graph-buffer descriptors through the neutral plan. The report
 is useful for caller budgets and preflight planning; it is not a hard VRAM/RSS estimate and excludes
@@ -901,7 +901,7 @@ resource estimate, not a whole-session budget: uniforms, host input/output vecto
 staging, idle pools, temporal history, other sessions, and driver overhead are excluded.
 
 `GraphSession::known_payload_estimate()` exposes a broader partial snapshot as
-`motionforge::graph::KnownSessionPayloadEstimate`: in-flight plan resources, actual persistent
+`fluxen::graph::KnownSessionPayloadEstimate`: in-flight plan resources, actual persistent
 temporal ring descriptors, retained upload `Vec::capacity`, active readback staging allocations,
 host output capacities retained by pending batches/pages, and the current idle-pool counter. The sum
 is checked, but it remains an estimate rather than admission control. Queue-write upload staging,
@@ -1028,7 +1028,7 @@ graph.register_pointwise_wgsl(
 )?;
 ```
 
-The registration contract is available through `motionforge::graph`, so custom semantic
+The registration contract is available through `fluxen::graph`, so custom semantic
 registration does not require an implementation-crate dependency. The source remains the
 ordinary execution source; fusion uses the typed semantic contract and never parses or
 concatenates arbitrary WGSL.
@@ -1037,7 +1037,7 @@ The contract describes the operation, channel masks, alpha behavior, numeric dom
 parameter-block size, auxiliary resources, side effects, and explicit barrier status. The source
 is retained for normal execution; fusion does not inspect or concatenate arbitrary WGSL. The
 supported semantic operation vocabulary is `Exposure`, `Gamma`, `Levels`, `ColorMatrix`, `Clamp`,
-and `TransferFunction`. Built-in MotionForge pointwise shader identities have conservative
+and `TransferFunction`. Built-in Fluxen pointwise shader identities have conservative
 default semantics; custom shader identities need explicit registration.
 
 `RenderPlan::validate_pointwise_fusion` is the rejection boundary. Two passes must be adjacent,
@@ -1084,7 +1084,7 @@ converges. A status word of 0 means success, 1 requests another bounded chunk, a
 than 1 return `ProcessingSessionError::RuntimeAlgorithmStatus` without publishing the batch.
 `RenderGraph` is the sole composition API. `GraphSession` is the high-level wgpu execution
 surface for uploads, bounded submissions, ordered readback, streaming, and temporal state.
-`EffectChain` remains available under `motionforge::advanced` only as a reusable unary-effect
+`EffectChain` remains available under `fluxen::advanced` only as a reusable unary-effect
 adapter; it is not a second composition or execution model.
 
 For a selected image output, `GraphSession::set_output_readback_regions` can request exact
@@ -1144,7 +1144,7 @@ its parameter values are validated and queued atomically. It uses the same graph
 and per-frame ownership contract as the single-input method.
 
 The parameter-aware `GraphSession` path currently supports standard texture outputs on the wgpu
-executor, including wgpu through Metal. Native `motionforge-metal`, temporal/history sessions,
+executor, including wgpu through Metal. Native `fluxen-metal`, temporal/history sessions,
 buffer outputs, host-staged tensor execution, runtime-repeat regions, and specialized paged Object
 Marker sessions reject non-empty snapshots with a typed unsupported-capability error. Dynamic
 values update per-frame uniform storage and do not alter pipeline identity. The graph-local IDs are
@@ -1182,8 +1182,8 @@ manufacture runtime metrics before an executor has actually run.
 Layer compositing is a graph operation because it consumes independent resources:
 
 ```rust
-use motionforge::algorithms::{Blend, BlendMode};
-use motionforge::graph::{BlendMaskFit, BlendNode, GraphNode, RenderGraph};
+use fluxen::algorithms::{Blend, BlendMode};
+use fluxen::graph::{BlendMaskFit, BlendNode, GraphNode, RenderGraph};
 
 let config = Blend::new(BlendMode::Screen, 0.75)?;
 let output = BlendNode::new(background, foreground, config)
@@ -1216,8 +1216,8 @@ secondary input component, or a black/white constant. `ShuffleNode` is one point
 pass and does not convert color or alpha representations:
 
 ```rust
-use motionforge::algorithms::{ChannelShuffle, RgbaChannel, ShuffleSource};
-use motionforge::graph::{GraphNode, RenderGraph, ShuffleNode};
+use fluxen::algorithms::{ChannelShuffle, RgbaChannel, ShuffleSource};
+use fluxen::graph::{GraphNode, RenderGraph, ShuffleNode};
 
 let output = graph.attach(
     ShuffleNode::new(
@@ -1258,7 +1258,7 @@ byte size. Invalid batches are rejected before any upload changes. The session c
 bytes for live inputs once into its upload storage and performs no channel interleaving or format
 conversion.
 
-`motionforge::io::ImageDocument::select_scalar_planes(PlaneSelection)` converts explicitly selected
+`fluxen::io::ImageDocument::select_scalar_planes(PlaneSelection)` converts explicitly selected
 flat EXR channels into ordered `ExrScalarPlane` payloads. Half channels use `R16Float`; Float
 channels use `R32Float`. The payload bytes are tightly packed little-endian values. Bind each
 payload by name to a graph texture with the matching format and extent, then pass its bytes through
@@ -1303,9 +1303,9 @@ other graph operations. `UnaryNode` remains a migration adapter; direct built-in
 preferred surface:
 
 ```rust
-use motionforge::algorithms::GaussianBlur;
-use motionforge::effects::GaussianBlurEffect;
-use motionforge::graph::{GraphNode, RenderGraph, UnaryNode};
+use fluxen::algorithms::GaussianBlur;
+use fluxen::effects::GaussianBlurEffect;
+use fluxen::graph::{GraphNode, RenderGraph, UnaryNode};
 
 let mut graph = RenderGraph::new();
 let output = UnaryNode::new(input, GaussianBlurEffect::new(GaussianBlur::new(3, 1.2)?))
@@ -1317,9 +1317,9 @@ morphology remains a reference-only operation until its threshold semantics have
 lowering; attempting to attach it returns a typed error instead of silently changing the result.
 
 ```rust
-use motionforge::algorithms::{GrayscaleMorphologyConfig, MorphologyConfig, MorphologyOperation,
+use fluxen::algorithms::{GrayscaleMorphologyConfig, MorphologyConfig, MorphologyOperation,
     MorphologyRadius};
-use motionforge::graph::{GraphNode, MorphologyNode};
+use fluxen::graph::{GraphNode, MorphologyNode};
 
 let config = MorphologyConfig::from(GrayscaleMorphologyConfig::new(MorphologyRadius::square(1)?));
 let dilated = MorphologyNode::new(input, config, MorphologyOperation::Dilate)
@@ -1330,7 +1330,7 @@ Algorithm-backed motion, transform, temporal, and flare-tracking operations use 
 nodes when their neutral implementation already exposes an attachable graph builder:
 
 ```rust
-use motionforge::graph::{
+use fluxen::graph::{
     DenseOpticalFlowNode, FftNode, PhaseCorrelationNode, RenderGraph, RollingShutterNode,
     StabilizationNode, TemporalDenoiseNode,
 };
@@ -1374,8 +1374,8 @@ declared by the input texture. Migrate `EqualizationNode::new(input, extent, for
 are returned by `RenderGraph::attach` as `StatisticsGraphError` before graph mutation.
 
 ```rust
-use motionforge::graph::{AutoLevelsNode, EqualizationNode, HistogramNode, WatershedNode};
-use motionforge::{AutoLevelsGpuConfig, EqualizationConfig, GpuWatershedConfig};
+use fluxen::graph::{AutoLevelsNode, EqualizationNode, HistogramNode, WatershedNode};
+use fluxen::{AutoLevelsGpuConfig, EqualizationConfig, GpuWatershedConfig};
 
 let equalized = graph.attach(EqualizationNode::new(input, EqualizationConfig))?;
 let auto_levels = graph.attach(AutoLevelsNode::new(
@@ -1392,7 +1392,7 @@ let labels = graph.attach(WatershedNode::new(
 
 The CPU lens-flare reference accepts any number of procedural elements. The current GPU shader
 supports at most `algorithms::MAX_GPU_FLARE_ELEMENTS` (8); `OpticalFlareNode` returns
-`motionforge::advanced::EffectError::TooManyFlareElements` before changing the graph when that
+`fluxen::advanced::EffectError::TooManyFlareElements` before changing the graph when that
 limit is exceeded. It never silently drops configured elements.
 
 `EqualizationNode` returns the output image plus its histogram, partial-histogram, and LUT
@@ -1412,10 +1412,10 @@ analysis remain separate reference contracts, not disguised GPU nodes.
 For a graph that should be executed repeatedly, include an upload pass and use `GraphSession`:
 
 ```rust,no_run
-let mut session = motionforge::GraphSession::new(graph, input, output, 3)?;
+let mut session = fluxen::GraphSession::new(graph, input, output, 3)?;
 session.submit_borrowed(frame_descriptor, &pixels)?;
 let processed = session.finish()?.remove(0);
-# Ok::<(), motionforge::ProcessingSessionError>(())
+# Ok::<(), fluxen::ProcessingSessionError>(())
 ```
 
 The session compiles and applies safe plan optimization automatically. The ordinary constructors
@@ -1432,18 +1432,18 @@ Temporal graphs use the bounded session constructor. The first runtime slice int
 one in-flight frame and one history frame so GPU history publication cannot race a later frame:
 
 ```rust,ignore
-let mut session = motionforge::GraphSession::new_temporal(
+let mut session = fluxen::GraphSession::new_temporal(
     graph,
     input,
     output,
     1,
     Some(1.0 / 30.0),
     0.0001,
-    motionforge::TemporalRequirements::new(
+    fluxen::TemporalRequirements::new(
         1,
         0,
         0,
-        motionforge::DiscontinuityPolicy::ResetHistory,
+        fluxen::DiscontinuityPolicy::ResetHistory,
     ),
 )?;
 let result = session.process(frame_descriptor, pixels)?;
@@ -1455,23 +1455,23 @@ with the frame, but its slot is not published until submission completion. Looka
 and multi-frame history are not part of this constructor; host-staged tensor/ONNX execution has
 the separate bounded constructor described above.
 
-The old flat `motionforge::{Type, ...}` paths remain available while the project is pre-1.0.
+The old flat `fluxen::{Type, ...}` paths remain available while the project is pre-1.0.
 New code should use `graph`, `effects`, and `prelude`; `gpu` is a transitional alias for older
 advanced integrations. `RenderGraph` is the sole composition API and `GraphSession` is the
 high-level execution/session API.
 
-The optional `onnx` feature exposes model-bound inference through `motionforge::inference`.
+The optional `onnx` feature exposes model-bound inference through `fluxen::inference`.
 The normal graph path starts from the loaded model and returns named graph tensors:
 
 ```rust
-use motionforge::graph::{RenderGraph, TensorDescriptor, TensorMemory, TensorResource, TensorShape};
-use motionforge::inference::{OnnxModel, ProviderKind, ProviderPolicy, RuntimeConfig};
+use fluxen::graph::{RenderGraph, TensorDescriptor, TensorMemory, TensorResource, TensorShape};
+use fluxen::inference::{OnnxModel, ProviderKind, ProviderPolicy, RuntimeConfig};
 
 let model = OnnxModel::load("segmentation.onnx", RuntimeConfig::default())?;
 let descriptor = TensorDescriptor {
-    scalar: motionforge::ScalarType::F32,
+    scalar: fluxen::ScalarType::F32,
     shape: TensorShape::Static(vec![1, 1, 512, 512]),
-    layout: motionforge::TensorLayout::NCHW,
+    layout: fluxen::TensorLayout::NCHW,
     strides: vec![1_048_576, 1_048_576, 2_048, 4],
     alignment: 16,
     memory: TensorMemory::Host,
@@ -1503,7 +1503,7 @@ its typed inference report; the segmented executor reports submissions, provider
 host copy bytes. This path requires an externally supplied ONNX Runtime dynamic library through
 `MOTIONFORGE_ONNX_RUNTIME` or runtime discovery. The repository Nix development shell provides
 `pkgs.onnxruntime` and exports a discovered `libonnxruntime*` shared library through that variable
-without hardcoding a platform-specific filename. MotionForge uses one runtime environment for the
+without hardcoding a platform-specific filename. Fluxen uses one runtime environment for the
 process and creates a separate session for each model. Explicit runtime paths are canonicalized
 before loading. Later explicit requests must identify the same library or return
 `InferenceError::RuntimeLibraryConflict`. If platform discovery cannot identify the loaded file's
@@ -1511,14 +1511,14 @@ canonical path, subsequent requests can reuse it through discovery. Tests skip w
 reason when the runtime or GPU is unavailable, unless `MOTIONFORGE_REQUIRE_ONNX=1` or
 `MOTIONFORGE_REQUIRE_GPU=1` makes that prerequisite mandatory.
 
-Low-level host-staged integrations can use `motionforge::inference::InferenceNode`,
+Low-level host-staged integrations can use `fluxen::inference::InferenceNode`,
 `TensorBinding`, and `OnnxExternalExecutor` with `SegmentedExecutor`. The model-bound
 `OnnxModel::inference()` builder remains the normal graph-construction API; these adapter types are
 for hosts that explicitly own segmented execution and its synchronization boundary.
 
 The optional CUDA zero-copy proof boundary is exposed as
-`motionforge::inference::{CudaZeroCopyRuntime, CudaZeroCopyCertificate, CudaZeroCopyError}` and
-is also available through `motionforge::graph` for graph/runtime integrations. Runtime discovery
+`fluxen::inference::{CudaZeroCopyRuntime, CudaZeroCopyCertificate, CudaZeroCopyError}` and
+is also available through `fluxen::graph` for graph/runtime integrations. Runtime discovery
 is provider-specific and does not manufacture a CUDA device, load a missing provider, or import
 wgpu allocations. Normal discovery returns an explicit unavailable result when the CUDA provider
 runtime is absent; `MOTIONFORGE_REQUIRE_ZERO_COPY=1` turns that result into a typed failure.
@@ -1532,7 +1532,7 @@ claimed by the default build.
 
 ### ONNX migration before 0.1
 
-The old adapter-shaped ONNX API is no longer part of the normal `motionforge` facade. Migrate
+The old adapter-shaped ONNX API is no longer part of the normal `fluxen` facade. Migrate
 callers as follows:
 
 - `InferenceNode::new(...).add_to_graph(...)` becomes
@@ -1552,15 +1552,15 @@ not device interop or zero-copy.
 
 ### HSL object selection
 
-`motionforge::algorithms::HslThreshold` declares a graph compute pass producing an opaque binary RGBA8 mask. Hue ranges use degrees and can wrap across zero; saturation and lightness use normalized inclusive ranges. Selection uses floating-point HSL from encoded RGB and does not guarantee OpenCV integer rounding parity. The graph remains responsible for execution; `examples/object_marker` demonstrates the mask. This operation alone does not extract objects or perform autosplit.
+`fluxen::algorithms::HslThreshold` declares a graph compute pass producing an opaque binary RGBA8 mask. Hue ranges use degrees and can wrap across zero; saturation and lightness use normalized inclusive ranges. Selection uses floating-point HSL from encoded RGB and does not guarantee OpenCV integer rounding parity. The graph remains responsible for execution; `examples/object_marker` demonstrates the mask. This operation alone does not extract objects or perform autosplit.
 
-`motionforge::algorithms::GaussianAdaptiveThreshold` adds an inverted local Gaussian threshold pass with clamp borders, a radius of 1–15 and an offset in 8-bit luminance units. It computes floating-point luminance and weights; OpenCV rounding equivalence is not asserted. The direct 2D kernel has work proportional to the neighborhood area and has not been benchmarked.
+`fluxen::algorithms::GaussianAdaptiveThreshold` adds an inverted local Gaussian threshold pass with clamp borders, a radius of 1–15 and an offset in 8-bit luminance units. It computes floating-point luminance and weights; OpenCV rounding equivalence is not asserted. The direct 2D kernel has work proportional to the neighborhood area and has not been benchmarked.
 
 `BinaryMorphologyConfig::add_elliptical_to_graph` lowers binary morphology with rounded elliptical row extents and supports primitive, opening, closing, gradient, top-hat, and black-hat transforms. It uses the existing border, channel, and alpha policies.
 
-With the `scientific` feature, `motionforge::scientific::fill_holes` fills host masks using four-connected exterior background. `object_contours` extracts eight-connected external polygons in pixel-center coordinates, omits nested contours, simplifies them and filters polygons below three square pixels. GPU-produced masks require explicit readback and conversion to `BinaryMask`. Vertex parity with AS/OpenCV is not guaranteed.
+With the `scientific` feature, `fluxen::scientific::fill_holes` fills host masks using four-connected exterior background. `object_contours` extracts eight-connected external polygons in pixel-center coordinates, omits nested contours, simplifies them and filters polygons below three square pixels. GPU-produced masks require explicit readback and conversion to `BinaryMask`. Vertex parity with AS/OpenCV is not guaranteed.
 
-GPU object segmentation primitives are available in `motionforge::algorithms` as graph builders:
+GPU object segmentation primitives are available in `fluxen::algorithms` as graph builders:
 `add_object_distance_to_graph`, `add_object_peaks_to_graph`, `add_object_components_to_graph`,
 `add_object_marker_fallback_to_graph`, `add_object_watershed_to_graph`,
 `add_object_watershed_to_graph_until_converged`, and
@@ -1610,7 +1610,7 @@ semantic contract. On the current adapter, the Object Marker full-HD examples co
 readback sizes and measurement conditions. These local measurements are not real-time guarantees.
 
 Callers that already own finalized labels and have enumerated their boundary slots on the host may
-use `motionforge::algorithms::add_object_label_contour_edges_sparse_slots_to_graph`. It requires a
+use `fluxen::algorithms::add_object_label_contour_edges_sparse_slots_to_graph`. It requires a
 strictly increasing list containing every directed boundary side for labels greater than one,
 excluding `u32::MAX` emitters, with four slots per pixel in up/right/down/left order. The descriptor
 and ordering are checked before graph mutation; GPU validation rejects incomplete lists as a typed

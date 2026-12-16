@@ -1,16 +1,16 @@
 [package]
-name = "motionforge-science"
-description = "Backend-neutral scientific imaging and segmentation primitives for MotionForge."
+name = "fluxen-science"
+description = "Backend-neutral scientific imaging and segmentation primitives for Fluxen."
 version.workspace = true
 edition.workspace = true
 license.workspace = true
 repository.workspace = true
 
 [lib]
-name = "motionforge_science"
+name = "fluxen_science"
 path = "lib.rs"
 
 [dependencies]
-motionforge-core.workspace = true
+fluxen-core.workspace = true
 
 [dev-dependencies]

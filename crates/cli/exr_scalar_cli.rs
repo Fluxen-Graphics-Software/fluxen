@@ -2,7 +2,7 @@
 
 use std::path::Path;
 
-use motionforge::{
+use fluxen::{
     GraphOutputValue, GraphSession,
     graph::{
         GraphInputs, GraphOutputs, GraphSessionInput, InputBinding, InputResource, OutputBinding,

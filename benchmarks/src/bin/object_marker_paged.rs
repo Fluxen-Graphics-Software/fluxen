@@ -4,7 +4,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-use motionforge::{
+use fluxen::{
     AlphaMode, ColorMetadata, ColorSpace, FrameDesc, GraphOutputValue, GraphSession, Timestamp,
     graph::{
         GraphOutputs, ObjectMarkerConfig, ObjectMarkerNode, ObjectMarkerPagedOptions,
@@ -139,7 +139,7 @@ fn main() -> Result<(), Box<dyn Error>> {
 struct TimedLabels {
     elapsed: Duration,
     labels: Vec<u32>,
-    rings: Vec<motionforge::algorithms::GpuContourRing>,
+    rings: Vec<fluxen::algorithms::GpuContourRing>,
     contour_bytes: usize,
 }
 
@@ -149,8 +149,8 @@ fn build_graph(
 ) -> Result<
     (
         RenderGraph,
-        motionforge::TextureId,
-        motionforge::graph::ObjectMarkerOutput,
+        fluxen::TextureId,
+        fluxen::graph::ObjectMarkerOutput,
     ),
     Box<dyn Error>,
 > {
@@ -173,8 +173,8 @@ fn build_whole_session(
 ) -> Result<
     (
         GraphSession,
-        motionforge::TextureId,
-        motionforge::graph::ObjectMarkerOutput,
+        fluxen::TextureId,
+        fluxen::graph::ObjectMarkerOutput,
     ),
     Box<dyn Error>,
 > {
@@ -186,7 +186,7 @@ fn build_whole_session(
             OutputResource::Buffer(output.labels_and_status),
         ),
         OutputBinding::new("contours", OutputResource::Buffer(contours.buffer))
-            .with_buffer_range(motionforge::BufferRange::new(0, contours.byte_len)),
+            .with_buffer_range(fluxen::BufferRange::new(0, contours.byte_len)),
     ])?;
     Ok((
         GraphSession::new_outputs(graph, input, outputs, 1)?,
@@ -202,8 +202,8 @@ fn build_paged_session(
 ) -> Result<
     (
         GraphSession,
-        motionforge::TextureId,
-        motionforge::algorithms::GpuObjectContourEdges,
+        fluxen::TextureId,
+        fluxen::algorithms::GpuObjectContourEdges,
     ),
     Box<dyn Error>,
 > {
@@ -218,8 +218,8 @@ fn build_paged_session(
 
 fn run_whole(
     session: &mut GraphSession,
-    _input: motionforge::TextureId,
-    output: motionforge::graph::ObjectMarkerOutput,
+    _input: fluxen::TextureId,
+    output: fluxen::graph::ObjectMarkerOutput,
     descriptor: FrameDesc,
     pixels: &[u8],
 ) -> Result<TimedLabels, Box<dyn Error>> {
@@ -246,8 +246,8 @@ fn run_whole(
 
 fn run_paged(
     session: &mut GraphSession,
-    _input: motionforge::TextureId,
-    contours: motionforge::algorithms::GpuObjectContourEdges,
+    _input: fluxen::TextureId,
+    contours: fluxen::algorithms::GpuObjectContourEdges,
     descriptor: FrameDesc,
     pixels: &[u8],
 ) -> Result<TimedLabels, Box<dyn Error>> {
@@ -269,7 +269,7 @@ fn run_paged(
     })
 }
 
-fn poll_batch(session: &mut GraphSession) -> Result<motionforge::GraphOutputBatch, Box<dyn Error>> {
+fn poll_batch(session: &mut GraphSession) -> Result<fluxen::GraphOutputBatch, Box<dyn Error>> {
     loop {
         if let Some(batch) = session.poll_outputs_completed()? {
             return Ok(batch);
@@ -278,15 +278,11 @@ fn poll_batch(session: &mut GraphSession) -> Result<motionforge::GraphOutputBatc
     }
 }
 
-type DecodedContourResult = (
-    Vec<u32>,
-    Vec<motionforge::algorithms::GpuContourRing>,
-    usize,
-);
+type DecodedContourResult = (Vec<u32>, Vec<fluxen::algorithms::GpuContourRing>, usize);
 
 fn take_result(
-    outputs: Vec<motionforge::GraphOutput>,
-    contours: motionforge::algorithms::GpuObjectContourEdges,
+    outputs: Vec<fluxen::GraphOutput>,
+    contours: fluxen::algorithms::GpuObjectContourEdges,
 ) -> Result<DecodedContourResult, Box<dyn Error>> {
     let output = outputs
         .iter()

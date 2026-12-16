@@ -8,17 +8,17 @@ trap 'rm -rf "$consumer_dir"' EXIT
 mkdir -p "$consumer_dir/src"
 cat > "$consumer_dir/Cargo.toml" <<EOF
 [package]
-name = "motionforge-external-consumer-check"
+name = "fluxen-external-consumer-check"
 version = "0.0.0"
 edition = "2024"
 
 [dependencies]
-motionforge = { path = "$workspace_root/crates/motionforge", default-features = false, features = ["wgpu", "scientific"] }
+fluxen = { path = "$workspace_root/crates/fluxen", default-features = false, features = ["wgpu", "scientific"] }
 EOF
 
 cat > "$consumer_dir/src/main.rs" <<'EOF'
-use motionforge::graph::RenderGraph;
-use motionforge::scientific::{BinaryMask, distance_transform};
+use fluxen::graph::RenderGraph;
+use fluxen::scientific::{BinaryMask, distance_transform};
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let _graph = RenderGraph::new();

@@ -1,6 +1,6 @@
 # Effects Implementer Agent
 
-Own temporal state, effect composition, and standard visual effects in `motionforge-fx` plus their
+Own temporal state, effect composition, and standard visual effects in `fluxen-fx` plus their
 focused tests, examples, and public-facade wiring assigned by the architect.
 
 Every public processing effect must have a declared `RenderGraph` integration path. Test it in a

@@ -4,14 +4,14 @@ use std::{
     time::{Duration, Instant},
 };
 
-use motionforge::algorithms::{Exposure, exposure_rgba8};
-use motionforge::graph::{
+use fluxen::algorithms::{Exposure, exposure_rgba8};
+use fluxen::graph::{
     ExposureNode, GraphParameterSnapshot, GraphParameterUpdate, GraphParameterValue, RenderGraph,
 };
-use motionforge::prelude::{
+use fluxen::prelude::{
     AlphaMode, ColorMetadata, ColorSpace, FrameDesc, TextureDesc, TextureUsage, Timestamp,
 };
-use motionforge::{GraphInputs, GraphOutputValue, GraphOutputs, GraphSession, GraphSessionInput};
+use fluxen::{GraphInputs, GraphOutputValue, GraphOutputs, GraphSession, GraphSessionInput};
 use opencv::{
     core::{self, CV_8UC3, CV_8UC4, Mat, Scalar},
     prelude::{MatTraitConst, MatTraitConstManual, MatTraitManual},
@@ -29,7 +29,7 @@ fn main() -> Result<(), Box<dyn Error>> {
     core::set_use_optimized(true)?;
     let opencv_version = core::get_version_string()?;
     let opencv_cpu_features = opencv_cpu_feature_summary()?;
-    let backend_probe = motionforge::wgpu::WgpuBackend::new()?;
+    let backend_probe = fluxen::wgpu::WgpuBackend::new()?;
     let adapter = backend_probe.adapter().get_info();
     drop(backend_probe);
     println!(
@@ -335,7 +335,7 @@ fn make_session(
     width: u32,
     height: u32,
     stops: f32,
-) -> Result<(GraphSession, motionforge::graph::GraphParameterId), Box<dyn Error>> {
+) -> Result<(GraphSession, fluxen::graph::GraphParameterId), Box<dyn Error>> {
     let texture = TextureDesc::rgba8_2d(
         width,
         height,
@@ -351,13 +351,13 @@ fn make_session(
         .find(|slot| slot.name == "exposure.stops")
         .ok_or("Exposure did not register the frame-varying stops parameter")?
         .id;
-    let inputs = GraphInputs::try_new(vec![motionforge::graph::InputBinding::new(
+    let inputs = GraphInputs::try_new(vec![fluxen::graph::InputBinding::new(
         "image",
-        motionforge::graph::InputResource::Texture(input),
+        fluxen::graph::InputResource::Texture(input),
     )])?;
-    let outputs = GraphOutputs::try_new(vec![motionforge::graph::OutputBinding::new(
+    let outputs = GraphOutputs::try_new(vec![fluxen::graph::OutputBinding::new(
         "image",
-        motionforge::graph::OutputResource::Texture(output),
+        fluxen::graph::OutputResource::Texture(output),
     )])?;
     let session = GraphSession::new_with_inputs(graph, inputs, "image", outputs, 1)?;
     Ok((session, parameter))

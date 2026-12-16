@@ -11,7 +11,7 @@ use ffmpeg_next::{
     software::scaling::{context::Context as ScalingContext, flag::Flags},
     util::error::EAGAIN,
 };
-use motionforge_core::{AlphaMode, CancellationToken, ColorMetadata, ColorSpace};
+use fluxen_core::{AlphaMode, CancellationToken, ColorMetadata, ColorSpace};
 
 use crate::{
     Error, FrameEnvelope, FramePayload, FrameRate, FrameRateSpec, FrameStream, Input, PackedImage,

@@ -1,6 +1,6 @@
 use std::{collections::VecDeque, error::Error, time::Instant};
 
-use motionforge::{
+use fluxen::{
     AlphaMode, BufferBinding, BufferDesc, BufferRange, BufferUsage, ColorMetadata, ColorSpace,
     FrameDesc, GraphOutputValue, GraphSession, Timestamp,
     algorithms::{

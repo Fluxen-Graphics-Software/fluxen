@@ -2,10 +2,10 @@
 
 use std::{fs, path::PathBuf};
 
-use motionforge::graph::{
+use fluxen::graph::{
     NamedPlane, NamedPlaneSet, OutputResource, Pass, RenderGraph, TextureCopyNode,
 };
-use motionforge::{Extent, PixelFormat, ResourceDimension, TextureDesc, TextureUsage};
+use fluxen::{Extent, PixelFormat, ResourceDimension, TextureDesc, TextureUsage};
 
 fn main() -> Result<(), String> {
     let output_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("named_planes/output");

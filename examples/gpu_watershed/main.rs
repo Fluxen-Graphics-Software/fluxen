@@ -1,6 +1,6 @@
 use std::{fs, path::PathBuf};
 
-use motionforge::{
+use fluxen::{
     GpuWatershedConfig, GpuWatershedTiePolicy, StorageBufferDescriptor, StorageBufferUsage,
     WgpuBackend,
 };

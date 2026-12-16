@@ -1,6 +1,6 @@
 use std::{fs, path::PathBuf};
 
-use motionforge::{
+use fluxen::{
     BufferBinding, BufferComputePass, BufferDesc, BufferUsage, TextureDesc, TextureUsage,
     graph::{Access, ComputePass, MixedComputePass, RenderGraph, ShaderId},
 };

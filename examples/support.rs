@@ -2,14 +2,12 @@
 
 use std::path::{Path, PathBuf};
 
-use motionforge::graph::{GraphNode, RenderGraph};
-use motionforge::io::{
+use fluxen::graph::{GraphNode, RenderGraph};
+use fluxen::io::{
     CachePaths, Error, FrameRate, FrameSequence, FrameSink, FrameStream, FrameWriter, Input,
     Output, Result, SequenceFormat,
 };
-use motionforge::{
-    Frame, FrameEnvelope, FramePayload, GraphSession, ImageBuffer, TextureId, Timestamp,
-};
+use fluxen::{Frame, FrameEnvelope, FramePayload, GraphSession, ImageBuffer, TextureId, Timestamp};
 
 pub fn run_sequence<F>(example: &str, build: F) -> Result<()>
 where
@@ -84,7 +82,7 @@ where
         Output::Video {
             path: output.clone(),
             frame_rate,
-            codec: motionforge::io::VideoCodec::Ffv1,
+            codec: fluxen::io::VideoCodec::Ffv1,
         },
     )?;
     count += 1;
@@ -96,7 +94,7 @@ where
             Output::Video {
                 path: output.clone(),
                 frame_rate,
-                codec: motionforge::io::VideoCodec::Ffv1,
+                codec: fluxen::io::VideoCodec::Ffv1,
             },
         )?;
         count += 1;

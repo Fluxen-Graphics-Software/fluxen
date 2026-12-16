@@ -3,8 +3,8 @@ use std::{
     path::{Path, PathBuf},
 };
 
-use motionforge::graph::MorphologyNode;
-use motionforge::{
+use fluxen::graph::MorphologyNode;
+use fluxen::{
     AlphaMode, BinaryMorphologyConfig, ColorMetadata, ColorSpace, Error, FrameEnvelope,
     FramePayload, FrameRate, FrameSink, FrameWriter, GraphSession, ImageBuffer,
     MorphologyOperation, MorphologyRadius, MorphologyTransform, Output, RenderGraph, Result,

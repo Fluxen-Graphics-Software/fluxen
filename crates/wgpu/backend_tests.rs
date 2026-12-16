@@ -3,7 +3,7 @@ use crate::{
     BufferReadback, StorageBufferBinding, StorageBufferDescriptor, StorageBufferUsage,
     StorageComputePass,
 };
-use motionforge_algorithms::{
+use fluxen_algorithms::{
     AffineWarp, AutoLevelsGpuConfig, BLEND_WGSL, BRIGHTNESS_CONTRAST_WGSL, BilinearTranslationWarp,
     BinaryMorphologyConfig, Blend, BlendMode, COLOR_GRADE_LUT_WGSL, COLOR_GRADE_WGSL, ColorGrade,
     Complex32, DenseOpticalFlow, EXPOSURE_WGSL, EqualizationConfig, Exposure, Fft2d, FocusStack,
@@ -21,11 +21,11 @@ use motionforge_algorithms::{
     translation_from_correlation_surface, warp_rgba8_affine, warp_rgba8_affine_to_extent,
     warp_rgba8_bilinear_translation, warp_rgba8_projective, warp_rgba8_translation,
 };
-use motionforge_core::{
+use fluxen_core::{
     AlphaMode, BorderPolicy, ColorMetadata, ColorSpace, DiscontinuityPolicy, Extent, FrameDesc,
     Roi, ScalarType, TensorLayout, TextureDesc, TextureUsage, TileShape, Timestamp,
 };
-use motionforge_gpu::{
+use fluxen_gpu::{
     Access, AllocationCapability, AllocationCapabilityUnavailable, Backend, BufferBinding,
     BufferComputePass, BufferDesc, BufferUsage, ComputePass, Executor, ExternalInferencePass,
     ExternalOperationIdentity, ExternalPassExecutor, ExternalResourceLease, ExternalTensorBinding,
@@ -268,11 +268,11 @@ fn frame_parameter_updates_change_uniform_values_without_rebuilding_pipeline() {
         {
             std::thread::yield_now();
         }
-        let expected = motionforge_algorithms::exposure_rgba8(
+        let expected = fluxen_algorithms::exposure_rgba8(
             &pixels,
             1,
             1,
-            motionforge_algorithms::Exposure::new(stops).unwrap(),
+            fluxen_algorithms::Exposure::new(stops).unwrap(),
         )
         .unwrap();
         assert_eq!(actual, expected, "exposure output for {stops} stops");
@@ -409,7 +409,7 @@ fn main(@builtin(global_invocation_id) id: vec3<u32>) {
     );
     assert_eq!(
         first_report.physical_memory_reuse,
-        ReportValue::Unavailable(motionforge_gpu::ReportUnavailable::Unsupported)
+        ReportValue::Unavailable(fluxen_gpu::ReportUnavailable::Unsupported)
     );
 
     let (mut second_submission, mut second_ticket) = backend
@@ -436,7 +436,7 @@ fn main(@builtin(global_invocation_id) id: vec3<u32>) {
     );
     assert_eq!(
         second_report.physical_memory_reuse,
-        ReportValue::Unavailable(motionforge_gpu::ReportUnavailable::Unsupported)
+        ReportValue::Unavailable(fluxen_gpu::ReportUnavailable::Unsupported)
     );
 }
 
@@ -1594,8 +1594,7 @@ fn execute_tiles_rejects_unregistered_shader_with_typed_pass_context() {
         .unwrap();
     let plan = graph.finish().unwrap();
     let grid =
-        motionforge_gpu::TileGrid::new(Extent::new_2d(1, 1), TileShape::new(1, 1, 0).unwrap())
-            .unwrap();
+        fluxen_gpu::TileGrid::new(Extent::new_2d(1, 1), TileShape::new(1, 1, 0).unwrap()).unwrap();
     let tile_plan = plan
         .lower_tiles(output, grid, Roi::new(0, 0, 1, 1).unwrap())
         .unwrap();
@@ -1635,7 +1634,7 @@ fn execute_tiles_rejects_unregistered_shader_with_typed_pass_context() {
 struct AddOneHostProvider;
 
 impl ExternalPassExecutor for AddOneHostProvider {
-    type Error = motionforge_gpu::TraceError;
+    type Error = fluxen_gpu::TraceError;
 
     fn execute(
         &mut self,
@@ -1649,8 +1648,8 @@ impl ExternalPassExecutor for AddOneHostProvider {
         &mut self,
         pass: &ExternalInferencePass,
         _lease: &ExternalResourceLease,
-        inputs: &[motionforge_gpu::HostTensorPayload],
-    ) -> Result<Vec<motionforge_gpu::HostTensorPayload>, Self::Error> {
+        inputs: &[fluxen_gpu::HostTensorPayload],
+    ) -> Result<Vec<fluxen_gpu::HostTensorPayload>, Self::Error> {
         let input = inputs.first().expect("the provider receives one tensor");
         let output = pass
             .outputs
@@ -1663,9 +1662,9 @@ impl ExternalPassExecutor for AddOneHostProvider {
             .iter()
             .flat_map(|chunk| (f32::from_ne_bytes(*chunk) + 1.0).to_ne_bytes())
             .collect::<Vec<_>>();
-        motionforge_gpu::HostTensorPayload::from_binding(output, bytes)
+        fluxen_gpu::HostTensorPayload::from_binding(output, bytes)
             .map(|payload| vec![payload])
-            .map_err(|_| motionforge_gpu::TraceError)
+            .map_err(|_| fluxen_gpu::TraceError)
     }
 }
 
@@ -2069,7 +2068,7 @@ fn binds_latest_history_texture_as_a_graph_sampled_input() {
             TextureUsage::SAMPLED | TextureUsage::STORAGE,
         ))
         .unwrap();
-    let shader = motionforge_gpu::ShaderId::new("motionforge.test.history-copy");
+    let shader = fluxen_gpu::ShaderId::new("motionforge.test.history-copy");
     graph
         .register_wgsl(
             shader.clone(),
@@ -2250,7 +2249,7 @@ fn executes_a_graph_plan_and_reads_back_the_result() {
     executor.backend_mut().recycle_textures();
     assert_eq!(
         executor.poll_submission(&mut submission).unwrap(),
-        motionforge_gpu::SubmissionStatus::Ready
+        fluxen_gpu::SubmissionStatus::Ready
     );
     assert_eq!(executor.backend().texture_count(), 0);
     assert_eq!(executor.backend().pooled_texture_count(), 3);
@@ -2346,7 +2345,7 @@ fn main(@builtin(global_invocation_id) id: vec3<u32>) {
     let tiles = plan
         .lower_tiles_with_border(
             output_texture,
-            motionforge_core::TileGrid::new(
+            fluxen_core::TileGrid::new(
                 Extent::new_2d(width, height),
                 TileShape::new(7, 5, 0).unwrap(),
             )
@@ -2422,7 +2421,7 @@ fn native_wgpu_tiled_gaussian_matches_independent_cpu_reference() {
     let tiles = plan
         .lower_tiles_with_border(
             output_texture,
-            motionforge_core::TileGrid::new(
+            fluxen_core::TileGrid::new(
                 Extent::new_2d(width, height),
                 TileShape::new(7, 5, blur.radius).unwrap(),
             )
@@ -2549,7 +2548,7 @@ fn allocation_report_proves_graph_pool_handle_reuse_without_memory_aliasing_clai
         );
         assert_eq!(
             report.physical_memory_reuse,
-            ReportValue::Unavailable(motionforge_gpu::ReportUnavailable::Unsupported),
+            ReportValue::Unavailable(fluxen_gpu::ReportUnavailable::Unsupported),
             "wgpu cannot prove driver-memory aliasing"
         );
         if index == 0 {
@@ -3024,10 +3023,8 @@ fn executes_binary_and_composite_morphology_against_cpu_reference_on_partial_wor
             [value, value, value, 37]
         })
         .collect::<Vec<_>>();
-    let config = motionforge_algorithms::BinaryMorphologyConfig::new(
-        128,
-        MorphologyRadius::square(1).unwrap(),
-    );
+    let config =
+        fluxen_algorithms::BinaryMorphologyConfig::new(128, MorphologyRadius::square(1).unwrap());
     let transforms = [
         (
             MorphologyTransform::Primitive(MorphologyOperation::Dilate),
@@ -3282,12 +3279,12 @@ fn executes_gpu_equalization_with_texture_and_storage_stages() {
         &input,
         width,
         height,
-        motionforge_algorithms::HistogramAlphaPolicy::IncludeAll,
+        fluxen_algorithms::HistogramAlphaPolicy::IncludeAll,
     )
     .unwrap();
     let (plan, output) = GpuStatisticsGraphBuilder::new(
-        motionforge_core::Extent::new_2d(width, height),
-        motionforge_core::PixelFormat::Rgba8,
+        fluxen_core::Extent::new_2d(width, height),
+        fluxen_core::PixelFormat::Rgba8,
     )
     .build_equalization(EqualizationConfig)
     .unwrap()
@@ -3353,8 +3350,8 @@ fn executes_gpu_auto_levels_with_percentile_parameters() {
         &input,
         width,
         height,
-        motionforge_algorithms::AutoLevelsConfig {
-            percentiles: motionforge_algorithms::PercentileRange::new(
+        fluxen_algorithms::AutoLevelsConfig {
+            percentiles: fluxen_algorithms::PercentileRange::new(
                 config.low_percentile,
                 config.high_percentile,
             )
@@ -3373,8 +3370,8 @@ fn executes_gpu_auto_levels_with_percentile_parameters() {
         .unwrap();
     graph.add_upload(input_texture, input).unwrap();
     let output = GpuStatisticsGraphBuilder::new(
-        motionforge_core::Extent::new_2d(width, height),
-        motionforge_core::PixelFormat::Rgba8,
+        fluxen_core::Extent::new_2d(width, height),
+        fluxen_core::PixelFormat::Rgba8,
     )
     .build_auto_levels(config)
     .unwrap()
@@ -3565,10 +3562,10 @@ textureStore(output_texture, vec2<i32>(id.xy), textureLoad(input_texture, vec2<i
             TextureUsage::SAMPLED | TextureUsage::STORAGE,
         ))
         .unwrap();
-    let shader = motionforge_gpu::ShaderId::new("motionforge.test.copy");
+    let shader = fluxen_gpu::ShaderId::new("motionforge.test.copy");
     graph.register_wgsl(shader.clone(), source).unwrap();
     graph
-        .add_compute_pass(motionforge_gpu::ComputePass {
+        .add_compute_pass(fluxen_gpu::ComputePass {
             label: "custom shader copy".into(),
             shader,
             reads: vec![input],
@@ -3603,7 +3600,7 @@ textureStore(output_texture, vec2<i32>(id.xy), textureLoad(input_texture, vec2<i
     assert_eq!(actual, input_data);
     assert_eq!(
         executor.poll_submission(&mut submission).unwrap(),
-        motionforge_gpu::SubmissionStatus::Ready
+        fluxen_gpu::SubmissionStatus::Ready
     );
 }
 
@@ -3794,7 +3791,7 @@ fn frame_parameters_match_between_fused_and_unfused_exposure_gamma_graphs() {
     assert_eq!(plan.parameter_slots()[1].byte_offset, 0);
     assert_eq!(
         plan.parameter_slots()[0].value_type,
-        motionforge_gpu::GraphParameterType::F32
+        fluxen_gpu::GraphParameterType::F32
     );
     assert_eq!(plan.passes().len(), 4, "upload plus three compute passes");
 
@@ -3817,7 +3814,7 @@ fn frame_parameters_match_between_fused_and_unfused_exposure_gamma_graphs() {
     assert_eq!(fused_plan.parameter_slots()[1].byte_offset, 32);
     assert_eq!(
         fused_plan.passes().iter().find_map(|pass| match pass {
-            motionforge_gpu::Pass::Compute(compute) => Some(compute.workgroups),
+            fluxen_gpu::Pass::Compute(compute) => Some(compute.workgroups),
             _ => None,
         }),
         Some([3, 2, 1]),
@@ -3846,7 +3843,7 @@ fn frame_parameters_match_between_fused_and_unfused_exposure_gamma_graphs() {
             Exposure::new(stops[0]).unwrap(),
         )
         .unwrap();
-        let expected_middle = motionforge_algorithms::gamma_rgba8(
+        let expected_middle = fluxen_algorithms::gamma_rgba8(
             &expected_first,
             width,
             height,
@@ -3989,7 +3986,7 @@ fn gpu_fft_matches_the_cpu_reference() {
     }
     assert_eq!(
         executor.poll_submission(&mut submission).unwrap(),
-        motionforge_gpu::SubmissionStatus::Ready
+        fluxen_gpu::SubmissionStatus::Ready
     );
 }
 
@@ -4063,12 +4060,12 @@ fn gpu_phase_correlation_finds_translation() {
     let estimate = translation_from_correlation_surface(&actual, width, height).unwrap();
     assert_eq!(
         estimate.vector(),
-        motionforge_algorithms::MotionVector { dx: 1, dy: 0 }
+        fluxen_algorithms::MotionVector { dx: 1, dy: 0 }
     );
     assert!(estimate.confidence() > 0.9);
     assert_eq!(
         executor.poll_submission(&mut submission).unwrap(),
-        motionforge_gpu::SubmissionStatus::Ready
+        fluxen_gpu::SubmissionStatus::Ready
     );
 }
 
@@ -4102,7 +4099,7 @@ fn gpu_panorama_reduces_registration_to_one_texel_and_matches_cpu_stitch_referen
     let expected_alignment = phase_correlate_rgba8(&reference, &current, width, height).unwrap();
     assert_eq!(
         expected_alignment.vector(),
-        motionforge_algorithms::MotionVector { dx: 2, dy: 0 }
+        fluxen_algorithms::MotionVector { dx: 2, dy: 0 }
     );
 
     let descriptor = TextureDesc::rgba8_2d(
@@ -4161,7 +4158,7 @@ fn gpu_panorama_reduces_registration_to_one_texel_and_matches_cpu_stitch_referen
         executor
             .poll_submission(&mut registration_submission)
             .unwrap(),
-        motionforge_gpu::SubmissionStatus::Ready
+        fluxen_gpu::SubmissionStatus::Ready
     );
 
     let mut stitch_graph = RenderGraph::new();
@@ -4213,7 +4210,7 @@ fn gpu_panorama_reduces_registration_to_one_texel_and_matches_cpu_stitch_referen
     );
     assert_eq!(
         executor.poll_submission(&mut stitch_submission).unwrap(),
-        motionforge_gpu::SubmissionStatus::Ready
+        fluxen_gpu::SubmissionStatus::Ready
     );
 }
 
@@ -4264,7 +4261,7 @@ fn gpu_panorama_grid_registers_vertical_and_horizontal_edges_and_matches_cpu_ref
         TextureUsage::SAMPLED | TextureUsage::COPY_DST,
     );
     let mut registration_graph = RenderGraph::new();
-    let source_textures: [motionforge_gpu::TextureId; 4] =
+    let source_textures: [fluxen_gpu::TextureId; 4] =
         std::array::from_fn(|_| registration_graph.import_texture(descriptor).unwrap());
     for (texture, pixels) in source_textures.iter().copied().zip(&images) {
         registration_graph
@@ -4278,7 +4275,7 @@ fn gpu_panorama_grid_registers_vertical_and_horizontal_edges_and_matches_cpu_ref
         PanoramaRegistration::new(width, height).unwrap(),
         PanoramaRegistration::new(width, height).unwrap(),
     ];
-    let control_textures: [motionforge_gpu::TextureId; 4] = std::array::from_fn(|edge_index| {
+    let control_textures: [fluxen_gpu::TextureId; 4] = std::array::from_fn(|edge_index| {
         let (reference_index, current_index) = edge_indices[edge_index];
         registrations[edge_index]
             .add_to_graph(
@@ -4311,26 +4308,25 @@ fn gpu_panorama_grid_registers_vertical_and_horizontal_edges_and_matches_cpu_ref
             )
             .unwrap()
     });
-    let alignments: [motionforge_algorithms::PanoramaAlignment; 4] =
-        std::array::from_fn(|edge_index| {
-            let record = loop {
-                if let Some(record) = executor
-                    .backend_mut()
-                    .poll_readback(&mut control_tickets[edge_index])
-                    .unwrap()
-                {
-                    break record;
-                }
-                std::thread::yield_now();
-            };
-            assert_eq!(record.len(), 16, "each edge returns one control texel");
-            registrations[edge_index].decode(&record).unwrap()
-        });
+    let alignments: [fluxen_algorithms::PanoramaAlignment; 4] = std::array::from_fn(|edge_index| {
+        let record = loop {
+            if let Some(record) = executor
+                .backend_mut()
+                .poll_readback(&mut control_tickets[edge_index])
+                .unwrap()
+            {
+                break record;
+            }
+            std::thread::yield_now();
+        };
+        assert_eq!(record.len(), 16, "each edge returns one control texel");
+        registrations[edge_index].decode(&record).unwrap()
+    });
     assert_eq!(
         executor
             .poll_submission(&mut registration_submission)
             .unwrap(),
-        motionforge_gpu::SubmissionStatus::Ready
+        fluxen_gpu::SubmissionStatus::Ready
     );
     for alignment in alignments {
         assert!(
@@ -4342,7 +4338,7 @@ fn gpu_panorama_grid_registers_vertical_and_horizontal_edges_and_matches_cpu_ref
     assert_eq!(layout.origins(), [(0, 0), (24, 0), (0, 24), (24, 24)]);
 
     let mut stitch_graph = RenderGraph::new();
-    let stitch_textures: [motionforge_gpu::TextureId; 4] =
+    let stitch_textures: [fluxen_gpu::TextureId; 4] =
         std::array::from_fn(|_| stitch_graph.import_texture(descriptor).unwrap());
     for (texture, pixels) in stitch_textures.iter().copied().zip(&images) {
         stitch_graph.add_upload(texture, pixels.clone()).unwrap();
@@ -4395,7 +4391,7 @@ fn gpu_panorama_grid_registers_vertical_and_horizontal_edges_and_matches_cpu_ref
     );
     assert_eq!(
         executor.poll_submission(&mut stitch_submission).unwrap(),
-        motionforge_gpu::SubmissionStatus::Ready
+        fluxen_gpu::SubmissionStatus::Ready
     );
 }
 
@@ -4454,7 +4450,7 @@ fn gpu_panorama_rejects_ambiguous_flat_registration_from_the_compact_control_tex
     ));
     assert_eq!(
         executor.poll_submission(&mut submission).unwrap(),
-        motionforge_gpu::SubmissionStatus::Ready
+        fluxen_gpu::SubmissionStatus::Ready
     );
 }
 
@@ -4537,7 +4533,7 @@ fn gpu_multifocus_laplacian_stack_matches_cpu_reference_at_640x360() {
     );
     assert_eq!(
         executor.poll_submission(&mut submission).unwrap(),
-        motionforge_gpu::SubmissionStatus::Ready
+        fluxen_gpu::SubmissionStatus::Ready
     );
 }
 
@@ -4602,7 +4598,7 @@ fn gpu_multifocus_processes_all_original_frames_at_native_resolution() {
                 SOURCE_HEIGHT,
                 PROXY_WIDTH,
                 PROXY_HEIGHT,
-                motionforge_algorithms::ResizeFilter::Bilinear,
+                fluxen_algorithms::ResizeFilter::Bilinear,
             )
             .unwrap()
             .pixels
@@ -4786,7 +4782,7 @@ fn gpu_multifocus_processes_all_original_frames_at_native_resolution() {
     );
     assert_eq!(
         executor.poll_submission(&mut submission).unwrap(),
-        motionforge_gpu::SubmissionStatus::Ready
+        fluxen_gpu::SubmissionStatus::Ready
     );
     assert!(
         focused_max_error <= 3,
@@ -5027,7 +5023,7 @@ fn gpu_dense_optical_flow_matches_scalar_reference_for_the_full_field_and_border
         }
         assert_eq!(
             executor.poll_submission(&mut submission).unwrap(),
-            motionforge_gpu::SubmissionStatus::Ready
+            fluxen_gpu::SubmissionStatus::Ready
         );
     }
 }
@@ -5151,7 +5147,7 @@ fn gpu_dense_optical_flow_preserves_byte_scale_low_contrast_classification() {
     }
     assert_eq!(
         executor.poll_submission(&mut submission).unwrap(),
-        motionforge_gpu::SubmissionStatus::Ready
+        fluxen_gpu::SubmissionStatus::Ready
     );
 }
 
@@ -5236,7 +5232,7 @@ fn gpu_dense_optical_flow_preserves_near_cutoff_classification() {
     assert_gpu_dense_flow_matches_oracle(&actual, &expected, width, height, radius, "near-cutoff");
     assert_eq!(
         executor.poll_submission(&mut submission).unwrap(),
-        motionforge_gpu::SubmissionStatus::Ready
+        fluxen_gpu::SubmissionStatus::Ready
     );
 }
 
@@ -5515,7 +5511,7 @@ fn executes_translation_warp_from_the_algorithm_graph_builder() {
     assert_eq!(actual, expected);
     assert_eq!(
         executor.poll_submission(&mut submission).unwrap(),
-        motionforge_gpu::SubmissionStatus::Ready
+        fluxen_gpu::SubmissionStatus::Ready
     );
 }
 
@@ -5569,7 +5565,7 @@ fn executes_bilinear_translation_warp_from_the_algorithm_graph_builder() {
     }
     assert_eq!(
         executor.poll_submission(&mut submission).unwrap(),
-        motionforge_gpu::SubmissionStatus::Ready
+        fluxen_gpu::SubmissionStatus::Ready
     );
 }
 
@@ -5623,7 +5619,7 @@ fn executes_affine_warp_from_the_algorithm_graph_builder() {
     }
     assert_eq!(
         executor.poll_submission(&mut submission).unwrap(),
-        motionforge_gpu::SubmissionStatus::Ready
+        fluxen_gpu::SubmissionStatus::Ready
     );
 }
 
@@ -5698,7 +5694,7 @@ fn executes_affine_warp_into_a_distinct_partial_workgroup_extent() {
     }
     assert_eq!(
         executor.poll_submission(&mut submission).unwrap(),
-        motionforge_gpu::SubmissionStatus::Ready
+        fluxen_gpu::SubmissionStatus::Ready
     );
 }
 
@@ -5753,7 +5749,7 @@ fn executes_projective_warp_from_the_algorithm_graph_builder() {
     }
     assert_eq!(
         executor.poll_submission(&mut submission).unwrap(),
-        motionforge_gpu::SubmissionStatus::Ready
+        fluxen_gpu::SubmissionStatus::Ready
     );
 }
 
@@ -5802,7 +5798,7 @@ textureStore(output_texture, vec2<i32>(id.xy), textureLoad(input_texture, vec2<i
     ] {
         let descriptor = TextureDesc {
             dimension: ResourceDimension::D2,
-            extent: motionforge_core::Extent::new_2d(width, height),
+            extent: fluxen_core::Extent::new_2d(width, height),
             format,
             usage: TextureUsage::SAMPLED | TextureUsage::COPY_DST,
             mip_levels: 1,
@@ -5992,10 +5988,7 @@ fn lens_flare_occlusion_reads_an_external_matte() {
         .unwrap();
     let shader = ShaderId::new("motionforge.lens_flare.occluded");
     graph
-        .register_wgsl(
-            shader.clone(),
-            motionforge_algorithms::LENS_FLARE_OCCLUDED_WGSL,
-        )
+        .register_wgsl(shader.clone(), fluxen_algorithms::LENS_FLARE_OCCLUDED_WGSL)
         .unwrap();
     graph
         .add_compute_pass(ComputePass {
@@ -6023,7 +6016,7 @@ fn lens_flare_occlusion_reads_an_external_matte() {
     assert_eq!(output_pixels, vec![0, 0, 0, 255]);
     assert_eq!(
         executor.poll_submission(&mut submission).unwrap(),
-        motionforge_gpu::SubmissionStatus::Ready
+        fluxen_gpu::SubmissionStatus::Ready
     );
 }
 
@@ -6172,7 +6165,7 @@ fn gpu_multi_source_flare_renders_in_one_dispatch() {
     assert!(output_pixels[0] > 0);
     assert_eq!(
         executor.poll_submission(&mut submission).unwrap(),
-        motionforge_gpu::SubmissionStatus::Ready
+        fluxen_gpu::SubmissionStatus::Ready
     );
 }
 
@@ -6314,7 +6307,7 @@ fn gpu_multi_source_flare_consumes_reduced_visibility_texture() {
     graph
         .register_wgsl(
             shader.clone(),
-            motionforge_algorithms::LENS_FLARE_MULTI_CONFIDENCE_WGSL,
+            fluxen_algorithms::LENS_FLARE_MULTI_CONFIDENCE_WGSL,
         )
         .unwrap();
     graph
@@ -6343,7 +6336,7 @@ fn gpu_multi_source_flare_consumes_reduced_visibility_texture() {
     assert!(output_pixels[0] > 0);
     assert_eq!(
         executor.poll_submission(&mut submission).unwrap(),
-        motionforge_gpu::SubmissionStatus::Ready
+        fluxen_gpu::SubmissionStatus::Ready
     );
 }
 
@@ -6433,7 +6426,7 @@ fn color_effect_shaders_compile_and_execute_on_gpu() {
         assert_eq!(actual.len(), width * height * 4);
         assert_eq!(
             executor.poll_submission(&mut submission).unwrap(),
-            motionforge_gpu::SubmissionStatus::Ready
+            fluxen_gpu::SubmissionStatus::Ready
         );
     }
 }
@@ -6509,7 +6502,7 @@ fn executes_identity_3d_lut_on_a_2d_image() {
     assert_eq!(actual, input_data);
     assert_eq!(
         executor.poll_submission(&mut submission).unwrap(),
-        motionforge_gpu::SubmissionStatus::Ready
+        fluxen_gpu::SubmissionStatus::Ready
     );
 }
 
@@ -6593,7 +6586,7 @@ fn executes_fused_color_grade_with_identity_lut_on_gpu() {
     assert_eq!(actual, input_data);
     assert_eq!(
         executor.poll_submission(&mut submission).unwrap(),
-        motionforge_gpu::SubmissionStatus::Ready
+        fluxen_gpu::SubmissionStatus::Ready
     );
 }
 
@@ -6684,7 +6677,7 @@ textureStore(output_texture, vec3<i32>(id), vec4<f32>(1.0 - pixel.rgb, pixel.a))
     );
     assert_eq!(
         executor.poll_submission(&mut submission).unwrap(),
-        motionforge_gpu::SubmissionStatus::Ready
+        fluxen_gpu::SubmissionStatus::Ready
     );
 }
 
@@ -6706,7 +6699,7 @@ fn executes_hsl_threshold_on_partial_workgroup() {
     );
     let input = graph.import_texture(desc).unwrap();
     graph.add_upload(input, pixels).unwrap();
-    let output = motionforge_algorithms::HslThreshold::new([350.0, 10.0], [0.5, 1.0], [0.2, 0.8])
+    let output = fluxen_algorithms::HslThreshold::new([350.0, 10.0], [0.5, 1.0], [0.2, 0.8])
         .unwrap()
         .add_to_graph(&mut graph, input)
         .unwrap();
@@ -6766,7 +6759,7 @@ fn executes_gaussian_adaptive_threshold_for_dark_center() {
     );
     let input = graph.import_texture(desc).unwrap();
     graph.add_upload(input, pixels).unwrap();
-    let output = motionforge_algorithms::GaussianAdaptiveThreshold::new(1, 1.0)
+    let output = fluxen_algorithms::GaussianAdaptiveThreshold::new(1, 1.0)
         .unwrap()
         .add_to_graph(&mut graph, input)
         .unwrap();
@@ -6953,7 +6946,7 @@ fn executes_object_distance_transform_on_gpu_against_fixed_reference() {
     );
     let input = graph.import_texture(desc).unwrap();
     graph.add_upload(input, pixels).unwrap();
-    let output = motionforge_algorithms::add_object_distance_to_graph(&mut graph, input).unwrap();
+    let output = fluxen_algorithms::add_object_distance_to_graph(&mut graph, input).unwrap();
     let plan = graph.finish().unwrap();
     let frame = FrameDesc {
         image: desc,
@@ -7040,10 +7033,8 @@ fn gpu_object_distance_peaks_select_center_of_single_object() {
     );
     let input = graph.import_texture(desc).unwrap();
     graph.add_upload(input, input_pixels).unwrap();
-    let distances =
-        motionforge_algorithms::add_object_distance_to_graph(&mut graph, input).unwrap();
-    let output =
-        motionforge_algorithms::add_object_peaks_to_graph(&mut graph, distances, 1).unwrap();
+    let distances = fluxen_algorithms::add_object_distance_to_graph(&mut graph, input).unwrap();
+    let output = fluxen_algorithms::add_object_peaks_to_graph(&mut graph, distances, 1).unwrap();
     let plan = graph.finish().unwrap();
     let frame = FrameDesc {
         image: desc,
@@ -7105,7 +7096,7 @@ fn gpu_object_boundary_extracts_outer_pixels_of_filled_square() {
     );
     let input = graph.import_texture(desc).unwrap();
     graph.add_upload(input, pixels).unwrap();
-    let output = motionforge_algorithms::add_object_boundary_to_graph(&mut graph, input).unwrap();
+    let output = fluxen_algorithms::add_object_boundary_to_graph(&mut graph, input).unwrap();
     let plan = graph.finish().unwrap();
     let frame = FrameDesc {
         image: desc,

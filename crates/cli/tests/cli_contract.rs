@@ -8,7 +8,7 @@ use std::{
 };
 
 #[cfg(target_os = "macos")]
-use motionforge::{
+use fluxen::{
     io::{FrameRate, FrameSequence, FrameStream, Input, PixelFormat},
     sobel_rgba8,
 };
@@ -1112,7 +1112,7 @@ fn tui_renders_the_current_unsaved_graph_on_metal_and_publishes_a_complete_seque
 #[cfg(target_os = "macos")]
 #[test]
 fn tui_edits_connected_graph_and_reopens_saved_headless_render_equivalent() {
-    use motionforge::algorithms::{Gamma, gamma_rgba8};
+    use fluxen::algorithms::{Gamma, gamma_rgba8};
     use serde_json::json;
     use std::fs;
 

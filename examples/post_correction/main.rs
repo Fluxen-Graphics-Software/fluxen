@@ -1,15 +1,15 @@
 #[path = "../support.rs"]
 mod support;
 
-use motionforge::color::{
+use fluxen::color::{
     BrightnessContrast, BrightnessContrastEffect, Curves, CurvesEffect, Exposure, ExposureEffect,
     Gamma, GammaEffect, Levels, LevelsEffect, LiftGammaGain, LiftGammaGainEffect, Saturation,
     SaturationEffect, Sharpen, SharpenEffect, Vibrance, VibranceEffect, WhiteBalance,
     WhiteBalanceEffect,
 };
-use motionforge::graph::EffectChainNode;
-use motionforge::io::Result;
-use motionforge::{Error, GaussianBlur, GaussianBlurEffect};
+use fluxen::graph::EffectChainNode;
+use fluxen::io::Result;
+use fluxen::{Error, GaussianBlur, GaussianBlurEffect};
 
 fn main() -> Result<()> {
     let levels = Levels::new(0.02, 0.98, 1.04, 0.0, 1.0)

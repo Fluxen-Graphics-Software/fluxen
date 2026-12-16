@@ -1,15 +1,15 @@
 use std::{path::PathBuf, process::Command};
 
-use motionforge::GraphSession;
-use motionforge::algorithms::Exposure;
-use motionforge::graph::{
+use fluxen::GraphSession;
+use fluxen::algorithms::Exposure;
+use fluxen::graph::{
     ExposureNode, GraphParameterSnapshot, GraphParameterUpdate, GraphParameterValue, RenderGraph,
 };
-use motionforge::io::{
+use fluxen::io::{
     Error, FrameRate, FrameSequence, FrameSink, FrameStream, FrameWriter, Input, Output, Result,
     SequenceFormat,
 };
-use motionforge::io::{FrameEnvelope, FramePayload, PackedImage};
+use fluxen::io::{FrameEnvelope, FramePayload, PackedImage};
 
 const STOPS_PER_FRAME: [f32; 4] = [-1.0, 0.0, 0.75, 1.5];
 
@@ -131,7 +131,7 @@ fn process(
     session: &mut GraphSession,
     writer: &mut FrameWriter,
     frame: FrameEnvelope,
-    parameter: motionforge::graph::GraphParameterId,
+    parameter: fluxen::graph::GraphParameterId,
     stops: f32,
 ) -> Result<()> {
     let descriptor = frame.descriptor()?;

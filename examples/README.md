@@ -1,9 +1,9 @@
-# MotionForge Library Examples
+# Fluxen Library Examples
 
 This directory contains source-only examples for the public `motionforge` crate. Each example
 owns its source code and its input/output directories. The canonical application surfaces are
 `graph::RenderGraph` for composition and `GraphSession` for execution. Low-level backend examples
-may use `motionforge::graph::Executor` explicitly.
+may use `fluxen::graph::Executor` explicitly.
 Transport examples may exercise `advanced` APIs because they need explicit packet and submission
 ownership; those are integration contracts, not a third recommended processing model.
 

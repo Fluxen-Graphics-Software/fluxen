@@ -1,4 +1,4 @@
-use motionforge_core::{ChannelRole, ImageKind};
+use fluxen_core::{ChannelRole, ImageKind};
 
 use super::*;
 

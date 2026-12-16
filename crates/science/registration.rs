@@ -1,6 +1,6 @@
 //! Bounded deterministic translation registration for calibrated scalar images.
 
-use motionforge_core::Unit;
+use fluxen_core::Unit;
 
 /// Errors returned by scalar-image translation registration.
 #[derive(Clone, Debug, PartialEq)]

@@ -1,21 +1,21 @@
 [package]
-name = "motionforge-algorithms"
-description = "Backend-neutral image algorithms and shader assets for MotionForge."
+name = "fluxen-algorithms"
+description = "Backend-neutral image algorithms and shader assets for Fluxen."
 version.workspace = true
 edition.workspace = true
 license.workspace = true
 repository.workspace = true
 
 [lib]
-name = "motionforge_algorithms"
+name = "fluxen_algorithms"
 path = "lib.rs"
 
 [features]
 internal-candidate-tests = []
 
 [dependencies]
-motionforge-core.workspace = true
-motionforge-gpu.workspace = true
+fluxen-core.workspace = true
+fluxen-gpu.workspace = true
 rayon-core.workspace = true
 
 [dev-dependencies]

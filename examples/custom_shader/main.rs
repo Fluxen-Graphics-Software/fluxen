@@ -1,9 +1,9 @@
 #[path = "../support.rs"]
 mod support;
 
-use motionforge::effects::ShaderEffect;
-use motionforge::graph::ShaderNode;
-use motionforge::io::Result;
+use fluxen::effects::ShaderEffect;
+use fluxen::graph::ShaderNode;
+use fluxen::io::Result;
 
 const INVERT_WGSL: &str = r#"
 @group(0) @binding(0) var input_texture: texture_2d<f32>;

@@ -1,12 +1,12 @@
 use std::path::PathBuf;
 
-use motionforge::graph::{
+use fluxen::graph::{
     GraphInputs, GraphSessionInput, InputBinding, InputResource, OutputBinding, OutputResource,
 };
-use motionforge::io::{
+use fluxen::io::{
     FrameRate, FrameSequence, FrameSink, FrameStream, FrameWriter, Input, Output, SequenceFormat,
 };
-use motionforge::{
+use fluxen::{
     Error, FrameEnvelope, FramePayload, GraphOutputValue, GraphOutputs, GraphSession, PackedImage,
     RenderGraph, Result,
     algorithms::{ChannelShuffle, RgbaChannel, ShuffleSource},
@@ -48,7 +48,7 @@ fn main() -> Result<()> {
         .map_err(|error| Error::InvalidArgument(error.to_string()))?;
     let output_texture = graph
         .attach(
-            motionforge::graph::ShuffleNode::new(
+            fluxen::graph::ShuffleNode::new(
                 primary_texture,
                 ChannelShuffle::identity()
                     .with_red(ShuffleSource::Secondary(RgbaChannel::Blue))

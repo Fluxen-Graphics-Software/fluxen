@@ -1,5 +1,5 @@
-use motionforge_core::{ScalarType, TensorLayout};
-use motionforge_gpu::{
+use fluxen_core::{ScalarType, TensorLayout};
+use fluxen_gpu::{
     ExternalInferencePass, ExternalOperationIdentity, ExternalTensorBinding, InferencePlacement,
     Pass, ProviderKind, ProviderPolicy, RenderGraph, TensorDescriptor, TensorMemory,
     TensorResource, TensorShape, TraceBackend,
@@ -25,8 +25,8 @@ fn identity(model_byte: u8, signature_byte: u8) -> ExternalOperationIdentity {
 }
 
 fn pass(
-    input: motionforge_gpu::TensorId,
-    output: motionforge_gpu::TensorId,
+    input: fluxen_gpu::TensorId,
+    output: fluxen_gpu::TensorId,
     input_descriptor: TensorDescriptor,
     output_descriptor: TensorDescriptor,
     model_byte: u8,
@@ -56,7 +56,7 @@ fn graph_with_pass(
     model_byte: u8,
     provider: ProviderPolicy,
     placement: InferencePlacement,
-) -> motionforge_gpu::RenderPlan {
+) -> fluxen_gpu::RenderPlan {
     let mut graph = RenderGraph::new();
     let input_descriptor = descriptor(ScalarType::F32, TensorLayout::NHWC, 16);
     let output_descriptor = input_descriptor.clone();

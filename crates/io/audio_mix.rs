@@ -8,7 +8,7 @@ use std::{
 use ffmpeg_next::{
     Dictionary, Packet, Rational, codec, format, format::stream::disposition::Disposition, media,
 };
-use motionforge_core::CancellationToken;
+use fluxen_core::CancellationToken;
 
 use crate::{
     AudioCopyWindow, Error, Result,

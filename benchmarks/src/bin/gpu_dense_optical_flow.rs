@@ -1,15 +1,15 @@
 use std::hint::black_box;
 use std::time::{Duration, Instant};
 
-use motionforge::algorithms::{DENSE_OPTICAL_FLOW_WGSL, DenseOpticalFlow};
-use motionforge::graph::{
+use fluxen::algorithms::{DENSE_OPTICAL_FLOW_WGSL, DenseOpticalFlow};
+use fluxen::graph::{
     Backend, ComputePass, Pass, RenderGraph, RenderPlan, ShaderId, SubmissionStatus, TextureId,
 };
-use motionforge::prelude::{
+use fluxen::prelude::{
     AlphaMode, ColorMetadata, ColorSpace, FrameDesc, PixelFormat, TextureDesc, TextureUsage,
     Timestamp,
 };
-use motionforge::wgpu::{OutputReadback, OutputReadbackRequest, WgpuBackend};
+use fluxen::wgpu::{OutputReadback, OutputReadbackRequest, WgpuBackend};
 
 const WARMUPS: usize = 1;
 const DEFAULT_SAMPLES: usize = 11;

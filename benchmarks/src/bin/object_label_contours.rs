@@ -1,13 +1,13 @@
 use std::time::{Duration, Instant};
 
-use motionforge::algorithms::{
+use fluxen::algorithms::{
     ContourEdgeIdentity, ContourEdgeRecord, ContourEdgeStitcher, ContourStitchBudget,
     GpuObjectContourEdges, StitchedContourRing,
     add_object_label_contour_edges_from_labels_to_graph,
 };
-use motionforge::graph::RenderGraph;
-use motionforge::prelude::{TextureDesc, TextureUsage};
-use motionforge::{
+use fluxen::graph::RenderGraph;
+use fluxen::prelude::{TextureDesc, TextureUsage};
+use fluxen::{
     AlphaMode, BufferDesc, BufferRange, BufferUsage, ColorMetadata, ColorSpace, FrameDesc,
     GraphOutputValue, GraphOutputs, GraphSession, OutputBinding, OutputResource, Timestamp,
 };
@@ -23,7 +23,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let selected = std::env::var("MOTIONFORGE_LABEL_CONTOUR_CASE").ok();
     let cases = label_cases(width, height)?;
     let mut ran_case = false;
-    let adapter = motionforge::wgpu::WgpuBackend::new()?.adapter().get_info();
+    let adapter = fluxen::wgpu::WgpuBackend::new()?.adapter().get_info();
 
     println!(
         "multi_label_contours build_profile={} platform={}-{} backend={} adapter_probe_name={:?} adapter_probe_vendor={} adapter_probe_type={:?} adapter_probe_driver={:?} extent={}x{} warmups={} samples={} timing=gpu-submit-readback-decode oracle=cpu-edge-enumeration-plus-contour-stitcher",
@@ -148,7 +148,7 @@ struct RingSummary {
     signed_area2: i32,
 }
 
-fn summarize_gpu(rings: &[motionforge::algorithms::GpuContourRing]) -> Vec<RingSummary> {
+fn summarize_gpu(rings: &[fluxen::algorithms::GpuContourRing]) -> Vec<RingSummary> {
     let mut summaries = rings
         .iter()
         .map(|ring| RingSummary {

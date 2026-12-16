@@ -2,7 +2,7 @@
 
 use std::path::PathBuf;
 
-use motionforge::{
+use fluxen::{
     BorderPolicy, CachePaths, Error, FrameRate, FrameSequence, FrameSink, FrameStream, FrameWriter,
     GaussianBlur, Input, Output, Result, SequenceFormat, TileShape, blur_rgba8_tiled,
 };
@@ -42,10 +42,10 @@ fn main() -> Result<()> {
                 start_number: 1,
             })?);
         }
-        let frame = motionforge::FrameEnvelope::new(
+        let frame = fluxen::FrameEnvelope::new(
             frame.index,
             frame.pts_seconds,
-            motionforge::FramePayload::Packed(motionforge::PackedImage {
+            fluxen::FramePayload::Packed(fluxen::PackedImage {
                 pixels,
                 ..packed.clone()
             }),

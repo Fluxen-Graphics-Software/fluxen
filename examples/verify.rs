@@ -6,14 +6,14 @@ use std::{
     process::Command,
 };
 
-use motionforge::algorithms::{
+use fluxen::algorithms::{
     AffineWarp, Exposure, FlareColor, FlareElement, FlareElementId, FlareElementSpec, FlareSource,
     LensFlare, ResizeFilter, SimilarityRegistration, SimilarityRegistrationConfig,
     SimilarityRegistrationError, exposure_rgba8, focus_stack_rgba8, lens_flare_rgba8, resize_rgba8,
     warp_rgba8_affine_to_extent,
 };
-use motionforge::io::ExrSampleType;
-use motionforge::{
+use fluxen::io::ExrSampleType;
+use fluxen::{
     BorderPolicy, FrameInterpolation, FrameRate, FrameSequence, FrameStream, GaussianBlur,
     GrayscaleMorphologyConfig, HistogramAlphaPolicy, HistogramConfig, HistogramDomain,
     HistogramRange, ImageDocument, ImagePart, Input, MorphologyConfig, MorphologyRadius,
@@ -431,7 +431,7 @@ fn verify_glow(root: &Path) -> Result<(), String> {
     let output = root.join("glow/output");
     let read_image = |name: &str, variant: &str| -> Result<PackedImage, String> {
         let mut images = decode_video(&output.join(format!("{name}-{variant}.png")), "Glow")?;
-        if images.len() != 1 || images[0].pixel_format != motionforge::PixelFormat::Rgba8 {
+        if images.len() != 1 || images[0].pixel_format != fluxen::PixelFormat::Rgba8 {
             return Err(format!(
                 "Glow {name} {variant}: expected one packed RGBA8 image"
             ));
@@ -538,7 +538,7 @@ fn verify_bloom(root: &Path) -> Result<(), String> {
             return Err(format!("Bloom {name}: expected one PNG frame"));
         }
         let image = frames.remove(0);
-        if image.pixel_format != motionforge::PixelFormat::Rgba8
+        if image.pixel_format != fluxen::PixelFormat::Rgba8
             || (image.width, image.height) != (width, height)
             || image.pixels.len() != (width * height * 4) as usize
         {
@@ -1950,9 +1950,9 @@ fn verify_object_marker_out_of_core(root: &Path) -> Result<(), String> {
 
 fn verify_morphology(root: &Path) -> Result<(), String> {
     let input = decode_one(root, "morphology/input/frame-%03d.png")?;
-    let config = motionforge::BinaryMorphologyConfig::new(
+    let config = fluxen::BinaryMorphologyConfig::new(
         128,
-        motionforge::MorphologyRadius::square(1).map_err(|error| error.to_string())?,
+        fluxen::MorphologyRadius::square(1).map_err(|error| error.to_string())?,
     );
     let expected = [
         (
@@ -1977,7 +1977,7 @@ fn verify_morphology(root: &Path) -> Result<(), String> {
         ),
         (
             "top-hat",
-            motionforge::top_hat_rgba8(&input.pixels, input.width, input.height, config),
+            fluxen::top_hat_rgba8(&input.pixels, input.width, input.height, config),
         ),
         (
             "black-hat",
@@ -2097,7 +2097,7 @@ fn verify_scientific_dataset(root: &Path) -> Result<(), String> {
 }
 
 fn verify_scientific_formats(root: &Path) -> Result<(), String> {
-    use motionforge::io::{read_ome_tiff, read_ome_zarr};
+    use fluxen::io::{read_ome_tiff, read_ome_zarr};
 
     let fixture = fs::read_to_string(root.join("scientific_formats/input/u16-values.txt"))
         .map_err(|error| format!("scientific_formats: missing input fixture: {error}"))?
@@ -2119,7 +2119,7 @@ fn verify_scientific_formats(root: &Path) -> Result<(), String> {
         .map_err(|error| format!("scientific_formats: OME-Zarr readback failed: {error}"))?;
     for (format, dataset) in [("OME-TIFF", tiff), ("OME-Zarr", zarr)] {
         if dataset.descriptor.shape() != [1, 1, 2, 3, 4]
-            || dataset.descriptor.scalar() != motionforge::ScalarType::U16
+            || dataset.descriptor.scalar() != fluxen::ScalarType::U16
             || dataset.bytes != expected_bytes
             || dataset.descriptor.calibration().spacing != [0.25, 0.5, 1.5]
             || dataset.descriptor.calibration().origin != [10.0, 20.0, 30.0]
@@ -2169,7 +2169,7 @@ fn verify_scientific_chunked(root: &Path) -> Result<(), String> {
         }
     }
     let dataset =
-        motionforge::io::read_ome_zarr(root.join("scientific_chunked/output/processed.ome.zarr"))
+        fluxen::io::read_ome_zarr(root.join("scientific_chunked/output/processed.ome.zarr"))
             .map_err(|error| format!("scientific_chunked: output readback failed: {error}"))?;
     let values = dataset
         .bytes
@@ -2494,7 +2494,7 @@ fn verify_classic_processing(root: &Path) -> Result<(), String> {
         &input.pixels,
         input.width,
         input.height,
-        motionforge::CropRect::new(40, 25, 240, 130),
+        fluxen::CropRect::new(40, 25, 240, 130),
     )
     .map_err(|error| error.to_string())?;
     assert_reference(&expected.pixels, &crop.pixels, "classic_processing crop")?;
@@ -2534,9 +2534,8 @@ fn verify_classic_processing(root: &Path) -> Result<(), String> {
         return Err("classic_processing: GPU equalization changed alpha".into());
     }
     let gpu_auto_levels = decode_one(root, "classic_processing/output/gpu-auto-levels-%03d.png")?;
-    let levels = motionforge::AutoLevelsConfig {
-        percentiles: motionforge::PercentileRange::new(0.05, 0.95)
-            .map_err(|error| error.to_string())?,
+    let levels = fluxen::AutoLevelsConfig {
+        percentiles: fluxen::PercentileRange::new(0.05, 0.95).map_err(|error| error.to_string())?,
         alpha: HistogramAlphaPolicy::IncludeAll,
     };
     let expected_gpu_levels = auto_contrast_rgba8(

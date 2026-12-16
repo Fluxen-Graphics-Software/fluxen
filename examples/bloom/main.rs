@@ -1,16 +1,16 @@
 use std::path::{Path, PathBuf};
 
-use motionforge::algorithms::Bloom;
-use motionforge::graph::{
+use fluxen::algorithms::Bloom;
+use fluxen::graph::{
     BloomNode, GraphInputs, GraphOutputs, GraphSessionInput, InputBinding, InputResource,
     OutputBinding, OutputResource, RenderGraph,
 };
-use motionforge::io::{
+use fluxen::io::{
     Error, FrameEnvelope, FramePayload, FrameSink, FrameWriter, Output, PackedImage, Result,
     StillImageFormat,
 };
-use motionforge::prelude::{AlphaMode, ColorMetadata, ColorSpace};
-use motionforge::{GraphOutputValue, GraphSession};
+use fluxen::prelude::{AlphaMode, ColorMetadata, ColorSpace};
+use fluxen::{GraphOutputValue, GraphSession};
 
 const THRESHOLD: f32 = 0.5;
 const SOFT_KNEE: f32 = 0.23;

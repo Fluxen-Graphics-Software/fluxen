@@ -2,12 +2,12 @@
 
 use std::{fs, path::PathBuf};
 
-use motionforge::graph::{
+use fluxen::graph::{
     GraphInputs, GraphSessionInput, InputBinding, InputResource, OutputBinding, OutputResource,
     RenderGraph, TextureCopyNode,
 };
-use motionforge::io::{ExrSampleType, ImageChannel, ImageDocument, ImageLayer, PlaneSelection};
-use motionforge::{
+use fluxen::io::{ExrSampleType, ImageChannel, ImageDocument, ImageLayer, PlaneSelection};
+use fluxen::{
     AlphaMode, ColorMetadata, ColorSpace, Extent, FrameDesc, GraphOutputValue, GraphOutputs,
     GraphSession, PixelFormat, ResourceDimension, TextureDesc, TextureUsage, Timestamp,
 };

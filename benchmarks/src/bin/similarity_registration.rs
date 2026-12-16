@@ -5,7 +5,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-use motionforge::{
+use fluxen::{
     FrameRate, FrameSequence, FrameStream, ImageBuffer, Input, ResizeFilter,
     algorithms::{
         AffineWarp, SimilarityRegistration, SimilarityRegistrationConfig,
@@ -159,7 +159,7 @@ fn main() -> Result<(), Box<dyn Error>> {
 }
 
 fn profile_multifocus_node(
-    originals: &[motionforge::io::PackedImage],
+    originals: &[fluxen::io::PackedImage],
     sample_count: usize,
 ) -> Result<u64, Box<dyn Error>> {
     let mut samples = Vec::with_capacity(sample_count);
@@ -255,7 +255,7 @@ fn profile_pair(
     moving: &[u8],
     registration: SimilarityRegistration,
     sample_count: usize,
-) -> Result<(Vec<Duration>, motionforge::algorithms::SimilarityTransform), Box<dyn Error>> {
+) -> Result<(Vec<Duration>, fluxen::algorithms::SimilarityTransform), Box<dyn Error>> {
     for _ in 0..WARMUP_COUNT {
         registration.estimate_rgba8(reference, moving, PROXY_WIDTH, PROXY_HEIGHT)?;
     }
@@ -395,7 +395,7 @@ fn profile_rejection(
 
 fn assert_same_rejection(
     name: &str,
-    result: Result<motionforge::algorithms::SimilarityTransform, SimilarityRegistrationError>,
+    result: Result<fluxen::algorithms::SimilarityTransform, SimilarityRegistrationError>,
     expected: SimilarityRegistrationError,
 ) -> Result<(), Box<dyn Error>> {
     match (result, expected) {
@@ -509,7 +509,7 @@ fn worker_count() -> usize {
 fn register_all_pairs(
     proxies: &[Vec<u8>],
     registration: SimilarityRegistration,
-) -> Vec<motionforge::algorithms::SimilarityTransform> {
+) -> Vec<fluxen::algorithms::SimilarityTransform> {
     let next_pair = AtomicUsize::new(0);
     std::thread::scope(|scope| {
         let handles = (0..worker_count())

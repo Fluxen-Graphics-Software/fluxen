@@ -1,5 +1,5 @@
 use super::*;
-use motionforge_gpu::Pass;
+use fluxen_gpu::Pass;
 
 #[cfg(feature = "internal-candidate-tests")]
 #[test]
@@ -129,11 +129,11 @@ fn certified_tile_watershed_graph_declares_exact_shader_resources_and_partial_di
 
 #[test]
 fn compact_contour_decode_restores_order_and_validates_header() {
-    let mut graph = motionforge_gpu::RenderGraph::new();
+    let mut graph = fluxen_gpu::RenderGraph::new();
     let buffer = graph
-        .create_buffer(motionforge_core::BufferDesc::new(
+        .create_buffer(fluxen_core::BufferDesc::new(
             3 * 2 * 32,
-            motionforge_core::BufferUsage::STORAGE | motionforge_core::BufferUsage::COPY_SRC,
+            fluxen_core::BufferUsage::STORAGE | fluxen_core::BufferUsage::COPY_SRC,
         ))
         .unwrap();
     let contours = GpuObjectContourEdges {
@@ -177,13 +177,13 @@ fn compact_contour_decode_restores_order_and_validates_header() {
 
 #[test]
 fn sparse_contour_builder_bounds_resources_and_declares_compact_index_passes() {
-    let mut graph = motionforge_gpu::RenderGraph::new();
+    let mut graph = fluxen_gpu::RenderGraph::new();
     let labels = graph
-        .create_buffer(motionforge_core::BufferDesc::new(
+        .create_buffer(fluxen_core::BufferDesc::new(
             7 * 4,
-            motionforge_core::BufferUsage::STORAGE
-                | motionforge_core::BufferUsage::COPY_DST
-                | motionforge_core::BufferUsage::COPY_SRC,
+            fluxen_core::BufferUsage::STORAGE
+                | fluxen_core::BufferUsage::COPY_DST
+                | fluxen_core::BufferUsage::COPY_SRC,
         ))
         .unwrap();
     graph.add_buffer_upload(labels, vec![0; 7 * 4]).unwrap();
@@ -201,13 +201,13 @@ fn sparse_contour_builder_bounds_resources_and_declares_compact_index_passes() {
         graph.buffer_desc(contours.buffer).unwrap().size,
         contours.byte_len
     );
-    let mut invalid_graph = motionforge_gpu::RenderGraph::new();
+    let mut invalid_graph = fluxen_gpu::RenderGraph::new();
     let invalid_labels = invalid_graph
-        .create_buffer(motionforge_core::BufferDesc::new(
+        .create_buffer(fluxen_core::BufferDesc::new(
             7 * 4,
-            motionforge_core::BufferUsage::STORAGE
-                | motionforge_core::BufferUsage::COPY_DST
-                | motionforge_core::BufferUsage::COPY_SRC,
+            fluxen_core::BufferUsage::STORAGE
+                | fluxen_core::BufferUsage::COPY_DST
+                | fluxen_core::BufferUsage::COPY_SRC,
         ))
         .unwrap();
     invalid_graph
@@ -261,9 +261,9 @@ fn sparse_contour_builder_bounds_resources_and_declares_compact_index_passes() {
             .map(|binding| binding.access)
             .collect::<Vec<_>>(),
         [
-            motionforge_gpu::Access::Read,
-            motionforge_gpu::Access::Read,
-            motionforge_gpu::Access::Write,
+            fluxen_gpu::Access::Read,
+            fluxen_gpu::Access::Read,
+            fluxen_gpu::Access::Write,
         ]
     );
     assert_ne!(bindings[1].buffer, bindings[0].buffer);
@@ -280,13 +280,13 @@ fn sparse_contour_builder_bounds_resources_and_declares_compact_index_passes() {
 
 #[test]
 fn sparse_contour_builder_emits_empty_header_without_compute_passes() {
-    let mut graph = motionforge_gpu::RenderGraph::new();
+    let mut graph = fluxen_gpu::RenderGraph::new();
     let labels = graph
-        .create_buffer(motionforge_core::BufferDesc::new(
+        .create_buffer(fluxen_core::BufferDesc::new(
             2 * 4,
-            motionforge_core::BufferUsage::STORAGE
-                | motionforge_core::BufferUsage::COPY_DST
-                | motionforge_core::BufferUsage::COPY_SRC,
+            fluxen_core::BufferUsage::STORAGE
+                | fluxen_core::BufferUsage::COPY_DST
+                | fluxen_core::BufferUsage::COPY_SRC,
         ))
         .unwrap();
     graph
@@ -311,13 +311,13 @@ fn sparse_contour_builder_emits_empty_header_without_compute_passes() {
 #[cfg(feature = "internal-candidate-tests")]
 #[test]
 fn compact_contour_builder_bounds_storage_and_declares_append_contract() {
-    let mut graph = motionforge_gpu::RenderGraph::new();
+    let mut graph = fluxen_gpu::RenderGraph::new();
     let labels = graph
-        .create_buffer(motionforge_core::BufferDesc::new(
+        .create_buffer(fluxen_core::BufferDesc::new(
             7 * 4,
-            motionforge_core::BufferUsage::STORAGE
-                | motionforge_core::BufferUsage::COPY_DST
-                | motionforge_core::BufferUsage::COPY_SRC,
+            fluxen_core::BufferUsage::STORAGE
+                | fluxen_core::BufferUsage::COPY_DST
+                | fluxen_core::BufferUsage::COPY_SRC,
         ))
         .unwrap();
     graph.add_buffer_upload(labels, vec![0; 7 * 4]).unwrap();
@@ -337,13 +337,13 @@ fn compact_contour_builder_bounds_storage_and_declares_append_contract() {
         Err(ObjectThresholdError::InvalidRange)
     ));
 
-    let mut equal_capacity_graph = motionforge_gpu::RenderGraph::new();
+    let mut equal_capacity_graph = fluxen_gpu::RenderGraph::new();
     let labels = equal_capacity_graph
-        .create_buffer(motionforge_core::BufferDesc::new(
+        .create_buffer(fluxen_core::BufferDesc::new(
             5 * 4,
-            motionforge_core::BufferUsage::STORAGE
-                | motionforge_core::BufferUsage::COPY_DST
-                | motionforge_core::BufferUsage::COPY_SRC,
+            fluxen_core::BufferUsage::STORAGE
+                | fluxen_core::BufferUsage::COPY_DST
+                | fluxen_core::BufferUsage::COPY_SRC,
         ))
         .unwrap();
     equal_capacity_graph
@@ -387,7 +387,7 @@ fn compact_contour_builder_bounds_storage_and_declares_append_contract() {
             .iter()
             .find(|binding| binding.slot == 4)
             .map(|binding| binding.access),
-        Some(motionforge_gpu::Access::ReadWrite)
+        Some(fluxen_gpu::Access::ReadWrite)
     );
 }
 
@@ -2173,7 +2173,7 @@ fn pointer_jump_runtime_plan_uses_even_chunks_and_the_pixel_bound() {
         "repeat count is the smallest chunk count sufficient to cover the universal P-round bound"
     );
 
-    let region_passes = |pass_ids: &[motionforge_gpu::PassId]| {
+    let region_passes = |pass_ids: &[fluxen_gpu::PassId]| {
         pass_ids
             .iter()
             .map(|pass_id| {
@@ -2242,7 +2242,7 @@ fn pointer_jump_runtime_plan_uses_even_chunks_and_the_pixel_bound() {
 #[test]
 fn tiled_component_candidate_declares_checked_resources_and_ordered_runtime_stages() {
     use super::object_marker::add_object_components_tiled_to_graph;
-    use motionforge_gpu::Pass;
+    use fluxen_gpu::Pass;
 
     const TILE_INIT: &str = "motionforge.object_components_tiled_local_init";
     const TILE_PROPAGATE: &str = "motionforge.object_components_tiled_local_propagate";
@@ -3373,7 +3373,7 @@ fn gpu_equalization_builds_a_mixed_texture_storage_graph() {
     assert_eq!(graph.textures().len(), 2);
     assert_eq!(graph.buffers().len(), 3);
     assert_eq!(graph.passes().len(), 6);
-    let motionforge_gpu::Pass::MixedCompute(last) = graph.passes().last().unwrap() else {
+    let fluxen_gpu::Pass::MixedCompute(last) = graph.passes().last().unwrap() else {
         panic!("equalization output must be a mixed pass");
     };
     assert_eq!(last.writes, vec![output]);
@@ -3381,7 +3381,7 @@ fn gpu_equalization_builds_a_mixed_texture_storage_graph() {
         graph
             .passes()
             .iter()
-            .any(|pass| matches!(pass, motionforge_gpu::Pass::MixedCompute(_)))
+            .any(|pass| matches!(pass, fluxen_gpu::Pass::MixedCompute(_)))
     );
 }
 
@@ -4163,7 +4163,7 @@ fn gpu_fft_builds_separable_radix_two_passes() {
     );
     assert_eq!(plan.textures().last().unwrap().id, output);
     assert!(plan.passes().iter().all(|pass| {
-        matches!(pass, motionforge_gpu::Pass::Compute(compute) if
+        matches!(pass, fluxen_gpu::Pass::Compute(compute) if
             matches!(compute.parameters.len(), 16 | 32))
     }));
 }
@@ -4192,7 +4192,7 @@ fn gpu_phase_correlation_builds_the_complete_graph() {
 fn blur_builds_two_pass_graph() {
     let mut graph = RenderGraph::new();
     let input = graph
-        .import_texture(motionforge_core::TextureDesc::rgba8_2d(
+        .import_texture(fluxen_core::TextureDesc::rgba8_2d(
             32,
             24,
             TextureUsage::SAMPLED | TextureUsage::COPY_DST,
@@ -4209,8 +4209,8 @@ fn blur_builds_two_pass_graph() {
     assert!(matches!(
         (&plan.passes()[0], &plan.passes()[1]),
         (
-            motionforge_gpu::Pass::Compute(horizontal),
-            motionforge_gpu::Pass::Compute(vertical),
+            fluxen_gpu::Pass::Compute(horizontal),
+            fluxen_gpu::Pass::Compute(vertical),
         ) if horizontal.label == "gaussian blur horizontal"
             && horizontal.reads == vec![input]
             && horizontal.writes == vec![plan.textures()[1].id]
@@ -4242,7 +4242,7 @@ fn sobel_detects_a_vertical_edge() {
 fn sobel_builds_one_pass_graph() {
     let mut graph = RenderGraph::new();
     let input = graph
-        .import_texture(motionforge_core::TextureDesc::rgba8_2d(
+        .import_texture(fluxen_core::TextureDesc::rgba8_2d(
             32,
             24,
             TextureUsage::SAMPLED | TextureUsage::COPY_DST,
@@ -4251,7 +4251,7 @@ fn sobel_builds_one_pass_graph() {
     let output = Sobel.add_to_graph(&mut graph, input).unwrap();
     let plan = graph.finish().unwrap();
     assert_eq!(plan.passes().len(), 1);
-    let motionforge_gpu::Pass::Compute(pass) = &plan.passes()[0] else {
+    let fluxen_gpu::Pass::Compute(pass) = &plan.passes()[0] else {
         panic!("Sobel must emit a compute pass");
     };
     assert_eq!(pass.label, "sobel gradient");
@@ -4276,7 +4276,7 @@ fn translation_warp_samples_with_transparent_border() {
 fn translation_warp_builds_one_pass_graph() {
     let mut graph = RenderGraph::new();
     let input = graph
-        .import_texture(motionforge_core::TextureDesc::rgba8_2d(
+        .import_texture(fluxen_core::TextureDesc::rgba8_2d(
             17,
             24,
             TextureUsage::SAMPLED | TextureUsage::COPY_DST,
@@ -4289,7 +4289,7 @@ fn translation_warp_builds_one_pass_graph() {
     assert_eq!(plan.passes().len(), 1);
     assert!(matches!(
         &plan.passes()[0],
-        motionforge_gpu::Pass::Compute(pass) if pass.workgroups == [2, 2, 1]
+        fluxen_gpu::Pass::Compute(pass) if pass.workgroups == [2, 2, 1]
     ));
     assert_eq!(plan.textures().last().unwrap().id, output);
     assert_eq!(
@@ -4311,7 +4311,7 @@ fn bilinear_translation_warp_interpolates_and_uses_transparent_border() {
 fn bilinear_translation_warp_builds_one_pass_graph() {
     let mut graph = RenderGraph::new();
     let input = graph
-        .import_texture(motionforge_core::TextureDesc::rgba8_2d(
+        .import_texture(fluxen_core::TextureDesc::rgba8_2d(
             17,
             24,
             TextureUsage::SAMPLED | TextureUsage::COPY_DST,
@@ -4324,7 +4324,7 @@ fn bilinear_translation_warp_builds_one_pass_graph() {
     assert_eq!(plan.passes().len(), 1);
     assert!(matches!(
         &plan.passes()[0],
-        motionforge_gpu::Pass::Compute(pass) if pass.workgroups == [2, 2, 1]
+        fluxen_gpu::Pass::Compute(pass) if pass.workgroups == [2, 2, 1]
     ));
     assert_eq!(plan.textures().last().unwrap().id, output);
     assert_eq!(
@@ -4346,7 +4346,7 @@ fn affine_warp_identity_preserves_pixels() {
 fn affine_warp_builds_one_pass_graph() {
     let mut graph = RenderGraph::new();
     let input = graph
-        .import_texture(motionforge_core::TextureDesc::rgba8_2d(
+        .import_texture(fluxen_core::TextureDesc::rgba8_2d(
             17,
             24,
             TextureUsage::SAMPLED | TextureUsage::COPY_DST,
@@ -4378,7 +4378,7 @@ fn projective_warp_identity_preserves_pixels() {
 fn projective_warp_builds_one_pass_graph() {
     let mut graph = RenderGraph::new();
     let input = graph
-        .import_texture(motionforge_core::TextureDesc::rgba8_2d(
+        .import_texture(fluxen_core::TextureDesc::rgba8_2d(
             17,
             24,
             TextureUsage::SAMPLED | TextureUsage::COPY_DST,

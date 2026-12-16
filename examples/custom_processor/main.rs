@@ -1,12 +1,12 @@
 use std::path::PathBuf;
 
-use motionforge::effects::{EffectError, ShaderEffect};
-use motionforge::graph::{GraphNode, RenderGraph, ShaderNode};
-use motionforge::io::{
+use fluxen::effects::{EffectError, ShaderEffect};
+use fluxen::graph::{GraphNode, RenderGraph, ShaderNode};
+use fluxen::io::{
     Error, FrameEnvelope, FramePayload, FrameRate, FrameSink, FrameWriter, Output, Result,
     SequenceFormat,
 };
-use motionforge::{
+use fluxen::{
     AlphaMode, ColorMetadata, ColorSpace, Frame, GraphSession, ImageBuffer, TextureId, Timestamp,
 };
 

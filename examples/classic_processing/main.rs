@@ -3,8 +3,8 @@ use std::{
     path::{Path, PathBuf},
 };
 
-use motionforge::graph::{AutoLevelsNode, GraphNode};
-use motionforge::{
+use fluxen::graph::{AutoLevelsNode, GraphNode};
+use fluxen::{
     AdaptiveThreshold, AlphaMode, AutoLevelsConfig, AutoLevelsGpuConfig, Backend,
     BinaryMorphologyConfig, BinaryWatershedLabel, BinaryWatershedOptions, BorderPolicy,
     ClassicError, ColorMetadata, ColorSpace, CropRect, FlipAxis, FrameDesc, FrameEnvelope,
@@ -196,7 +196,7 @@ fn main() -> Result<(), ExampleError> {
         HEIGHT,
     )?;
 
-    let histogram_config = motionforge::HistogramConfig::new(
+    let histogram_config = fluxen::HistogramConfig::new(
         256,
         HistogramDomain::Encoded,
         HistogramRange::normalized(),
@@ -215,8 +215,8 @@ fn main() -> Result<(), ExampleError> {
     )
     .map_err(|error| error.to_string())?;
     let gpu_statistics = GpuStatisticsGraphBuilder::new(
-        motionforge::Extent::new_2d(WIDTH, HEIGHT),
-        motionforge::PixelFormat::Rgba8,
+        fluxen::Extent::new_2d(WIDTH, HEIGHT),
+        fluxen::PixelFormat::Rgba8,
     )
     .build_equalization(Default::default())
     .map_err(|error| error.to_string())?;
@@ -238,7 +238,7 @@ fn main() -> Result<(), ExampleError> {
             color_space: ColorSpace::Srgb,
             alpha_mode: AlphaMode::Opaque,
         },
-        timestamp: motionforge::Timestamp(0.0),
+        timestamp: fluxen::Timestamp(0.0),
         index: 0,
     };
     let mut backend = WgpuBackend::new().map_err(|error| error.to_string())?;

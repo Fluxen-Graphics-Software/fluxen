@@ -16,13 +16,13 @@ use crossterm::{
     event::{DisableMouseCapture, EnableMouseCapture},
     execute,
 };
-use motionforge::algorithms::{
+use fluxen::algorithms::{
     Blend, BlendMode, ChannelShuffle, Exposure, FlareColor, FlareElement, FlareElementId,
     FlareElementSpec, FlareSource, GaussianBlur, MAX_FLARE_SOURCES, MAX_GPU_FLARE_ELEMENTS,
 };
-use motionforge::graph::BlendMaskFit;
-use motionforge::io::{Error as IoError, FrameRate, Output, SequenceFormat, VideoCodec};
-use motionforge::{CancellationToken, Roi};
+use fluxen::graph::BlendMaskFit;
+use fluxen::io::{Error as IoError, FrameRate, Output, SequenceFormat, VideoCodec};
+use fluxen::{CancellationToken, Roi};
 use ratatui::{
     DefaultTerminal,
     layout::{Constraint, Direction, Layout, Rect},
@@ -6095,7 +6095,7 @@ mod tests {
         time::{SystemTime, UNIX_EPOCH},
     };
 
-    use motionforge::sobel_rgba8;
+    use fluxen::sobel_rgba8;
     use ratatui::{Terminal, backend::TestBackend};
 
     use super::*;
@@ -6945,8 +6945,7 @@ mod tests {
         assert_eq!(exposure_again.timings.submit_readback, None);
 
         let expected_exposure =
-            motionforge::exposure_rgba8(&source, 17, 13, motionforge::Exposure::new(0.5).unwrap())
-                .unwrap();
+            fluxen::exposure_rgba8(&source, 17, 13, fluxen::Exposure::new(0.5).unwrap()).unwrap();
         let expected_sobel = sobel_rgba8(&source, 17, 13).unwrap();
         for (actual, expected, label) in [
             (
@@ -7013,13 +7012,8 @@ mod tests {
                 elapsed += request_elapsed;
                 hits.push(frame.timings.result_cache_hit.unwrap_or(false));
                 let expected = if node == a {
-                    motionforge::exposure_rgba8(
-                        &source,
-                        640,
-                        360,
-                        motionforge::Exposure::new(0.5).unwrap(),
-                    )
-                    .unwrap()
+                    fluxen::exposure_rgba8(&source, 640, 360, fluxen::Exposure::new(0.5).unwrap())
+                        .unwrap()
                 } else {
                     sobel_rgba8(&source, 640, 360).unwrap()
                 };
@@ -9191,12 +9185,12 @@ mod tests {
 
     #[test]
     fn tui_keyframe_edit_save_reload_and_render_matches_cpu_oracle() {
-        use motionforge::algorithms::exposure_rgba8;
-        use motionforge::io::{
+        use fluxen::algorithms::exposure_rgba8;
+        use fluxen::io::{
             FrameEnvelope, FramePayload, FrameSequence, FrameSink, FrameStream, FrameWriter, Input,
             PackedImage, PixelFormat,
         };
-        use motionforge::prelude::{AlphaMode, ColorMetadata, ColorSpace};
+        use fluxen::prelude::{AlphaMode, ColorMetadata, ColorSpace};
 
         let directory = TestDirectory::new();
         let input_pattern = directory.path().join("source-%03d.png");

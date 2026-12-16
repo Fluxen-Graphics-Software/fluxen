@@ -3,8 +3,8 @@
 #[path = "../support.rs"]
 mod support;
 
-use motionforge::graph::OpticalFlareNode;
-use motionforge::{
+use fluxen::graph::OpticalFlareNode;
+use fluxen::{
     FlareAnimation, FlareColor, FlareElement, FlareElementId, FlareElementSpec, FlareSource,
     FlareSourceSet, LensFlare, Result,
 };
@@ -91,7 +91,7 @@ fn main() -> Result<()> {
     let animation = FlareAnimation::new(0x4D4F_5449_4F4E)
         .with_shimmer(0.08, 0.75)
         .expect("example animation is valid");
-    let effect = motionforge::LensFlareEffect::new(flare).with_animation(animation);
+    let effect = fluxen::LensFlareEffect::new(flare).with_animation(animation);
     support::run_sequence("optical_flare", move |graph, input| {
         support::attach(graph, OpticalFlareNode::from_effect(input, effect))
     })

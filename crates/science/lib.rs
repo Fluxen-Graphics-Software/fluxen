@@ -1,6 +1,6 @@
 //! Backend-neutral scientific imaging primitives.
 
-use motionforge_core::{PhysicalCalibration, Unit};
+use fluxen_core::{PhysicalCalibration, Unit};
 use std::collections::HashMap;
 
 mod contours;

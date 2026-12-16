@@ -9,7 +9,7 @@ use std::{
     },
 };
 
-use motionforge::Roi;
+use fluxen::Roi;
 
 use crate::{
     PreviewFrame, PreviewQuality, PreviewRequest, PreviewResultCache, PreviewStillSourceCache,

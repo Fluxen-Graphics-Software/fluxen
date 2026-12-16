@@ -1,8 +1,6 @@
 #![cfg(all(feature = "media", feature = "onnx"))]
 
-use motionforge::inference::{
-    InferenceError, OnnxModel, ProviderKind, ProviderPolicy, RuntimeConfig,
-};
+use fluxen::inference::{InferenceError, OnnxModel, ProviderKind, ProviderPolicy, RuntimeConfig};
 use serde_json::{Value, json};
 use std::{
     fs,

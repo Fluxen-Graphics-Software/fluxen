@@ -1,12 +1,10 @@
 #![cfg(any(feature = "ome-tiff", feature = "ome-zarr"))]
 
-use motionforge_core::scientific::{
-    Axis, AxisSet, AxisType, PhysicalCalibration, ScalarType, Unit,
-};
-use motionforge_io::{
+use fluxen_core::scientific::{Axis, AxisSet, AxisType, PhysicalCalibration, ScalarType, Unit};
+use fluxen_io::{
     OmeZarrDataset, ScientificDatasetFile, ScientificFormatError, ZarrExecutionConfig,
 };
-use motionforge_science::{ChunkShape, DatasetDesc};
+use fluxen_science::{ChunkShape, DatasetDesc};
 
 fn u16_fixture() -> ScientificDatasetFile {
     let descriptor = DatasetDesc::new(
@@ -53,7 +51,7 @@ fn ome_tiff_round_trip_contract_preserves_metadata_and_u16_payload() {
         std::process::id()
     ));
     let fixture = u16_fixture();
-    motionforge_io::write_ome_tiff(&path, &fixture).unwrap();
+    fluxen_io::write_ome_tiff(&path, &fixture).unwrap();
     let mut decoder =
         tiff::decoder::Decoder::new(std::io::BufReader::new(std::fs::File::open(&path).unwrap()))
             .unwrap();
@@ -63,7 +61,7 @@ fn ome_tiff_round_trip_contract_preserves_metadata_and_u16_payload() {
     assert!(metadata.contains("Schemas/OME/2016-06"));
     assert!(metadata.contains("DimensionOrder=\"XYZCT\""));
     assert!(decoder.more_images());
-    let decoded = motionforge_io::read_ome_tiff(&path).unwrap();
+    let decoded = fluxen_io::read_ome_tiff(&path).unwrap();
     std::fs::remove_file(path).unwrap();
     assert_eq!(decoded.descriptor, fixture.descriptor);
     assert_eq!(decoded.bytes, fixture.bytes);
@@ -81,7 +79,7 @@ fn ome_zarr_round_trip_contract_preserves_metadata_and_u16_payload() {
         std::process::id()
     ));
     let fixture = u16_fixture();
-    motionforge_io::write_ome_zarr(&path, &fixture).unwrap();
+    fluxen_io::write_ome_zarr(&path, &fixture).unwrap();
     let zgroup = std::fs::read_to_string(path.join(".zgroup")).unwrap();
     let zattrs = std::fs::read_to_string(path.join(".zattrs")).unwrap();
     let zarray = std::fs::read_to_string(path.join("0/.zarray")).unwrap();
@@ -89,7 +87,7 @@ fn ome_zarr_round_trip_contract_preserves_metadata_and_u16_payload() {
     assert!(zattrs.contains("\"multiscales\""));
     assert!(zarray.contains("\"dtype\":\"<u2\""));
     assert!(path.join("0/0.0.0.0.0").is_file());
-    let decoded = motionforge_io::read_ome_zarr(&path).unwrap();
+    let decoded = fluxen_io::read_ome_zarr(&path).unwrap();
     std::fs::remove_dir_all(path).unwrap();
     assert_eq!(decoded, fixture);
 }
@@ -102,15 +100,15 @@ fn ome_zarr_open_reads_metadata_without_loading_chunk_payloads() {
         std::process::id()
     ));
     let fixture = u16_fixture();
-    motionforge_io::write_ome_zarr(&path, &fixture).unwrap();
+    fluxen_io::write_ome_zarr(&path, &fixture).unwrap();
     std::fs::remove_file(path.join("0/0.0.1.0.0")).unwrap();
 
     let dataset = OmeZarrDataset::open(&path).unwrap();
     assert_eq!(dataset.descriptor(), &fixture.descriptor);
     assert_eq!(dataset.chunk_shape(), fixture.chunk_shape);
-    let first = dataset.read_chunk(motionforge_science::ChunkCoord::new([0, 0, 0, 0, 0]));
+    let first = dataset.read_chunk(fluxen_science::ChunkCoord::new([0, 0, 0, 0, 0]));
     assert!(first.is_ok());
-    let missing = dataset.read_chunk(motionforge_science::ChunkCoord::new([0, 0, 1, 0, 0]));
+    let missing = dataset.read_chunk(fluxen_science::ChunkCoord::new([0, 0, 1, 0, 0]));
     assert!(matches!(missing, Err(ScientificFormatError::Io(_))));
 
     std::fs::remove_dir_all(path).unwrap();
@@ -126,7 +124,7 @@ fn ome_zarr_chunk_execution_is_row_major_bounded_and_preserves_calibration() {
     let input = root.join("input.ome.zarr");
     let output = root.join("output.ome.zarr");
     let fixture = u16_fixture();
-    motionforge_io::write_ome_zarr(&input, &fixture).unwrap();
+    fluxen_io::write_ome_zarr(&input, &fixture).unwrap();
 
     let source = OmeZarrDataset::open(&input).unwrap();
     let mut destination =
@@ -176,7 +174,7 @@ fn ome_zarr_chunk_execution_is_row_major_bounded_and_preserves_calibration() {
     assert_eq!(destination.descriptor(), &fixture.descriptor);
     assert_eq!(
         destination
-            .read_chunk(motionforge_science::ChunkCoord::new([0, 0, 0, 0, 0]))
+            .read_chunk(fluxen_science::ChunkCoord::new([0, 0, 0, 0, 0]))
             .unwrap()
             .bytes()
             .len(),
@@ -194,9 +192,9 @@ fn ome_zarr_chunk_boundary_reports_typed_payload_and_residency_errors() {
         std::process::id()
     ));
     let fixture = u16_fixture();
-    motionforge_io::write_ome_zarr(&path, &fixture).unwrap();
+    fluxen_io::write_ome_zarr(&path, &fixture).unwrap();
     let mut dataset = OmeZarrDataset::open(&path).unwrap();
-    let coordinate = motionforge_science::ChunkCoord::new([0, 0, 0, 0, 0]);
+    let coordinate = fluxen_science::ChunkCoord::new([0, 0, 0, 0, 0]);
     assert!(matches!(
         dataset.write_chunk(coordinate, &[0, 1]),
         Err(ScientificFormatError::ChunkPayload { .. })

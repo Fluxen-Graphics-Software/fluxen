@@ -1,6 +1,6 @@
 //! Bounded host-side three-dimensional connected-component foundations.
 
-use motionforge_core::PhysicalCalibration;
+use fluxen_core::PhysicalCalibration;
 use std::collections::HashMap;
 
 /// Errors returned by three-dimensional mask and measurement operations.

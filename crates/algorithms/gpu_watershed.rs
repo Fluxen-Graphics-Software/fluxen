@@ -1,7 +1,7 @@
 //! Portable bounded GPU watershed propagation contracts.
 
-use motionforge_core::{BufferDesc, BufferUsage, Extent};
-use motionforge_gpu::{
+use fluxen_core::{BufferDesc, BufferUsage, Extent};
+use fluxen_gpu::{
     Access, BufferBinding, BufferId, GraphError, MixedComputePass, RenderGraph, ShaderId,
 };
 
@@ -135,7 +135,7 @@ impl GpuWatershedConfig {
             .checked_mul(u64::from(self.height))
             .and_then(|pixels| pixels.checked_mul(4))
             .ok_or(GraphError::InvalidDescriptor(
-                motionforge_core::DescriptorError::ZeroBufferSize,
+                fluxen_core::DescriptorError::ZeroBufferSize,
             ))?;
         for (buffer, name) in [(labels, "labels"), (foreground, "foreground")] {
             let descriptor = graph

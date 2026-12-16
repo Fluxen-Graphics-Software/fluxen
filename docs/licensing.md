@@ -1,6 +1,6 @@
-# MotionForge Licensing Policy
+# Fluxen Licensing Policy
 
-MotionForge is distributed under two alternative licensing paths:
+Fluxen is distributed under two alternative licensing paths:
 
 1. the GNU General Public License version 3 or any later version in `LICENSE`; or
 2. a separate commercial license in `LICENSE-COMMERCIAL.md`, subject to a signed agreement with
@@ -24,7 +24,7 @@ to <leonidwastaken@gmail.com>. The copyright holder may offer the same code unde
 paths because the GPL grant is non-exclusive and does not remove the copyright holder's ability to
 grant separate permissions.
 
-Before accepting third-party code into a commercially relicensable component, MotionForge must
+Before accepting third-party code into a commercially relicensable component, Fluxen must
 obtain a written copyright assignment or a contributor agreement that expressly permits
 commercial relicensing. A GPL-only contribution does not, by itself, give the project the right
 to relicense that contribution under proprietary terms.
@@ -48,13 +48,13 @@ release or accepting outside contributions.
 ## Optional ONNX Runtime integration
 
 The `onnx` feature uses the `ort` Rust wrapper, which is MIT OR Apache-2.0 licensed, and loads
-the ONNX Runtime shared library dynamically. MotionForge does not redistribute ONNX Runtime
+the ONNX Runtime shared library dynamically. Fluxen does not redistribute ONNX Runtime
 binaries, model weights, execution-provider plugins, or training datasets. Users must obtain and
 license those artifacts separately, including any CUDA, TensorRT, DirectML, CoreML, OpenVINO, or
 WebGPU provider dependencies required by their deployment.
 
 The feature is configured with `default-features = false` and `load-dynamic`; normal Cargo builds
 therefore do not download or bundle an ONNX Runtime binary. `ORT_DYLIB_PATH` or the
-MotionForge-owned runtime path configuration must point to a user-provided compatible runtime.
+Fluxen-owned runtime path configuration must point to a user-provided compatible runtime.
 The `ort` dependency is an adapter implementation detail and no `ort` type or error is part of the
-MotionForge facade.
+Fluxen facade.

@@ -1,6 +1,6 @@
 use std::{error::Error, num::NonZeroU32, time::Instant};
 
-use motionforge::{
+use fluxen::{
     AlphaMode, BufferDesc, BufferOutputStreamEvent, BufferRange, BufferUsage, ColorMetadata,
     ColorSpace, FrameDesc, GraphSession, RenderGraph, Timestamp,
     algorithms::{

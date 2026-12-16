@@ -1,4 +1,4 @@
-use motionforge_core::ChannelRole;
+use fluxen_core::ChannelRole;
 
 use super::*;
 
@@ -138,7 +138,7 @@ impl Glow {
             ];
             let has_color_channels =
                 image.channels == rgba || opaque && image.channels == rgba[..3];
-            if image.kind != motionforge_core::ImageKind::Color
+            if image.kind != fluxen_core::ImageKind::Color
                 || image.color.color_space != ColorSpace::Srgb
                 || !matches!(
                     image.color.alpha_mode,

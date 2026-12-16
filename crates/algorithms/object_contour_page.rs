@@ -4,8 +4,8 @@ use super::OBJECT_CONTOUR_PAGE_EDGES_WGSL;
 use super::object_contour_stream::{ContourEdgeIdentity, ContourEdgeRecord};
 use std::{error::Error, fmt};
 
-use motionforge_core::{BufferDesc, BufferUsage, PixelFormat, ResourceDimension};
-use motionforge_gpu::{
+use fluxen_core::{BufferDesc, BufferUsage, PixelFormat, ResourceDimension};
+use fluxen_gpu::{
     Access, BufferBinding, GraphError, MixedComputePass, RenderGraph, ShaderId, TextureId,
 };
 
@@ -590,7 +590,7 @@ impl ObjectContourLabelBandAssembler {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct GpuObjectContourEdgePage {
     /// Storage buffer with one `u32` edge-direction mask and one `u32` label per core pixel.
-    pub buffer: motionforge_gpu::BufferId,
+    pub buffer: fluxen_gpu::BufferId,
     /// Number of bytes in the fixed-capacity edge-record buffer.
     pub byte_len: u64,
     /// Width of the page's non-halo core.

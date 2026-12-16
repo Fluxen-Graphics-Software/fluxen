@@ -1,10 +1,8 @@
 //! Demonstrate the deterministic ONNX staging contract without bundling model weights.
 
-use motionforge::ScalarType;
-use motionforge::graph::{
-    RenderGraph, TensorDescriptor, TensorMemory, TensorResource, TensorShape,
-};
-use motionforge::inference::{
+use fluxen::ScalarType;
+use fluxen::graph::{RenderGraph, TensorDescriptor, TensorMemory, TensorResource, TensorShape};
+use fluxen::inference::{
     InferenceBuildError, OnnxModel, ProviderKind, ProviderPolicy, RuntimeConfig, Tensor,
     TensorLayout,
 };
@@ -13,11 +11,11 @@ use std::{fs, path::PathBuf};
 #[derive(Debug)]
 enum ExampleError {
     Io(std::io::Error),
-    Tensor(motionforge::inference::TensorError),
-    Inference(motionforge::inference::InferenceError),
+    Tensor(fluxen::inference::TensorError),
+    Inference(fluxen::inference::InferenceError),
     Build(InferenceBuildError),
-    Output(motionforge::inference::OutputLookupError),
-    Graph(motionforge::GraphError),
+    Output(fluxen::inference::OutputLookupError),
+    Graph(fluxen::GraphError),
 }
 
 impl From<std::io::Error> for ExampleError {
@@ -26,14 +24,14 @@ impl From<std::io::Error> for ExampleError {
     }
 }
 
-impl From<motionforge::inference::TensorError> for ExampleError {
-    fn from(error: motionforge::inference::TensorError) -> Self {
+impl From<fluxen::inference::TensorError> for ExampleError {
+    fn from(error: fluxen::inference::TensorError) -> Self {
         Self::Tensor(error)
     }
 }
 
-impl From<motionforge::inference::InferenceError> for ExampleError {
-    fn from(error: motionforge::inference::InferenceError) -> Self {
+impl From<fluxen::inference::InferenceError> for ExampleError {
+    fn from(error: fluxen::inference::InferenceError) -> Self {
         Self::Inference(error)
     }
 }
@@ -44,14 +42,14 @@ impl From<InferenceBuildError> for ExampleError {
     }
 }
 
-impl From<motionforge::inference::OutputLookupError> for ExampleError {
-    fn from(error: motionforge::inference::OutputLookupError) -> Self {
+impl From<fluxen::inference::OutputLookupError> for ExampleError {
+    fn from(error: fluxen::inference::OutputLookupError) -> Self {
         Self::Output(error)
     }
 }
 
-impl From<motionforge::GraphError> for ExampleError {
-    fn from(error: motionforge::GraphError) -> Self {
+impl From<fluxen::GraphError> for ExampleError {
+    fn from(error: fluxen::GraphError) -> Self {
         Self::Graph(error)
     }
 }
@@ -107,7 +105,7 @@ fn main() -> Result<(), ExampleError> {
     let graph_descriptor = TensorDescriptor {
         scalar: ScalarType::F32,
         shape: TensorShape::Static(vec![1, 1, 4, 4]),
-        layout: motionforge::TensorLayout::NCHW,
+        layout: fluxen::TensorLayout::NCHW,
         strides: vec![64, 64, 16, 4],
         alignment: 16,
         memory: TensorMemory::Host,

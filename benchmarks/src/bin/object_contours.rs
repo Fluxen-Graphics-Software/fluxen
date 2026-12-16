@@ -1,13 +1,13 @@
 use std::time::Instant;
 
-use motionforge::algorithms::{
+use fluxen::algorithms::{
     ContourEdgeStitcher, ContourStitchBudget, ObjectContourLabelBandAssembler,
     ObjectContourLabelPages, add_object_contour_edge_page_to_graph,
     add_object_contour_edges_to_graph,
 };
-use motionforge::graph::RenderGraph;
-use motionforge::prelude::{TextureDesc, TextureUsage};
-use motionforge::{
+use fluxen::graph::RenderGraph;
+use fluxen::prelude::{TextureDesc, TextureUsage};
+use fluxen::{
     Access, AlphaMode, BufferBinding, BufferDesc, BufferRange, BufferUsage, ColorMetadata,
     ColorSpace, FrameDesc, GraphSession, MixedComputePass, ShaderId, Timestamp,
 };
@@ -215,7 +215,7 @@ fn benchmark_row_stream_case(
     let edge_capacity = u64::from(width) * u64::from(height) * 4;
     let page_grid_count = u64::from(height / CORE_ROWS);
     let stitch_scratch_budget = edge_capacity
-        .checked_mul(std::mem::size_of::<motionforge::algorithms::ContourEdgeRecord>() as u64)
+        .checked_mul(std::mem::size_of::<fluxen::algorithms::ContourEdgeRecord>() as u64)
         .and_then(|bytes| bytes.checked_add(edge_capacity.div_ceil(8)))
         .and_then(|bytes| bytes.checked_add(page_grid_count.div_ceil(8)))
         .ok_or("row-stream stitcher scratch estimate overflowed")?;
@@ -299,7 +299,7 @@ fn run_row_stream_sample(
     pixels: &[u8],
     label_page_bytes: u64,
     assembler_host_budget: u64,
-    edge_output: motionforge::algorithms::GpuObjectContourEdgePage,
+    edge_output: fluxen::algorithms::GpuObjectContourEdgePage,
     label_session: &mut GraphSession,
     edge_session: &mut GraphSession,
     label_frame: &FrameDesc,
@@ -357,7 +357,7 @@ fn run_row_stream_sample(
         };
         timing.label_poll_readback += poll_start.elapsed();
         match event {
-            motionforge::BufferOutputStreamEvent::Page(page) => {
+            fluxen::BufferOutputStreamEvent::Page(page) => {
                 if page.descriptor != *label_frame {
                     return Err("label stream returned a mismatched frame descriptor".into());
                 }
@@ -392,7 +392,7 @@ fn run_row_stream_sample(
                     &mut counts,
                 )?;
             }
-            motionforge::BufferOutputStreamEvent::Complete {
+            fluxen::BufferOutputStreamEvent::Complete {
                 descriptor,
                 total_bytes,
                 page_count,
@@ -426,7 +426,7 @@ fn run_row_stream_sample(
                 )?;
                 break;
             }
-            motionforge::BufferOutputStreamEvent::Cancelled { .. } => {
+            fluxen::BufferOutputStreamEvent::Cancelled { .. } => {
                 return Err("unexpected cancellation in benchmark label stream".into());
             }
         }
@@ -463,7 +463,7 @@ fn emit_ready_bands(
     width: u32,
     height: u32,
     assembler: &mut ObjectContourLabelBandAssembler,
-    edge_output: motionforge::algorithms::GpuObjectContourEdgePage,
+    edge_output: fluxen::algorithms::GpuObjectContourEdgePage,
     edge_session: &mut GraphSession,
     frame: FrameDesc,
     stitcher: &mut ContourEdgeStitcher,
@@ -574,7 +574,7 @@ fn benchmark_paged_case(
     };
     let edge_capacity = u64::from(width) * u64::from(height) * 4;
     let scratch_budget = edge_capacity
-        .checked_mul(std::mem::size_of::<motionforge::algorithms::ContourEdgeRecord>() as u64)
+        .checked_mul(std::mem::size_of::<fluxen::algorithms::ContourEdgeRecord>() as u64)
         .and_then(|bytes| bytes.checked_add(edge_capacity.div_ceil(8)))
         .and_then(|bytes| {
             let pages =

@@ -1,6 +1,6 @@
 use std::{error::Error, time::Instant};
 
-use motionforge::{
+use fluxen::{
     AlphaMode, BufferOutputStreamEvent, BufferRange, ColorMetadata, ColorSpace, FrameDesc,
     GraphOutputValue, GraphSession, Timestamp,
     algorithms::{
@@ -176,8 +176,8 @@ fn build_graph(
 ) -> Result<
     (
         RenderGraph,
-        motionforge::TextureId,
-        motionforge::graph::ObjectMarkerOutput,
+        fluxen::TextureId,
+        fluxen::graph::ObjectMarkerOutput,
         FrameDesc,
     ),
     Box<dyn Error>,
@@ -209,7 +209,7 @@ fn build_graph(
 fn build_whole_session(
     pixels: &[u8],
     config: ObjectMarkerConfig,
-) -> Result<(GraphSession, motionforge::BufferId, FrameDesc), Box<dyn Error>> {
+) -> Result<(GraphSession, fluxen::BufferId, FrameDesc), Box<dyn Error>> {
     let (graph, input, output, descriptor) = build_graph(pixels, config, false)?;
     let bindings = GraphOutputs::try_new(vec![OutputBinding::new(
         "labels",
@@ -223,7 +223,7 @@ fn build_stream_session(
     pixels: &[u8],
     config: ObjectMarkerConfig,
     page_bytes: u64,
-) -> Result<(GraphSession, motionforge::BufferId, FrameDesc), Box<dyn Error>> {
+) -> Result<(GraphSession, fluxen::BufferId, FrameDesc), Box<dyn Error>> {
     let (graph, input, output, descriptor) = build_graph(pixels, config, true)?;
     let range = BufferRange::new(0, u64::from(WIDTH) * u64::from(HEIGHT) * 4 + 4);
     let session = GraphSession::new_buffer_output_stream(
@@ -253,7 +253,7 @@ struct RouteResult {
 
 fn run_whole(
     session: &mut GraphSession,
-    _output: motionforge::BufferId,
+    _output: fluxen::BufferId,
     descriptor: FrameDesc,
     pixels: &[u8],
     width: u32,
@@ -270,8 +270,8 @@ fn run_whole(
         std::thread::yield_now();
     };
     let graph_submissions = match batch.report.submissions {
-        motionforge::ReportValue::Available(count) => count as u64,
-        motionforge::ReportValue::Unavailable(_) => {
+        fluxen::ReportValue::Available(count) => count as u64,
+        fluxen::ReportValue::Unavailable(_) => {
             return Err("submission count unavailable".into());
         }
     };
@@ -303,7 +303,7 @@ fn run_whole(
 #[allow(clippy::too_many_arguments)]
 fn run_stream(
     session: &mut GraphSession,
-    _output: motionforge::BufferId,
+    _output: fluxen::BufferId,
     descriptor: FrameDesc,
     pixels: &[u8],
     width: u32,
@@ -458,7 +458,7 @@ fn run_stream(
 
 struct ContourRunner {
     session: GraphSession,
-    output: motionforge::algorithms::GpuObjectContourEdgePage,
+    output: fluxen::algorithms::GpuObjectContourEdgePage,
     descriptor: FrameDesc,
     last_pages: u64,
     last_bytes: u64,
@@ -510,7 +510,7 @@ impl ContourRunner {
 
     fn run_page(
         &mut self,
-        mut page: motionforge::algorithms::ObjectContourLabelPage,
+        mut page: fluxen::algorithms::ObjectContourLabelPage,
         stitcher: &mut ContourEdgeStitcher,
         width: u32,
         height: u32,

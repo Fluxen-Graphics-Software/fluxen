@@ -6,7 +6,7 @@ use std::{
     path::PathBuf,
 };
 
-use motionforge::scientific::{
+use fluxen::scientific::{
     BinaryMask, Connectivity, PhysicalCalibration, ProbabilityMap, RegionTable, Unit,
     connected_components,
     metrics::{MetricConfig, MetricError, evaluate},
@@ -25,8 +25,8 @@ enum ExampleError {
     Io(std::io::Error),
     Integer(ParseIntError),
     Float(ParseFloatError),
-    Science(motionforge::scientific::ScienceError),
-    Descriptor(motionforge::scientific::ScientificDescriptorError),
+    Science(fluxen::scientific::ScienceError),
+    Descriptor(fluxen::scientific::ScientificDescriptorError),
     Metric(MetricError),
     Registration(RegistrationError),
     Tracking(TrackingError),
@@ -48,13 +48,13 @@ impl From<ParseFloatError> for ExampleError {
         Self::Float(error)
     }
 }
-impl From<motionforge::scientific::ScienceError> for ExampleError {
-    fn from(error: motionforge::scientific::ScienceError) -> Self {
+impl From<fluxen::scientific::ScienceError> for ExampleError {
+    fn from(error: fluxen::scientific::ScienceError) -> Self {
         Self::Science(error)
     }
 }
-impl From<motionforge::scientific::ScientificDescriptorError> for ExampleError {
-    fn from(error: motionforge::scientific::ScientificDescriptorError) -> Self {
+impl From<fluxen::scientific::ScientificDescriptorError> for ExampleError {
+    fn from(error: fluxen::scientific::ScientificDescriptorError) -> Self {
         Self::Descriptor(error)
     }
 }
@@ -224,7 +224,7 @@ fn registration_moving() -> Result<ScalarImage2d, ExampleError> {
     )?)
 }
 
-fn track_csv(tracks: &motionforge::scientific::tracking::TrackTable) -> String {
+fn track_csv(tracks: &fluxen::scientific::tracking::TrackTable) -> String {
     let mut output = String::from("track_id,frame_index,region_id,pixel_area\n");
     for observation in tracks.observations() {
         output.push_str(&format!(

@@ -6,7 +6,7 @@ use std::{
 };
 
 use ffmpeg_next::{Dictionary, Packet, Rational, codec, encoder, ffi, format, frame, util::color};
-use motionforge_core::ColorSpace;
+use fluxen_core::ColorSpace;
 
 use crate::{
     Error, FrameEnvelope, FrameRate, Output, PackedImage, PixelFormat, Result, VideoCodec,
@@ -544,7 +544,7 @@ mod tests {
 
     use super::*;
     use crate::{FrameDecoder, FramePayload, FrameStream, Input, PixelFormat, SequenceFormat};
-    use motionforge_core::{AlphaMode, ColorMetadata, ColorSpace};
+    use fluxen_core::{AlphaMode, ColorMetadata, ColorSpace};
 
     fn assert_fast_png_deflate(path: &Path) -> Result<()> {
         let png = fs::read(path)?;

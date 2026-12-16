@@ -1,7 +1,7 @@
 # Order-independent GPU panorama
 
 This example deliberately shuffles nine overlapping captures before passing them to
-`motionforge::graph::PanoramaNode`. The node discovers pairwise overlaps, solves source placement,
+`fluxen::graph::PanoramaNode`. The node discovers pairwise overlaps, solves source placement,
 checks redundant matches, and declares weighted RGBA accumulation plus final normalization in the
 same `RenderGraph`. Each source is uploaded once; the complete plan executes in one GPU submission.
 Registration status and signed canvas-relative positions are read explicitly from a little-endian
@@ -22,7 +22,7 @@ Run with:
 
 ```sh
 cargo build -p motionforge-cli
-MFORGE_BIN=target/debug/mforge cargo run -p motionforge-examples --bin panorama
+MFORGE_BIN=target/debug/mforge cargo run -p fluxen-examples --bin panorama
 ```
 
 The output is `examples/panorama/output/frame-001.png`. `make examples-quality` compares decoded

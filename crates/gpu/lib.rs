@@ -35,7 +35,7 @@ pub trait GraphNode {
     fn attach(self, graph: &mut RenderGraph) -> Result<Self::Output, Self::Error>;
 }
 
-pub use motionforge_core::{
+pub use fluxen_core::{
     AlphaMode, BorderPolicy, BufferDesc, BufferRange, BufferRangeError, BufferUsage, ColorMetadata,
     ColorSpace, DescriptorError, Extent, FrameDesc, ImageDesc, PixelFormat, ResourceDimension, Roi,
     ScalarType, TensorLayout, TextureDesc, TextureUsage, TileGrid, TileGridError, TileShape,
@@ -4014,7 +4014,7 @@ impl RenderPlan {
         grid: TileGrid,
         roi: Roi,
     ) -> Result<TileExecutionPlan, TileLoweringError> {
-        self.lower_tiles_with_border(output, grid, roi, motionforge_core::BorderPolicy::Clamp)
+        self.lower_tiles_with_border(output, grid, roi, fluxen_core::BorderPolicy::Clamp)
     }
 
     /// Lowers a plan into executable tile dispatches with an explicit border policy.
@@ -4027,7 +4027,7 @@ impl RenderPlan {
         output: TextureId,
         grid: TileGrid,
         roi: Roi,
-        border_policy: motionforge_core::BorderPolicy,
+        border_policy: fluxen_core::BorderPolicy,
     ) -> Result<TileExecutionPlan, TileLoweringError> {
         let resource = self
             .textures
@@ -5517,7 +5517,7 @@ pub struct TileExecutionPlan {
     grid: TileGrid,
     windows: Vec<TileWindow>,
     pass_count: usize,
-    border_policy: motionforge_core::BorderPolicy,
+    border_policy: fluxen_core::BorderPolicy,
     tile_passes: Vec<TilePass>,
     dispatches: Vec<TileDispatch>,
 }
@@ -5572,7 +5572,7 @@ pub struct TileDispatch {
     pass_index: usize,
     tile_index: usize,
     window: TileWindow,
-    border_policy: motionforge_core::BorderPolicy,
+    border_policy: fluxen_core::BorderPolicy,
     compatibility: TilePassCompatibility,
     workgroups: [u32; 3],
 }
@@ -5594,7 +5594,7 @@ impl TileDispatch {
     }
 
     /// Returns the border policy that the shader ABI must apply.
-    pub const fn border_policy(self) -> motionforge_core::BorderPolicy {
+    pub const fn border_policy(self) -> fluxen_core::BorderPolicy {
         self.border_policy
     }
 
@@ -5768,7 +5768,7 @@ impl TileExecutionPlan {
     }
 
     /// Returns the explicit border policy carried by every dispatch.
-    pub const fn border_policy(&self) -> motionforge_core::BorderPolicy {
+    pub const fn border_policy(&self) -> fluxen_core::BorderPolicy {
         self.border_policy
     }
 

@@ -3,8 +3,8 @@
 use std::fmt;
 
 use crate::ObjectThresholdError;
-use motionforge_core::{BufferDesc, BufferUsage, PixelFormat, ResourceDimension};
-use motionforge_gpu::{
+use fluxen_core::{BufferDesc, BufferUsage, PixelFormat, ResourceDimension};
+use fluxen_gpu::{
     Access, BufferBinding, BufferId, MixedComputePass, RenderGraph, ShaderId, TextureId,
 };
 
@@ -152,12 +152,11 @@ pub fn add_object_watershed_to_graph_until_converged_for_independent_tiles(
     markers: BufferId,
     certificate: ObjectWatershedTileIndependenceCertificate,
 ) -> Result<BufferId, ObjectThresholdError> {
-    let image =
-        graph
-            .texture_desc(foreground)
-            .ok_or(motionforge_gpu::GraphError::UnknownTexture {
-                texture: foreground,
-            })?;
+    let image = graph
+        .texture_desc(foreground)
+        .ok_or(fluxen_gpu::GraphError::UnknownTexture {
+            texture: foreground,
+        })?;
     if image.dimension != ResourceDimension::D2 || image.format != PixelFormat::Rgba8 {
         return Err(ObjectThresholdError::UnsupportedInput);
     }
@@ -175,7 +174,7 @@ pub fn add_object_watershed_to_graph_until_converged_for_independent_tiles(
         .ok_or(ObjectThresholdError::InvalidRange)?;
     let marker_desc = graph
         .buffer_desc(markers)
-        .ok_or(motionforge_gpu::GraphError::UnknownBuffer { buffer: markers })?;
+        .ok_or(fluxen_gpu::GraphError::UnknownBuffer { buffer: markers })?;
     if marker_desc.size != label_bytes || !marker_desc.usage.contains(BufferUsage::STORAGE) {
         return Err(ObjectThresholdError::InvalidRange);
     }

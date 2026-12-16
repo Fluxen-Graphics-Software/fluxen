@@ -3,7 +3,7 @@ use std::{
     fmt,
 };
 
-use motionforge::prelude::FrameDesc;
+use fluxen::prelude::FrameDesc;
 use serde::{Deserialize, Serialize};
 use serde_json::Number;
 
@@ -826,7 +826,7 @@ fn interpolation_weight(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use motionforge::prelude::{
+    use fluxen::prelude::{
         AlphaMode, ColorMetadata, ColorSpace, TextureDesc, TextureUsage, Timestamp,
     };
 

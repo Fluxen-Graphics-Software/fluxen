@@ -1,13 +1,13 @@
 <div align="center">
 
-<img src="assets/logo.jpg" alt="MotionForge logo" width="220">
+<img src="assets/logo.jpg" alt="Fluxen logo" width="220">
 
-# MotionForge
+# Fluxen
 
 ### GPU-powered temporal image and video processing in Rust
 
 <p>
-  <a href="https://codeberg.org/sacrilegewastaken/motionforge"><img src="https://img.shields.io/badge/source-Codeberg-2185d0?style=for-the-badge&logo=codeberg&logoColor=white" alt="Source on Codeberg"></a>
+  <a href="https://codeberg.org/sacrilegewastaken/fluxen"><img src="https://img.shields.io/badge/source-Codeberg-2185d0?style=for-the-badge&logo=codeberg&logoColor=white" alt="Source on Codeberg"></a>
   <a href="LICENSE"><img src="https://img.shields.io/badge/license-GPL--3.0--or--later-2f80ed?style=for-the-badge" alt="GPL-3.0-or-later license"></a>
   <a href="https://www.rust-lang.org/"><img src="https://img.shields.io/badge/Rust-2024-ed5a29?style=for-the-badge&logo=rust&logoColor=white" alt="Rust 2024"></a>
   <a href="https://wgpu.rs"><img src="https://img.shields.io/badge/GPU-wgpu-40b4c4?style=for-the-badge" alt="wgpu backend"></a>
@@ -19,13 +19,13 @@
 
 </div>
 
-> **Status: experimental 0.1.0 development; no release has been published.** MotionForge is
+> **Status: experimental 0.1.0 development; no release has been published.** Fluxen is
 > usable for experiments, demos, research and early integrations. The public API may change before
 > the first stable release.
 
 ## Overview
 
-MotionForge is a Rust library for processing **sequences of frames** on the GPU. It sits between
+Fluxen is a Rust library for processing **sequences of frames** on the GPU. It sits between
 general-purpose computer-vision frameworks and 3D post-processing stacks: the input is a video or
 camera timeline, not a game-engine G-buffer, and temporal behavior is a first-class concern.
 
@@ -47,11 +47,11 @@ feature matches, remains on the CPU where it is more appropriate.
 
 ## Quick start
 
-MotionForge 0.1.0 is under experimental development and has not been published to crates.io. Use
+Fluxen 0.1.0 is under experimental development and has not been published to crates.io. Use
 the repository dependency until a release is available:
 
 ```sh
-cargo add motionforge --git https://codeberg.org/sacrilegewastaken/motionforge
+cargo add fluxen --git https://codeberg.org/sacrilegewastaken/fluxen
 ```
 
 The default features enable the wgpu backend and FFmpeg transport. To keep the dependency surface
@@ -59,7 +59,7 @@ minimal, disable defaults and opt into only what the application needs:
 
 ```toml
 [dependencies]
-motionforge = { git = "https://codeberg.org/sacrilegewastaken/motionforge", default-features = false, features = ["wgpu"] }
+fluxen = { git = "https://codeberg.org/sacrilegewastaken/fluxen", default-features = false, features = ["wgpu"] }
 ```
 
 FFmpeg/OpenEXR support requires native development libraries. The repository provides a
@@ -69,18 +69,27 @@ reproducible environment through Nix:
 nix develop
 ```
 
+## Migrating from MotionForge
+
+The public package and Rust crate have been renamed from `motionforge` to `fluxen`.
+Change the dependency key in `Cargo.toml` and replace imports such as
+`motionforge::graph::RenderGraph` with `fluxen::graph::RenderGraph`. Internal
+workspace packages use the `fluxen-` prefix. The repository is now named `fluxen`, and the facade source is in `crates/fluxen`. Existing `mforge` CLI commands,
+`MOTIONFORGE_*` environment variables, and serialized `motionforge.*` identifiers
+remain unchanged.
+
 ## Application API
 
-All examples and application code depend only on the `motionforge` facade. Internal workspace
+All examples and application code depend only on the `fluxen` facade. Internal workspace
 crates are implementation details.
 
 Build a `RenderGraph`, attach the effects and compositing nodes you need, then execute it through
 `GraphSession`. Use the same graph for a single frame, a sequence, or a temporal pipeline.
 
 ```rust,no_run
-use motionforge::algorithms::GaussianBlur;
-use motionforge::graph::{BlurNode, RenderGraph};
-use motionforge::GraphSession;
+use fluxen::algorithms::GaussianBlur;
+use fluxen::graph::{BlurNode, RenderGraph};
+use fluxen::GraphSession;
 
 let mut graph = RenderGraph::new();
 let input = graph.import_texture(frame.descriptor().image)?;
@@ -92,14 +101,14 @@ let output = graph.attach(BlurNode::new(
 let mut session = GraphSession::new(graph, input, output, 3)?;
 
 let output = session.process_frame(frame)?;
-# Ok::<(), motionforge::GraphError>(())
+# Ok::<(), fluxen::GraphError>(())
 ```
 
 For a sequence, reuse the same session and call `process_frames`:
 
 ```rust,no_run
 let outputs = session.process_frames(input_frames)?;
-# Ok::<(), motionforge::ProcessingSessionError>(())
+# Ok::<(), fluxen::ProcessingSessionError>(())
 ```
 
 `process_frame` is the latency-oriented convenience operation. `process_frames` and
@@ -115,11 +124,11 @@ these optimizations manually.
 Most applications should use `GraphSession`. Use the lower-level executor surface only when
 integrating an application-owned backend or when direct control of plan execution is required.
 Graph construction, custom multi-pass effects, external resources, and plan inspection remain
-available through `motionforge::graph`.
+available through `fluxen::graph`.
 
 ```rust,no_run
-use motionforge::graph::RenderGraph;
-use motionforge::{Executor, WgpuBackend};
+use fluxen::graph::RenderGraph;
+use fluxen::{Executor, WgpuBackend};
 let mut graph = RenderGraph::new();
 let input = graph
     .import_texture(frame_descriptor.image)
@@ -131,7 +140,7 @@ let plan = graph.finish().expect("graph is valid");
 
 let mut executor = Executor::new(WgpuBackend::new().expect("wgpu backend is available"));
 executor.execute(&frame_descriptor, &plan)?;
-# Ok::<(), motionforge::WgpuBackendError>(())
+# Ok::<(), fluxen::WgpuBackendError>(())
 ```
 
 `RenderGraph` is the single composition API and `GraphSession` is the standard execution/session
@@ -167,8 +176,8 @@ warping and fusion. See the [panorama example](examples/panorama/README.md) and
 Custom effects can be declared through the public `ShaderEffect` API:
 
 ```rust,no_run
-use motionforge::effects::ShaderEffect;
-use motionforge::graph::{GraphNode, RenderGraph, ShaderNode};
+use fluxen::effects::ShaderEffect;
+use fluxen::graph::{GraphNode, RenderGraph, ShaderNode};
 
 let mut graph = RenderGraph::new();
 let input_texture = graph.import_texture(frame.descriptor().image)?;
@@ -179,9 +188,9 @@ let output = graph.attach(ShaderNode::new(
         .with_parameters(vec![0; 16])
         .with_workgroup_size([16, 16, 1]),
 ))?;
-let mut session = motionforge::GraphSession::new(graph, input_texture, output, 2)?;
+let mut session = fluxen::GraphSession::new(graph, input_texture, output, 2)?;
 let output_frame = session.process_frame(frame)?;
-# Ok::<(), motionforge::GraphError>(())
+# Ok::<(), fluxen::GraphError>(())
 ```
 
 Custom nodes may also implement the public `EffectNode` trait when they need more control over
@@ -196,7 +205,7 @@ the Nix development shell:
 
 ```sh
 MOTIONFORGE_BENCH_ITERATIONS=128 \
-  nix develop --command cargo run -p motionforge-benchmarks --release
+  nix develop --command cargo run -p fluxen-benchmarks --release
 ```
 
 Observed range across repeated `1920x1080` RGBA8 runs, with 128 measured iterations and 64
@@ -219,7 +228,7 @@ The contour benchmark exercises rectangle, hole, checkerboard, island, thin-snak
 at `640x360`:
 
 ```sh
-MOTIONFORGE_REQUIRE_GPU=1 nix develop --command cargo run -p motionforge-benchmarks --release --bin object_contours
+MOTIONFORGE_REQUIRE_GPU=1 nix develop --command cargo run -p fluxen-benchmarks --release --bin object_contours
 ```
 
 Warm GPU processing plus readback measured **13.1–17.2 ms** across the six cases on the current
@@ -261,7 +270,7 @@ The ONNX benchmark separates CPU provider inference from the complete GPU-prefix
 CPU provider, upload, and GPU-suffix path. It uses a deterministic Add-plus-ReLU model at `640x360`:
 
 ```sh
-MOTIONFORGE_REQUIRE_ONNX=1 MOTIONFORGE_REQUIRE_GPU=1 nix develop --command cargo run -p motionforge-benchmarks --release --bin onnx_host_staged
+MOTIONFORGE_REQUIRE_ONNX=1 MOTIONFORGE_REQUIRE_GPU=1 nix develop --command cargo run -p fluxen-benchmarks --release --bin onnx_host_staged
 ```
 
 Across three release runs, provider-only warm latency was **0.85–0.87 ms**. The full host-staged
@@ -272,7 +281,7 @@ for methodology and additional measurements.
 
 ## Examples
 
-Every example depends only on `motionforge` and contains its source plus input/output fixtures.
+Every example depends only on `fluxen` and contains its source plus input/output fixtures.
 The suite covers:
 
 - blur, Sobel, custom WGSL, warping and 3D volume processing;
@@ -298,18 +307,18 @@ changes and timestamp regressions.
 
 ## Command-line tool
 
-The workspace CLI executable is `mforge` (package: `motionforge-cli`). Build it and inspect the
+The workspace CLI executable is `mforge` (package: `fluxen-cli`). Build it and inspect the
 commands and currently available filters without starting a GPU backend:
 
 ```sh
-nix develop --command cargo build -p motionforge-cli --bin mforge
-nix develop --command cargo run -p motionforge-cli -- filters
+nix develop --command cargo build -p fluxen-cli --bin mforge
+nix develop --command cargo run -p fluxen-cli -- filters
 ```
 
 The legacy video and image-sequence commands support Gaussian Blur and Sobel:
 
 ```sh
-nix develop --command cargo run -p motionforge-cli -- video input.mp4 cache/stem \
+nix develop --command cargo run -p fluxen-cli -- video input.mp4 cache/stem \
   --output output.mp4 --blur 2,1.2 --sobel
 ```
 
@@ -378,7 +387,7 @@ backend when `--print-graph` is selected. The graph form accepts named inputs, F
 and explicit output maps:
 
 ```sh
-nix develop --command cargo run -p motionforge-cli -- \
+nix develop --command cargo run -p fluxen-cli -- \
   -i base=input.png \
   -filter-complex '[base]blur=radius=3:sigma=1.25,sobel[edges]' \
   -map '[edges]' --print-graph
@@ -471,7 +480,7 @@ Single-input Gaussian Blur and Sobel filtergraphs also execute through `RenderGr
 `GraphSession`. For example, process a numbered PNG sequence and write another sequence:
 
 ```sh
-nix develop --command cargo run -p motionforge-cli -- \
+nix develop --command cargo run -p fluxen-cli -- \
   -i base='examples/blur/input/frame-%03d.png' --fps 25/1 \
   -vf 'blur=radius=3:sigma=1.2,sobel' -map '[out]' \
   -o '/tmp/mforge-%03d.png'
@@ -526,7 +535,7 @@ opening inputs or starting a GPU backend; it does not render the graph.
 application / CLI
         │
         ▼
-motionforge facade
+fluxen facade
   ├── GraphSession / process_frames
   ├── effects and algorithms
   ├── neutral RenderGraph / RenderPlan
@@ -548,7 +557,7 @@ The public import policy is documented in [docs/public-api.md](docs/public-api.m
 
 ## Quality Gates
 
-MotionForge checks changes at several levels: behavior and API contracts, Rust quality, GPU and
+Fluxen checks changes at several levels: behavior and API contracts, Rust quality, GPU and
 media execution, example output, visual inspection, and performance. Gates apply when relevant to
 the change; a hardware or provider skip must be reported as a skip, never as a pass.
 
@@ -569,11 +578,11 @@ nix develop --command make ci
   tests;
 - `make examples-quality` for runnable examples and decoded-pixel assertions;
 - `make check-external-consumer` to verify that a fresh downstream crate can use the public
-  `motionforge` facade.
+  `fluxen` facade.
 
 Behavior changes follow test-first development: add a focused failing contract test or reproducible
 fixture, observe the failure when the environment permits, implement the change, then rerun focused
-and workspace checks. Facade tests import MotionForge APIs only from `motionforge`. Graph tests
+and workspace checks. Facade tests import Fluxen APIs only from `fluxen`. Graph tests
 check declared resources, dependencies, shader identity, parameters, workgroups, and metadata;
 backend tests compare execution with an independent CPU reference. IO round trips check decoded
 pixels, frame order, timestamps/rate, and produced artifacts. Temporal and streaming changes also
@@ -631,7 +640,7 @@ promotion. The benchmark harness and workload-specific commands are documented i
 For each public effect or processing capability, the external comparison gate selects exactly one
 direct implementation from OpenCV or Halide, based on semantic and workload fit. Both sides must
 use speed-oriented release configurations on matched hardware. First require output/quality parity
-and no material MotionForge slowdown; then investigate credible opportunities for significant
+and no material Fluxen slowdown; then investigate credible opportunities for significant
 speedups. A new or materially changed public capability cannot close this gate without its direct
 benchmark. Do not benchmark both libraries for the same capability. Comparator coverage for
 existing capabilities is being added incrementally; there is not yet one command that runs a
@@ -656,7 +665,7 @@ existing API is intentionally allowed to evolve before 1.0.
 
 ## License
 
-MotionForge is available worldwide under the [GNU General Public License version 3 or any later version](LICENSE).
+Fluxen is available worldwide under the [GNU General Public License version 3 or any later version](LICENSE).
 The English text in `LICENSE` is the controlling license text; translations and summaries are
 informational only.
 

@@ -1,11 +1,11 @@
-use motionforge_core::{ScalarType, TensorLayout};
-use motionforge_gpu::{
+use fluxen_core::{ScalarType, TensorLayout};
+use fluxen_gpu::{
     BackendApi, DeviceIdentity, ExternalAllocationId, ExternalMemoryKind, ExternalMemoryLease,
     ExternalProviderCapabilities, IoBindingCapabilities, IoBindingPlan, MemoryAccess, MemoryOwner,
     ProviderKind, SyncMechanism, SyncProducer, SynchronizationToken, TensorDescriptor,
     TensorInteropCapabilities, TensorMemory, TensorShape, ZeroCopyError,
 };
-use motionforge_onnx::{CudaZeroCopyCertificate, CudaZeroCopyError, CudaZeroCopyRuntime};
+use fluxen_onnx::{CudaZeroCopyCertificate, CudaZeroCopyError, CudaZeroCopyRuntime};
 
 fn cuda_device(seed: u8) -> DeviceIdentity {
     DeviceIdentity {
@@ -56,7 +56,7 @@ fn binding(
     }
     IoBindingPlan::new(
         name,
-        motionforge_gpu::TensorId::from_raw(tensor),
+        fluxen_gpu::TensorId::from_raw(tensor),
         descriptor(),
         allocation,
         if name == "input" {

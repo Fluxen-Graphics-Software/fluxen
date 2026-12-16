@@ -1,15 +1,15 @@
-use motionforge_gpu::{
+use fluxen_gpu::{
     ExternalInferencePass, ExternalTensorBinding, InferencePlacement as GraphPlacement,
     ProviderKind as GraphProvider, ProviderPolicy as GraphProviderPolicy, RenderGraph,
     TensorDescriptor, TensorMemory, TensorResource, TensorShape,
 };
-use motionforge_onnx::{InferenceError, OnnxExternalExecutor, ProviderKind};
+use fluxen_onnx::{InferenceError, OnnxExternalExecutor, ProviderKind};
 
 fn graph_descriptor() -> TensorDescriptor {
     TensorDescriptor {
-        scalar: motionforge_core::ScalarType::F32,
+        scalar: fluxen_core::ScalarType::F32,
         shape: TensorShape::Static(vec![1, 1, 2, 1]),
-        layout: motionforge_core::TensorLayout::NHWC,
+        layout: fluxen_core::TensorLayout::NHWC,
         strides: vec![8, 8, 4, 4],
         alignment: 4,
         memory: TensorMemory::Host,
@@ -21,19 +21,19 @@ fn graph_pass(provider: GraphProviderPolicy, placement: GraphPlacement) -> Exter
     ExternalInferencePass {
         label: "onnx.zero-copy-contract".into(),
         operation: "onnx.inference".into(),
-        identity: motionforge_gpu::ExternalOperationIdentity {
+        identity: fluxen_gpu::ExternalOperationIdentity {
             model_hash: [7; 32],
             signature_hash: [8; 32],
             runtime_abi: "test".into(),
         },
         inputs: vec![ExternalTensorBinding {
             name: "input".into(),
-            tensor: motionforge_gpu::TensorId::from_raw(0),
+            tensor: fluxen_gpu::TensorId::from_raw(0),
             descriptor: descriptor.clone(),
         }],
         outputs: vec![ExternalTensorBinding {
             name: "output".into(),
-            tensor: motionforge_gpu::TensorId::from_raw(1),
+            tensor: fluxen_gpu::TensorId::from_raw(1),
             descriptor,
         }],
         provider,
@@ -49,20 +49,20 @@ fn cpu_adapter_advertises_host_staging_without_device_interop() {
     assert!(
         capabilities
             .memory
-            .contains(&motionforge_gpu::ExternalMemoryKind::Host)
+            .contains(&fluxen_gpu::ExternalMemoryKind::Host)
     );
     assert!(
         capabilities
             .memory
-            .contains(&motionforge_gpu::ExternalMemoryKind::BackendStaging)
+            .contains(&fluxen_gpu::ExternalMemoryKind::BackendStaging)
     );
     assert!(!capabilities.io_binding.inputs);
     assert!(!capabilities.io_binding.outputs);
     assert!(!capabilities.memory.iter().any(|memory| matches!(
         memory,
-        motionforge_gpu::ExternalMemoryKind::WgpuBuffer
-            | motionforge_gpu::ExternalMemoryKind::DawnBuffer
-            | motionforge_gpu::ExternalMemoryKind::MetalBuffer
+        fluxen_gpu::ExternalMemoryKind::WgpuBuffer
+            | fluxen_gpu::ExternalMemoryKind::DawnBuffer
+            | fluxen_gpu::ExternalMemoryKind::MetalBuffer
     )));
 }
 
@@ -76,7 +76,7 @@ fn strict_device_interop_is_rejected_before_runtime_execution() {
 
     assert!(matches!(
         error,
-        InferenceError::Interop(motionforge_gpu::ZeroCopyError::CapabilityMissing { .. })
+        InferenceError::Interop(fluxen_gpu::ZeroCopyError::CapabilityMissing { .. })
     ));
 }
 

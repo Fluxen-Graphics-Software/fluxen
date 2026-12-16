@@ -62,15 +62,15 @@ when evidence changes the scope. Keep each route's records in the original check
 
 ## Public crate boundary
 
-`motionforge` is the only public MotionForge library crate. `motionforge-core`,
-`motionforge-algorithms`, `motionforge-fx`, `motionforge-gpu`, `motionforge-wgpu`, and
-`motionforge-io` are implementation crates behind that facade. Application-facing crates such as
-`motionforge-cli`, examples, integration fixtures, and documentation snippets must depend on and
-import MotionForge APIs only from `motionforge` (apart from unrelated third-party dependencies
+`fluxen` is the only public MotionForge library crate. `fluxen-core`,
+`fluxen-algorithms`, `fluxen-fx`, `fluxen-gpu`, `fluxen-wgpu`, and
+`fluxen-io` are implementation crates behind that facade. Application-facing crates such as
+`fluxen-cli`, examples, integration fixtures, and documentation snippets must depend on and
+import MotionForge APIs only from `fluxen` (apart from unrelated third-party dependencies
 such as `clap`).
 
 The facade may re-export implementation types with `pub use`, including namespaced advanced
-surfaces such as `motionforge::graph` and `motionforge::wgpu`. Moving an implementation to a
+surfaces such as `fluxen::graph` and `fluxen::wgpu`. Moving an implementation to a
 different internal crate must not require changing application imports. Add or update a public
 facade test when exposing a new application-facing capability. Do not add direct internal-crate
 dependencies to consumers to avoid a re-export.
@@ -106,7 +106,7 @@ The dedicated test role is `.agents/test-implementer.md`. Its quality gate also 
   than only pass count or output identity;
 - backend tests to compare readback with an independent CPU reference on a partial-workgroup or
   1x1 input and to report environmental skips separately from passes;
-- facade integration tests to import only `motionforge`;
+- facade integration tests to import only `fluxen`;
 - IO tests to assert pixels, ordering, rate/timestamps, and artifacts through a real round trip;
 - deterministic fixtures, explicit tolerances, contextual failure messages, and no duplicated
   implementation logic in expected values;
@@ -176,18 +176,18 @@ Split unrelated concerns into separate logical commits. Use Sapling and pass the
 through `sl commit -l <message-file>` so the required body is preserved. This policy does not grant
 commit or push authorization; the user must still explicitly request those operations.
 
-The canonical application-facing import paths are the namespaces in `motionforge`: use
+The canonical application-facing import paths are the namespaces in `fluxen`: use
 `prelude` for common pipeline types, `algorithms` for reusable algorithms and shader sources,
 `effects` for graph effects, `gpu` for neutral execution contracts, `color` for color management,
 and feature-gated `io`/`wgpu`/`metal` for transport and concrete backends. The historical flat
 re-exports are a pre-1.0 compatibility layer. Examples and CLI code must depend only on the
-`motionforge` facade and should use these namespaces in new code.
+`fluxen` facade and should use these namespaces in new code.
 
 ## Canonical API contract for agents
 
 All new public API work must preserve the graph-first application model:
 
-1. `motionforge::graph::RenderGraph` is the single composition API for sequential, branching,
+1. `fluxen::graph::RenderGraph` is the single composition API for sequential, branching,
    multi-input, multi-output, external, compositing, tensor, temporal, and custom operations.
    Graph nodes declare work; they never submit it themselves.
 2. `RenderPlan` is the immutable compiled representation. `GraphSession` is the high-level
@@ -199,23 +199,23 @@ The following routing is mandatory:
 - A unary `EffectNode` is attached to a graph through the graph's unary adapter/helper. A linear
   chain is a graph segment, not a separate public execution model. Do not add another composition
   API alongside `RenderGraph`.
-- Blending and layer compositing use `motionforge::graph::BlendNode` because they consume
+- Blending and layer compositing use `fluxen::graph::BlendNode` because they consume
   independent resources. Do not introduce one effect type per blend mode or hide a second input
   inside a unary effect.
-- ONNX is a graph operation. Use the optional `motionforge::inference::OnnxModel` builder and
+- ONNX is a graph operation. Use the optional `fluxen::inference::OnnxModel` builder and
   attach named tensor inputs/outputs to `RenderGraph`. Do not add `InferenceEffect`, expose
   `ort` types, or make ONNX a special case in `EffectChain`.
-- A custom portable effect implements the public `motionforge::effects::EffectNode` contract or
+- A custom portable effect implements the public `fluxen::effects::EffectNode` contract or
   uses `ShaderEffect` with declared shader resources. A custom execution/runtime integration uses
   a graph `Executor` only when it actually owns a different scheduling/backend boundary.
-- `motionforge::advanced` is for backend, decoder, transport, and custom-runtime integrations;
-  it is not a normal application entry point. `motionforge::gpu` is a transitional compatibility
-  namespace; new examples and documentation use `motionforge::graph`.
+- `fluxen::advanced` is for backend, decoder, transport, and custom-runtime integrations;
+  it is not a normal application entry point. `fluxen::gpu` is a transitional compatibility
+  namespace; new examples and documentation use `fluxen::graph`.
 
 API design rules:
 
 - Every application-facing type, trait bound, error, and example import must be reachable from
-  `motionforge`; implementation crate paths may be re-exported by the facade but must not leak
+  `fluxen`; implementation crate paths may be re-exported by the facade but must not leak
   into consumer manifests or public signatures.
 - Add new names under the narrowest semantic namespace (`graph`, `effects`,
   `algorithms`, `color`, `io`, `inference`, or `scientific`). Do not add new root-level flat
@@ -274,7 +274,7 @@ All repository content is English-only. Chat communication may use the user's la
 
 Every visual effect exposed by the public facade must have a runnable example with effect-specific
 input and output fixtures. A graph-construction-only example is insufficient for a visual effect.
-The example must import MotionForge APIs only from `motionforge`, use an observable input, write
+The example must import MotionForge APIs only from `fluxen`, use an observable input, write
 output artifacts into its own directory, document intentional exceptions, and be covered by the
 example verifier run through `make examples-quality`.
 
@@ -512,7 +512,7 @@ reason` for each:
 
 1. formatting and linting (`cargo fmt --check`, workspace clippy with warnings denied);
 2. focused unit and contract tests;
-3. public-facade integration tests importing only `motionforge`;
+3. public-facade integration tests importing only `fluxen`;
 4. graph/resource/shader metadata tests, including parameters and workgroups;
 5. backend execution tests against an independent CPU reference, including a non-aligned or tiny
    input where applicable;
@@ -528,7 +528,7 @@ GPU execution is mandatory. FFmpeg, adapter, platform, and codec prerequisites m
 ### 6. Example and oracle requirement
 
 Every new or materially changed visual effect gets an example under `examples/<effect>/` with
-effect-appropriate input fixtures, generated output policy, public `motionforge` imports only,
+effect-appropriate input fixtures, generated output policy, public `fluxen` imports only,
 and a semantic verifier rule in `examples/verify.rs`. Effects may share a composed example only
 when the composition still makes each effect's behavior observable and independently checkable.
 

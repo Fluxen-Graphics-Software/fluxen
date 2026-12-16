@@ -7,7 +7,7 @@ use exr::prelude::{
     self, AnyChannel, AnyChannels, Blocks, Encoding, FlatSamples, Layer, LayerAttributes,
     WritableImage,
 };
-use motionforge_core::{PixelFormat, TextureDesc, TextureUsage};
+use fluxen_core::{PixelFormat, TextureDesc, TextureUsage};
 
 use crate::{Error, Result};
 
@@ -970,7 +970,7 @@ impl MultipartImageDocument {
                         })?);
                         flat_samples.push(channel.samples.clone());
                         let sample_index = flat_samples.len() - 1;
-                        inputs.push(motionforge_exr_sys::ChannelInput {
+                        inputs.push(fluxen_exr_sys::ChannelInput {
                             name: channel_names.last().expect("channel name stored").as_ptr(),
                             sample_type: match channel.sample_type {
                                 ExrSampleType::Half => 1,
@@ -987,7 +987,7 @@ impl MultipartImageDocument {
                         ExrBlock::Scanlines => (0, 0, 0),
                         ExrBlock::Tiles { width, height } => (1, width, height),
                     };
-                    part_inputs.push(motionforge_exr_sys::PartInput {
+                    part_inputs.push(fluxen_exr_sys::PartInput {
                         name: names.last().expect("part name stored").as_ptr(),
                         width: layer.width,
                         height: layer.height,
@@ -1038,7 +1038,7 @@ impl MultipartImageDocument {
                         );
                         let sample_index = deep_samples.len() - 1;
                         let offset_index = deep_offsets.len() - 1;
-                        inputs.push(motionforge_exr_sys::ChannelInput {
+                        inputs.push(fluxen_exr_sys::ChannelInput {
                             name: channel_names.last().expect("channel name stored").as_ptr(),
                             sample_type: match channel.sample_type {
                                 ExrSampleType::Half => 1,
@@ -1055,7 +1055,7 @@ impl MultipartImageDocument {
                         ExrBlock::Scanlines => (0, 0, 0),
                         ExrBlock::Tiles { width, height } => (1, width, height),
                     };
-                    part_inputs.push(motionforge_exr_sys::PartInput {
+                    part_inputs.push(fluxen_exr_sys::PartInput {
                         name: names.last().expect("part name stored").as_ptr(),
                         width: layer.width,
                         height: layer.height,
@@ -1076,12 +1076,12 @@ impl MultipartImageDocument {
                 }
             }
         }
-        motionforge_exr_sys::write(path.as_ref(), &part_inputs).map_err(Error::Exr)
+        fluxen_exr_sys::write(path.as_ref(), &part_inputs).map_err(Error::Exr)
     }
 
     /// Reads a multipart/deep OpenEXR file without flattening its sample topology.
     pub fn read(path: impl AsRef<Path>) -> Result<Self> {
-        let bytes = motionforge_exr_sys::read(path.as_ref()).map_err(Error::Exr)?;
+        let bytes = fluxen_exr_sys::read(path.as_ref()).map_err(Error::Exr)?;
         let mut reader = ByteReader::new(&bytes);
         if reader.take(6)? != b"MFEXR\x01" {
             return Err(Error::Exr(

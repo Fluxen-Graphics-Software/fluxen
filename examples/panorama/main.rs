@@ -1,6 +1,6 @@
 use std::{path::PathBuf, process::Command, time::Instant};
 
-use motionforge::{
+use fluxen::{
     AlphaMode, ColorMetadata, Extent, FrameDesc, FrameEnvelope, FramePayload, FrameRate,
     FrameSequence, FrameSink, FrameStream, FrameWriter, Input, Output, SequenceFormat, TextureDesc,
     TextureUsage, Timestamp,
@@ -64,7 +64,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         timestamp: Timestamp(0.0),
         index: 0,
     };
-    let mut graph = motionforge::graph::RenderGraph::new();
+    let mut graph = fluxen::graph::RenderGraph::new();
     let sources = (0..SOURCE_COUNT)
         .map(|_| {
             graph

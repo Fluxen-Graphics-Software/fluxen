@@ -1,24 +1,24 @@
 [package]
-name = "motionforge-io"
-description = "Optional video, image-document, and scientific dataset transport for MotionForge."
+name = "fluxen-io"
+description = "Optional video, image-document, and scientific dataset transport for Fluxen."
 version.workspace = true
 edition.workspace = true
 license.workspace = true
 repository.workspace = true
 
 [lib]
-name = "motionforge_io"
+name = "fluxen_io"
 path = "lib.rs"
 
 [features]
 default = []
-ome-tiff = ["dep:motionforge-science", "dep:tiff"]
-ome-zarr = ["dep:motionforge-science"]
+ome-tiff = ["dep:fluxen-science", "dep:tiff"]
+ome-zarr = ["dep:fluxen-science"]
 
 [dependencies]
-motionforge-core.workspace = true
-motionforge-exr-sys.workspace = true
-motionforge-science = { workspace = true, optional = true }
+fluxen-core.workspace = true
+fluxen-exr-sys.workspace = true
+fluxen-science = { workspace = true, optional = true }
 ffmpeg-next.workspace = true
 exr.workspace = true
 tiff = { workspace = true, optional = true }

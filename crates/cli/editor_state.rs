@@ -1234,7 +1234,7 @@ fn valid_label(label: &str) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use motionforge::algorithms::{ChannelShuffle, RgbaChannel, ShuffleSource};
+    use fluxen::algorithms::{ChannelShuffle, RgbaChannel, ShuffleSource};
 
     use crate::filtergraph::{self, FilterOperation, GraphInput, PanoramaSettings, Syntax};
     use crate::graph_document::{GraphDocument, ImagePortRole};
@@ -1430,7 +1430,7 @@ mod tests {
         let added = state
             .add_node(
                 FilterOperation::GaussianBlur(
-                    motionforge::algorithms::GaussianBlur::new(3, 1.25).unwrap(),
+                    fluxen::algorithms::GaussianBlur::new(3, 1.25).unwrap(),
                 ),
                 CanvasPosition { x: 80.0, y: 40.0 },
             )
@@ -1839,9 +1839,8 @@ mod tests {
     #[test]
     fn typed_operation_replacement_changes_parameters_and_is_undoable() {
         let (mut state, node) = one_node_editor();
-        let blur = FilterOperation::GaussianBlur(
-            motionforge::algorithms::GaussianBlur::new(5, 2.0).unwrap(),
-        );
+        let blur =
+            FilterOperation::GaussianBlur(fluxen::algorithms::GaussianBlur::new(5, 2.0).unwrap());
 
         state
             .set_operation(&node, blur)

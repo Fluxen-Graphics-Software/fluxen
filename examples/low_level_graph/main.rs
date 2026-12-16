@@ -1,7 +1,7 @@
 use std::path::PathBuf;
 
-use motionforge::graph::EffectChainNode;
-use motionforge::{
+use fluxen::graph::EffectChainNode;
+use fluxen::{
     AlphaMode, ColorMetadata, ColorSpace, Error, FrameEnvelope, FramePayload, FrameRate, FrameSink,
     FrameWriter, GaussianBlur, GaussianBlurEffect, GraphSession, ImageBuffer, Output, RenderGraph,
     Result, SequenceFormat,

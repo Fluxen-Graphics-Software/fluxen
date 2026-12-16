@@ -2,7 +2,7 @@ use std::hint::black_box;
 use std::mem::size_of;
 use std::time::{Duration, Instant};
 
-use motionforge::algorithms::{DenseMotionVector, dense_optical_flow_rgba8};
+use fluxen::algorithms::{DenseMotionVector, dense_optical_flow_rgba8};
 
 const WARMUPS: usize = 1;
 const SAMPLES: usize = 5;

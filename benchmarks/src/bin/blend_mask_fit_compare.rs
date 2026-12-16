@@ -4,15 +4,15 @@ use std::{
     time::{Duration, Instant},
 };
 
-use motionforge::effects::{DispatchShape, EffectContext, EffectError, EffectNode, ShaderPass};
-use motionforge::graph::{
+use fluxen::effects::{DispatchShape, EffectContext, EffectError, EffectNode, ShaderPass};
+use fluxen::graph::{
     BlendMaskFit, BlendNode, GraphInputs, GraphSessionInput, InputBinding, InputResource,
     OutputBinding, OutputResource, RenderGraph, UnaryEffectNode,
 };
-use motionforge::prelude::{
+use fluxen::prelude::{
     AlphaMode, ColorMetadata, ColorSpace, FrameDesc, TextureDesc, TextureUsage, Timestamp,
 };
-use motionforge::{Blend, BlendMode, GraphOutputValue, GraphOutputs, GraphSession};
+use fluxen::{Blend, BlendMode, GraphOutputValue, GraphOutputs, GraphSession};
 use opencv::{
     core::{self, CV_8UC1, CV_8UC4, CV_32F, CV_32FC1, CV_32FC4, Mat, Scalar, Vector},
     imgproc,
@@ -28,7 +28,7 @@ fn main() -> Result<(), Box<dyn Error>> {
     }
     core::set_use_optimized(true)?;
     let version = core::get_version_string()?;
-    let backend = motionforge::wgpu::WgpuBackend::new()?;
+    let backend = fluxen::wgpu::WgpuBackend::new()?;
     let adapter = backend.adapter().get_info();
     drop(backend);
     println!(
@@ -78,7 +78,7 @@ fn run_workload(
         40,
         -12,
     );
-    let expected = motionforge::algorithms::blend_rgba8(
+    let expected = fluxen::algorithms::blend_rgba8(
         &background,
         &reference_cpu,
         width,
@@ -421,7 +421,7 @@ fn make_session(
 }
 
 struct TwoPassMatte {
-    matte: motionforge::graph::TextureId,
+    matte: fluxen::graph::TextureId,
 }
 
 impl EffectNode for TwoPassMatte {
@@ -430,8 +430,8 @@ impl EffectNode for TwoPassMatte {
     fn build(
         &mut self,
         context: &mut EffectContext<'_>,
-        input: motionforge::graph::TextureId,
-    ) -> Result<motionforge::graph::TextureId, EffectError> {
+        input: fluxen::graph::TextureId,
+    ) -> Result<fluxen::graph::TextureId, EffectError> {
         let parameters = [
             1_u32.to_ne_bytes(),
             40_i32.to_ne_bytes(),
@@ -443,7 +443,7 @@ impl EffectNode for TwoPassMatte {
             ShaderPass::new(
                 "benchmark.two-pass-matte",
                 "motionforge.apply-mask",
-                motionforge::algorithms::shaders::APPLY_MASK_WGSL,
+                fluxen::algorithms::shaders::APPLY_MASK_WGSL,
                 input,
                 parameters,
                 DispatchShape::new([16, 16, 1])?,

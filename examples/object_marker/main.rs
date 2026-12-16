@@ -1,14 +1,14 @@
-use motionforge::algorithms::{
+use fluxen::algorithms::{
     BinaryMorphologyConfig, GaussianAdaptiveThreshold, HslThreshold, MorphologyOperation,
     MorphologyRadius, MorphologyTransform, ObjectMarkerOutOfCorePageOrder, ScratchIoByteCounts,
     StitchedContourRing,
 };
-use motionforge::graph::{
+use fluxen::graph::{
     ObjectMarkerCleanupShape, ObjectMarkerConfig, ObjectMarkerMaskSource, ObjectMarkerNode,
     ObjectMarkerOutOfCoreEvent, ObjectMarkerOutOfCoreOptions, ObjectMarkerOutOfCorePageSource,
     ObjectMarkerOutOfCoreResultSink, ObjectMarkerWatershedPageShape,
 };
-use motionforge::{
+use fluxen::{
     AlphaMode, CancellationToken, ColorMetadata, ColorSpace, Error, Extent, FrameEnvelope,
     FramePayload, FrameRate, FrameSink, FrameStream, FrameWriter, GraphSession, ImageBuffer,
     Output, RenderGraph, Result, SequenceFormat,
@@ -71,9 +71,9 @@ fn main() -> Result<()> {
         height,
     )?;
 
-    let mut showcase = motionforge::FrameDecoder::open(motionforge::Input::sequence(
+    let mut showcase = fluxen::FrameDecoder::open(fluxen::Input::sequence(
         root.join("input/showcase-%03d.png"),
-        motionforge::FrameRate::new(1, 1)?,
+        fluxen::FrameRate::new(1, 1)?,
         1,
     ))?;
     let showcase = showcase
@@ -198,7 +198,7 @@ fn main() -> Result<()> {
     graph
         .add_upload(input, distance_source.clone())
         .map_err(|e| Error::InvalidArgument(e.to_string()))?;
-    let output = motionforge::algorithms::add_object_distance_to_graph(&mut graph, input)
+    let output = fluxen::algorithms::add_object_distance_to_graph(&mut graph, input)
         .map_err(|e| Error::InvalidArgument(e.to_string()))?;
     let mut session = GraphSession::new(graph, input, output, 1)
         .map_err(|e| Error::InvalidArgument(e.to_string()))?;
@@ -229,9 +229,9 @@ fn main() -> Result<()> {
         }
     }
     hole[(4 * width + 8) as usize] = false;
-    let hole_mask = motionforge::scientific::BinaryMask::from_bools(width, height, hole)
+    let hole_mask = fluxen::scientific::BinaryMask::from_bools(width, height, hole)
         .map_err(|e| Error::InvalidArgument(e.to_string()))?;
-    let to_pixels = |mask: &motionforge::scientific::BinaryMask| {
+    let to_pixels = |mask: &fluxen::scientific::BinaryMask| {
         mask.values()
             .iter()
             .flat_map(|v| {
@@ -249,7 +249,7 @@ fn main() -> Result<()> {
     let text = gpu_contour_summary(width, height, &to_pixels(&hole_mask))?;
     fs::write(root.join("output/contours.txt"), text)?;
     {
-        use motionforge::graph::{GraphOutputs, OutputBinding, OutputResource};
+        use fluxen::graph::{GraphOutputs, OutputBinding, OutputResource};
         let pixels = to_pixels(&hole_mask);
         let image = ImageBuffer::rgba8(width, height, pixels.clone(), color())?;
         let descriptor = image.as_frame_desc();
@@ -261,9 +261,9 @@ fn main() -> Result<()> {
             .add_upload(input, pixels.clone())
             .map_err(|e| Error::InvalidArgument(e.to_string()))?;
         let (filled, status) =
-            motionforge::algorithms::add_object_fill_holes_to_graph(&mut graph, input, 32)
+            fluxen::algorithms::add_object_fill_holes_to_graph(&mut graph, input, 32)
                 .map_err(|e| Error::InvalidArgument(e.to_string()))?;
-        let boundary = motionforge::algorithms::add_object_boundary_to_graph(&mut graph, filled)
+        let boundary = fluxen::algorithms::add_object_boundary_to_graph(&mut graph, filled)
             .map_err(|e| Error::InvalidArgument(e.to_string()))?;
         let outputs = GraphOutputs::try_new(vec![
             OutputBinding::new("image", OutputResource::Texture(filled)),
@@ -285,10 +285,10 @@ fn main() -> Result<()> {
             }
             std::thread::yield_now();
         };
-        let motionforge::GraphOutputValue::Texture { pixels, .. } = &batch.outputs[0].value else {
+        let fluxen::GraphOutputValue::Texture { pixels, .. } = &batch.outputs[0].value else {
             return Err(Error::InvalidArgument("missing hole-fill image".into()));
         };
-        let motionforge::GraphOutputValue::Buffer(status) = &batch.outputs[1].value else {
+        let fluxen::GraphOutputValue::Buffer(status) = &batch.outputs[1].value else {
             return Err(Error::InvalidArgument("missing hole-fill status".into()));
         };
         let values = status.as_bytes();
@@ -303,7 +303,7 @@ fn main() -> Result<()> {
             width,
             height,
         )?;
-        let motionforge::GraphOutputValue::Texture { pixels, .. } = &batch.outputs[2].value else {
+        let fluxen::GraphOutputValue::Texture { pixels, .. } = &batch.outputs[2].value else {
             return Err(Error::InvalidArgument("missing boundary image".into()));
         };
         write_sequence(
@@ -314,7 +314,7 @@ fn main() -> Result<()> {
         )?;
     }
     {
-        use motionforge::graph::{ObjectMarkerComponentSolver, ObjectMarkerConfig};
+        use fluxen::graph::{ObjectMarkerComponentSolver, ObjectMarkerConfig};
         let (w, h) = (640, 360);
         let mut source = [0, 0, 0, 255].repeat((w * h) as usize);
         for y in 0..h {
@@ -426,7 +426,7 @@ fn main() -> Result<()> {
         let float_image = ImageBuffer::from_raw(
             w,
             h,
-            motionforge::prelude::PixelFormat::Rgba32Float,
+            fluxen::prelude::PixelFormat::Rgba32Float,
             float_bytes.clone(),
             color(),
         )?;
@@ -586,11 +586,9 @@ fn run_out_of_core_object_marker_example(root: &Path) -> Result<()> {
     options.maximum_contour_scratch_bytes = estimate.contour_scratch_bytes;
     options.maximum_contour_result_bytes = estimate.contour_result_bytes;
     options.maximum_total_known_payload_bytes = estimate.total_known_payload_bytes;
-    options.shared_resource_budget = Some(
-        motionforge::graph::ObjectMarkerOutOfCoreResourceBudget::new(
-            estimate.total_known_payload_bytes,
-        ),
-    );
+    options.shared_resource_budget = Some(fluxen::graph::ObjectMarkerOutOfCoreResourceBudget::new(
+        estimate.total_known_payload_bytes,
+    ));
 
     let (graph, input, output) = out_of_core_graph(descriptor.image, config)?;
     let result = Arc::new(Mutex::new(OutOfCoreExampleResult::default()));
@@ -674,12 +672,12 @@ fn run_out_of_core_object_marker_example(root: &Path) -> Result<()> {
 }
 
 fn out_of_core_graph(
-    descriptor: motionforge::TextureDesc,
+    descriptor: fluxen::TextureDesc,
     config: ObjectMarkerConfig,
 ) -> Result<(
     RenderGraph,
-    motionforge::graph::TextureId,
-    motionforge::graph::ObjectMarkerOutput,
+    fluxen::graph::TextureId,
+    fluxen::graph::ObjectMarkerOutput,
 )> {
     let mut graph = RenderGraph::new();
     let input = graph
@@ -907,23 +905,23 @@ enum LabelReference<'a> {
 
 fn gpu_object_marker_contour_stream(
     image: ImageBuffer,
-    config: motionforge::graph::ObjectMarkerConfig,
+    config: fluxen::graph::ObjectMarkerConfig,
     first_point: [u32; 2],
     second_point: [u32; 2],
     mut label_reference: Option<LabelReference<'_>>,
 ) -> Result<(
     Vec<u8>,
-    Vec<motionforge::algorithms::StitchedContourRing>,
+    Vec<fluxen::algorithms::StitchedContourRing>,
     u32,
     u32,
 )> {
-    use motionforge::algorithms::{
+    use fluxen::algorithms::{
         ContourEdgeStitcher, ContourStitchBudget, ObjectContourLabelBandAssembler,
         add_object_contour_edge_page_to_graph,
     };
-    use motionforge::graph::ObjectMarkerNode;
-    use motionforge::prelude::{FrameDesc, TextureDesc, TextureUsage};
-    use motionforge::{BufferOutputStreamEvent, BufferRange, Timestamp};
+    use fluxen::graph::ObjectMarkerNode;
+    use fluxen::prelude::{FrameDesc, TextureDesc, TextureUsage};
+    use fluxen::{BufferOutputStreamEvent, BufferRange, Timestamp};
 
     const MAX_CORE_ROWS: u32 = 64;
     let width = image.width;
@@ -1282,19 +1280,19 @@ fn gpu_object_marker_contour_stream(
 }
 
 struct MarkerContourBandDrain<'a> {
-    gpu_page: &'a motionforge::algorithms::GpuObjectContourEdgePage,
+    gpu_page: &'a fluxen::algorithms::GpuObjectContourEdgePage,
     page_session: &'a mut GraphSession,
-    stitcher: &'a mut motionforge::algorithms::ContourEdgeStitcher,
-    page_texture: motionforge::TextureDesc,
+    stitcher: &'a mut fluxen::algorithms::ContourEdgeStitcher,
+    page_texture: fluxen::TextureDesc,
     image_extent: [u32; 2],
-    descriptor: motionforge::prelude::FrameDesc,
+    descriptor: fluxen::prelude::FrameDesc,
     next_output_y: u32,
 }
 
 impl MarkerContourBandDrain<'_> {
     fn drain(
         &mut self,
-        assembler: &mut motionforge::algorithms::ObjectContourLabelBandAssembler,
+        assembler: &mut fluxen::algorithms::ObjectContourLabelBandAssembler,
     ) -> Result<()> {
         while let Some(page) = assembler.next_page() {
             let page = page.map_err(|error| Error::InvalidArgument(error.to_string()))?;
@@ -1370,21 +1368,21 @@ fn gpu_label_contours(
     width: u32,
     height: u32,
     labels: &[u32],
-) -> Result<Vec<motionforge::algorithms::StitchedContourRing>> {
-    use motionforge::algorithms::{
+) -> Result<Vec<fluxen::algorithms::StitchedContourRing>> {
+    use fluxen::algorithms::{
         ContourEdgeStitcher, ContourStitchBudget, ObjectContourLabelPages,
         add_object_contour_edge_page_to_graph,
     };
-    use motionforge::{BufferRange, FrameDesc, Timestamp};
+    use fluxen::{BufferRange, FrameDesc, Timestamp};
 
     let (page_width, page_height) = (128_u32, 128_u32);
     let mut pages =
         ObjectContourLabelPages::new(width, height, page_width, page_height, labels, 1 << 20)
             .map_err(|error| Error::InvalidArgument(error.to_string()))?;
-    let page_texture = motionforge::TextureDesc::rgba8_2d(
+    let page_texture = fluxen::TextureDesc::rgba8_2d(
         page_width + 2,
         page_height + 2,
-        motionforge::TextureUsage::SAMPLED | motionforge::TextureUsage::COPY_DST,
+        fluxen::TextureUsage::SAMPLED | fluxen::TextureUsage::COPY_DST,
     );
     let mut graph = RenderGraph::new();
     let input = graph
@@ -1461,7 +1459,7 @@ fn draw_contour_overlay(
     width: u32,
     height: u32,
     mut pixels: Vec<u8>,
-    rings: &[motionforge::algorithms::StitchedContourRing],
+    rings: &[fluxen::algorithms::StitchedContourRing],
 ) -> Vec<u8> {
     const COLORS: [[u8; 3]; 2] = [[255, 32, 32], [32, 255, 96]];
     for (ring_index, ring) in rings.iter().enumerate() {

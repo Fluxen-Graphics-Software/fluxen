@@ -1,8 +1,8 @@
 #[path = "../support.rs"]
 mod support;
 
-use motionforge::graph::SobelNode;
-use motionforge::io::Result;
+use fluxen::graph::SobelNode;
+use fluxen::io::Result;
 
 fn main() -> Result<()> {
     support::run_sequence("sobel", |graph, input| {

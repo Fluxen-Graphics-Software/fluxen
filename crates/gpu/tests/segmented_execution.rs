@@ -1,8 +1,8 @@
-use motionforge_core::{
+use fluxen_core::{
     AlphaMode, ColorMetadata, ColorSpace, Extent, FrameDesc, PixelFormat, ResourceDimension,
     ScalarType, TensorLayout, TextureDesc, TextureUsage, Timestamp,
 };
-use motionforge_gpu::{
+use fluxen_gpu::{
     ComputePass, ExternalExecutionState, ExternalInferencePass, ExternalOperationIdentity,
     ExternalPassExecutor, ExternalResourceLease, ExternalTensorBinding, InferencePlacement,
     ProviderKind, ProviderPolicy, RenderGraph, SegmentedEvent, SegmentedExecutor, ShaderId,
@@ -55,7 +55,7 @@ fn rgba_tensor_descriptor() -> TensorDescriptor {
     }
 }
 
-fn graph(with_external: bool) -> motionforge_gpu::RenderPlan {
+fn graph(with_external: bool) -> fluxen_gpu::RenderPlan {
     let mut graph = RenderGraph::new();
     let texture = graph
         .create_texture(TextureDesc::rgba8_2d(
@@ -202,10 +202,10 @@ fn graphs_without_external_passes_keep_the_single_submit_fast_path() {
 fn trace_backend_encodes_tensor_conversion_in_canonical_step_order() {
     let mut graph = RenderGraph::new();
     let texture = graph
-        .import_texture(motionforge_core::TextureDesc::rgba8_2d(
+        .import_texture(fluxen_core::TextureDesc::rgba8_2d(
             1,
             1,
-            motionforge_core::TextureUsage::COPY_SRC,
+            fluxen_core::TextureUsage::COPY_SRC,
         ))
         .unwrap();
     let tensor = graph
@@ -224,7 +224,7 @@ fn trace_backend_encodes_tensor_conversion_in_canonical_step_order() {
         })
         .unwrap();
     let plan = graph.finish().unwrap();
-    let mut executor = motionforge_gpu::Executor::new(TraceBackend::new());
+    let mut executor = fluxen_gpu::Executor::new(TraceBackend::new());
     let _submission = executor.execute(&frame(), &plan).unwrap();
     assert!(matches!(
         executor.backend().events(),
@@ -258,7 +258,7 @@ struct LeaseCheckingExecutor {
 }
 
 impl ExternalPassExecutor for &mut LeaseCheckingExecutor {
-    type Error = motionforge_gpu::TraceError;
+    type Error = fluxen_gpu::TraceError;
 
     fn execute(
         &mut self,

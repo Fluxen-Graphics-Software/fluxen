@@ -1,7 +1,7 @@
 use std::{collections::VecDeque, time::Instant};
 
-use motionforge::advanced::EffectChain;
-use motionforge::{
+use fluxen::advanced::EffectChain;
+use fluxen::{
     AlphaMode, BrightnessContrast, BrightnessContrastEffect, ColorMetadata, ColorSpace, Executor,
     Exposure, ExposureEffect, Frame, FrameDesc, Gamma, GammaEffect, GaussianBlur,
     GaussianBlurEffect, GraphSession, ImageBuffer, Levels, LevelsEffect, LiftGammaGain,
@@ -97,7 +97,7 @@ fn build_plan(
     mut effects: EffectChain,
     descriptor: TextureDesc,
     input_size: usize,
-) -> (motionforge::RenderPlan, TextureId, TextureId) {
+) -> (fluxen::RenderPlan, TextureId, TextureId) {
     let mut graph = RenderGraph::new();
     let input = graph
         .import_texture(descriptor)

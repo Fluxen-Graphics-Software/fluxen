@@ -2,8 +2,8 @@
 
 use std::path::PathBuf;
 
-use motionforge::graph::{BlendNode, GraphNode};
-use motionforge::{
+use fluxen::graph::{BlendNode, GraphNode};
+use fluxen::{
     Blend, BlendMode, CachePaths, Error, Executor, FrameRate, FrameSequence, FrameSink,
     FrameStream, FrameWriter, Input, Output, RenderGraph, Result, SequenceFormat, TextureDesc,
     TextureUsage, WgpuBackend,
@@ -92,7 +92,7 @@ fn main() -> Result<()> {
         while executor
             .poll_submission(&mut submission)
             .map_err(|error| Error::InvalidArgument(error.to_string()))?
-            != motionforge::SubmissionStatus::Ready
+            != fluxen::SubmissionStatus::Ready
         {
             std::thread::yield_now();
         }
@@ -108,10 +108,10 @@ fn main() -> Result<()> {
         writer
             .as_mut()
             .expect("writer initialized before writing")
-            .write_envelope(&motionforge::FrameEnvelope::new(
+            .write_envelope(&fluxen::FrameEnvelope::new(
                 background_frame.index,
                 background_frame.pts_seconds,
-                motionforge::FramePayload::Packed(motionforge::PackedImage {
+                fluxen::FramePayload::Packed(fluxen::PackedImage {
                     pixels,
                     ..background.clone()
                 }),

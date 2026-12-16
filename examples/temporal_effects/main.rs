@@ -2,7 +2,7 @@
 
 use std::path::{Path, PathBuf};
 
-use motionforge::{
+use fluxen::{
     FrameEnvelope, FrameInterpolation, FramePayload, FrameRate, FrameSink, FrameWriter, Output,
     PackedImage, Result, RollingShutterCorrection, SequenceFormat, TemporalBlend, TemporalDenoise,
     interpolate_rgba8, rolling_shutter_rgba8, temporal_blend_rgba8, temporal_denoise_rgba8,
@@ -22,7 +22,7 @@ fn main() -> Result<()> {
         HEIGHT,
         TemporalBlend::new(0.65).expect("valid blend policy"),
     )
-    .map_err(|error| motionforge::Error::InvalidArgument(error.to_string()))?;
+    .map_err(|error| fluxen::Error::InvalidArgument(error.to_string()))?;
     let denoised = temporal_denoise_rgba8(
         &current,
         &history,
@@ -30,7 +30,7 @@ fn main() -> Result<()> {
         HEIGHT,
         TemporalDenoise::new(0.7, 0.08).expect("valid denoise policy"),
     )
-    .map_err(|error| motionforge::Error::InvalidArgument(error.to_string()))?;
+    .map_err(|error| fluxen::Error::InvalidArgument(error.to_string()))?;
     let interpolated = interpolate_rgba8(
         &history,
         &current,
@@ -38,14 +38,14 @@ fn main() -> Result<()> {
         HEIGHT,
         FrameInterpolation::new(0.5).expect("valid interpolation position"),
     )
-    .map_err(|error| motionforge::Error::InvalidArgument(error.to_string()))?;
+    .map_err(|error| fluxen::Error::InvalidArgument(error.to_string()))?;
     let rolling = rolling_shutter_rgba8(
         &current,
         WIDTH,
         HEIGHT,
         RollingShutterCorrection::new(8.0, 2.0, 0.8).expect("valid rolling-shutter model"),
     )
-    .map_err(|error| motionforge::Error::InvalidArgument(error.to_string()))?;
+    .map_err(|error| fluxen::Error::InvalidArgument(error.to_string()))?;
 
     write_sequence(&root, "temporal_effects/output/blend", &[blend])?;
     write_sequence(&root, "temporal_effects/output/denoise", &[denoised])?;
@@ -75,9 +75,9 @@ fn write_sequence(root: &Path, stem: &str, frames: &[Vec<u8>]) -> Result<()> {
                 WIDTH,
                 HEIGHT,
                 pixels.clone(),
-                motionforge::ColorMetadata {
-                    color_space: motionforge::ColorSpace::Srgb,
-                    alpha_mode: motionforge::AlphaMode::Straight,
+                fluxen::ColorMetadata {
+                    color_space: fluxen::ColorSpace::Srgb,
+                    alpha_mode: fluxen::AlphaMode::Straight,
                 },
             )?),
         )?)?;

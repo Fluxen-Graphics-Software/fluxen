@@ -8,7 +8,7 @@ use std::{
     time::{SystemTime, UNIX_EPOCH},
 };
 
-use motionforge::{
+use fluxen::{
     AlphaMode, ColorMetadata, ColorSpace, FrameRate, FrameSequence, FrameStream, ImageBuffer,
     Input, Sharpen, TextureDesc, TextureUsage,
     algorithms::{focus_stack_rgba8, sobel_rgba8, warp_rgba8_affine_to_extent},

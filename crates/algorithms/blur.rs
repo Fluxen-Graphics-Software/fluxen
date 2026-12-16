@@ -68,12 +68,12 @@ impl GaussianBlur {
             return Err(GraphError::UnsupportedTextureFormat { texture: input });
         }
 
-        let intermediate = graph.create_texture(motionforge_core::TextureDesc {
+        let intermediate = graph.create_texture(fluxen_core::TextureDesc {
             format: input_desc.format,
             usage: TextureUsage::SAMPLED | TextureUsage::STORAGE,
             ..input_desc
         })?;
-        let output = graph.create_texture(motionforge_core::TextureDesc {
+        let output = graph.create_texture(fluxen_core::TextureDesc {
             format: input_desc.format,
             usage: TextureUsage::SAMPLED | TextureUsage::STORAGE,
             ..input_desc
@@ -1164,7 +1164,7 @@ impl BilinearTranslationWarp {
         {
             return Err(GraphError::UnsupportedTextureFormat { texture: input });
         }
-        let output = graph.create_texture(motionforge_core::TextureDesc::rgba8_2d(
+        let output = graph.create_texture(fluxen_core::TextureDesc::rgba8_2d(
             input_desc.extent.width,
             input_desc.extent.height,
             TextureUsage::SAMPLED | TextureUsage::STORAGE,
@@ -1251,7 +1251,7 @@ impl AffineWarp {
         {
             return Err(GraphError::UnsupportedTextureFormat { texture: input });
         }
-        let output = graph.create_texture(motionforge_core::TextureDesc::rgba8_2d(
+        let output = graph.create_texture(fluxen_core::TextureDesc::rgba8_2d(
             output_extent.width,
             output_extent.height,
             TextureUsage::SAMPLED | TextureUsage::STORAGE,
@@ -1340,7 +1340,7 @@ impl ProjectiveWarp {
         {
             return Err(GraphError::UnsupportedTextureFormat { texture: input });
         }
-        let output = graph.create_texture(motionforge_core::TextureDesc::rgba8_2d(
+        let output = graph.create_texture(fluxen_core::TextureDesc::rgba8_2d(
             input_desc.extent.width,
             input_desc.extent.height,
             TextureUsage::SAMPLED | TextureUsage::STORAGE,
@@ -1396,7 +1396,7 @@ impl TranslationWarp {
         {
             return Err(GraphError::UnsupportedTextureFormat { texture: input });
         }
-        let output = graph.create_texture(motionforge_core::TextureDesc::rgba8_2d(
+        let output = graph.create_texture(fluxen_core::TextureDesc::rgba8_2d(
             input_desc.extent.width,
             input_desc.extent.height,
             TextureUsage::SAMPLED | TextureUsage::STORAGE,

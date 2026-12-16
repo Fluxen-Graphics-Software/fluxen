@@ -1,11 +1,11 @@
 use std::path::PathBuf;
 
-use motionforge::color::Curves;
-use motionforge::io::{
+use fluxen::color::Curves;
+use fluxen::io::{
     Error, FrameEnvelope, FrameRate, FrameSink, FrameWriter, ImageDocument, ImagePlane, Output,
     PackedImage, PlaneSelection, Result, SequenceFormat,
 };
-use motionforge::prelude::{AlphaMode, ColorMetadata, ColorSpace, FramePayload};
+use fluxen::prelude::{AlphaMode, ColorMetadata, ColorSpace, FramePayload};
 
 fn main() -> Result<()> {
     let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"));

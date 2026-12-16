@@ -1,16 +1,16 @@
-# MotionForge Target Architecture
+# Fluxen Target Architecture
 
 Status: accepted design baseline. The current Rust code is an experimental prototype and may
 be reorganized freely to match this document.
 
-MotionForge is a backend-independent execution framework for temporal image and video
+Fluxen is a backend-independent execution framework for temporal image and video
 processing. Its first product is a fast 2D video CLI, but its core resource and execution model
 must also support 3D textures, volumes, compute workloads, and future compositing operations.
 
-MotionForge is not a general computer-vision framework and is not a 3D game post-processing
+Fluxen is not a general computer-vision framework and is not a 3D game post-processing
 stack. It owns temporal processing semantics and a backend-neutral execution graph.
 
-The `motionforge` package is the sole application-facing crate. The other workspace packages are
+The `fluxen` package is the sole application-facing crate. The other workspace packages are
 private implementation layers behind its re-exports; CLI code, examples, and downstream users do
 not depend on those package names directly. The project is pre-1.0 with no published release, so
 the application-facing API may take breaking steps when they remove a compatibility layer or
@@ -52,7 +52,7 @@ untested adapters.
 The proposed scientific-imaging desktop host and its subsystem boundaries are documented in the
 [Scientific Imaging Workbench architecture set](architecture/index.md). Those documents separate
 application responsibilities (documents, undo, node packages, camera acquisition and ruler
-calibration) from MotionForge graph and execution contracts. They do not claim that proposed host
+calibration) from Fluxen graph and execution contracts. They do not claim that proposed host
 features are implemented.
 
 ## Target workspace
@@ -60,19 +60,19 @@ features are implemented.
 The existing workspace may be renamed and split. The target package layout is:
 
 ```text
-motionforge-core       semantic data model, formats, spatial descriptors, timestamps, errors
-motionforge-graph      logical resources, passes, RenderGraph, RenderPlan, validation
-motionforge-backend    Backend trait, Executor contract, capabilities, tickets, custom passes
-motionforge-wgpu       stock wgpu backend, pools, shader/pipeline cache, async transfers
-motionforge-metal      native macOS Metal backend and MSL escape hatch
-motionforge-algorithms reusable GPU algorithms and WGSL, independent of the wgpu implementation
-motionforge-effects    temporal effect nodes and advanced unary adapters
-motionforge-io         FFmpeg and image/video transport adapters
-motionforge-cli        CLI, configuration, backend selection, input/output orchestration
+fluxen-core       semantic data model, formats, spatial descriptors, timestamps, errors
+fluxen-graph      logical resources, passes, RenderGraph, RenderPlan, validation
+fluxen-backend    Backend trait, Executor contract, capabilities, tickets, custom passes
+fluxen-wgpu       stock wgpu backend, pools, shader/pipeline cache, async transfers
+fluxen-metal      native macOS Metal backend and MSL escape hatch
+fluxen-algorithms reusable GPU algorithms and WGSL, independent of the wgpu implementation
+fluxen-effects    temporal effect nodes and advanced unary adapters
+fluxen-io         FFmpeg and image/video transport adapters
+fluxen-cli        CLI, configuration, backend selection, input/output orchestration
 ```
 
-The first implementation may keep `motionforge-graph` and `motionforge-backend` in the current
-`motionforge-gpu` package if splitting them would slow down the vertical slice. The dependency
+The first implementation may keep `fluxen-graph` and `fluxen-backend` in the current
+`fluxen-gpu` package if splitting them would slow down the vertical slice. The dependency
 direction is mandatory even if the physical crate split is postponed:
 
 ```text
@@ -83,7 +83,7 @@ core ← graph ← backend ← wgpu
   └──── io ────────────┘
 ```
 
-`motionforge-core` must not depend on IO. The public facade may offer optional convenience
+`fluxen-core` must not depend on IO. The public facade may offer optional convenience
 features, but the default core build must remain lightweight and backend-neutral.
 
 Image-sequence transport accepts either an explicit `FrameRate` or `FrameRateSpec::Auto`. Auto
@@ -265,7 +265,7 @@ shader-storage or render usages to textures.
 
 ## Scientific dataset boundary
 
-The scientific data track uses `motionforge-science` for adapter-independent dataset metadata and
+The scientific data track uses `fluxen-science` for adapter-independent dataset metadata and
 chunk scheduling. `DatasetDesc` is a logical descriptor over canonical `T,C,Z,Y,X` axes and owns
 neither a full-frame buffer nor a backend handle. `ChunkShape`, `ChunkCoord`, and `ChunkBounds`
 describe clipped requests; `ChunkReader` and `ChunkWriter` are the only payload transport
@@ -280,7 +280,7 @@ budget is a contract and must not be implemented by allocating a full dataset on
 Spatial overlap is represented separately from multidimensional chunk coordinates. Label tiles use
 global 2D bounds and deterministic union-find reconciliation; canonical IDs are assigned by the
 first global pixel coordinate, so tile arrival order cannot change object identity. Optional
-`motionforge-io` OME adapters translate file metadata into these contracts rather than leaking
+`fluxen-io` OME adapters translate file metadata into these contracts rather than leaking
 parser or storage types into the facade. The initial OME-TIFF subset is multi-IFD uncompressed
 `uint16` grayscale with `XYZCT` OME-XML; its logical read chunk is one `Y,X` plane because TIFF
 does not preserve `ChunkShape`. The initial OME-Zarr subset is one-scale, uncompressed C-order
@@ -293,7 +293,7 @@ contract.
 
 ## Scientific workflow boundary
 
-`motionforge-science` also owns the deterministic host-reference workflow contracts layered over
+`fluxen-science` also owns the deterministic host-reference workflow contracts layered over
 the S1 values. Segmentation metrics operate on same-extent binary masks: Dice and IoU score two
 empty masks as `1.0` and exactly one empty mask as `0.0`; boundary F1 uses four-neighbour
 foreground boundaries and an inclusive tolerance in physical units; Hausdorff is zero for two
@@ -408,7 +408,7 @@ Portable effect authors normally use the public `EffectNode` and `EffectContext`
 context exposes validated unary shader dispatch, typed-bytes parameters, and graph-local output
 creation without requiring direct access to backend objects. `ShaderEffect` registers WGSL in the
 neutral plan; the selected backend owns compilation and pipeline caching. Direct `RenderGraph`
-construction is part of the public `motionforge::graph` namespace, including for multi-pass or
+construction is part of the public `fluxen::graph` namespace, including for multi-pass or
 unusual graph effects. The advanced facade namespace remains for custom execution and backend/host
 integrations that need a distinct runtime boundary. A `ShaderPass` can declare auxiliary sampled
 resources for temporal history, masks, or
@@ -457,10 +457,10 @@ explicitly registered native shader sources are accepted. Hosts and algorithms c
 query before selecting a format or binding shape. The trait provides a conservative default so
 adding the query does not break existing third-party backend implementations.
 
-`TraceBackend` is exposed through `motionforge::testing` for deterministic contract tests. It
+`TraceBackend` is exposed through `fluxen::testing` for deterministic contract tests. It
 records frame, pass, and submission boundaries without allocating a GPU resource. The native
 Metal backend is an optional macOS implementation that validates the same executor contract through
-`motionforge-metal-sys`, a narrow Objective-C++ C ABI bridge. Rust owns graph orchestration and
+`fluxen-metal-sys`, a narrow Objective-C++ C ABI bridge. Rust owns graph orchestration and
 resource lifetimes while the bridge owns Metal objects. WGSL is translated to MSL through Naga by
 default, while explicit native MSL registration remains an escape hatch for tuned kernels.
 
@@ -568,8 +568,8 @@ but that policy belongs to the runtime/application layer.
 
 ## Algorithms and shaders
 
-`motionforge-algorithms` contains semantic algorithms and their shader assets. It may depend on
-the neutral backend contract but not on `motionforge-wgpu` for its normal path.
+`fluxen-algorithms` contains semantic algorithms and their shader assets. It may depend on
+the neutral backend contract but not on `fluxen-wgpu` for its normal path.
 
 Initial order:
 
@@ -600,7 +600,7 @@ lazy. Shader source replacement invalidates dependent pipeline entries.
 
 ## IO and CLI boundary
 
-`motionforge-io` converts video/image sources into canonical host frames and writes outputs. Its
+`fluxen-io` converts video/image sources into canonical host frames and writes outputs. Its
 optional scientific adapters convert OME metadata and scalar payloads into `ScientificDatasetFile`
 without introducing a GPU handle. It does not know how a GPU pass works. Upload is represented as
 an explicit graph operation so the runtime can batch and overlap transfers.
@@ -626,11 +626,11 @@ explicit image planes, channel names/roles, pixel formats, color/alpha metadata,
 layer ordering for EXR and future professional containers. A document-to-packed conversion is
 explicit and may discard layers, channels, precision, or metadata. The EXR adapter must not route
 HDR or multi-layer data through the RGBA8 FFmpeg path. Decoder/writer implementations remain
-private behind `motionforge` re-exports, and the enum branch occurs at the IO/GPU boundary before
+private behind `fluxen` re-exports, and the enum branch occurs at the IO/GPU boundary before
 specialized processing paths.
 
 The first implementation slice ships `ImageDocument` through `FrameEnvelope` with
-`FramePayload::{Packed, Document}`. Because MotionForge has no published release, the envelope is
+`FramePayload::{Packed, Document}`. Because Fluxen has no published release, the envelope is
 the only stream and sink transport. The obsolete packed `Frame` compatibility adapter was removed
 before stabilization. Packed caches and FFmpeg writers explicitly reject document payloads until
 dedicated document sinks exist.
@@ -659,7 +659,7 @@ RGBA8 host frame
 ```
 
 It must exercise `FrameDesc`, logical texture IDs, graph construction, plan validation,
-`Executor<motionforge_wgpu::WgpuBackend>`, one encoder per frame slot, submission completion,
+`Executor<fluxen_wgpu::WgpuBackend>`, one encoder per frame slot, submission completion,
 pipeline caching, and
 transient resource reuse. If this slice exposes a bad abstraction, the baseline is revised
 before temporal effects are added.

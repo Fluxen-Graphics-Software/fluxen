@@ -2,11 +2,11 @@
 
 use std::{collections::HashMap, fmt, fs::File, io::Read, path::Path};
 
-use motionforge::BufferId;
-use motionforge::graph::{
+use fluxen::BufferId;
+use fluxen::graph::{
     Access, BlendMaskFit, BufferBinding, MixedComputePass, RenderGraph, ShaderId, TextureId,
 };
-use motionforge::prelude::{BufferDesc, BufferUsage, Extent, TextureDesc, TextureUsage};
+use fluxen::prelude::{BufferDesc, BufferUsage, Extent, TextureDesc, TextureUsage};
 
 use crate::filtergraph::{BlendSettings, FilterGraph};
 
@@ -215,7 +215,7 @@ fn upload_words(graph: &mut RenderGraph, data: Vec<u8>) -> Result<BufferId> {
     Ok(buffer)
 }
 
-fn graph_error(error: motionforge::graph::GraphError) -> LabelMatteError {
+fn graph_error(error: fluxen::graph::GraphError) -> LabelMatteError {
     LabelMatteError(format!("categorical matte graph: {error}"))
 }
 
@@ -281,8 +281,8 @@ fn append_axis(lookup: &mut Vec<u8>, source: u32, output: u32, offset: i32, scal
 #[cfg(test)]
 mod tests {
     use super::*;
-    use motionforge::algorithms::{Blend, BlendMode};
-    use motionforge::graph::{BlendNode, Pass};
+    use fluxen::algorithms::{Blend, BlendMode};
+    use fluxen::graph::{BlendNode, Pass};
 
     #[test]
     fn categorical_matte_plan_preserves_typed_labels_and_binds_native_blend() {

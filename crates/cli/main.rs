@@ -76,6 +76,26 @@ use args::{
 };
 use clap::{CommandFactory, Parser};
 use filtergraph::{FilterGraph, FilterOperation};
+use fluxen::advanced::EffectChain;
+use fluxen::effects::{GaussianBlurEffect, SobelEffect};
+use fluxen::graph::{
+    Executor, GraphParameterId, GraphParameterSnapshot, GraphParameterType, GraphParameterUpdate,
+    GraphParameterValue, GraphPreviewCache, GraphPreviewGeometry, GraphPreviewRequest,
+    OutputBinding, OutputResource, RenderGraph,
+};
+use fluxen::io::{
+    CachePaths, Error, FrameEnvelope, FramePayload, FrameRate, FrameRateSpec, FrameSequence,
+    FrameStream, Input, Output, PackedImage, PixelFormat as IoPixelFormat, SequenceFormat,
+    VideoCodec, read_still_rgba8,
+};
+use fluxen::prelude::{
+    AlphaMode, BufferRange, ColorMetadata, ColorSpace, FrameDesc, ImageBuffer, Result, Timestamp,
+};
+use fluxen::wgpu::WgpuBackend;
+use fluxen::{
+    CancellationToken, GraphOutputBatch, GraphOutputValue, GraphOutputs, GraphSession,
+    GraphSessionInput, KnownPayloadBudget, OutputReadbackRegion, Roi,
+};
 use graph_build::{
     BlendMatteBinding, GraphBuildError, ObjectMarkerBufferKind, ObjectMarkerBufferOutput,
     PanoramaLayoutOutput, PreviewGraphInput, RenderGraphBuild, build_render_graph_with_options,
@@ -84,26 +104,6 @@ use graph_build::{
 use graph_document::{GraphDocument, NodeId};
 use headless_progress::{HeadlessProgress, RenderPhase, RenderProgress};
 use keyframes::{AnimationSet, LENS_FLARE_SOURCE_X_PARAM_ID, LENS_FLARE_SOURCE_Y_PARAM_ID};
-use motionforge::advanced::EffectChain;
-use motionforge::effects::{GaussianBlurEffect, SobelEffect};
-use motionforge::graph::{
-    Executor, GraphParameterId, GraphParameterSnapshot, GraphParameterType, GraphParameterUpdate,
-    GraphParameterValue, GraphPreviewCache, GraphPreviewGeometry, GraphPreviewRequest,
-    OutputBinding, OutputResource, RenderGraph,
-};
-use motionforge::io::{
-    CachePaths, Error, FrameEnvelope, FramePayload, FrameRate, FrameRateSpec, FrameSequence,
-    FrameStream, Input, Output, PackedImage, PixelFormat as IoPixelFormat, SequenceFormat,
-    VideoCodec, read_still_rgba8,
-};
-use motionforge::prelude::{
-    AlphaMode, BufferRange, ColorMetadata, ColorSpace, FrameDesc, ImageBuffer, Result, Timestamp,
-};
-use motionforge::wgpu::WgpuBackend;
-use motionforge::{
-    CancellationToken, GraphOutputBatch, GraphOutputValue, GraphOutputs, GraphSession,
-    GraphSessionInput, KnownPayloadBudget, OutputReadbackRegion, Roi,
-};
 use run_output::{RunOutput, RunOutputGroup};
 use run_report::{GraphSummary, HostStage, RunErrorCode, RunMeasurements, RunReport, RunStatus};
 use sha2::{Digest, Sha256};
@@ -215,7 +215,7 @@ impl GraphOutputWriters<'_> {
     fn graph_outputs(
         &mut self,
         graph: &FilterGraph,
-        output_textures: &HashMap<String, motionforge::TextureId>,
+        output_textures: &HashMap<String, fluxen::TextureId>,
         panorama_layouts: &[PanoramaLayoutOutput],
     ) -> Result<GraphOutputs> {
         let labels = self
@@ -336,7 +336,7 @@ impl GraphOutputWriters<'_> {
     fn finish_and_publish_audio(
         &mut self,
         job: &AudioJob,
-        window: motionforge::io::AudioCopyWindow,
+        window: fluxen::io::AudioCopyWindow,
         cancellation: Option<&CancellationToken>,
     ) -> Result<()> {
         match &mut self.outputs {
@@ -3052,7 +3052,7 @@ struct BenchmarkGraphRun<'a, 'measurements> {
     sources: &'a mut [GraphInputSource],
     sampler: Option<&'a mut TimestampSampler>,
     animation: Option<&'a BoundAnimation<'a>>,
-    extents: &'a [motionforge::Extent],
+    extents: &'a [fluxen::Extent],
     session: &'a mut GraphSession,
     writer: &'a mut GraphOutputWriters<'measurements>,
     cancellation: Option<&'a CancellationToken>,
@@ -3538,7 +3538,7 @@ fn bind_animation_parameters<'a>(
     graph: &RenderGraph,
     graph_spec: &FilterGraph,
     node_ids: &[NodeId],
-    output_textures: &HashMap<String, motionforge::TextureId>,
+    output_textures: &HashMap<String, fluxen::TextureId>,
     tracks: &'a AnimationSet,
 ) -> Result<BoundAnimation<'a>> {
     if node_ids.len() != graph_spec.nodes.len() {
@@ -4207,7 +4207,7 @@ fn resolve_audio_job(
                 })
                 .collect::<Result<Vec<_>>>()?;
             for destination in destinations {
-                motionforge::io::validate_audio_mix_inputs(&sources, destination)?;
+                fluxen::io::validate_audio_mix_inputs(&sources, destination)?;
             }
             return Ok(Some(AudioJob::Mix(sources)));
         }
@@ -4232,7 +4232,7 @@ fn resolve_audio_job(
         AudioRoute::Primary => None,
     };
     if let Some(path) = path.filter(|path| path.is_file())
-        && motionforge::io::has_audio_stream(path)?
+        && fluxen::io::has_audio_stream(path)?
     {
         return Ok(Some(AudioJob::Copy(path.to_path_buf())));
     }
@@ -4788,17 +4788,12 @@ fn run_graph_with_outputs_control(
     let finished = if let Some(job) = audio_job {
         let input_origin = audio_start;
         let window = if let Some(end) = timed_video_end {
-            motionforge::io::AudioCopyWindow::new(input_origin, input_origin, end - input_origin)?
+            fluxen::io::AudioCopyWindow::new(input_origin, input_origin, end - input_origin)?
         } else {
             let rate = output_rate.ok_or_else(|| {
                 Error::InvalidArgument("audio copy requires a known video output frame rate".into())
             })?;
-            motionforge::io::AudioCopyWindow::with_cfr_duration(
-                input_origin,
-                0.0,
-                rate,
-                frame_count,
-            )?
+            fluxen::io::AudioCopyWindow::with_cfr_duration(input_origin, 0.0, rate, frame_count)?
         };
         output_writers.finish_and_publish_audio(&job, window, control.cancellation)
     } else {
@@ -5095,7 +5090,7 @@ const MAX_TRANSFER_BYTES: u64 = 1024 * 1024 * 1024;
 fn select_still_artifact_outputs<'a>(
     graph: &FilterGraph,
     render_graph: &RenderGraph,
-    textures: &HashMap<String, motionforge::TextureId>,
+    textures: &HashMap<String, fluxen::TextureId>,
     panorama_layouts: &[PanoramaLayoutOutput],
     typed: &'a [ObjectMarkerBufferOutput],
 ) -> Result<SelectedStillArtifacts<'a>> {
@@ -5139,7 +5134,7 @@ fn select_still_artifact_outputs<'a>(
                 ))
             })?;
             if descriptor.format != IoPixelFormat::Rgba8
-                || descriptor.dimension != motionforge::prelude::ResourceDimension::D2
+                || descriptor.dimension != fluxen::prelude::ResourceDimension::D2
             {
                 return Err(Error::InvalidArgument(format!(
                     "mapped image {output_label:?} must be a 2D RGBA8 texture"
@@ -5881,7 +5876,7 @@ fn graph_outputs_for_mapped_textures(
     graph: &FilterGraph,
     labels: &[String],
     binding_prefix: &str,
-    output_textures: &HashMap<String, motionforge::TextureId>,
+    output_textures: &HashMap<String, fluxen::TextureId>,
     panorama_layouts: &[PanoramaLayoutOutput],
 ) -> Result<MappedGraphOutputParts> {
     if labels.is_empty() {
@@ -6182,7 +6177,7 @@ fn validate_synchronized_frames(
     graph: &FilterGraph,
     frames: &[Option<FrameEnvelope>],
     sources: &[GraphInputSource],
-    reference_extents: Option<&[motionforge::Extent]>,
+    reference_extents: Option<&[fluxen::Extent]>,
     require_lockstep: bool,
 ) -> Result<()> {
     let primary = frames
@@ -6364,7 +6359,7 @@ fn process_graph_frames(
 
 #[cfg(test)]
 fn write_processed(
-    processed: motionforge::ProcessedFrame,
+    processed: fluxen::ProcessedFrame,
     writer: &mut RunOutput,
     progress: &mut RenderProgress,
     report: &mut dyn FnMut(RenderProgress),
@@ -6406,7 +6401,7 @@ fn run_passthrough(
         input_audio_path(&input)
             .filter(|path| path.is_file())
             .map(|path| {
-                motionforge::io::has_audio_stream(path)
+                fluxen::io::has_audio_stream(path)
                     .map(|has_audio| has_audio.then(|| path.to_path_buf()))
             })
             .transpose()?
@@ -6458,7 +6453,7 @@ fn run_passthrough(
     progress.phase = RenderPhase::Publishing;
     report(progress);
     if let Some((source, rate)) = audio {
-        let window = motionforge::io::AudioCopyWindow::with_cfr_duration(
+        let window = fluxen::io::AudioCopyWindow::with_cfr_duration(
             input_origin,
             0.0,
             rate,
@@ -6581,7 +6576,7 @@ fn graph_output(
             "png" => {
                 return Ok(Output::Image {
                     path: path.to_path_buf(),
-                    format: motionforge::io::StillImageFormat::Png,
+                    format: fluxen::io::StillImageFormat::Png,
                 });
             }
             "jpg" | "jpeg" | "tga" | "webp" => {
@@ -6644,7 +6639,7 @@ fn run_exr(
     output: std::path::PathBuf,
     effect_args: EffectArgs,
 ) -> Result<()> {
-    let mut document = motionforge::ImageDocument::read(&input)?;
+    let mut document = fluxen::ImageDocument::read(&input)?;
     let channel_names = channels
         .split(',')
         .filter(|channel| !channel.is_empty())
@@ -6654,7 +6649,7 @@ fn run_exr(
             "EXR channels must contain at least one name".into(),
         ));
     }
-    let selection = motionforge::PlaneSelection::new(layer, channel_names);
+    let selection = fluxen::PlaneSelection::new(layer, channel_names);
     let plane = document.select_plane(selection.clone())?;
     if effect_args.sobel {
         return Err(Error::InvalidArgument(
@@ -6706,7 +6701,7 @@ fn run_exr(
         .backend_mut()
         .readback_rgba32_float(output_texture, document.width, document.height)
         .map_err(|error| Error::InvalidArgument(format!("EXR GPU readback failed: {error}")))?;
-    let processed = motionforge::ImagePlane::from_rgba32_float_bytes(
+    let processed = fluxen::ImagePlane::from_rgba32_float_bytes(
         document.width,
         document.height,
         selection.channels.clone(),
@@ -6763,12 +6758,12 @@ fn parse_frame_rate(value: &str) -> Result<FrameRateSpec> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use motionforge::ProcessedFrame;
-    use motionforge::algorithms::{Blend, BlendMode, Exposure, blend_rgba8, exposure_rgba8};
-    use motionforge::graph::GraphOutputs;
-    use motionforge::io::{FrameSink, FrameWriter};
-    use motionforge::prelude::{FrameDesc, TextureDesc, TextureUsage, Timestamp};
-    use motionforge::{GraphOutputValue, GraphSessionInput, sobel_rgba8};
+    use fluxen::ProcessedFrame;
+    use fluxen::algorithms::{Blend, BlendMode, Exposure, blend_rgba8, exposure_rgba8};
+    use fluxen::graph::GraphOutputs;
+    use fluxen::io::{FrameSink, FrameWriter};
+    use fluxen::prelude::{FrameDesc, TextureDesc, TextureUsage, Timestamp};
+    use fluxen::{GraphOutputValue, GraphSessionInput, sobel_rgba8};
     use std::collections::VecDeque;
     use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -6921,7 +6916,7 @@ mod tests {
         );
     }
 
-    fn selected_output(name: &str, texture: motionforge::TextureId) -> GraphOutputs {
+    fn selected_output(name: &str, texture: fluxen::TextureId) -> GraphOutputs {
         GraphOutputs::try_new(vec![OutputBinding::new(
             name,
             OutputResource::Texture(texture),
@@ -6929,7 +6924,7 @@ mod tests {
         .unwrap()
     }
 
-    fn next_preview_batch(session: &mut GraphSession) -> motionforge::GraphOutputBatch {
+    fn next_preview_batch(session: &mut GraphSession) -> fluxen::GraphOutputBatch {
         loop {
             if let Some(batch) = session.poll_outputs_completed().unwrap() {
                 return batch;
@@ -7360,9 +7355,8 @@ mod tests {
         assert!(preview.timings.submit_readback.is_some());
         assert!(preview.timings.combined_still_render.is_none());
         let config =
-            motionforge::algorithms::Blend::new(motionforge::algorithms::BlendMode::Normal, 1.0)
-                .unwrap();
-        let expected = motionforge::algorithms::blend_rgba8(&primary, &still, 17, 13, config)
+            fluxen::algorithms::Blend::new(fluxen::algorithms::BlendMode::Normal, 1.0).unwrap();
+        let expected = fluxen::algorithms::blend_rgba8(&primary, &still, 17, 13, config)
             .expect("CPU Blend oracle should accept preview fixtures");
         assert_preview_pixels(&preview.pixels, &expected, "still-image TUI Blend preview");
 
@@ -7453,8 +7447,7 @@ mod tests {
             )
         };
         let config =
-            motionforge::algorithms::Blend::new(motionforge::algorithms::BlendMode::Normal, 1.0)
-                .unwrap();
+            fluxen::algorithms::Blend::new(fluxen::algorithms::BlendMode::Normal, 1.0).unwrap();
         assert!(run(2).unwrap_err().contains("past the end of input"));
         for ordinal in [1, 0, 1] {
             let preview = match run(ordinal) {
@@ -7471,14 +7464,9 @@ mod tests {
             assert_eq!((preview.width, preview.height), (17, 13));
             assert_eq!(preview.frame_index, ordinal);
             assert_eq!(preview.timestamp_seconds, ordinal as f64 / 4.0);
-            let expected = motionforge::algorithms::blend_rgba8(
-                &frames[ordinal as usize],
-                &still,
-                17,
-                13,
-                config,
-            )
-            .unwrap();
+            let expected =
+                fluxen::algorithms::blend_rgba8(&frames[ordinal as usize], &still, 17, 13, config)
+                    .unwrap();
             assert_preview_pixels(&preview.pixels, &expected, "video cursor still broadcast");
         }
         let stats = source_cache
@@ -8526,16 +8514,10 @@ mod tests {
         assert_eq!(preview.frame_index, 1);
         assert_eq!(preview.timestamp_seconds, 0.04);
         let config =
-            motionforge::algorithms::Blend::new(motionforge::algorithms::BlendMode::Normal, 1.0)
-                .unwrap();
-        let expected = motionforge::algorithms::blend_rgba8(
-            &base_frames[1],
-            &overlay_frames[1],
-            17,
-            13,
-            config,
-        )
-        .expect("CPU Blend oracle should accept matching sequence frames");
+            fluxen::algorithms::Blend::new(fluxen::algorithms::BlendMode::Normal, 1.0).unwrap();
+        let expected =
+            fluxen::algorithms::blend_rgba8(&base_frames[1], &overlay_frames[1], 17, 13, config)
+                .expect("CPU Blend oracle should accept matching sequence frames");
         assert_preview_pixels(
             &preview.pixels,
             &expected,

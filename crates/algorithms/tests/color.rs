@@ -1,4 +1,4 @@
-use motionforge_algorithms::{
+use fluxen_algorithms::{
     BrightnessContrast, ColorGrade, ColorProfile, ColorRange, ColorTransform, Curves, Exposure,
     Gamma, HueRotate, Levels, LiftGammaGain, Lut3d, Saturation, Sharpen, TransferFunction,
     Vibrance, WhiteBalance, brightness_contrast_rgba8, color_grade_rgba8,

@@ -1,6 +1,6 @@
 [package]
-name = "motionforge-cli"
-description = "Command line front end for MotionForge."
+name = "fluxen-cli"
+description = "Command line front end for Fluxen."
 version.workspace = true
 edition.workspace = true
 license.workspace = true
@@ -20,10 +20,10 @@ test = false
 
 [features]
 default = ["media"]
-media = ["motionforge/ffmpeg"]
+media = ["fluxen/ffmpeg"]
 native-png = ["dep:png"]
-onnx = ["motionforge/onnx"]
-scientific = ["motionforge/scientific"]
+onnx = ["fluxen/onnx"]
+scientific = ["fluxen/scientific"]
 
 [dependencies]
 clap.workspace = true
@@ -34,7 +34,7 @@ image = { version = "0.25", default-features = false }
 serde.workspace = true
 serde_json.workspace = true
 sha2 = "0.10"
-motionforge = { path = "../motionforge", version = "0.1.0", default-features = false, features = ["wgpu"] }
+fluxen = { path = "../fluxen", version = "0.1.0", default-features = false, features = ["wgpu"] }
 png = { version = "0.18", optional = true }
 
 [target.'cfg(any(target_os = "linux", target_vendor = "apple"))'.dependencies]

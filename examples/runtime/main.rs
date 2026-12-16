@@ -2,7 +2,7 @@
 
 use std::{fs, path::PathBuf};
 
-use motionforge::{
+use fluxen::{
     CachePaths, CancellationToken, Error, FrameRate, FrameRateSpec, FrameSequence, FrameSink,
     FrameStream, FrameWriter, Input, Output, Progress, Result, SequenceFormat,
 };

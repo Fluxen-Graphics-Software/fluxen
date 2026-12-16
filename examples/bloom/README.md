@@ -3,11 +3,11 @@
 Run from the workspace root with the existing FFmpeg and GPU prerequisites.
 
 ```sh
-python3 scripts/run_with_timeout.py --timeout-seconds 300 -- cargo run -p motionforge-examples --bin bloom
+python3 scripts/run_with_timeout.py --timeout-seconds 300 -- cargo run -p fluxen-examples --bin bloom
 ```
 
 This executable generates two deterministic RGBA8 fixtures and renders each variant through the
-public MotionForge facade. It uses a linear luminance threshold of 0.5 and a linear intensity
+public Fluxen facade. It uses a linear luminance threshold of 0.5 and a linear intensity
 of 1.5.
 
 | Output | Radius | Knee | What to inspect |

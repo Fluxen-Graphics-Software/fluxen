@@ -7,7 +7,7 @@ use std::{
     time::Instant,
 };
 
-use motionforge::{
+use fluxen::{
     FrameDesc, FrameEnvelope, FramePayload, FrameRate, FrameSequence, FrameSink, FrameStream,
     FrameWriter, ImageBuffer, Input, Output, SequenceFormat, TextureDesc, TextureUsage,
     graph::{Executor, MultifocusNode, RenderGraph},
@@ -91,7 +91,7 @@ fn main() -> Result<(), Box<dyn Error>> {
         &FrameDesc {
             image: source_desc,
             color: source_color,
-            timestamp: motionforge::Timestamp(0.0),
+            timestamp: fluxen::Timestamp(0.0),
             index: 0,
         },
         &plan,
@@ -101,7 +101,7 @@ fn main() -> Result<(), Box<dyn Error>> {
         output.extent.width,
         output.extent.height,
     )?;
-    while executor.poll_submission(&mut submission)? != motionforge::SubmissionStatus::Ready {}
+    while executor.poll_submission(&mut submission)? != fluxen::SubmissionStatus::Ready {}
     let gpu_elapsed = start.elapsed();
 
     let mut writer = FrameWriter::open(Output::Sequence {
@@ -117,7 +117,7 @@ fn main() -> Result<(), Box<dyn Error>> {
             pixels,
             width: output.extent.width,
             height: output.extent.height,
-            pixel_format: motionforge::PixelFormat::Rgba8,
+            pixel_format: fluxen::PixelFormat::Rgba8,
             color: output.color,
         }),
     )?)?;
@@ -196,7 +196,7 @@ fn run_cli_multifocus(root: &Path) -> Result<(), Box<dyn Error>> {
 
 fn write_manifest(
     path: &Path,
-    registrations: &[motionforge::graph::MultifocusRegistration],
+    registrations: &[fluxen::graph::MultifocusRegistration],
     width: u32,
     height: u32,
 ) -> Result<(), Box<dyn Error>> {

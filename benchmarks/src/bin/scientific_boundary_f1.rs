@@ -1,7 +1,7 @@
 use std::hint::black_box;
 use std::time::{Duration, Instant};
 
-use motionforge::scientific::{BinaryMask, metrics::MetricConfig, metrics::boundary_f1};
+use fluxen::scientific::{BinaryMask, metrics::MetricConfig, metrics::boundary_f1};
 
 const WARMUPS: usize = 1;
 const SAMPLES: usize = 3;

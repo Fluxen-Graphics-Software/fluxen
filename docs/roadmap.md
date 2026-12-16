@@ -1,4 +1,4 @@
-# MotionForge Implementation Roadmap
+# Fluxen Implementation Roadmap
 
 ## Autonomous roadmap 1–6 progress
 
@@ -16,7 +16,7 @@ crates.io packaging currently requires unpublished sibling crates and no hosted 
 configured. This is not a published-release readiness claim; packaging and hosted CI remain open gates.
 
 This roadmap describes the implementation path from the current GPU video library to a
-reusable engine for professional ImageJ/Nuke-like applications. MotionForge remains an engine
+reusable engine for professional ImageJ/Nuke-like applications. Fluxen remains an engine
 and library, not a GUI application or a scene-based game engine.
 
 Every phase must produce a runnable artifact, focused tests, and a measurable contract. A phase
@@ -25,7 +25,7 @@ performance claim requires a benchmark or instrumentation evidence.
 
 ## Product boundary
 
-MotionForge owns:
+Fluxen owns:
 
 - backend-neutral resources, graphs, scheduling, and effect contracts;
 - 2D images, frame sequences, temporal history, masks, fields, volumes, and LUTs;
@@ -33,7 +33,7 @@ MotionForge owns:
 - streaming IO adapters and a headless CLI;
 - extension points for Rust effects and portable shader effects.
 
-MotionForge does not own in the initial product:
+Fluxen does not own in the initial product:
 
 - windows, widgets, node editors, or application state management;
 - cameras, meshes, materials, G-buffers, or a game-engine renderer;
@@ -42,14 +42,14 @@ MotionForge does not own in the initial product:
   measurement workflows;
 - a proprietary plugin ABI before the graph and resource contracts stabilize.
 
-The eventual professional application can be built above MotionForge:
+The eventual professional application can be built above Fluxen:
 
 ```text
 GUI / batch service / CLI
             |
 document + node graph + parameters + undo/redo
             |
-MotionForge execution engine
+Fluxen execution engine
             |
 RenderGraph -> RenderPlan -> Executor<Backend>
             |
@@ -58,7 +58,7 @@ wgpu / future Metal / future CPU / future WASM
 
 ## Working rules
 
-1. Public application code depends only on `motionforge`.
+1. Public application code depends only on `fluxen`.
 2. Neutral crates do not depend on wgpu, FFmpeg, window systems, or platform APIs.
 3. Effects declare graph work; they never submit, wait, or allocate backend resources directly.
 4. Every public effect has a deterministic reference path or a reproducible fixture.
@@ -86,13 +86,13 @@ Already implemented:
   conversion, and the first standalone professional tone-curve effect.
 
 The current implementation is still a vertical-slice prototype. APIs may be reorganized while
-preserving the application-facing `motionforge` facade.
+preserving the application-facing `fluxen` facade.
 
 ### Multifocus foundation
 
 The graph supports multiscale GPU focus fusion for arbitrary-size stacks of same-size, pre-aligned
 RGBA8 frames. The complete registered operation is now available through
-`motionforge::graph::MultifocusNode` and `RenderGraph::attach`. The node accepts owned `ImageBuffer`
+`fluxen::graph::MultifocusNode` and `RenderGraph::attach`. The node accepts owned `ImageBuffer`
 frames plus typed settings; attachment synchronously estimates transforms/crop on CPU, then adds
 uploads, native GPU affine warps, six-level focus fusion, and optional contrast/sharpen passes. It
 does not submit GPU work. Keep `FocusStack` as the lower-level primitive for callers with
@@ -315,7 +315,7 @@ input/output fixtures, half/float round-trip tests, HDR-above-one assertions, al
 channel-name checks, malformed-document errors, and visual-oracle review. The API can represent
 and read multiple flat named layers and native ordered flat/deep scanline/tiled parts with half or
 float channels. Mipmap/ripmap levels and arbitrary custom attributes remain outside the portable
-model. FFmpeg fallback remains a preview/convenience path and is not the MotionForge EXR transport.
+model. FFmpeg fallback remains a preview/convenience path and is not the Fluxen EXR transport.
 
 ## Phase 5 — Tiled and ROI execution
 
@@ -341,7 +341,7 @@ Exit criteria:
 ## Near-term track — Scientific imaging and graph-integrated ML
 
 This is a parallel product track built on Phases 4–6, not a replacement for the temporal video
-roadmap. Its purpose is to make MotionForge useful for microscopy, industrial inspection, and
+roadmap. Its purpose is to make Fluxen useful for microscopy, industrial inspection, and
 scientific image analysis without turning the project into a general computer-vision framework.
 The differentiator is one typed graph spanning GPU preprocessing, optional neural inference, GPU
 postprocessing, and object measurements instead of separate OpenCV/scikit-image/inference/CPU
@@ -349,7 +349,7 @@ pipelines connected by ad-hoc copies.
 
 ### S1 — Segmentation foundations (P0)
 
-Goal: make segmentation masks and object measurements first-class MotionForge data.
+Goal: make segmentation masks and object measurements first-class Fluxen data.
 
 Deliverables:
 
@@ -386,7 +386,7 @@ direct inference and the full RenderGraph boundary. Runtime absence is a typed s
 `MOTIONFORGE_REQUIRE_ONNX=1` is set, in which case it is a failure. No device interop, I/O binding,
 or zero-copy is claimed. Tensor ownership, explicit layout conversion, model hashing, provider
 policy, runtime loading, typed errors, and transfer metrics are available through the
-`motionforge::inference` facade namespace. S3 has the backend-neutral dataset/chunk contract
+`fluxen::inference` facade namespace. S3 has the backend-neutral dataset/chunk contract
 slice; S4 remains unchanged.
 
 Goal: execute external ONNX models as optional nodes in the existing graph pipeline.
@@ -406,7 +406,7 @@ Design constraints:
 Implementation order:
 
 1. CPU reference inference fixture and deterministic tensor-layout conversions; **complete**;
-2. typed host-staging transfer from MotionForge resources to ONNX Runtime and back, with transfer
+2. typed host-staging transfer from Fluxen resources to ONNX Runtime and back, with transfer
    metrics; **complete for the neutral segmented boundary and CPU provider**;
 3. provider selection/capability reporting for CPU, CUDA, TensorRT, DirectML, CoreML, OpenVINO,
    and WebGPU where the installed `ort` build exposes them; **CPU and opt-in CoreML host staging
@@ -423,14 +423,14 @@ Exit criteria:
 - disabling the feature removes ONNX dependencies and leaves the rest of the workspace buildable;
 - no public API exposes `ort` session or execution-provider types from the neutral facade.
 
-CoreML is available only through `motionforge-onnx/coreml` and `motionforge/onnx-coreml`. It is
+CoreML is available only through `fluxen-onnx/coreml` and `fluxen/onnx-coreml`. It is
 registered only for an explicit CoreML request after runtime capability discovery. Its input and
 output boundary remains host-staged; CoreML acceleration must not be described as zero-copy.
 
 ### S3 — Scientific data engine (P1)
 
 Status: the adapter-independent foundation and deliberately narrow real adapters are implemented.
-`motionforge::dataset` exposes canonical `T,C,Z,Y,X` metadata, physical calibration, bounded chunk
+`fluxen::dataset` exposes canonical `T,C,Z,Y,X` metadata, physical calibration, bounded chunk
 geometry, deterministic row-major scheduling, residency/prefetch metrics, and an in-memory
 reader/writer contract. `ome-tiff` and `ome-zarr` are opt-in facade features: the first supports
 multi-IFD `uint16` grayscale OME-TIFF with `XYZCT` metadata, and the second supports a local
@@ -466,7 +466,7 @@ Exit criteria:
 ### S4 — Scientific workflows and validation (P1/P2)
 
 Status: the first deterministic host-reference workflow layer is implemented under
-`motionforge::scientific`. It provides calibrated 2D translation registration, one-to-one object
+`fluxen::scientific`. It provides calibrated 2D translation registration, one-to-one object
 tracking, Dice/IoU/boundary-F1/Hausdorff metrics with explicit empty and spacing semantics, and
 real 3D 6/18/26 connected components with calibrated volume measurements. The
 `scientific-workflow` example verifies thresholding, segmentation metrics, tracking, registration,
@@ -506,7 +506,7 @@ and tested adapters from untested ones.
 - model weights and third-party datasets are never bundled unless their licenses explicitly permit
   redistribution.
 
-The scientific track does not make any particular model architecture part of MotionForge. U-Net,
+The scientific track does not make any particular model architecture part of Fluxen. U-Net,
 YOLO, Cellpose, and similar models are integration fixtures or user-supplied ONNX artifacts; model
 licenses and training-data restrictions remain the responsibility of the distributor.
 
@@ -519,9 +519,9 @@ microscopy, industrial inspection, and temporal video workflows.
 #### S5 — First-class graph construction
 
 Status: complete for model-bound graph construction. `OnnxModel::inference` provides a builder
-that creates named graph outputs and an `ExternalInferencePass` through the public `motionforge`
+that creates named graph outputs and an `ExternalInferencePass` through the public `fluxen`
 facade. Applications do not assemble the internal pass vocabulary or import
-`motionforge-gpu`/`motionforge-onnx` to describe a model. Host-staged execution remains explicit;
+`fluxen-gpu`/`fluxen-onnx` to describe a model. Host-staged execution remains explicit;
 provider-native device execution and zero-copy are not implied.
 
 Exit criteria:
@@ -560,7 +560,7 @@ Exit criteria:
 #### S8 — Physical zero-copy provider adapter
 
 Status: intentionally open. The neutral `DeviceInterop` contract and preferred host-staging
-fallback are complete, but MotionForge does not claim physical zero-copy. Completion requires one
+fallback are complete, but Fluxen does not claim physical zero-copy. Completion requires one
 real provider adapter with a shared allocation/allocator contract, exact device identity,
 completion synchronization, lifetime leases, provider I/O binding, and an integration test that
 counts zero host payload copies for both input and output. `wgpu` resource visibility or a provider
@@ -678,7 +678,7 @@ automatic host orchestration, and scene-cut-aware effects remain open.
 
 ## Phase 8 — First professional effects
 
-Goal: ship effects that demonstrate MotionForge's temporal advantage.
+Goal: ship effects that demonstrate Fluxen's temporal advantage.
 
 Implementation order:
 
@@ -726,7 +726,7 @@ and `PassThrough`. `Add` is retained as a convenient library alias for additive 
 Photoshop exposes the equivalent lightening operation as `Linear Dodge (Add)`. `Behind`, `Clear`,
 and `PassThrough` are retained with explicit host semantics because Photoshop restricts them to
 specific tools or layer groups. Blend modes belong in `imaging-algorithms` plus
-`motionforge-effects`/the public facade, while layer ordering, masks, visibility, and
+`fluxen-effects`/the public facade, while layer ordering, masks, visibility, and
 serialization belong to the later document/node-host phases.
 
 Every effect must define:
@@ -868,13 +868,13 @@ Goal: build applications on the engine without contaminating the engine API.
 
 Possible hosts:
 
-- `motionforge-cli`: batch video/image/volume processing;
+- `fluxen-cli`: batch video/image/volume processing;
 - a headless render service for pipelines and automation;
 - a Nuke-like compositor with node graph, viewer, timeline, and caching;
 - an ImageJ-like analysis host with measurements, masks, ROIs, labels, and plugins.
 
 The GUI host should consume the public facade and document APIs. It should not require
-`motionforge-wgpu` types, direct wgpu handles, or internal graph structures except through an
+`fluxen-wgpu` types, direct wgpu handles, or internal graph structures except through an
 explicit advanced integration layer.
 
 The proposed system context, application subsystems, persistence, node packages, acquisition, and

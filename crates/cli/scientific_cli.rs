@@ -7,7 +7,7 @@ use std::{
 };
 
 use clap::Subcommand;
-use motionforge::{
+use fluxen::{
     io::{Error, Result},
     scientific::{
         BinaryMask, Connectivity, PhysicalCalibration, RegionTable, Unit, connected_components,

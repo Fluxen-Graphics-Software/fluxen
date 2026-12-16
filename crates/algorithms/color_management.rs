@@ -1,6 +1,6 @@
 //! Explicit color profiles and deterministic reference conversions.
 
-use motionforge_core::AlphaMode;
+use fluxen_core::AlphaMode;
 
 use crate::{ColorEffectError, TransferFunction};
 

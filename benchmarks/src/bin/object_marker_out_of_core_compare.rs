@@ -11,7 +11,7 @@ use std::{
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
-use motionforge::{
+use fluxen::{
     AlphaMode, BufferDesc, BufferRange, BufferUsage, CancellationToken, ColorMetadata, ColorSpace,
     FrameDesc, GraphOutput, GraphOutputValue, GraphSession, Timestamp,
     algorithms::{
@@ -1383,7 +1383,7 @@ fn collect_sparse_label_edge_slots(
 
 fn decode_whole(
     outputs: Vec<GraphOutput>,
-    output: motionforge::graph::ObjectMarkerOutput,
+    output: fluxen::graph::ObjectMarkerOutput,
     width: u32,
     height: u32,
     include_contours: bool,
@@ -1531,7 +1531,7 @@ fn run_ooc(
         graph(width, height, &[], include_contours)?;
     let descriptor = descriptor(width, height);
     let scratch_io_counts = env_bool("MOTIONFORGE_OBJECT_MARKER_OOC_SCRATCH_IO_COUNTS", false)?
-        .then(motionforge::algorithms::ScratchIoByteCounts::default);
+        .then(fluxen::algorithms::ScratchIoByteCounts::default);
     let mut options = ObjectMarkerOutOfCoreOptions {
         page_width: source_page_shape.width,
         page_height: source_page_shape.height,
@@ -1716,16 +1716,16 @@ fn run_ooc(
             Some(ObjectMarkerOutOfCoreEvent::Progress { phase, .. }) => {
                 #[cfg(feature = "full-frame-hybrid-candidate-bench")]
                 if matches!(solver, WatershedSolver::FullFrameHybrid)
-                    && phase == motionforge::graph::ObjectMarkerOutOfCorePhase::Distance
+                    && phase == fluxen::graph::ObjectMarkerOutOfCorePhase::Distance
                 {
                     full_frame_candidate_fell_back = true;
                 }
                 #[cfg(feature = "full-frame-hybrid-candidate-bench")]
                 if matches!(solver, WatershedSolver::ProductionAuto) {
                     auto_route_saw_distance |=
-                        phase == motionforge::graph::ObjectMarkerOutOfCorePhase::Distance;
+                        phase == fluxen::graph::ObjectMarkerOutOfCorePhase::Distance;
                     auto_route_saw_watershed |=
-                        phase == motionforge::graph::ObjectMarkerOutOfCorePhase::Watershed;
+                        phase == fluxen::graph::ObjectMarkerOutOfCorePhase::Watershed;
                 }
                 if active_phase != Some(phase) {
                     if let Some(previous_phase) = active_phase
@@ -2826,10 +2826,7 @@ fn graph(
 ) -> Result<
     (
         RenderGraph,
-        (
-            motionforge::TextureId,
-            motionforge::graph::ObjectMarkerOutput,
-        ),
+        (fluxen::TextureId, fluxen::graph::ObjectMarkerOutput),
     ),
     Box<dyn Error>,
 > {

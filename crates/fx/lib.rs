@@ -2,7 +2,7 @@
 //!
 //! Effects build graph operations. They do not own a GPU device and never submit commands.
 
-use motionforge_algorithms::{
+use fluxen_algorithms::{
     AffineWarp, BLEND_WGSL, BRIGHTNESS_CONTRAST_WGSL, BilinearTranslationWarp, Blend, BlendMaskFit,
     Bloom, BloomError, BrightnessContrast, COLOR_GRADE_CHAIN_WGSL, COLOR_GRADE_LUT_WGSL,
     COLOR_GRADE_WGSL, CURVES_WGSL, ColorGrade, Curves, Deflicker, EXPOSURE_WGSL, Exposure,
@@ -18,11 +18,11 @@ use motionforge_algorithms::{
     TemporalDenoise, TransferFunction, TranslationWarp, VIBRANCE_WGSL, Vibrance,
     WHITE_BALANCE_WGSL, WhiteBalance,
 };
-use motionforge_core::{
+use fluxen_core::{
     DiscontinuityPolicy, PixelFormat, ResourceDimension, TemporalRequirements, TextureDesc,
     TextureUsage,
 };
-use motionforge_gpu::{ComputePass, GraphError, RenderGraph, ShaderId, TextureId};
+use fluxen_gpu::{ComputePass, GraphError, RenderGraph, ShaderId, TextureId};
 
 mod color;
 mod compositing;
@@ -122,7 +122,7 @@ pub struct FlareOcclusionBinding {
 /// A graph-local luminance confidence map used to modulate each flare source independently.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct FlareSourceConfidenceBinding {
-    /// RGBA32Float confidence map produced by [`LuminanceSourceExtraction`](motionforge_algorithms::LuminanceSourceExtraction).
+    /// RGBA32Float confidence map produced by [`LuminanceSourceExtraction`](fluxen_algorithms::LuminanceSourceExtraction).
     pub texture: TextureId,
     /// GPU reduction policy applied at each configured source position.
     pub reduction: SourceConfidenceReduction,
@@ -387,7 +387,7 @@ impl EffectNode for LensFlareEffect {
             } else if multi_source {
                 LENS_FLARE_MULTI_WGSL
             } else if self.occlusion.is_some() {
-                motionforge_algorithms::LENS_FLARE_OCCLUDED_WGSL
+                fluxen_algorithms::LENS_FLARE_OCCLUDED_WGSL
             } else if static_single_glow {
                 LENS_FLARE_GLOW_WGSL
             } else {
@@ -624,7 +624,7 @@ impl DispatchShape {
     }
 
     /// Calculates dispatch counts that cover an extent without out-of-bounds assumptions.
-    pub const fn workgroups(self, extent: motionforge_core::Extent) -> [u32; 3] {
+    pub const fn workgroups(self, extent: fluxen_core::Extent) -> [u32; 3] {
         [
             extent.width.div_ceil(self.workgroup_size[0]),
             extent.height.div_ceil(self.workgroup_size[1]),
@@ -790,7 +790,7 @@ impl<'a> EffectContext<'a> {
         &mut self,
         pass: ShaderPass,
         output_desc: TextureDesc,
-        dispatch_extent: motionforge_core::Extent,
+        dispatch_extent: fluxen_core::Extent,
     ) -> Result<TextureId, EffectError> {
         self.add_shader_with_resources_and_output(pass, Some(output_desc), dispatch_extent)
     }
@@ -810,7 +810,7 @@ impl<'a> EffectContext<'a> {
         &mut self,
         pass: ShaderPass,
         requested_output: Option<TextureDesc>,
-        dispatch_extent: motionforge_core::Extent,
+        dispatch_extent: fluxen_core::Extent,
     ) -> Result<TextureId, EffectError> {
         self.add_shader_with_resources_and_output_and_parameters(
             pass,
@@ -824,7 +824,7 @@ impl<'a> EffectContext<'a> {
         &mut self,
         pass: ShaderPass,
         requested_output: Option<TextureDesc>,
-        dispatch_extent: motionforge_core::Extent,
+        dispatch_extent: fluxen_core::Extent,
         dynamic_parameters: Vec<DynamicF32ParameterSlot>,
     ) -> Result<TextureId, EffectError> {
         let shader = ShaderId::new(pass.shader);

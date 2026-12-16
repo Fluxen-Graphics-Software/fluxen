@@ -198,10 +198,10 @@ comparison can close the parity gate.
 - `core-implementer`: owns neutral handles, descriptors, graph contracts, errors, and tests in
   the core/graph/backend crates defined by the target architecture.
 - `wgpu-implementer`: owns the concrete wgpu executor, pooling, shader/pipeline cache, and
-  GPU validation tests in `motionforge-wgpu`.
+  GPU validation tests in `fluxen-wgpu`.
 - `algorithm-implementer`: owns compute algorithms and WGSL, with no dependency on wgpu
   implementation types beyond an explicitly approved escape hatch.
-- `effects-implementer`: owns temporal state and standard effects in `motionforge-fx`.
+- `effects-implementer`: owns temporal state and standard effects in `fluxen-fx`.
 - `io-cli-implementer`: owns streaming decode/encode integration and CLI composition; it does
   not redefine GPU contracts.
 - `test-implementer`: owns test classification, useful reference vectors, graph/facade
@@ -236,7 +236,7 @@ which semantic facade namespace owns it. Define ownership, copies, synchronizati
 errors, and fallbacks where applicable. This exception does not make ordinary domain APIs
 `advanced` by default.
 
-A graph-composition proof must use the public `motionforge` facade and connect the new capability
+A graph-composition proof must use the public `fluxen` facade and connect the new capability
 with at least one other graph operation. Assert resource identity/types, dependencies, parameters,
 and metadata as relevant; execute against an independent reference when the behavior is executable.
 Constructor-only or compile-only coverage does not prove composition. Do not require fake graph

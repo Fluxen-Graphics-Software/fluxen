@@ -4,8 +4,8 @@ use std::{
     path::{Path, PathBuf},
 };
 
+use fluxen::algorithms::{GpuContourRing, GpuObjectContourEdges};
 use image::{ExtendedColorType, ImageEncoder, codecs::png::PngEncoder};
-use motionforge::algorithms::{GpuContourRing, GpuObjectContourEdges};
 
 use crate::run_output::PublishedTarget;
 
@@ -333,10 +333,10 @@ mod tests {
         let rings = [GpuContourRing {
             cycle_id: 19,
             vertices: vec![
-                motionforge::algorithms::GpuContourPoint { x: 1, y: 1 },
-                motionforge::algorithms::GpuContourPoint { x: 3, y: 1 },
-                motionforge::algorithms::GpuContourPoint { x: 3, y: 3 },
-                motionforge::algorithms::GpuContourPoint { x: 1, y: 3 },
+                fluxen::algorithms::GpuContourPoint { x: 1, y: 1 },
+                fluxen::algorithms::GpuContourPoint { x: 3, y: 1 },
+                fluxen::algorithms::GpuContourPoint { x: 3, y: 3 },
+                fluxen::algorithms::GpuContourPoint { x: 1, y: 3 },
             ],
             signed_area2: 8,
             label: Some(7),
@@ -411,9 +411,9 @@ mod tests {
 
     #[test]
     fn rejects_malformed_contour_readback() {
-        let mut graph = motionforge::graph::RenderGraph::new();
+        let mut graph = fluxen::graph::RenderGraph::new();
         let buffer = graph
-            .create_buffer(motionforge::prelude::BufferDesc::storage(32))
+            .create_buffer(fluxen::prelude::BufferDesc::storage(32))
             .unwrap();
         let descriptor = GpuObjectContourEdges {
             buffer,

@@ -8,15 +8,15 @@ use std::{
 #[cfg(target_os = "macos")]
 mod native {
     use super::*;
-    use motionforge_core::{
+    use fluxen_core::{
         BorderPolicy, FrameDesc, PixelFormat, ResourceDimension, TextureDesc, TextureUsage,
     };
-    use motionforge_gpu::{
+    use fluxen_gpu::{
         Backend, BackendCapabilities, Pass, PlanStep, RenderPlan, SubmissionStatus,
         TensorConversionExecution, TensorConversionKind, TextureId, TileExecutionPlan,
         TilePassCompatibility,
     };
-    use motionforge_metal_sys as sys;
+    use fluxen_metal_sys as sys;
     use naga::{back::msl, front::wgsl, valid};
 
     const DIMS: &[ResourceDimension] = &[ResourceDimension::D2, ResourceDimension::D3];
@@ -94,10 +94,7 @@ mod native {
     }
 
     impl MetalTileUniforms {
-        fn from_dispatch(
-            dispatch: motionforge_gpu::TileDispatch,
-            extent: motionforge_core::Extent,
-        ) -> Self {
+        fn from_dispatch(dispatch: fluxen_gpu::TileDispatch, extent: fluxen_core::Extent) -> Self {
             let window = dispatch.window();
             let (border_policy, border_color) = match dispatch.border_policy() {
                 BorderPolicy::Clamp => (0, [0.0; 4]),
@@ -932,13 +929,11 @@ pub use unsupported::{MetalBackend, MetalError};
 #[cfg(all(test, target_os = "macos"))]
 mod tests {
     use super::*;
-    use motionforge_core::{
+    use fluxen_core::{
         AlphaMode, BorderPolicy, ColorMetadata, ColorSpace, Extent, FrameDesc, PixelFormat,
         ResourceDimension, Roi, TextureDesc, TextureUsage, TileGrid, TileShape, Timestamp,
     };
-    use motionforge_gpu::{
-        Backend, ComputePass, Executor, RenderGraph, ShaderId, SubmissionStatus,
-    };
+    use fluxen_gpu::{Backend, ComputePass, Executor, RenderGraph, ShaderId, SubmissionStatus};
 
     #[test]
     fn tile_uniforms_have_stable_native_abi_size() {
@@ -947,8 +942,8 @@ mod tests {
 
     #[test]
     fn indirect_buffer_compute_returns_typed_unsupported_pass_error() {
-        use motionforge_core::AlphaMode;
-        use motionforge_gpu::{
+        use fluxen_core::AlphaMode;
+        use fluxen_gpu::{
             Access, BufferBinding, BufferDesc, BufferUsage, IndirectBufferComputePass,
             IndirectDispatch,
         };
@@ -1289,7 +1284,7 @@ kernel void motionforge_main(
             .expect("native Metal tile dispatch must execute");
         assert_eq!(
             report.tiling.dispatched_tiles,
-            motionforge_gpu::ReportValue::Available(6)
+            fluxen_gpu::ReportValue::Available(6)
         );
         while executor.poll_submission(&mut submission).unwrap() == SubmissionStatus::Pending {
             std::thread::yield_now();
@@ -1402,7 +1397,7 @@ kernel void motionforge_main(
             .expect("native Metal halo dispatch must execute");
         assert_eq!(
             report.tiling.dispatched_tiles,
-            motionforge_gpu::ReportValue::Available(6)
+            fluxen_gpu::ReportValue::Available(6)
         );
         while executor.poll_submission(&mut submission).unwrap() == SubmissionStatus::Pending {
             std::thread::yield_now();
@@ -1481,7 +1476,7 @@ kernel void motionforge_main(
         };
         assert!(matches!(
             error,
-            motionforge_gpu::TileExecutionError::Backend(MetalError::MissingTileShader(shader))
+            fluxen_gpu::TileExecutionError::Backend(MetalError::MissingTileShader(shader))
                 if shader == "motionforge.tileable.pointwise.missing"
         ));
     }
@@ -1489,99 +1484,72 @@ kernel void motionforge_main(
     #[test]
     fn production_shader_assets_translate_to_msl() {
         let sources = [
-            (
-                "temporal_blend",
-                motionforge_algorithms::TEMPORAL_BLEND_WGSL,
-            ),
-            ("blend", motionforge_algorithms::BLEND_WGSL),
-            (
-                "color_conversion",
-                motionforge_algorithms::COLOR_CONVERSION_WGSL,
-            ),
-            ("levels", motionforge_algorithms::LEVELS_WGSL),
-            ("exposure", motionforge_algorithms::EXPOSURE_WGSL),
+            ("temporal_blend", fluxen_algorithms::TEMPORAL_BLEND_WGSL),
+            ("blend", fluxen_algorithms::BLEND_WGSL),
+            ("color_conversion", fluxen_algorithms::COLOR_CONVERSION_WGSL),
+            ("levels", fluxen_algorithms::LEVELS_WGSL),
+            ("exposure", fluxen_algorithms::EXPOSURE_WGSL),
             (
                 "brightness_contrast",
-                motionforge_algorithms::BRIGHTNESS_CONTRAST_WGSL,
+                fluxen_algorithms::BRIGHTNESS_CONTRAST_WGSL,
             ),
-            ("gamma", motionforge_algorithms::GAMMA_WGSL),
-            ("white_balance", motionforge_algorithms::WHITE_BALANCE_WGSL),
-            (
-                "lift_gamma_gain",
-                motionforge_algorithms::LIFT_GAMMA_GAIN_WGSL,
-            ),
-            ("saturation", motionforge_algorithms::SATURATION_WGSL),
-            ("vibrance", motionforge_algorithms::VIBRANCE_WGSL),
-            ("hue_rotate", motionforge_algorithms::HUE_ROTATE_WGSL),
-            ("color_grade", motionforge_algorithms::COLOR_GRADE_WGSL),
-            (
-                "color_grade_lut",
-                motionforge_algorithms::COLOR_GRADE_LUT_WGSL,
-            ),
-            ("lut3d", motionforge_algorithms::LUT3D_WGSL),
-            ("warp_affine", motionforge_algorithms::WARP_AFFINE_WGSL),
-            (
-                "warp_projective",
-                motionforge_algorithms::WARP_PROJECTIVE_WGSL,
-            ),
+            ("gamma", fluxen_algorithms::GAMMA_WGSL),
+            ("white_balance", fluxen_algorithms::WHITE_BALANCE_WGSL),
+            ("lift_gamma_gain", fluxen_algorithms::LIFT_GAMMA_GAIN_WGSL),
+            ("saturation", fluxen_algorithms::SATURATION_WGSL),
+            ("vibrance", fluxen_algorithms::VIBRANCE_WGSL),
+            ("hue_rotate", fluxen_algorithms::HUE_ROTATE_WGSL),
+            ("color_grade", fluxen_algorithms::COLOR_GRADE_WGSL),
+            ("color_grade_lut", fluxen_algorithms::COLOR_GRADE_LUT_WGSL),
+            ("lut3d", fluxen_algorithms::LUT3D_WGSL),
+            ("warp_affine", fluxen_algorithms::WARP_AFFINE_WGSL),
+            ("warp_projective", fluxen_algorithms::WARP_PROJECTIVE_WGSL),
             (
                 "warp_bilinear_translation",
-                motionforge_algorithms::WARP_BILINEAR_TRANSLATION_WGSL,
+                fluxen_algorithms::WARP_BILINEAR_TRANSLATION_WGSL,
             ),
-            (
-                "warp_translation",
-                motionforge_algorithms::WARP_TRANSLATION_WGSL,
-            ),
-            ("sobel", motionforge_algorithms::SOBEL_WGSL),
+            ("warp_translation", fluxen_algorithms::WARP_TRANSLATION_WGSL),
+            ("sobel", fluxen_algorithms::SOBEL_WGSL),
             (
                 "gaussian_horizontal",
-                motionforge_algorithms::GAUSSIAN_HORIZONTAL_WGSL,
+                fluxen_algorithms::GAUSSIAN_HORIZONTAL_WGSL,
             ),
             (
                 "gaussian_vertical",
-                motionforge_algorithms::GAUSSIAN_VERTICAL_WGSL,
+                fluxen_algorithms::GAUSSIAN_VERTICAL_WGSL,
             ),
-            ("fft_stage", motionforge_algorithms::FFT_STAGE_WGSL),
-            (
-                "fft_bit_reverse",
-                motionforge_algorithms::FFT_BIT_REVERSE_WGSL,
-            ),
+            ("fft_stage", fluxen_algorithms::FFT_STAGE_WGSL),
+            ("fft_bit_reverse", fluxen_algorithms::FFT_BIT_REVERSE_WGSL),
             (
                 "phase_correlation_luma",
-                motionforge_algorithms::PHASE_CORRELATION_LUMA_WGSL,
+                fluxen_algorithms::PHASE_CORRELATION_LUMA_WGSL,
             ),
             (
                 "phase_correlation_cross_power",
-                motionforge_algorithms::PHASE_CORRELATION_CROSS_POWER_WGSL,
+                fluxen_algorithms::PHASE_CORRELATION_CROSS_POWER_WGSL,
             ),
             (
                 "dense_optical_flow",
-                motionforge_algorithms::DENSE_OPTICAL_FLOW_WGSL,
+                fluxen_algorithms::DENSE_OPTICAL_FLOW_WGSL,
             ),
-            ("lens_flare", motionforge_algorithms::LENS_FLARE_WGSL),
+            ("lens_flare", fluxen_algorithms::LENS_FLARE_WGSL),
             (
                 "lens_flare_occluded",
-                motionforge_algorithms::LENS_FLARE_OCCLUDED_WGSL,
+                fluxen_algorithms::LENS_FLARE_OCCLUDED_WGSL,
             ),
-            (
-                "lens_flare_multi",
-                motionforge_algorithms::LENS_FLARE_MULTI_WGSL,
-            ),
+            ("lens_flare_multi", fluxen_algorithms::LENS_FLARE_MULTI_WGSL),
             (
                 "lens_flare_multi_occluded",
-                motionforge_algorithms::LENS_FLARE_MULTI_OCCLUDED_WGSL,
+                fluxen_algorithms::LENS_FLARE_MULTI_OCCLUDED_WGSL,
             ),
             (
                 "lens_flare_multi_confidence",
-                motionforge_algorithms::LENS_FLARE_MULTI_CONFIDENCE_WGSL,
+                fluxen_algorithms::LENS_FLARE_MULTI_CONFIDENCE_WGSL,
             ),
-            (
-                "luminance_source",
-                motionforge_algorithms::LUMINANCE_SOURCE_WGSL,
-            ),
+            ("luminance_source", fluxen_algorithms::LUMINANCE_SOURCE_WGSL),
             (
                 "luminance_source_reduction",
-                motionforge_algorithms::LUMINANCE_SOURCE_REDUCTION_WGSL,
+                fluxen_algorithms::LUMINANCE_SOURCE_REDUCTION_WGSL,
             ),
         ];
 

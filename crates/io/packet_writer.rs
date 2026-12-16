@@ -377,7 +377,7 @@ impl Drop for VideoPacketWriter {
 mod tests {
     use std::process::Command;
 
-    use motionforge_core::{AlphaMode, ColorMetadata, ColorSpace};
+    use fluxen_core::{AlphaMode, ColorMetadata, ColorSpace};
 
     use super::*;
     use crate::{FramePayload, PackedImage};

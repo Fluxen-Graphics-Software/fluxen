@@ -1,7 +1,7 @@
 use std::hint::black_box;
 use std::time::{Duration, Instant};
 
-use motionforge::scientific::{
+use fluxen::scientific::{
     BinaryMask,
     metrics::{MetricConfig, boundary_f1, evaluate, hausdorff},
 };
@@ -400,7 +400,7 @@ fn reference_hausdorff(
     reference: &BinaryMask,
     prediction: &BinaryMask,
     config: MetricConfig,
-) -> motionforge::scientific::metrics::HausdorffDistance {
+) -> fluxen::scientific::metrics::HausdorffDistance {
     let reference_points = foreground_points(reference);
     let prediction_points = foreground_points(prediction);
     let directed =
@@ -414,7 +414,7 @@ fn reference_hausdorff(
         };
     let reference_to_prediction = directed(&reference_points, &prediction_points);
     let prediction_to_reference = directed(&prediction_points, &reference_points);
-    motionforge::scientific::metrics::HausdorffDistance {
+    fluxen::scientific::metrics::HausdorffDistance {
         reference_to_prediction,
         prediction_to_reference,
         symmetric: reference_to_prediction.max(prediction_to_reference),
@@ -461,7 +461,7 @@ fn reference_metrics(
     reference: &BinaryMask,
     prediction: &BinaryMask,
     config: MetricConfig,
-) -> motionforge::scientific::metrics::SegmentationMetrics {
+) -> fluxen::scientific::metrics::SegmentationMetrics {
     let intersection = reference
         .values()
         .iter()
@@ -472,7 +472,7 @@ fn reference_metrics(
     let prediction_count = foreground_count(prediction) as u64;
     let denominator = reference_count + prediction_count;
     let union = denominator - intersection;
-    motionforge::scientific::metrics::SegmentationMetrics {
+    fluxen::scientific::metrics::SegmentationMetrics {
         dice: if denominator == 0 {
             1.0
         } else {
@@ -500,8 +500,8 @@ fn assert_scalar_close(reference: f64, actual: f64, case: &str) {
 }
 
 fn assert_hausdorff_close(
-    reference: motionforge::scientific::metrics::HausdorffDistance,
-    actual: motionforge::scientific::metrics::HausdorffDistance,
+    reference: fluxen::scientific::metrics::HausdorffDistance,
+    actual: fluxen::scientific::metrics::HausdorffDistance,
     case: &str,
 ) {
     assert_scalar_close(
@@ -519,8 +519,8 @@ fn assert_hausdorff_close(
 }
 
 fn assert_metrics_close(
-    reference: motionforge::scientific::metrics::SegmentationMetrics,
-    actual: motionforge::scientific::metrics::SegmentationMetrics,
+    reference: fluxen::scientific::metrics::SegmentationMetrics,
+    actual: fluxen::scientific::metrics::SegmentationMetrics,
     case: &str,
 ) {
     assert_scalar_close(reference.dice, actual.dice, case);

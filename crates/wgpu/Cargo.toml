@@ -1,21 +1,21 @@
 [package]
-name = "motionforge-wgpu"
-description = "GPU rendering backend for MotionForge, built on wgpu."
+name = "fluxen-wgpu"
+description = "GPU rendering backend for Fluxen, built on wgpu."
 version.workspace = true
 edition.workspace = true
 license.workspace = true
 repository.workspace = true
 
 [lib]
-name = "motionforge_wgpu"
+name = "fluxen_wgpu"
 path = "lib.rs"
 
 [features]
 internal-candidate-tests = []
 
 [dependencies]
-motionforge-core.workspace = true
-motionforge-gpu.workspace = true
-motionforge-algorithms.workspace = true
+fluxen-core.workspace = true
+fluxen-gpu.workspace = true
+fluxen-algorithms.workspace = true
 wgpu.workspace = true
 pollster.workspace = true

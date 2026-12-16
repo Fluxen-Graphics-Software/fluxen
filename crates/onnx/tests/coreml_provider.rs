@@ -1,6 +1,6 @@
 #![cfg(feature = "coreml")]
 
-use motionforge_onnx::{
+use fluxen_onnx::{
     InferenceNode, InferencePlacement, InferenceReport, OnnxModel, ProviderKind, ProviderPolicy,
     RuntimeConfig, Tensor, TensorBinding, TensorLayout,
 };

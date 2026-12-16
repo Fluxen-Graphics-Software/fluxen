@@ -8,7 +8,7 @@ use std::{
     time::{SystemTime, UNIX_EPOCH},
 };
 
-use motionforge::algorithms::{
+use fluxen::algorithms::{
     FlareColor, FlareElement, FlareSource, LensFlare, lens_flare_rgba8, sobel_rgba8,
 };
 

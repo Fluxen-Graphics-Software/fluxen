@@ -8,7 +8,7 @@ use std::{
     sync::atomic::{AtomicU64, Ordering},
 };
 
-use motionforge::{
+use fluxen::{
     algorithms::{Blend, BlendMode, Exposure, blend_rgba8, exposure_rgba8},
     io::{FrameRate, FrameSequence, FrameStream, Input, PixelFormat},
 };

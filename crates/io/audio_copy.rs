@@ -8,7 +8,7 @@ use ffmpeg_next::{
     Dictionary, Packet, Rational, codec, codec::packet::side_data::Type as PacketSideData, encoder,
     format, media,
 };
-use motionforge_core::CancellationToken;
+use fluxen_core::CancellationToken;
 
 use crate::{Error, FrameRate, Result};
 

@@ -1,6 +1,6 @@
 use crate::tensor::{Tensor, TensorError, TensorLayout};
-use motionforge_core::ScalarType;
-use motionforge_gpu::{
+use fluxen_core::ScalarType;
+use fluxen_gpu::{
     BackendApi, DeviceIdentity, ExternalAllocationId, ExternalInferencePass, ExternalMemoryKind,
     ExternalOperationIdentity, ExternalPassExecutor, ExternalProviderCapabilities,
     ExternalResourceLease, GraphNode, HostTensorPayload, HostTensorPayloadError,
@@ -8,8 +8,8 @@ use motionforge_gpu::{
     MemoryOwner, SyncMechanism, SyncProducer, TensorId, TensorInteropCapabilities, TensorResource,
     ZeroCopyError, ZeroCopyExecutionReport, ZeroCopyPlan, ZeroCopyRequest, ZeroCopyStrictness,
 };
-use motionforge_gpu::{ExternalTensorBinding, GraphError, PassId, RenderGraph, TensorDescriptor};
-pub use motionforge_gpu::{InferencePlacement, ProviderKind, ProviderPolicy};
+use fluxen_gpu::{ExternalTensorBinding, GraphError, PassId, RenderGraph, TensorDescriptor};
+pub use fluxen_gpu::{InferencePlacement, ProviderKind, ProviderPolicy};
 #[cfg(any(feature = "cuda", feature = "coreml"))]
 use ort::ep::ExecutionProvider;
 use ort::{environment::Environment, session::Session, value::TensorRef as OrtTensorRef};
@@ -1486,8 +1486,8 @@ impl OnnxExternalExecutor {
     /// provider-visible device allocation, I/O binding, or native synchronization primitive.
     pub fn cpu_capabilities() -> ExternalProviderCapabilities {
         ExternalProviderCapabilities {
-            provider: motionforge_gpu::ProviderKind::Cpu,
-            device: motionforge_gpu::DeviceIdentity {
+            provider: fluxen_gpu::ProviderKind::Cpu,
+            device: fluxen_gpu::DeviceIdentity {
                 api: BackendApi::Cpu,
                 adapter: [0; 32],
                 device: [0; 32],
@@ -1502,7 +1502,7 @@ impl OnnxExternalExecutor {
             },
             tensors: TensorInteropCapabilities {
                 scalar_types: vec![ScalarType::F32],
-                layouts: vec![motionforge_core::TensorLayout::NHWC],
+                layouts: vec![fluxen_core::TensorLayout::NHWC],
                 supports_strides: false,
             },
             capability_revision: Sha256::digest(RUNTIME_ABI.as_bytes()).into(),
@@ -1514,7 +1514,7 @@ impl OnnxExternalExecutor {
     /// A required device-interoperability request fails before runtime execution. A preferred
     /// request receives an explicit host-staging fallback with its copy counts.
     pub fn negotiate_graph_execution(
-        provider: &motionforge_gpu::ProviderPolicy,
+        provider: &fluxen_gpu::ProviderPolicy,
         placement: GraphInferencePlacement,
     ) -> Result<ExecutionDecision, InferenceError> {
         if !pass_uses_cpu(provider) {
@@ -1537,12 +1537,11 @@ impl OnnxExternalExecutor {
         }
 
         let strictness = match provider {
-            motionforge_gpu::ProviderPolicy::Required(_)
-            | motionforge_gpu::ProviderPolicy::RequiredWithSync { .. } => {
-                ZeroCopyStrictness::Required
+            fluxen_gpu::ProviderPolicy::Required(_)
+            | fluxen_gpu::ProviderPolicy::RequiredWithSync { .. } => ZeroCopyStrictness::Required,
+            fluxen_gpu::ProviderPolicy::Preferred(_) | fluxen_gpu::ProviderPolicy::Auto => {
+                ZeroCopyStrictness::Preferred
             }
-            motionforge_gpu::ProviderPolicy::Preferred(_)
-            | motionforge_gpu::ProviderPolicy::Auto => ZeroCopyStrictness::Preferred,
         };
         let request = ZeroCopyRequest {
             provider: provider.clone(),
@@ -1819,12 +1818,10 @@ impl ExternalPassExecutor for OnnxExternalExecutor {
     }
 }
 
-fn static_shape(
-    descriptor: &motionforge_gpu::TensorDescriptor,
-) -> Result<Vec<usize>, InferenceError> {
+fn static_shape(descriptor: &fluxen_gpu::TensorDescriptor) -> Result<Vec<usize>, InferenceError> {
     match &descriptor.shape {
-        motionforge_gpu::TensorShape::Static(shape) => Ok(shape.clone()),
-        motionforge_gpu::TensorShape::Symbolic(_) => Err(InferenceError::SymbolicShapeUnsupported),
+        fluxen_gpu::TensorShape::Static(shape) => Ok(shape.clone()),
+        fluxen_gpu::TensorShape::Symbolic(_) => Err(InferenceError::SymbolicShapeUnsupported),
     }
 }
 
@@ -1890,43 +1887,43 @@ fn map_placement(placement: InferencePlacement) -> GraphInferencePlacement {
     placement
 }
 
-fn same_layout(graph: motionforge_core::TensorLayout, onnx: TensorLayout) -> bool {
+fn same_layout(graph: fluxen_core::TensorLayout, onnx: TensorLayout) -> bool {
     graph == onnx
 }
 
-fn map_provider_policy(policy: &ProviderPolicy) -> motionforge_gpu::ProviderPolicy {
+fn map_provider_policy(policy: &ProviderPolicy) -> fluxen_gpu::ProviderPolicy {
     policy.clone()
 }
 
-fn pass_uses_cpu(policy: &motionforge_gpu::ProviderPolicy) -> bool {
+fn pass_uses_cpu(policy: &fluxen_gpu::ProviderPolicy) -> bool {
     match policy {
-        motionforge_gpu::ProviderPolicy::Required(provider) => {
-            *provider == motionforge_gpu::ProviderKind::Cpu
+        fluxen_gpu::ProviderPolicy::Required(provider) => {
+            *provider == fluxen_gpu::ProviderKind::Cpu
         }
-        motionforge_gpu::ProviderPolicy::RequiredWithSync { provider, .. } => {
-            *provider == motionforge_gpu::ProviderKind::Cpu
+        fluxen_gpu::ProviderPolicy::RequiredWithSync { provider, .. } => {
+            *provider == fluxen_gpu::ProviderKind::Cpu
         }
-        motionforge_gpu::ProviderPolicy::Preferred(providers) => {
-            providers.contains(&motionforge_gpu::ProviderKind::Cpu)
+        fluxen_gpu::ProviderPolicy::Preferred(providers) => {
+            providers.contains(&fluxen_gpu::ProviderKind::Cpu)
         }
-        motionforge_gpu::ProviderPolicy::Auto => true,
+        fluxen_gpu::ProviderPolicy::Auto => true,
     }
 }
 
-fn graph_provider_name(policy: &motionforge_gpu::ProviderPolicy) -> String {
+fn graph_provider_name(policy: &fluxen_gpu::ProviderPolicy) -> String {
     format!("{policy:?}")
 }
 
-fn graph_requested_provider(policy: &motionforge_gpu::ProviderPolicy) -> Option<ProviderKind> {
+fn graph_requested_provider(policy: &fluxen_gpu::ProviderPolicy) -> Option<ProviderKind> {
     match policy {
-        motionforge_gpu::ProviderPolicy::Required(provider)
-        | motionforge_gpu::ProviderPolicy::RequiredWithSync { provider, .. } => {
+        fluxen_gpu::ProviderPolicy::Required(provider)
+        | fluxen_gpu::ProviderPolicy::RequiredWithSync { provider, .. } => {
             Some(map_graph_provider(*provider))
         }
-        motionforge_gpu::ProviderPolicy::Preferred(providers) => {
+        fluxen_gpu::ProviderPolicy::Preferred(providers) => {
             providers.first().copied().map(map_graph_provider)
         }
-        motionforge_gpu::ProviderPolicy::Auto => None,
+        fluxen_gpu::ProviderPolicy::Auto => None,
     }
 }
 
@@ -1981,15 +1978,15 @@ fn signature_hash_for_external_pass(
     ))
 }
 
-fn map_graph_provider(provider: motionforge_gpu::ProviderKind) -> ProviderKind {
+fn map_graph_provider(provider: fluxen_gpu::ProviderKind) -> ProviderKind {
     match provider {
-        motionforge_gpu::ProviderKind::Cpu => ProviderKind::Cpu,
-        motionforge_gpu::ProviderKind::Cuda => ProviderKind::Cuda,
-        motionforge_gpu::ProviderKind::TensorRt => ProviderKind::TensorRt,
-        motionforge_gpu::ProviderKind::DirectMl => ProviderKind::DirectMl,
-        motionforge_gpu::ProviderKind::CoreMl => ProviderKind::CoreMl,
-        motionforge_gpu::ProviderKind::OpenVino => ProviderKind::OpenVino,
-        motionforge_gpu::ProviderKind::WebGpu => ProviderKind::WebGpu,
+        fluxen_gpu::ProviderKind::Cpu => ProviderKind::Cpu,
+        fluxen_gpu::ProviderKind::Cuda => ProviderKind::Cuda,
+        fluxen_gpu::ProviderKind::TensorRt => ProviderKind::TensorRt,
+        fluxen_gpu::ProviderKind::DirectMl => ProviderKind::DirectMl,
+        fluxen_gpu::ProviderKind::CoreMl => ProviderKind::CoreMl,
+        fluxen_gpu::ProviderKind::OpenVino => ProviderKind::OpenVino,
+        fluxen_gpu::ProviderKind::WebGpu => ProviderKind::WebGpu,
     }
 }
 
@@ -2006,7 +2003,7 @@ fn panic_message(panic: Box<dyn std::any::Any + Send>) -> String {
 #[cfg(test)]
 mod graph_signature_tests {
     use super::*;
-    use motionforge_gpu::{
+    use fluxen_gpu::{
         ExternalTensorBinding, InferencePlacement as GraphPlacement, ProviderKind as GraphProvider,
         ProviderPolicy as GraphProviderPolicy, TensorMemory, TensorShape,
     };

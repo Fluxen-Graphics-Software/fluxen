@@ -1,0 +1,43 @@
+[package]
+name = "fluxen"
+description = "GPU-powered temporal image and video processing library."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[lib]
+name = "fluxen"
+path = "lib.rs"
+
+[features]
+default = ["wgpu", "ffmpeg"]
+wgpu = ["dep:fluxen-wgpu"]
+ffmpeg = ["dep:fluxen-io"]
+metal = ["dep:fluxen-metal"]
+scientific = ["dep:fluxen-science"]
+onnx = ["dep:fluxen-onnx"]
+onnx-coreml = ["onnx", "fluxen-onnx/coreml"]
+onnx-cuda = ["onnx", "fluxen-onnx/cuda"]
+onnx-tensorrt = ["onnx", "fluxen-onnx/tensorrt"]
+onnx-webgpu = ["onnx", "fluxen-onnx/webgpu"]
+ome-tiff = ["scientific", "dep:fluxen-io", "fluxen-io/ome-tiff"]
+ome-zarr = ["scientific", "dep:fluxen-io", "fluxen-io/ome-zarr"]
+internal-candidate-tests = [
+    "fluxen-algorithms/internal-candidate-tests",
+    "fluxen-wgpu?/internal-candidate-tests",
+]
+
+[dependencies]
+fluxen-core.workspace = true
+fluxen-science = { workspace = true, optional = true }
+fluxen-onnx = { workspace = true, optional = true }
+fluxen-algorithms.workspace = true
+fluxen-fx.workspace = true
+fluxen-gpu.workspace = true
+fluxen-io = { workspace = true, optional = true }
+fluxen-wgpu = { workspace = true, optional = true }
+fluxen-metal = { workspace = true, optional = true }
+
+[dev-dependencies]
+fluxen-algorithms = { workspace = true, features = ["internal-candidate-tests"] }
