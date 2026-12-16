@@ -44,6 +44,17 @@ shape for new examples or applications.
     chains. Batch APIs may keep stateless submissions in flight while preserving ordered results;
     synchronous single-frame APIs remain latency-oriented.
 
+The shared numerical contract, oracle, tolerance, edge-case, and per-device evidence policy is
+maintained in [`docs/numerical-validation.md`](numerical-validation.md). It distinguishes
+mathematical/reference evidence from GPU execution evidence and does not imply coverage for
+untested adapters.
+
+The proposed scientific-imaging desktop host and its subsystem boundaries are documented in the
+[Scientific Imaging Workbench architecture set](architecture/index.md). Those documents separate
+application responsibilities (documents, undo, node packages, camera acquisition and ruler
+calibration) from MotionForge graph and execution contracts. They do not claim that proposed host
+features are implemented.
+
 ## Target workspace
 
 The existing workspace may be renamed and split. The target package layout is:
@@ -154,9 +165,11 @@ document identifier.
 
 Temporal effects declare scheduling needs through `TemporalRequirements` rather than reaching into
 the executor. The contract covers prior-frame history, future-frame lookahead, output latency, and
-the response to discontinuities. Sequential `EffectChain` composition takes the maximum storage
-window, sums latency, and chooses the strongest discontinuity policy, giving hosts a bounded
-allocation and buffering contract before execution begins.
+the response to discontinuities. The advanced `EffectChain` compatibility adapter combines
+sequential effect requirements while recording their work into a caller-owned `RenderGraph`; it
+takes the maximum storage window, sums latency, and chooses the strongest discontinuity policy to
+give hosts a bounded allocation and buffering contract before execution begins. It does not own a
+separate composition or execution path.
 
 Spatial resampling progresses from integer translation through bilinear affine transforms to
 `ProjectiveWarp`, which uses an output-to-input 3x3 homography and transparent borders. The
@@ -203,7 +216,7 @@ existing `ImageDesc` keeps its kind and channel roles while receiving the conver
 metadata. This prevents an effect chain from silently mixing encoded and linear values.
 
 Layer compositing is modeled as one two-input graph operation with a typed `BlendMode`, validated
-opacity, explicit alpha mode, and a future optional mask resource. The current RGBA8 blend node
+opacity, explicit alpha mode, and an optional same-extent RGBA8 alpha matte. The current RGBA8 blend node
 operates on the channel representation supplied by its inputs; callers can place the existing
 color-conversion node before it when linear-light equations are required. A metadata-aware blend
 overload will enforce that policy at graph construction time. This keeps Photoshop-style layer
@@ -223,6 +236,32 @@ The IDs are valid only in their graph/session. They are not handles to `wgpu::Te
 not expose allocation or synchronization details.
 
 ## Graph and plan
+
+### Scalar planes and materialized graph copies
+
+Named AOVs are an ordered semantic set over ordinary graph texture resources; they are not
+`ImageDesc.channels`, texture array layers, or a new executor resource. Native `R16Float` and
+`R32Float` formats represent scalar samples without RGBA padding. Format support is distinct from
+usage support: a backend may allow scalar upload, copy, and readback while rejecting storage
+binding for a requested format. Such a request returns a typed capability error rather than
+silently padding or dispatching through the CPU.
+
+Selecting a named plane and merging disjoint plane sets are metadata/resource-reference operations
+that preserve `TextureId`s and create no GPU resources, graph passes, dispatches, or pixel copies.
+They may allocate host memory for owned plane metadata; selection returns a borrowed plane.
+`NamedPlaneSet` requires at least one nonempty, exact-case unique name, binds every texture to one
+graph, and accepts only scalar R16Float/R32Float 2D textures with one mip, one array layer, and a
+shared extent. A requested
+physical copy is a first-class `RenderGraph` pass with a distinct destination allocation; it participates in graph
+dependency culling, resource lifetime/allocation accounting, execution reporting, and backend
+lowering. Copy requires compatible format and extent and explicit copy usages. The planned phase-3
+flat EXR adapter must use per-plane descriptors and a shared frame timestamp/index; it must not force
+heterogeneous scalar inputs through the single-image `FrameDesc` contract or hide RGBA conversion.
+Multipart, deep, integer, and mismatched-window channels remain explicitly unsupported for graph
+execution until separately designed. Backend readback is a transfer boundary rather than a graph
+pass: WGPU adds physical `COPY_SRC` for its public readback API, while Metal uses a native blit
+without a logical copy-source usage. This preserves direct backend readback without granting
+shader-storage or render usages to textures.
 
 ## Scientific dataset boundary
 
@@ -342,12 +381,37 @@ compiled graph. Backend-specific `Executor` APIs remain available under the adva
 custom runtimes. No compatibility composition layer is retained: a linear effect chain is simply
 a graph segment, and multi-input operations are explicit graph nodes.
 
+Frame-oriented sessions may bind an ordered `GraphInputs` set of dynamic 2D textures. One
+`GraphSessionInput` payload is submitted for each binding in that exact order, with one shared frame
+descriptor. The host synchronizes source streams before submission; the session validates the full
+batch before replacing any upload and keeps its existing bounded FIFO behavior. This is a general
+multi-input execution boundary for graph nodes such as Shuffle, not a node-specific renderer.
+
+Selected-output regional readback is also a `GraphSession` concern. The session validates named
+source-pixel ROIs and the backend copies only those rectangles into bounded staging buffers; the
+compiled graph still executes at full extent. A `TextureRegion` result carries the full source
+descriptor and requested ROI so compact bytes cannot be mistaken for a complete texture. Graph-wide
+ROI propagation and proxy rendering require separate contracts for dependencies, border halos, and
+scale-sensitive operations.
+
+Each new or materially changed application-facing behavior declares its primary integration
+boundary. Processing that users should compose with other operations is represented by graph
+inputs, outputs, dependencies, and resources in `RenderGraph` and the resulting `RenderPlan`.
+`GraphSession` may manage execution, streaming, or lifecycle for that graph, but does not define a
+second composition model. Builders, descriptors, configuration, results, errors, and utilities may
+live in their domain facade namespaces as supporting APIs; external IO, provider, decoder, transport,
+and custom-runtime adapters may remain outside graph composition when their behavior is not a
+composable processing operation. The architecture decision states why such behavior is outside the
+graph and defines ownership, copying, synchronization, lifetime, errors, and fallback as relevant.
+
 Portable effect authors normally use the public `EffectNode` and `EffectContext` APIs. The
 context exposes validated unary shader dispatch, typed-bytes parameters, and graph-local output
 creation without requiring direct access to backend objects. `ShaderEffect` registers WGSL in the
 neutral plan; the selected backend owns compilation and pipeline caching. Direct `RenderGraph`
-construction remains available under the advanced facade namespace for multi-pass or unusual
-effects. A `ShaderPass` can declare auxiliary sampled resources for temporal history, masks, or
+construction is part of the public `motionforge::graph` namespace, including for multi-pass or
+unusual graph effects. The advanced facade namespace remains for custom execution and backend/host
+integrations that need a distinct runtime boundary. A `ShaderPass` can declare auxiliary sampled
+resources for temporal history, masks, or
 LUTs; the stock wgpu backend currently supports up to four additional D2 resources, and one D3
 resource for a 2D-input LUT pass.
 
@@ -455,7 +519,9 @@ The CLI may compose heterogeneous effects:
 Vec<Box<dyn EffectNode>>
 ```
 
-The dynamic call occurs while building a plan. It is not in shader execution or per-pixel code.
+This is host-side configuration, not a public composition API. The host records the selected
+effects into one `RenderGraph` and executes its resulting plan. The dynamic call occurs while
+building a plan; it is not in shader execution or per-pixel code.
 
 An effect owns its state and can be reset between streams:
 
@@ -569,15 +635,16 @@ the only stream and sink transport. The obsolete packed `Frame` compatibility ad
 before stabilization. Packed caches and FFmpeg writers explicitly reject document payloads until
 dedicated document sinks exist.
 
-The CLI chooses a concrete backend at the application boundary and translates command-line
-effect configuration into an effect chain. The library remains usable without the CLI.
+The CLI chooses a concrete backend at the application boundary. Its argument and document loader
+produces a typed filtergraph. The CLI lowers that graph against host frame descriptors to a
+`RenderGraph` and input bindings. Parsing and lowering need neither a media decoder nor a live
+GPU. The host runner opens the sources, submits frames through a `GraphSession`, and routes completed
+readbacks to the selected artifact writers.
 
-The first CLI execution path accepts a video/sequence source, builds a graph per decoded frame,
-executes a selected effect chain through `Executor<WgpuBackend>`, and reads the processed frame
-back to host memory. Output encoding currently requires constant frame spacing for the configured
-output rate and rejects variable timestamps instead of silently converting them to CFR. Color-space
-metadata is forwarded to the FFmpeg raw input boundary; timestamp-aware muxing remains a future IO
-slice.
+The current media runner uses FFmpeg for video transport. Constant-rate output validates frame
+spacing. Explicit VFR output uses timestamp-aware FFV1 Matroska writing and validates the final
+endpoint. The single-file no-overwrite publisher shared by reports and native EXR stages the
+artifact beside its destination and publishes it from the completed staging file.
 
 ## First implementation slice
 

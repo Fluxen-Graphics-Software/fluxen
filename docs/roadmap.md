@@ -115,6 +115,16 @@ detail-energy +80.1% gates. Strict GPU tests and `make examples-quality` pass. T
 ITK parity and cannot remove parallax or subject motion. The public contract is documented in `docs/public-api.md`; runnable behavior is covered by the
 Multifocus example and its verifier.
 
+The same node is available in the `mforge` filtergraph and TUI. The CLI accepts ordered external
+`still:` inputs, borrows retained CPU pixels for registration, binds their imported textures to
+`MultifocusNode`, and executes the composed graph
+through `GraphSession` without adding static duplicate uploads. The output composes with downstream
+nodes; registration still requires CPU source pixels, so moving inputs and upstream graph outputs
+are not accepted as Multifocus inputs. Required-Metal CLI and facade contracts plus the 15-image
+example pass. The release CLI meets the full-path OpenCV threshold on the 15-capture JPEG fixture
+on Apple M1 Pro with Metal. The measured paired ratio was 0.954 across 31 pairs. See the
+[benchmark contract](../benchmarks/README.md#fifteen-capture-multifocus-versus-opencv).
+
 ### Semantic graph-node APIs
 
 The semantic nodes for Object Marker, Multifocus, and Panorama use the same
@@ -480,6 +490,11 @@ Implementation order:
 
 Reference and quality gates:
 
+The operation-level numerical contract and evidence register is maintained in
+[`docs/numerical-validation.md`](numerical-validation.md). Update it as scientific operators are
+implemented or materially changed; entries distinguish specified tolerances from observed errors
+and tested adapters from untested ones.
+
 - every scientific operator has a deterministic fixture, boundary-condition tests, and a CPU
   reference before GPU optimization;
 - representative outputs are checked against scikit-image, ITK, or an independent numerical
@@ -696,7 +711,8 @@ The implementation defines these invariants:
   a future metadata-aware overload can enforce this policy at graph construction time;
 - opacity is validated in `[0, 1]` and applied to the foreground contribution;
 - straight and premultiplied alpha are handled explicitly, never inferred from raw channels;
-- optional masks are sampled as a declared auxiliary resource, not smuggled through uniforms;
+- an optional same-extent RGBA8 matte is a declared auxiliary graph resource; its alpha channel
+  multiplies foreground alpha before the blend pass;
 - CPU reference output and WGSL output use the same numerical formulas and edge-case policy;
 - the graph node reads background and foreground and writes exactly one output, allowing a host
   to represent a layer stack without creating one bespoke effect type per blend mode.
@@ -730,6 +746,82 @@ applies the scheduler action to GPU history.
 ## Phase 9 — Node graph and document model
 
 Goal: provide the engine contracts needed by a future Nuke-like application without building its UI.
+
+Current CLI host progress: `mforge` now provides a terminal node canvas over the versioned graph
+document, edits and runs unsaved graphs through `RenderGraph`/`GraphSession`, and previews the
+selected graph output. The preview supports numbered PNG sequence and video ordinal navigation
+and preserves a video's actual decoded frame index and presentation timestamp. On Unix, for one
+self-contained local primary video with optional still inputs, the Viewer retains a sequential decoder and up to 64 MiB
+of recently decoded pixel payload. Forward steps continue decoding from the cursor, and a backward
+step can reuse a retained frame. Numbered sequences and graphs with multiple moving inputs still
+decode from the beginning per request. Sequence PTS currently follows the preview's 25 fps
+interpretation. The Viewer jumps to a requested ordinal, using verified, bounded keyframe replay
+for eligible local, single-stream FFV1 Matroska sources. Other sources use sequential decoding.
+Playback follows decoded timestamps and terminal rendering readiness. Still-image previews stay
+on frame zero. The terminal image protocol can be selected explicitly. Exact repeated
+still-PNG previews reuse bounded decoded-source and rendered-result
+CPU caches; a bounded LRU retains selected standard 2D outputs across branches in one exact
+graph/source namespace and hashes the exact input bytes. The Viewer can render eligible Exposure
+and Sobel graphs at Half quality. In Full quality a mouse marquee requests an exact ROI. An
+eligible single-input Exposure chain with at most one Sobel renders on a smaller graph texture,
+while other supported graphs execute at full extent and read back the selected region. F5 and
+headless renders use full resolution. A sanitized, versioned JSON render report can include
+source dimensions and rate, adapter identity, measured host stages, and logical graph-session
+submission, copy and byte counts. GPU kernel timings and physical VRAM counters remain unavailable.
+Panorama is now available as an arbitrary-input filtergraph/TUI node for explicit still
+capture sets. The CLI preserves caller label order, executes one graph/session submission, validates
+the node's layout/status buffer before publishing a one-frame PNG sequence, and supports downstream
+graph operations. TUI ports use stable indexed input IDs. Moving Panorama inputs remain unsupported.
+The nine-capture CLI path is covered by a required-Metal media contract and decoded-pixel CPU
+oracle. Static Lens Flare is also available in the filtergraph and TUI through the existing
+`OpticalFlareNode`; its versioned scene snapshot survives graph save/load, and its typed inspector
+edits sources, every element field, limits, ordering, and undo/redo. Required-Metal tests and the
+example gate compare raw Lens Flare and Lens Flare→Sobel against CPU references. The optional
+CLI bundle reduces cold static Lens Flare time on the tested Metal host. The nine-capture
+Panorama release bundle meets the paired OpenCV threshold at a measured ratio of 0.947 over
+31 pairs. The static one-Glow Lens Flare workload remains above the threshold against OpenCV
+with in-process PNG output. Animated and multi-element Lens Flare scenes are outside that
+measurement. Lens Flare
+primary-source X/Y animation now uses two opt-in scalar slots on the existing pass and per-frame
+GraphSession snapshots. The TUI edits these tracks through the existing stable-ID sidecar and
+undo/redo model; the animated sequence example is checked against per-frame CPU references. Other
+Lens Flare sources, element parameters, and procedural flicker remain static.
+
+Object Marker is now editable as a typed terminal node in the TUI. Labels and optional contours map
+independently, cannot connect to image-only inputs, and can be rendered from F5 to per-output
+destinations without storing paths in the graph document. F5 collects destinations in map order,
+validates artifact extensions and duplicate paths before GPU setup, and stages the group for
+no-clobber publication. F6 drains submitted GPU work before canceling publication. The TUI currently
+requires an all-still graph for typed artifacts. F5 and the headless runner can publish mapped PNG
+images, labels, and contours from one session batch. Preview displays selected image branches.
+
+`GraphSession` now accepts immutable per-frame parameter snapshots for explicitly registered scalar
+`f32` slots on the standard wgpu texture path. Animatable Exposure is the first opt-in node. The
+snapshot stays attached to its in-flight frame, does not rebuild the graph, and its slots survive
+pointwise fusion. The CLI now exposes Exposure as a composable filter and supports versioned sidecar
+and inline keyframes bound to stable document IDs. It evaluates presentation-time and exact
+frame-index tracks against the submitted primary descriptor while reusing the compiled graph and
+session. The TUI authors keyframes and evaluates them for the selected Viewer output at the decoded
+frame index and PTS. Vector-valued slots and native Metal session snapshots remain unimplemented.
+
+The `process`, `blend`, `multifocus`, and `panorama` convenience commands use the same validated
+graph runner and staged destination publication as the existing compositing path.
+The executable catalogue also includes multi-input `Blend`: the same graph syntax supports two
+layers plus an optional differently sized RGBA8 alpha matte, and the TUI exposes its mode, opacity,
+fit, offset, and three semantic input ports. `BlendMaskFit` provides native, contain, cover, and stretch
+with centered bilinear alpha sampling on GPU. The shared runner executes it through `BlendNode` and
+`GraphSession`; input payloads are checked against their own extents, and graph nodes define cross-input
+extent constraints. Matte sampling is fused into the Blend pass, avoiding a full-resolution
+intermediate texture. Secondary still-image broadcast is implemented with explicit `still:` source
+bindings; a moving primary determines timing, frame count, and duration. Video/VFR alignment across
+multiple moving inputs and secondary EOF behavior are implemented in the CLI: moving videos share
+the primary's absolute PTS clock, while numbered sequences retain lockstep synchronization. Secondary
+video inputs default to transparent clear outside their frame interval; explicit `clear`, `hold`,
+`loop`, and `trim` policies are available through `--input-policy`. Clear/loop/trim require exact
+source-end metadata. Default video and sequence output uses constant frame spacing. The generic
+graph runner also supports explicit `--vfr` FFV1 Matroska output with exact millisecond primary PTS
+and a validated end timestamp, including trim. Video renders can copy audio from the primary
+or a named local source, mute audio, or mix named inputs into bounded PCM on the output timeline.
 
 Deliverables:
 
@@ -784,6 +876,11 @@ Possible hosts:
 The GUI host should consume the public facade and document APIs. It should not require
 `motionforge-wgpu` types, direct wgpu handles, or internal graph structures except through an
 explicit advanced integration layer.
+
+The proposed system context, application subsystems, persistence, node packages, acquisition, and
+measurement boundaries are described in the [Scientific Imaging Workbench architecture set](architecture/index.md).
+That document set is an architecture proposal; its camera, package-management, desktop persistence,
+and Python-runtime contracts are not implementation-completion claims.
 
 ## Deferred backend tracks
 
