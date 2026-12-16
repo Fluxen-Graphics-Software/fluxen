@@ -1117,6 +1117,7 @@ fn compact_label_contours_match_fixed_gpu_and_cpu_oracles_and_reject_overflow() 
         .filter_map(|output| match output.value {
             motionforge::GraphOutputValue::Buffer(readback) => Some(readback.into_u32s().unwrap()),
             motionforge::GraphOutputValue::Texture { .. } => None,
+            motionforge::GraphOutputValue::TextureRegion { .. } => None,
         });
     let label_words = values.next().unwrap();
     let fixed_words = values.next().unwrap();
@@ -1765,7 +1766,9 @@ fn gpu_label_only_contours_match_independent_cpu_cell_boundaries_without_full_fr
             Pass::Compute(pass) => pass.reads.is_empty(),
             Pass::MixedCompute(pass) => pass.reads.is_empty(),
             Pass::BufferCompute(_) | Pass::Upload { .. } | Pass::BufferUpload { .. } => true,
-            Pass::IndirectBufferCompute(_) | Pass::ExternalInference(_) => false,
+            Pass::IndirectBufferCompute(_)
+            | Pass::ExternalInference(_)
+            | Pass::CopyTexture { .. } => false,
         }));
 
         let (graph, session_input, label_buffer, contours) = build_graph();

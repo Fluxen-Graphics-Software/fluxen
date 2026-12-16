@@ -3,19 +3,20 @@
 //! Effects build graph operations. They do not own a GPU device and never submit commands.
 
 use motionforge_algorithms::{
-    AffineWarp, BLEND_WGSL, BRIGHTNESS_CONTRAST_WGSL, BilinearTranslationWarp, Blend,
-    BrightnessContrast, COLOR_GRADE_CHAIN_WGSL, COLOR_GRADE_LUT_WGSL, COLOR_GRADE_WGSL,
-    CURVES_WGSL, ColorGrade, Curves, Deflicker, EXPOSURE_WGSL, Exposure, FlareAnimation,
-    FlareElement, FlareFrame, FlareOcclusion, FlareOcclusionChannel, FlareOutput,
-    FrameInterpolation, GAMMA_WGSL, Gamma, GaussianBlur, HUE_ROTATE_WGSL, HueRotate,
-    INTERPOLATE_WGSL, LENS_FLARE_MULTI_CONFIDENCE_WGSL, LENS_FLARE_MULTI_OCCLUDED_WGSL,
-    LENS_FLARE_MULTI_WGSL, LENS_FLARE_WGSL, LEVELS_WGSL, LIFT_GAMMA_GAIN_WGSL, LUT3D_WGSL,
-    LensFlare, Levels, LiftGammaGain, Lut3d, MAX_GPU_FLARE_ELEMENTS, MorphologyConfig,
-    MorphologyGraphError, MorphologyOperation, MorphologyTransform, ProjectiveWarp,
-    ROLLING_SHUTTER_WGSL, RollingShutterCorrection, SATURATION_WGSL, SHARPEN_WGSL, Saturation,
-    Sharpen, Sobel, SourceConfidenceReduction, StabilizationTransform, TEMPORAL_BLEND_WGSL,
-    TEMPORAL_DENOISE_WGSL, TemporalBlend, TemporalDenoise, TransferFunction, TranslationWarp,
-    VIBRANCE_WGSL, Vibrance, WHITE_BALANCE_WGSL, WhiteBalance,
+    AffineWarp, BLEND_WGSL, BRIGHTNESS_CONTRAST_WGSL, BilinearTranslationWarp, Blend, BlendMaskFit,
+    Bloom, BloomError, BrightnessContrast, COLOR_GRADE_CHAIN_WGSL, COLOR_GRADE_LUT_WGSL,
+    COLOR_GRADE_WGSL, CURVES_WGSL, ColorGrade, Curves, Deflicker, EXPOSURE_WGSL, Exposure,
+    FlareAnimation, FlareElement, FlareFrame, FlareOcclusion, FlareOcclusionChannel, FlareOutput,
+    FrameInterpolation, GAMMA_WGSL, Gamma, GaussianBlur, Glow, GlowError, HUE_ROTATE_WGSL,
+    HueRotate, INTERPOLATE_WGSL, LENS_FLARE_GLOW_WGSL, LENS_FLARE_MULTI_CONFIDENCE_WGSL,
+    LENS_FLARE_MULTI_OCCLUDED_WGSL, LENS_FLARE_MULTI_WGSL, LENS_FLARE_WGSL, LEVELS_WGSL,
+    LIFT_GAMMA_GAIN_WGSL, LUT3D_WGSL, LensFlare, Levels, LiftGammaGain, Lut3d,
+    MAX_GPU_FLARE_ELEMENTS, MorphologyConfig, MorphologyGraphError, MorphologyOperation,
+    MorphologyTransform, ProjectiveWarp, ROLLING_SHUTTER_WGSL, RollingShutterCorrection,
+    SATURATION_WGSL, SHARPEN_WGSL, Saturation, Sharpen, Sobel, SourceConfidenceReduction,
+    StabilizationTransform, TEMPORAL_BLEND_WGSL, TEMPORAL_DENOISE_WGSL, TemporalBlend,
+    TemporalDenoise, TransferFunction, TranslationWarp, VIBRANCE_WGSL, Vibrance,
+    WHITE_BALANCE_WGSL, WhiteBalance,
 };
 use motionforge_core::{
     DiscontinuityPolicy, PixelFormat, ResourceDimension, TemporalRequirements, TextureDesc,
@@ -103,6 +104,7 @@ pub struct LensFlareEffect {
     /// Declarative flare configuration.
     pub flare: LensFlare,
     animation: Option<FlareAnimation>,
+    animatable_source: bool,
     frame: FlareFrame,
     occlusion: Option<FlareOcclusionBinding>,
     source_confidence: Option<FlareSourceConfidenceBinding>,
@@ -132,6 +134,7 @@ impl LensFlareEffect {
         Self {
             flare,
             animation: None,
+            animatable_source: false,
             frame: FlareFrame {
                 index: 0,
                 timestamp: 0.0,
@@ -144,6 +147,12 @@ impl LensFlareEffect {
     /// Enables deterministic animation evaluated for each graph build.
     pub const fn with_animation(mut self, animation: FlareAnimation) -> Self {
         self.animation = Some(animation);
+        self
+    }
+
+    /// Declares the primary source coordinates as per-submission graph parameters.
+    pub const fn with_animatable_source(mut self) -> Self {
+        self.animatable_source = true;
         self
     }
 
@@ -189,6 +198,9 @@ impl EffectNode for LensFlareEffect {
                 maximum: MAX_GPU_FLARE_ELEMENTS,
             });
         }
+        if self.animatable_source && self.animation.is_some() {
+            return Err(EffectError::ConflictingFlareAnimationModes);
+        }
         let flare = self
             .animation
             .map(|animation| self.flare.animated(animation, self.frame));
@@ -229,12 +241,12 @@ impl EffectNode for LensFlareEffect {
         } else {
             [
                 source.x,
+                source.y,
                 self.occlusion
                     .map(|binding| {
                         matches!(binding.policy.channel, FlareOcclusionChannel::Alpha) as u8 as f32
                     })
                     .unwrap_or(0.0),
-                0.0,
                 (flare.output() != FlareOutput::Rgba8) as u8 as f32,
             ]
         };
@@ -340,6 +352,11 @@ impl EffectNode for LensFlareEffect {
             push_vec4(&mut parameters, [0.0; 4]);
             push_vec4(&mut parameters, [0.0; 4]);
         }
+        let static_single_glow = !multi_source
+            && self.occlusion.is_none()
+            && !self.animatable_source
+            && self.animation.is_none()
+            && matches!(flare.elements(), [FlareElement::Glow { .. }]);
         let mut pass = ShaderPass::new(
             if multi_source && self.occlusion.is_some() {
                 "motionforge.lens_flare.multi.occluded"
@@ -358,6 +375,8 @@ impl EffectNode for LensFlareEffect {
                 "motionforge.lens_flare.multi"
             } else if self.occlusion.is_some() {
                 "motionforge.lens_flare.occluded"
+            } else if static_single_glow {
+                "motionforge.lens_flare.glow"
             } else {
                 "motionforge.lens_flare"
             },
@@ -369,6 +388,8 @@ impl EffectNode for LensFlareEffect {
                 LENS_FLARE_MULTI_WGSL
             } else if self.occlusion.is_some() {
                 motionforge_algorithms::LENS_FLARE_OCCLUDED_WGSL
+            } else if static_single_glow {
+                LENS_FLARE_GLOW_WGSL
             } else {
                 LENS_FLARE_WGSL
             },
@@ -382,7 +403,31 @@ impl EffectNode for LensFlareEffect {
         if let Some(texture) = confidence_visibility {
             pass = pass.with_sampled(texture);
         }
-        context.add_shader_pass_with_output_format(pass, flare.output().pixel_format())
+        if self.animatable_source {
+            let source_parameter_offset = if multi_source { 16 } else { 0 };
+            context.add_shader_with_dynamic_f32_parameters(
+                pass,
+                vec![
+                    DynamicF32ParameterSlot::new(
+                        "lens_flare.source.x",
+                        source_parameter_offset,
+                        0.0,
+                        1.0,
+                        "normalized image coordinate",
+                    ),
+                    DynamicF32ParameterSlot::new(
+                        "lens_flare.source.y",
+                        source_parameter_offset + 4,
+                        0.0,
+                        1.0,
+                        "normalized image coordinate",
+                    ),
+                ],
+                flare.output().pixel_format(),
+            )
+        } else {
+            context.add_shader_pass_with_output_format(pass, flare.output().pixel_format())
+        }
     }
 }
 
@@ -403,10 +448,16 @@ pub enum EffectError {
     InvalidParameters(String),
     /// Morphology configuration could not be lowered into the graph.
     Morphology(MorphologyGraphError),
+    /// Glow configuration or image metadata could not be lowered into the graph.
+    Glow(GlowError),
+    /// Bloom configuration or image metadata could not be lowered into the graph.
+    Bloom(BloomError),
     /// A temporal effect was built without a history texture.
     MissingHistory,
     /// The effect received both a matte and a source-confidence map.
     ConflictingOcclusionInputs,
+    /// The effect received both a fixed-frame procedural animation and per-frame source slots.
+    ConflictingFlareAnimationModes,
     /// The configured scene exceeds the element capacity of the current GPU shaders.
     TooManyFlareElements {
         /// Number of configured elements.
@@ -437,9 +488,14 @@ impl std::fmt::Display for EffectError {
                 write!(formatter, "invalid effect parameters: {error}")
             }
             Self::Morphology(error) => write!(formatter, "morphology effect error: {error}"),
+            Self::Glow(error) => write!(formatter, "glow effect error: {error}"),
+            Self::Bloom(error) => write!(formatter, "bloom effect error: {error}"),
             Self::MissingHistory => formatter.write_str("effect requires a bound history texture"),
             Self::ConflictingOcclusionInputs => formatter.write_str(
                 "lens flares cannot combine an external matte with a source-confidence map",
+            ),
+            Self::ConflictingFlareAnimationModes => formatter.write_str(
+                "lens flare cannot combine fixed-frame procedural animation with animatable source parameters",
             ),
             Self::TooManyFlareElements { actual, maximum } => write!(
                 formatter,
@@ -453,7 +509,17 @@ impl std::fmt::Display for EffectError {
     }
 }
 
-impl std::error::Error for EffectError {}
+impl std::error::Error for EffectError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            Self::Graph(error) => Some(error),
+            Self::Morphology(error) => Some(error),
+            Self::Glow(error) => Some(error),
+            Self::Bloom(error) => Some(error),
+            _ => None,
+        }
+    }
+}
 
 impl From<GraphError> for EffectError {
     fn from(error: GraphError) -> Self {
@@ -464,6 +530,24 @@ impl From<GraphError> for EffectError {
 impl From<MorphologyGraphError> for EffectError {
     fn from(error: MorphologyGraphError) -> Self {
         Self::Morphology(error)
+    }
+}
+
+impl From<GlowError> for EffectError {
+    fn from(error: GlowError) -> Self {
+        match error {
+            GlowError::Graph(error) => Self::Graph(error),
+            error => Self::Glow(error),
+        }
+    }
+}
+
+impl From<BloomError> for EffectError {
+    fn from(error: BloomError) -> Self {
+        match error {
+            BloomError::Graph(error) => Self::Graph(error),
+            error => Self::Bloom(error),
+        }
     }
 }
 
@@ -555,6 +639,32 @@ pub struct EffectContext<'a> {
     history: Option<TextureId>,
 }
 
+pub(crate) struct DynamicF32ParameterSlot {
+    name: String,
+    byte_offset: usize,
+    min_value: f32,
+    max_value: f32,
+    units: String,
+}
+
+impl DynamicF32ParameterSlot {
+    pub(crate) fn new(
+        name: impl Into<String>,
+        byte_offset: usize,
+        min_value: f32,
+        max_value: f32,
+        units: impl Into<String>,
+    ) -> Self {
+        Self {
+            name: name.into(),
+            byte_offset,
+            min_value,
+            max_value,
+            units: units.into(),
+        }
+    }
+}
+
 impl<'a> EffectContext<'a> {
     /// Wraps a graph while an effect chain is being built.
     pub fn new(graph: &'a mut RenderGraph) -> Self {
@@ -587,6 +697,51 @@ impl<'a> EffectContext<'a> {
     ) -> Result<TextureId, EffectError> {
         let shape = DispatchShape::new(workgroup_size)?;
         self.add_shader_with_shape(label, shader, source, input, parameters, shape)
+    }
+
+    pub(crate) fn add_shader_with_dynamic_f32_parameter(
+        &mut self,
+        pass: ShaderPass,
+        parameter: DynamicF32ParameterSlot,
+    ) -> Result<TextureId, EffectError> {
+        let dispatch_extent = self
+            .graph
+            .texture_desc(pass.input)
+            .ok_or(GraphError::UnknownTexture {
+                texture: pass.input,
+            })?
+            .extent;
+        self.add_shader_with_resources_and_output_and_parameters(
+            pass,
+            None,
+            dispatch_extent,
+            vec![parameter],
+        )
+    }
+
+    pub(crate) fn add_shader_with_dynamic_f32_parameters(
+        &mut self,
+        pass: ShaderPass,
+        parameters: Vec<DynamicF32ParameterSlot>,
+        output_format: PixelFormat,
+    ) -> Result<TextureId, EffectError> {
+        let input_desc = self
+            .graph
+            .texture_desc(pass.input)
+            .ok_or(GraphError::UnknownTexture {
+                texture: pass.input,
+            })?;
+        let output_desc = TextureDesc {
+            format: output_format,
+            usage: TextureUsage::SAMPLED | TextureUsage::STORAGE | TextureUsage::COPY_SRC,
+            ..input_desc
+        };
+        self.add_shader_with_resources_and_output_and_parameters(
+            pass,
+            Some(output_desc),
+            input_desc.extent,
+            parameters,
+        )
     }
 
     /// Adds a unary WGSL compute pass using an explicit spatial dispatch shape.
@@ -657,6 +812,21 @@ impl<'a> EffectContext<'a> {
         requested_output: Option<TextureDesc>,
         dispatch_extent: motionforge_core::Extent,
     ) -> Result<TextureId, EffectError> {
+        self.add_shader_with_resources_and_output_and_parameters(
+            pass,
+            requested_output,
+            dispatch_extent,
+            Vec::new(),
+        )
+    }
+
+    fn add_shader_with_resources_and_output_and_parameters(
+        &mut self,
+        pass: ShaderPass,
+        requested_output: Option<TextureDesc>,
+        dispatch_extent: motionforge_core::Extent,
+        dynamic_parameters: Vec<DynamicF32ParameterSlot>,
+    ) -> Result<TextureId, EffectError> {
         let shader = ShaderId::new(pass.shader);
         if pass.parameters.is_empty() {
             return Err(EffectError::MissingParameters {
@@ -709,7 +879,7 @@ impl<'a> EffectContext<'a> {
             None => self.graph.create_texture(output_texture)?,
         };
         self.graph.register_wgsl(shader.clone(), pass.source)?;
-        self.graph.add_compute_pass(ComputePass {
+        let pass_id = self.graph.add_compute_pass(ComputePass {
             label: pass.label,
             shader,
             reads: std::iter::once(pass.input).chain(pass.sampled).collect(),
@@ -717,6 +887,18 @@ impl<'a> EffectContext<'a> {
             workgroups: pass.shape.workgroups(dispatch_extent),
             parameters: pass.parameters,
         })?;
+        for parameter in dynamic_parameters {
+            self.graph
+                .register_f32_parameter(
+                    pass_id,
+                    parameter.name,
+                    parameter.byte_offset,
+                    parameter.min_value,
+                    parameter.max_value,
+                    parameter.units,
+                )
+                .map_err(|error| EffectError::InvalidParameters(error.to_string()))?;
+        }
         Ok(output)
     }
 }
@@ -956,6 +1138,60 @@ impl GaussianBlurEffect {
 }
 
 impl EffectNode for GaussianBlurEffect {
+    fn reset(&mut self) {}
+
+    fn build(
+        &mut self,
+        context: &mut EffectContext<'_>,
+        input: TextureId,
+    ) -> Result<TextureId, EffectError> {
+        self.config
+            .add_to_graph(context.graph, input)
+            .map_err(EffectError::from)
+    }
+}
+
+/// A single-scale Glow effect for sRGB RGBA8 color.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct GlowEffect {
+    config: Glow,
+}
+
+impl GlowEffect {
+    /// Creates a Glow effect from a validated configuration.
+    pub const fn new(config: Glow) -> Self {
+        Self { config }
+    }
+}
+
+impl EffectNode for GlowEffect {
+    fn reset(&mut self) {}
+
+    fn build(
+        &mut self,
+        context: &mut EffectContext<'_>,
+        input: TextureId,
+    ) -> Result<TextureId, EffectError> {
+        self.config
+            .add_to_graph(context.graph, input)
+            .map_err(EffectError::from)
+    }
+}
+
+/// A multiscale Bloom effect for sRGB RGBA8 color.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct BloomEffect {
+    config: Bloom,
+}
+
+impl BloomEffect {
+    /// Creates a Bloom effect from a validated configuration.
+    pub const fn new(config: Bloom) -> Self {
+        Self { config }
+    }
+}
+
+impl EffectNode for BloomEffect {
     fn reset(&mut self) {}
 
     fn build(

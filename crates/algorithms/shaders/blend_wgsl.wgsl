@@ -1,9 +1,60 @@
 
-struct Parameters { mode: u32, opacity: f32, padding: vec2<u32>, };
+struct Parameters {
+    mode: u32,
+    opacity: f32,
+    has_mask: u32,
+    mask_fit: u32,
+    mask_offset_x: i32,
+    mask_offset_y: i32,
+    padding: vec2<u32>,
+};
 @group(0) @binding(0) var background_texture: texture_2d<f32>;
 @group(0) @binding(1) var output_texture: texture_storage_2d<rgba8unorm, write>;
 @group(0) @binding(2) var<uniform> parameters: Parameters;
 @group(0) @binding(3) var foreground_texture: texture_2d<f32>;
+@group(0) @binding(4) var mask_texture: texture_2d<f32>;
+
+fn bilinear_mask_alpha(coordinate: vec2<f32>, mask_size: vec2<u32>) -> f32 {
+    let clamped = clamp(coordinate, vec2<f32>(0.0), vec2<f32>(mask_size) - vec2<f32>(1.0));
+    let low = vec2<u32>(floor(clamped));
+    let high = min(low + vec2<u32>(1u), mask_size - vec2<u32>(1u));
+    let fraction = clamped - vec2<f32>(low);
+    let top_left = textureLoad(mask_texture, vec2<i32>(low), 0).a;
+    let top_right = textureLoad(mask_texture, vec2<i32>(i32(high.x), i32(low.y)), 0).a;
+    let bottom_left = textureLoad(mask_texture, vec2<i32>(i32(low.x), i32(high.y)), 0).a;
+    let bottom_right = textureLoad(mask_texture, vec2<i32>(high), 0).a;
+    let top = mix(top_left, top_right, fraction.x);
+    let bottom = mix(bottom_left, bottom_right, fraction.x);
+    return mix(top, bottom, fraction.y);
+}
+
+fn fitted_mask_alpha(id: vec2<u32>, output_size: vec2<u32>) -> f32 {
+    let mask_size = textureDimensions(mask_texture);
+    let output_dimensions = vec2<f32>(output_size);
+    let mask_dimensions = vec2<f32>(mask_size);
+    var scale = vec2<f32>(1.0);
+    switch parameters.mask_fit {
+        case 1u: {
+            let uniform_scale = min(output_dimensions.x / mask_dimensions.x, output_dimensions.y / mask_dimensions.y);
+            scale = vec2<f32>(uniform_scale);
+        }
+        case 2u: {
+            let uniform_scale = max(output_dimensions.x / mask_dimensions.x, output_dimensions.y / mask_dimensions.y);
+            scale = vec2<f32>(uniform_scale);
+        }
+        case 3u: { scale = output_dimensions / mask_dimensions; }
+        default: {}
+    }
+    let fitted_size = mask_dimensions * scale;
+    let offset = vec2<f32>(f32(parameters.mask_offset_x), f32(parameters.mask_offset_y));
+    let origin = (output_dimensions - fitted_size) * 0.5 + offset;
+    let destination_center = vec2<f32>(id) + vec2<f32>(0.5);
+    if (any(destination_center < origin) || any(destination_center >= origin + fitted_size)) {
+        return 0.0;
+    }
+    let source_coordinate = (destination_center - origin) / scale - vec2<f32>(0.5);
+    return clamp(bilinear_mask_alpha(source_coordinate, mask_size), 0.0, 1.0);
+}
 
 fn color_burn(background: f32, foreground: f32) -> f32 {
     if (foreground == 0.0) { return 0.0; }
@@ -135,7 +186,12 @@ fn main(@builtin(global_invocation_id) id: vec3<u32>) {
     if (id.x >= size.x || id.y >= size.y) { return; }
     let coordinate = vec2<i32>(id.xy);
     let background = textureLoad(background_texture, coordinate, 0);
-    let foreground = textureLoad(foreground_texture, coordinate, 0);
+    var foreground = textureLoad(foreground_texture, coordinate, 0);
+    if (parameters.has_mask != 0u) {
+        let coverage = fitted_mask_alpha(id.xy, size);
+        let quantized_alpha = floor(foreground.a * coverage * 255.0 + 0.5) / 255.0;
+        foreground = vec4<f32>(foreground.rgb, quantized_alpha);
+    }
     let background_alpha = background.a;
     var foreground_alpha = foreground.a * parameters.opacity;
     if (parameters.mode == 1u) {

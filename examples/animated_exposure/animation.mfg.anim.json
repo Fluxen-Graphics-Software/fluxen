@@ -1,0 +1,17 @@
+{
+  "schema_version": 1,
+  "tracks": [
+    {
+      "node_id": "node-000001",
+      "param_id": "motionforge.exposure.stops",
+      "time_domain": "frame_index",
+      "interpolation": "linear",
+      "keys": [
+        { "time": 0, "value": -1.0 },
+        { "time": 1, "value": 0.0 },
+        { "time": 2, "value": 0.75 },
+        { "time": 3, "value": 1.5 }
+      ]
+    }
+  ]
+}

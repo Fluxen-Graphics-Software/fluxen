@@ -28,6 +28,7 @@
           buildInputs = [
             pkgs.ffmpeg
             pkgs.openexr
+            pkgs.opencv
             pkgs.onnxruntime
           ];
 

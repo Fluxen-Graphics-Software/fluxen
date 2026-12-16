@@ -17,16 +17,21 @@ ownership; those are integration contracts, not a third recommended processing m
   Exposure, BrightnessContrast, Gamma, WhiteBalance, LiftGammaGain, Saturation, Vibrance, Curves,
   Blur, and Sharpen;
 - `custom_shader/main.rs` — define and run a custom WGSL graph node;
+- `animated_exposure/main.rs` — submit a frame-scoped Exposure snapshot per image and verify
+  each PNG against the CPU oracle;
 - `volume/main.rs` — create a procedural 3D volume and run a custom `texture_3d` shader;
 - `lut/main.rs` — load a `.cube` file and attach a 3D LUT node;
 - `temporal_blend/main.rs` — bind persistent history and build a temporal blend graph;
 - `temporal_graph/main.rs` — execute a temporal graph through `GraphSession` with GPU seed,
   ordered history commit, and discontinuity reset;
 - `blend/main.rs` — decode two owned image sequences and compose them with a Photoshop-style blend mode and a generated alpha mask;
+- `shuffle/main.rs` — route RGBA channels from two synchronized image inputs through one GPU graph node and verify the decoded output pixels;
 - `exr/main.rs` — write and round-trip flat, tiled, multipart, deep-scanline, and deep-tiled EXR;
 - `scientific_chunked/main.rs` — open local, one-scale, uncompressed U16 OME-Zarr data without loading a full image, threshold chunks, and preserve calibration under a bounded row-major executor;
 - `temporal_effects/main.rs` — write temporal blend, denoise, interpolation, and rolling-shutter outputs;
 - `descriptors/main.rs` — validate semantic image metadata, memory budgets, ROI selection, and tile lowering;
+- `named_planes/main.rs` — name and merge scalar graph planes, select one plane, map ordered graph outputs, and declare a copy pass; its text manifest reports graph metadata only;
+- `aov_exr/main.rs` — read mixed Half/Float channels from flat EXR, submit them as independent scalar graph inputs, copy them through `GraphSession`, and reconstruct a real EXR output;
 - `vfr/main.rs` — write irregular frame timestamps with the packet-level VFR writer and inspect
   encoded packet PTS;
 - `runtime/main.rs` — open an image sequence with `FrameRateSpec::Auto`, report progress, and
@@ -52,6 +57,7 @@ ownership; those are integration contracts, not a third recommended processing m
 - `custom_processor/main.rs` — implement a typed custom `GraphNode` with a user-owned shader;
 - `blur/input/` and `sobel/input/` — tracked 640x360 example input frames;
 - `color/input/` and `custom_shader/input/` — tracked 640x360 example input frames;
+- `animated_exposure/input/` — four tracked frames for per-submission Exposure values;
 - `color_management/input/` — tracked HDR/profile conversion fixture;
 - `post_correction/input/` — tracked post-correction source fixture;
 - `object_marker/input/showcase-001.png` — tracked 640x360 deterministic segmentation scene;
@@ -62,6 +68,7 @@ ownership; those are integration contracts, not a third recommended processing m
 - `lut/input/` — contains the tracked `.cube` LUT source;
 - `temporal_blend/input/` — documents the current-frame and history inputs;
 - `blend/input/` — documents the background and foreground layer inputs;
+- `shuffle/input/` — tracked 320x180 primary and secondary RGBA images with distinct channel patterns; `generate_fixture.py` recreates them;
 - `temporal_effects/input/` — documents the deterministic generated frame pair;
 - `descriptors/input/` — documents the generated semantic descriptor fixture;
 - `vfr/input/` — documents the generated timestamped frame fixture;
@@ -82,7 +89,10 @@ temporal_effects example covers standalone reference operations for hosts that w
 replace a GPU implementation. The VFR example is checked at packet level by the verifier rather
 than by image hashes.
 The optical_flare example is a real GPU sequence example: it builds a typed procedural
-`LensFlare` with the current procedural element family and writes processed PNG frames.
+`LensFlare` with the current procedural element family and writes processed PNG frames. The
+`examples-quality` gate also runs the `mforge` CLI using the checked-in static Glow scene and a
+LensFlare→Sobel graph, saves both the intermediate Lens Flare and final Sobel output, and compares
+their decoded pixels with the facade CPU references.
 The three boundary examples cover the complete application-facing execution levels: media
 transport, explicit low-level graph, and custom graph node.
 

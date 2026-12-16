@@ -7,22 +7,23 @@
 pub use motionforge_algorithms::{
     AdaptiveThreshold, AffineWarp, AutoLevelsConfig, AutoLevelsGpuConfig, BilinearTranslationWarp,
     BinaryMorphologyConfig, BinaryWatershedLabel, BinaryWatershedOptions, BinaryWatershedResult,
-    Blend, BlendError, BlendMode, BlurError, BrightnessContrast, ClassicError, ColorConversion,
-    ColorEffectError, ColorGrade, ColorGradeBuilder, ColorPrimaries, ColorProfile, ColorRange,
-    ColorTransform, Complex32, CropRect, Curves, Deflicker, DenseMotionField, DenseMotionVector,
-    DenseOpticalFlow, EqualizationConfig, Exposure, Fft2d, FftError, FlareAnimation, FlareColor,
-    FlareElement, FlareElementId, FlareElementSpec, FlareError, FlareFlickerMode, FlareFrame,
-    FlareOcclusion, FlareOcclusionChannel, FlareOutput, FlareSource, FlareSourceSet, FlipAxis,
-    FrameInterpolation, Gamma, GaussianBlur, GpuEqualizationGraphOutput, GpuHistogramGraphOutput,
-    GpuStatisticsGraphBuilder, GpuStatisticsPlan, GpuWatershedConfig, GpuWatershedError,
-    GpuWatershedReport, GpuWatershedTiePolicy, GrayscaleMorphologyConfig, Histogram,
-    HistogramAlphaPolicy, HistogramConfig, HistogramDomain, HistogramRange, HueRotate, LensFlare,
-    Levels, LiftGammaGain, LuminanceSourceExtraction, LuminanceTracker, LuminanceTracking, Lut3d,
-    MorphologyAlphaPolicy, MorphologyChannelPolicy, MorphologyConfig, MorphologyError,
-    MorphologyGraphError, MorphologyOperation, MorphologyRadius, MorphologyTransform, MotionError,
-    MotionSequenceError, MotionVector, OutOfRangePolicy, PercentileRange, PhaseCorrelation,
-    ProjectiveWarp, PseudocolorPalette, QuarterTurn, ResizeFilter, RollingShutterCorrection,
-    Saturation, Sharpen, Sobel, SobelError, SourceConfidenceReduction, StabilizationConfig,
+    Blend, BlendError, BlendMode, BlurError, BrightnessContrast, ChannelShuffle, ClassicError,
+    ColorConversion, ColorEffectError, ColorGrade, ColorGradeBuilder, ColorPrimaries, ColorProfile,
+    ColorRange, ColorTransform, Complex32, CropRect, Curves, Deflicker, DenseMotionField,
+    DenseMotionVector, DenseOpticalFlow, EqualizationConfig, Exposure, Fft2d, FftError,
+    FlareAnimation, FlareColor, FlareElement, FlareElementId, FlareElementSpec, FlareError,
+    FlareFlickerMode, FlareFrame, FlareOcclusion, FlareOcclusionChannel, FlareOutput, FlareSource,
+    FlareSourceSet, FlipAxis, FrameInterpolation, Gamma, GaussianBlur, GpuEqualizationGraphOutput,
+    GpuHistogramGraphOutput, GpuStatisticsGraphBuilder, GpuStatisticsPlan, GpuWatershedConfig,
+    GpuWatershedError, GpuWatershedReport, GpuWatershedTiePolicy, GrayscaleMorphologyConfig,
+    Histogram, HistogramAlphaPolicy, HistogramConfig, HistogramDomain, HistogramRange, HueRotate,
+    LensFlare, Levels, LiftGammaGain, LuminanceSourceExtraction, LuminanceTracker,
+    LuminanceTracking, Lut3d, MorphologyAlphaPolicy, MorphologyChannelPolicy, MorphologyConfig,
+    MorphologyError, MorphologyGraphError, MorphologyOperation, MorphologyRadius,
+    MorphologyTransform, MotionError, MotionSequenceError, MotionVector, OutOfRangePolicy,
+    PercentileRange, PhaseCorrelation, ProjectiveWarp, PseudocolorPalette, QuarterTurn,
+    ResizeFilter, RgbaChannel, RollingShutterCorrection, Saturation, Sharpen, ShuffleError,
+    ShuffleSource, Sobel, SobelError, SourceConfidenceReduction, StabilizationConfig,
     StabilizationCrop, StabilizationTransform, StatisticsError, StatisticsGpuError,
     StatisticsGraphError, TemporalBlend, TemporalDenoise, TemporalError, TrackedFlareSource,
     TrackingError, TrajectoryError, TrajectoryPoint, TransferFunction, TranslationEstimate,
@@ -97,8 +98,8 @@ pub use motionforge_gpu::{
 pub use motionforge_io::{
     CachePaths, CacheReader, CachingFrameStream, Error, FrameDecoder, FrameEnvelope, FramePayload,
     FrameRate, FrameRateSpec, FrameSequence, FrameSink, FrameStream, FrameWriter, Input, Output,
-    PackedImage, PixelFormat as IoPixelFormat, Result, SequenceFormat, TimeBase, TimelineStream,
-    VideoCodec, VideoPacketWriter,
+    PackedImage, PixelFormat as IoPixelFormat, Result, SequenceFormat, StillImageFormat, TimeBase,
+    TimelineStream, VideoCodec, VideoPacketWriter,
 };
 #[cfg(feature = "ffmpeg")]
 pub use motionforge_io::{
@@ -323,6 +324,7 @@ pub mod metal {
 
 mod algorithm_nodes;
 mod compositing;
+mod preview_cache;
 #[cfg(all(test, feature = "wgpu", feature = "internal-candidate-tests"))]
 mod tiled_ccl_candidate_tests;
 #[cfg(feature = "wgpu")]
@@ -344,9 +346,10 @@ mod session;
 #[cfg(feature = "wgpu")]
 pub use session::{
     BufferOutputPage, BufferOutputStreamEvent, GraphOutput, GraphOutputBatch, GraphOutputValue,
-    GraphSession, GraphSessionOutput, HostStagedProcessingError, KnownPayloadBudget,
-    KnownPayloadBudgetCategory, KnownSessionPayloadEstimate, ObjectMarkerPagedOptions,
-    ObjectMarkerPagedProgress, ProcessedFrame, ProcessingSessionError, SessionCapability,
+    GraphSession, GraphSessionInput, GraphSessionOutput, HostStagedProcessingError,
+    KnownPayloadBudget, KnownPayloadBudgetCategory, KnownSessionPayloadEstimate,
+    ObjectMarkerPagedOptions, ObjectMarkerPagedProgress, OutputReadbackRegion,
+    OutputReadbackRegionError, ProcessedFrame, ProcessingSessionError, SessionCapability,
     TemporalConfigurationError, TemporalFrameReport, TemporalSessionOptions,
 };
 
@@ -366,13 +369,13 @@ pub mod graph {
         WatershedOutput,
     };
     pub use crate::compositing::{
-        AffineWarpNode, BilinearWarpNode, BlendNode, BlurNode, BrightnessContrastNode,
+        AffineWarpNode, BilinearWarpNode, BlendNode, BloomNode, BlurNode, BrightnessContrastNode,
         ColorConversionNode, ColorGradeNode, CurvesNode, DeflickerNode, EffectChainNode,
-        ExposureNode, FrameInterpolationNode, GammaNode, HueRotateNode, ImageToTensorNode,
-        LevelsNode, LiftGammaGainNode, Lut3dNode, MorphologyNode, OpticalFlareNode,
-        ProjectiveWarpNode, SaturationNode, ShaderNode, SharpenNode, SobelNode, TemporalNode,
-        TensorConversionError, TensorToImageNode, UnaryEffectNode, UnaryNode, VibranceNode,
-        WarpNode, WhiteBalanceNode,
+        ExposureNode, FrameInterpolationNode, GammaNode, GlowNode, HueRotateNode,
+        ImageToTensorNode, LevelsNode, LiftGammaGainNode, Lut3dNode, MorphologyNode,
+        OpticalFlareNode, ProjectiveWarpNode, SaturationNode, ShaderNode, SharpenNode, ShuffleNode,
+        SobelNode, TemporalNode, TensorConversionError, TensorToImageNode, TextureCopyNode,
+        UnaryEffectNode, UnaryNode, VibranceNode, WarpNode, WhiteBalanceNode,
     };
     #[cfg(feature = "wgpu")]
     pub use crate::object_marker_out_of_core_session::{
@@ -382,13 +385,17 @@ pub mod graph {
         ObjectMarkerOutOfCoreResultSink, ObjectMarkerOutOfCoreSessionError,
         ObjectMarkerWatershedPageShape,
     };
+    pub use crate::preview_cache::GraphPreviewCache;
     #[cfg(feature = "wgpu")]
     pub use crate::session::{
-        KnownPayloadBudget, KnownPayloadBudgetCategory, KnownSessionPayloadEstimate,
-        ObjectMarkerPagedOptions, ObjectMarkerPagedProgress, TemporalSessionOptions,
+        GraphAdapterIdentity, GraphPreviewGeometry, GraphPreviewGeometryError, GraphPreviewRequest,
+        GraphSessionInput, KnownPayloadBudget, KnownPayloadBudgetCategory,
+        KnownSessionPayloadEstimate, ObjectMarkerPagedOptions, ObjectMarkerPagedProgress,
+        TemporalSessionOptions,
     };
     #[cfg(feature = "wgpu")]
     pub use crate::watershed_page_session::ObjectWatershedPagedSessionError;
+    pub use motionforge_algorithms::BlendMaskFit;
     pub use motionforge_algorithms::{StatisticsGpuError, StatisticsGraphError};
     pub use motionforge_gpu::{
         Access, AllocationClass, AllocationInspection, AllocationPlan, AllocationReport,
@@ -399,16 +406,19 @@ pub mod graph {
         ExternalOperationIdentity, ExternalPassExecutor, ExternalResourceLease,
         ExternalTensorBinding, FusionBarrier, FusionCandidate, FusionExecutionReport,
         FusionExplanation, FusionReport, GraphBindingError, GraphError, GraphInputs, GraphNode,
-        GraphOutputs, HostStagedExecution, HostTensorPayload, HostTensorPayloadError,
+        GraphOutputs, GraphParameterDescriptor, GraphParameterError, GraphParameterId,
+        GraphParameterSlot, GraphParameterSnapshot, GraphParameterType, GraphParameterUpdate,
+        GraphParameterValue, HostStagedExecution, HostTensorPayload, HostTensorPayloadError,
         IndirectBufferComputePass, IndirectDispatch, InferencePlacement, InputBinding,
         InputResource, KnownPayloadEstimate, KnownPayloadEstimateError, MixedComputePass,
-        OptimizationReport, OutputBinding, OutputBindingError, OutputResource, Pass, PassId,
-        PlanStep, PointwiseAlphaBehavior, PointwiseEvaluationError, PointwiseFusionError,
-        PointwiseNumericDomain, PointwiseOperation, PointwisePrecision, PointwiseSemantics,
-        ProviderExecutionReport, ProviderKind, ProviderPolicy, RenderGraph, RenderPlan,
-        ReportUnavailable, ReportValue, ResourceAllocation, ResourceLifetime, RuntimeRepeatRegion,
-        SegmentedEvent, SegmentedExecution, SegmentedExecutionError, SegmentedExecutionReport,
-        SegmentedExecutor, ShaderId, StepId, SubmissionStatus, TensorConversionExecution,
+        NamedPlane, NamedPlaneSet, OptimizationReport, OutputBinding, OutputBindingError,
+        OutputResource, Pass, PassId, PlanStep, PlaneSetError, PointwiseAlphaBehavior,
+        PointwiseEvaluationError, PointwiseFusionError, PointwiseNumericDomain, PointwiseOperation,
+        PointwisePrecision, PointwiseSemantics, ProviderExecutionReport, ProviderKind,
+        ProviderPolicy, RenderGraph, RenderPlan, ReportUnavailable, ReportValue,
+        ResourceAllocation, ResourceLifetime, RuntimeRepeatRegion, SegmentedEvent,
+        SegmentedExecution, SegmentedExecutionError, SegmentedExecutionReport, SegmentedExecutor,
+        ShaderId, StepId, SubmissionStatus, TensorConversionExecution,
         TensorConversionExecutionError, TensorConversionKind, TensorConversionPass,
         TensorConversionPlacement, TensorDescriptor, TensorDescriptorError, TensorDimension,
         TensorId, TensorMemory, TensorResource, TensorShape, TextureAllocationInspection,

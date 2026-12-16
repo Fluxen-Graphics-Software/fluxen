@@ -18,6 +18,28 @@ fn validates_2d_frame_descriptor() {
 }
 
 #[test]
+fn scalar_float_pixel_formats_report_packed_size_and_stable_cache_codes() {
+    for (format, bytes_per_texel, cache_code) in
+        [(PixelFormat::R16Float, 2, 5), (PixelFormat::R32Float, 4, 6)]
+    {
+        assert_eq!(format.bytes_per_texel(), bytes_per_texel);
+        assert_eq!(format.bytes_per_pixel(), bytes_per_texel);
+        assert_eq!(format.cache_code(), cache_code);
+        assert_eq!(PixelFormat::from_cache_code(cache_code), Some(format));
+
+        let descriptor = TextureDesc {
+            dimension: ResourceDimension::D2,
+            extent: Extent::new_2d(17, 9),
+            format,
+            usage: TextureUsage::COPY_DST | TextureUsage::COPY_SRC,
+            mip_levels: 1,
+            array_layers: 1,
+        };
+        assert_eq!(descriptor.byte_size(), Some(17 * 9 * bytes_per_texel));
+    }
+}
+
+#[test]
 fn owned_frame_preserves_temporal_metadata() {
     let image = ImageBuffer::rgba8(
         2,

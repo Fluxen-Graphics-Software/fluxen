@@ -17,6 +17,7 @@ use std::{
     fs,
     io::{Read, Write},
     path::{Path, PathBuf},
+    process::Command,
     sync::{
         Arc, Mutex,
         atomic::{AtomicU64, Ordering},
@@ -453,8 +454,64 @@ fn main() -> Result<()> {
             w,
             h,
         )?;
+        fs::copy(
+            &label_reference_path,
+            root.join("output/autosplit-library-labels.raw"),
+        )?;
+        run_cli_autosplit(&root)?;
     }
     run_out_of_core_object_marker_example(&root)?;
+    Ok(())
+}
+
+fn run_cli_autosplit(root: &Path) -> Result<()> {
+    let executable = std::env::var_os("MFORGE_BIN").ok_or_else(|| {
+        Error::InvalidArgument(
+            "set MFORGE_BIN to a built mforge executable to run the CLI Object Marker example"
+                .into(),
+        )
+    })?;
+    let output_directory = root.join("output/cli-autosplit");
+    if output_directory.exists() {
+        fs::remove_dir_all(&output_directory)?;
+    }
+    fs::create_dir_all(&output_directory)?;
+    let input_path = root.join("input/autosplit-001.png");
+    let arguments = [
+        "-i".to_owned(),
+        format!("base=still:{}", input_path.display()),
+        "--filter-complex".to_owned(),
+        "[base]object-marker=threshold=128:contours=true[split]".to_owned(),
+        "-map".to_owned(),
+        "[split.labels]".to_owned(),
+        "-o".to_owned(),
+        output_directory
+            .join("labels.mflabel")
+            .to_string_lossy()
+            .into_owned(),
+        "-map".to_owned(),
+        "[split.contours]".to_owned(),
+        "-o".to_owned(),
+        output_directory
+            .join("contours.json")
+            .to_string_lossy()
+            .into_owned(),
+    ];
+    let output = Command::new(executable)
+        .args(arguments)
+        .output()
+        .map_err(|error| Error::InvalidArgument(format!("failed to start mforge: {error}")))?;
+    if !output.status.success() {
+        return Err(Error::InvalidArgument(format!(
+            "mforge Object Marker example failed with {}: {}",
+            output.status,
+            String::from_utf8_lossy(&output.stderr)
+        )));
+    }
+    println!(
+        "mforge Object Marker CLI exported label and contour artifacts to {}",
+        output_directory.display()
+    );
     Ok(())
 }
 

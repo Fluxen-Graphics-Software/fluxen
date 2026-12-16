@@ -1,7 +1,7 @@
 struct Params {
     width: u32,
     height: u32,
-    _padding0: u32,
+    output_base: u32,
     _padding1: u32,
 };
 
@@ -38,7 +38,7 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
     }
 
     let pixel_index = gid.y * params.width + gid.x;
-    let feature_index = pixel_index * 2u;
+    let feature_index = params.output_base + pixel_index * 2u;
     features[feature_index] = center;
     features[feature_index + 1u] = center - neighborhood / 8.0;
 }

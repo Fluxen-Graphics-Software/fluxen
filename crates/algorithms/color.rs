@@ -357,7 +357,7 @@ impl BrightnessContrast {
 /// Validated standalone midtone gamma adjustment.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Gamma {
-    /// Gamma exponent. Values below `1.0` lift midtones; values above `1.0` darken them.
+    /// Correction gamma. Values above `1.0` lift midtones; values below `1.0` darken them.
     pub gamma: f32,
 }
 

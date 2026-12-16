@@ -28,6 +28,358 @@ upload/readback allocations, and texture views across frames. These are regressi
 not portable performance claims: record the GPU, OS, build profile, and both iteration variables
 with any comparison.
 
+## Frame-scoped graph parameters
+
+Run a paired static-versus-dynamic parameter transport pilot on the required WGPU Metal adapter:
+
+```sh
+MOTIONFORGE_PARAMETER_BENCH_WARMUPS=5 MOTIONFORGE_PARAMETER_BENCH_SAMPLES=31 \
+  nix develop --command make bench-graph-parameters
+```
+
+The harness uses one compiled Exposure graph at 1x1 and 640x360. It alternates the order of
+submissions with an empty snapshot and a per-frame snapshot that supplies the same declared stop
+value. Every output is checked byte-for-byte against `exposure_rgba8`; frame index and timestamp
+must also match. Graph/session setup is reported separately. Each sample reports CPU submit/encode
+latency and end-to-end completion/readback latency, with raw samples, median, and p95. The workload
+reports input/output/update byte counts. The current public session report does not expose pipeline
+or allocation counters; the WGPU backend test independently confirms that changing values reuses
+one cached pipeline. This is a transport-overhead pilot, not a comparison against OpenCV or Halide
+and not a general effect-performance claim. Keep the GPU, OS, backend, sample count, and warmup
+count with captured results.
+
+Three release runs on Apple M1 Pro / WGPU Metal, macOS 27.0.1, wgpu 30.0.1, each with five
+warmups and 31 alternating pairs, produced exact CPU-oracle output at both sizes. At 640x360,
+static/dynamic end-to-end medians were 0.657/0.650 ms, 0.650/0.647 ms, and 0.653/0.653 ms;
+paired dynamic-minus-static median deltas were +0.001, -0.008, and -0.001 ms. Static/dynamic
+submit medians were 0.222/0.213 ms, 0.249/0.247 ms, and 0.215/0.215 ms; paired median deltas
+were +0.001, +0.001, and 0.000 ms. All paired medians remain inside the
+predeclared overhead limits of 0.033 ms end-to-end and 0.055–0.062 ms for CPU submit. At 1x1,
+paired median deltas ranged from -0.008 to +0.005 ms end-to-end and 0 to +0.001 ms for submit;
+this is a fixed-host-cost stress case. Pairwise p95 deltas were noisy (up to 0.090 ms at 640x360),
+so these measurements support the predeclared median-overhead gate only; they do not establish a
+tail-latency bound, speedup, or general performance parity. Each output was checked byte-for-byte,
+with matching frame index and timestamp. Per-run raw samples are kept in the local ignored task
+audit while it remains active.
+
+## RGBA channel Shuffle versus OpenCV
+
+Run the optional direct comparison from the Nix development shell:
+
+```sh
+MOTIONFORGE_REQUIRE_GPU=1 WGPU_BACKEND=metal nix develop --command make bench-shuffle
+```
+
+This selects OpenCV `core::mix_channels` as the one external comparator because it directly routes
+channels from multiple image arrays into an output array ([OpenCV Rust API](https://docs.rs/opencv/0.101.1/opencv/core/index.html)). The deterministic RGBA8 mapping is
+`[secondary.B, primary.A, black, white]`; each sample checks every output byte exactly before its
+latency is accepted. Workloads are 640x360 and 1920x1080. OpenCV uses preallocated source,
+constant, and destination Mats with its optimized path enabled. MotionForge measures a warmed
+`GraphSession` submission including copying both borrowed inputs into the session pool, GPU upload,
+one Shuffle dispatch, asynchronous readback, and returned host pixels. Graph/session setup is timed
+and reported separately. The OpenCV timing covers only the `mix_channels` call over already
+resident Mats; the returned-byte copy and fixture setup are excluded. These timing boundaries are
+reported separately and must not be presented as equivalent host-to-host latency.
+
+Both paths use five warmups and 31 counterbalanced pairs. Output includes raw samples, median, p95,
+adapter/backend, OpenCV version, and setup time. The comparison command builds in release mode;
+Cargo compilation is outside measured execution and is not reported as steady-state time. Results
+are machine-specific. A faster CPU kernel does not establish that a GPU-resident graph pipeline is
+slower, and a GPU kernel-only result does not establish end-to-end parity. Compare each reported
+boundary only with a matched workload and include transfer/readback costs whenever the consumer
+needs host pixels.
+
+The harness also measures a graph-resident chain, `ShuffleNode` followed by a custom RGBA8
+bitwise-not `ShaderNode`, against OpenCV `mix_channels` followed by `bitwise_not`. Both operations
+preserve the same channel-level semantics, and each completed sample is compared byte-for-byte
+against the deterministic CPU result. OpenCV reports each preallocated host stage and a separately
+measured two-stage total. MotionForge performs one submission and one final readback for the whole
+two-dispatch graph; its public session result does not expose per-node GPU timings, so only the
+complete path is reported. Graph construction is excluded from steady-state GPU timing and included
+in the separate graph/session setup measurement.
+
+On the 2026-11-04 Apple M1 Pro / Metal release run, the chained outputs were exact (0 differing
+bytes) at both sizes. At 640x360, OpenCV shuffle / bitwise-not / two-stage total medians were
+0.190 / 0.023 / 0.213 ms; MotionForge's two-dispatch upload-to-final-readback median was 1.229 ms.
+At 1920x1080, those OpenCV medians were 1.696 / 0.254 / 1.952 ms; MotionForge measured 6.024 ms.
+MotionForge has one final readback, while OpenCV keeps both intermediates resident in host Mats;
+these are not equivalent hardware boundaries, and the data does not pass host-to-host performance
+parity. It does establish exact pixel semantics for this simple composed workload and provides the
+graph-resident GPU cost including the user-facing upload/readback boundary. Per-node GPU timing is
+not available from the current `GraphSession` result contract.
+
+## Blend alpha matte fit: GPU fusion and OpenCV
+
+Run the release comparison on the required WGPU Metal adapter:
+
+```sh
+MOTIONFORGE_REQUIRE_GPU=1 WGPU_BACKEND=metal nix develop --command make bench-blend-mask-fit
+```
+
+OpenCV 4.13.0 is the selected external comparator because its optimized CPU image operations can
+implement the same RGBA8 Normal source-over contract with alpha-only matte sampling. The benchmark
+uses `imgproc::remap` with bilinear interpolation and constant-zero borders, then vectorized
+per-channel source-over operations. MotionForge measures `GraphSession` upload, GPU execution, and
+readback on the Apple M1 Pro Metal backend. Both paths are checked against the independent f64
+fit/bilinear oracle plus MotionForge's CPU `blend_rgba8`; every accepted output differs by at most
+one byte/channel. The matched matte sizes are half the output size (320x180 for 640x360 and
+960x540 for 1920x1080), with `contain` and offset `(40,-12)`. Matte alpha is the only sampled
+channel. Setup is reported separately. Each run has five warmups and 31 alternating samples; raw
+samples, median, and p95 are printed. Release compilation is excluded from steady-state latency.
+
+The same harness also runs the former two-pass GPU route in a counterbalanced sequence against the
+fused route. Two-pass materializes an RGBA8 masked foreground; fusion samples matte alpha inside
+the Blend shader. At Full HD this removes one dispatch and 16,588,800 bytes of intermediate
+write/read traffic; input uploads total 18,662,400 bytes in either path. On two Apple M1 Pro / Metal
+runs, the 640x360 median across run medians was 1.577 ms for two passes and 1.233 ms fused; Full HD
+was 6.916 ms and 6.690 ms. The Full HD median gain (3.3%) is below the declared 5% materiality threshold and is not
+claimed as a material speedup; its p95 improved in both runs. The 640x360 gain was 22.8% across
+run medians, with no p95 regression. Fused and two-pass output parity both passed. The selected
+OpenCV path measured 1.529 ms at 640x360 and 12.881 ms at Full HD; this is a matched semantic
+comparison, not a claim that every Blend mode has OpenCV parity. Full per-sample evidence and
+commands are in the ignored local audit at
+`session/audits/2026-11-05/cli-blend-mask-fit/performance.md`.
+
+## Categorical matte versus OpenCV
+
+Build `mforge` in release mode before running this benchmark. With OpenCV 4.13.0
+available through `pkg-config`, build the CPU comparator and run on Apple Silicon:
+
+```sh
+clang++ -std=c++20 -O3 -DNDEBUG -mcpu=apple-m1 \
+    benchmarks/categorical_matte_opencv.cpp -o /tmp/mforge-categorical-matte-opencv \
+    $(pkg-config --cflags --libs-only-L opencv4) \
+    -lopencv_imgcodecs -lopencv_imgproc -lopencv_core -lz
+python3 scripts/run_with_timeout.py --timeout-seconds 240 -- \
+    python3 benchmarks/categorical_matte_pair.py \
+    --opencv /tmp/mforge-categorical-matte-opencv --mforge target/release/mforge \
+    --backend metal --opencv-threads 4 --warmups 5 --samples 31 --require-parity
+```
+
+To measure the native-assisted CLI bundle, run `make release-cli` and replace the `--mforge`
+argument with `target/cli-bundle/mforge`, adding `--mforge-png-encoder rust-png`. The bundle
+uses Rust PNG encoding with fdeflate's ultrafast lossless compression. The comparator defaults
+to in-process OpenCV PNG using lossless deflate at level 1 with the UP filter. The OpenCV arm
+syncs the private file before publication when the bundled Rust encoder is selected. Add
+`--opencv-png-encoder ffmpeg` for the historical
+raw-pipe-to-FFmpeg comparison. The harness independently decodes every output and checks its
+color and pixel-dimension metadata. Encoded sizes are reported separately.
+
+The matched case uses opaque RGBA8 Normal compositing at 1921 × 1081, a 960 × 416 typed
+label matte, centered Contain with offset (17, −11), and selection of class 4294967295.
+OpenCV performs exact 32-bit equality before nearest remap with integer-authored coordinates
+and a zero border, then performs masked copy. The four-thread setting is a request to OpenCV.
+On the macOS GCD build the system schedules parallel work dynamically. [OpenCV remap geometry](https://docs.opencv.org/4.13.0/da/d54/group__imgproc__transform.html) [OpenCV 4.13.0 parallel implementation](https://github.com/opencv/opencv/blob/4.13.0/modules/core/src/parallel.cpp)
+
+Each measured run is a fresh file-to-file process from PNG and label decode through mask
+processing, PNG encoding, and publication. The GPU path includes CLI,
+device and session setup, upload, execution, and readback. The CPU path keeps optimized
+OpenCV operations enabled. The benchmark separately verifies all warmup and measured PNGs
+against a rational destination-space oracle with exact decoded RGBA8 equality. Fixture
+generation, output verification, and compilation are outside the sample boundary.
+
+The benchmark emits all timings in alternating order, distribution summaries, and encoded
+sizes. A median paired MotionForge/OpenCV ratio above 1.05 fails the materiality gate and
+returns exit 2 with `--require-parity`. Use `--cpu-only --warmups 0 --samples 1` without
+the parity flag for a comparator-only correctness check.
+
+On Apple M1 Pro with Metal and OpenCV 4.13.0, all 31 pairs matched decoded pixels exactly.
+Both paths produced 78,098-byte PNGs. MotionForge measured 278.39 ms median and 286.22 ms
+p95, while OpenCV measured 102.36 ms median and 108.31 ms p95. The median paired ratio was
+2.723, above the 1.05 gate. Five equivalent instrumented MotionForge renders reported median
+decode, graph preparation, and encode times of 86, 22, and 85 ms respectively. Full process time
+also includes startup, report writing, teardown, and work outside those scopes.
+
+The release build with explicit FFmpeg dependency features and in-process single-image PNG
+encoding reduced MotionForge's median to 218.60 ms and p95 to 248.13 ms. OpenCV measured
+104.22 ms median and 108.80 ms p95 in the same run. All decoded pixels and encoded file sizes
+still matched. The median paired ratio was 2.105, so this configuration still missed parity.
+In a separate five-run profile, native PNG encoding reduced the median encode scope to 28 ms.
+
+Decoding the two still plates in parallel reduced MotionForge's median to 172.69 ms and p95
+to 177.17 ms. OpenCV measured 103.46 ms median and 106.61 ms p95. The median paired ratio was
+1.665. Every decoded frame was still exact, and the file-to-file parity gate remains open.
+
+Skipping redundant stream discovery for eligible standalone PNG inputs reduced MotionForge's
+median to 146.43 ms and p95 to 149.16 ms, with exact decoded output in all 31 pairs. OpenCV
+measured 101.33 ms median and 103.70 ms p95. The paired ratio of 1.441 missed the 1.05
+threshold. The equivalent instrumented runs have a median 91 ms worker time and 152.75 ms
+process wall time. Those boundaries include different work, so worker time is not a cold
+file-to-file comparison.
+
+After the CLI began enforcing `WGPU_BACKEND=metal`, all 31 fresh pairs again produced exact
+decoded RGBA8 and 78,098-byte PNGs. MotionForge measured 148.89 ms median and 158.42 ms p95.
+OpenCV measured 102.03 ms median and 107.39 ms p95. The paired ratio of 1.459 still exceeded
+the 1.05 threshold. The final release retest measured 147.77 ms median and 152.36 ms p95 for
+MotionForge, with 102.19 ms median and 103.38 ms p95 for OpenCV. All outputs remained exact and
+the paired ratio of 1.452 still failed the gate.
+
+On the same host, seven instrumented samples put the host submit-to-readback scope at 15 ms
+median, including upload, GPU execution, and waiting. An independent launch experiment used
+matched minimal executables without rendering. The executable linked to the CLI's FFmpeg libraries
+took 45.41 ms median, the complete dependency set took 51.98 ms, and `mforge --version` took
+53.06 ms. These wall times are process launch measurements. The experiment does not measure
+the loader or GPU kernel time directly.
+
+In the native-assisted release bundle on the same Apple M1 Pro, all 31 measured pairs matched
+decoded RGBA8 exactly. The outputs also matched in `cICP`, `cHRM`, `gAMA`, and pixel-dimension
+metadata. The bundled CLI measured 81.10 ms median and 85.52 ms p95. OpenCV measured 102.81 ms
+median and 104.57 ms p95. The paired ratio of 0.788 passed the 1.05 gate. The bundle wrote
+75,442-byte PNGs, while OpenCV with FFmpeg wrote 78,098-byte PNGs.
+
+With the faster in-process encoders, all 31 measured pairs again matched decoded RGBA8 and PNG
+metadata exactly on the same host. The bundle measured 70.57 ms median and 75.64 ms p95, and
+OpenCV measured 77.15 ms median and 80.38 ms p95. The paired ratio was 0.915, passing the 1.05
+gate. The new output sizes were 162,392 bytes and 121,698 bytes respectively.
+
+With matched file synchronization and the current fdeflate encoder, the 31 measured pairs again
+matched decoded pixels and metadata exactly. MotionForge measured 158.39 ms median and 223.72 ms
+p95, while OpenCV measured 174.88 ms median and 249.60 ms p95. The paired ratio was 0.881. Output
+sizes were 908,805 bytes and 121,698 bytes respectively.
+The integrated release repeat measured a paired ratio of 0.772 across 31 pairs with the same
+exact pixel and metadata checks.
+With file synchronization matched across the two in-process encoders, the latest 31-pair
+categorical run measured 115.13 ms for MotionForge and 152.94 ms for OpenCV. The paired ratio
+of 0.779 passed with exact pixels and metadata. Report absolute times with the selected
+publication policy since sync latency varied across samples.
+
+## Static Lens Flare versus OpenCV
+
+Build the native-assisted release with `make release-cli`. Build the OpenCV comparator with
+Clang, OpenCV 4.13.0 and zlib, then run the paired check:
+
+```sh
+clang++ -std=c++20 -O3 -DNDEBUG -mcpu=apple-m1 \
+    benchmarks/lens_flare_opencv.cpp -o /tmp/mforge-lens-flare-opencv \
+    $(pkg-config --cflags --libs-only-L opencv4) \
+    -lopencv_imgcodecs -lopencv_imgproc -lopencv_core -lz
+python3 scripts/run_with_timeout.py --timeout-seconds 180 -- python3 benchmarks/lens_flare_pair.py \
+    --opencv /tmp/mforge-lens-flare-opencv --mforge target/cli-bundle/mforge \
+    --mforge-png-encoder rust-png --backend metal --warmups 5 --samples 31 --require-parity
+```
+
+The workload is a 640×360 tagged RGBA8 PNG and the checked-in static scene with one Glow element.
+OpenCV evaluates separable Gaussian axes and applies saturated additive RGB while preserving alpha.
+Each fresh process includes both file decodes, computation, encoding, and publication. The verifier
+checks every alpha byte and PNG metadata exactly, and allows two RGB levels against an independent
+scalar oracle. With the historical FFmpeg comparator encoder, the older native bundle measured
+39.09 ms median against 75.50 ms across 31 pairs. With in-process OpenCV PNG and the current bundle,
+the three-pair rejection pilot measured 33.50 ms against 22.31 ms, with at most one RGB level of
+error for either method. The ratio of 1.443 exceeded the 1.05 gate. The workload covers one static
+scene and does not measure animation or multi-element scenes.
+The equivalent pilot with both processes synchronizing the private PNG before publication
+measured 76.14 ms versus 59.24 ms and had a paired ratio of 1.240. It also exceeded the gate.
+Across 31 follow-up pairs with the same synchronization contract, MotionForge measured
+34.45 ms median and OpenCV measured 26.94 ms. Both stayed within one RGB level of the scalar
+reference with exact alpha and metadata. The paired ratio of 1.288 remained above 1.05.
+The specialized single-Glow kernel reduced the median paired time by 3.5% over six alternating
+MotionForge build pairs, using the same native PNG encoder. The following 31 pairs against OpenCV
+measured 64.91 ms median and 83.97 ms p95 for MotionForge, and 51.53 ms median and 67.31 ms p95
+for OpenCV. The median paired ratio of 1.257 remained above 1.05. Both paths retained exact alpha
+and metadata and stayed within one RGB level of the scalar reference.
+
+Preparing the private PNG while retiring the completed GPU session reduced the median paired time
+by 5.4% over six alternating MotionForge build pairs with exact decoded RGBA. The next 31-pair
+OpenCV run used the same sync and publication checks. It measured 69.53 ms median for MotionForge
+and 53.78 ms for OpenCV, with paired ratio 1.171. Both stayed within one RGB level of the scalar
+oracle with exact alpha and color metadata. The integrated release repeat measured 1.167 across
+31 pairs with the same pixel oracle. A separate exact direct-Metal experiment measured a 1.132
+paired ratio against the existing wgpu path. The release uses wgpu.
+
+## Nine-capture Panorama versus OpenCV
+
+```sh
+clang++ -std=c++20 -O3 -DNDEBUG -mcpu=apple-m1 -ffp-contract=off \
+    benchmarks/panorama_opencv.cpp -o /tmp/mforge-panorama-opencv \
+    $(pkg-config --cflags --libs-only-L opencv4) \
+    -lopencv_imgcodecs -lopencv_imgproc -lopencv_core -lz
+python3 scripts/run_with_timeout.py --timeout-seconds 180 -- python3 benchmarks/panorama_pair.py \
+    --opencv /tmp/mforge-panorama-opencv --mforge target/cli-bundle/mforge \
+    --backend metal --warmups 5 --samples 31 --require-parity
+```
+
+Both programs independently register the nine shuffled 512×512 captures and feather them into
+an 896×896 PNG. The verifier checks the recovered positions, output extent, four markers, six
+seams, and canonical PNG metadata. A separate padded-canvas control modifies one capture's alpha
+to verify overlap weights and transparent uncovered pixels. Both programs must reject flat and
+periodic pairs and an undersized canvas before publishing an output.
+
+The optimized OpenCV PNG path uses level 1 with the UP filter. The initial three-pair pilot
+measured 906.45 ms for the CLI and 71.77 ms for OpenCV on Apple M1 Pro. Both produced the expected
+opaque pixels and placements. The 12.606 ratio exceeded the 1.05 gate.
+
+Parallelizing the existing independent full-resolution pair candidates reduced the CLI pilot
+median from 907.29 ms to 416.65 ms with identical output. Applying the fast lossless PNG profile
+to media outputs reduced a separate paired CLI pilot from about 412 ms to 284 ms. The latest
+OpenCV check measured 288.14 ms versus 72.32 ms, with exact positions and opaque pixels in all
+pairs. The ratio of 3.984 still exceeded 1.05.
+
+The native-assisted path reduced an alternating three-pair median from 291.19 ms to 140.00 ms.
+The following independent OpenCV pilot measured 204.82 ms for MotionForge and 172.20 ms for
+OpenCV under different host load. Both passed the full layout, pixel, alpha, and artifact
+checks. The paired ratio of 1.344 exceeded the threshold.
+
+After pair transport fusion and batched coarse registration, the next alternating MotionForge
+build comparison reduced 128.52 ms to 116.03 ms with exact pixels and layout. The following
+OpenCV pilot measured 113.08 ms for MotionForge and 72.17 ms for OpenCV. The paired ratio
+of 1.576 remained above 1.05. The batched GPU control records matched their unbatched counterparts
+bit-for-bit on the colored synthetic test, while the larger-plan fixture retained per-pair control.
+
+Batching full-resolution pair refinement and using the faster native PNG encoder reduced the
+alternating MotionForge build comparison from 279.50 ms to 150.46 ms with exact positions and
+pixels. The following 31-pair OpenCV check measured 118.46 ms median and 262.71 ms p95 for
+MotionForge, and 135.45 ms median and 195.01 ms p95 for OpenCV. The median paired ratio was 0.947,
+within the 1.05 gate on Apple M1 Pro with Metal and four OpenCV threads. Both outputs matched the
+opaque pixel oracle exactly and were within one byte level on the padded alpha control. The PNG
+sizes were 1,606,920 bytes for MotionForge and 1,016,585 bytes for OpenCV.
+The integrated release repeat measured a paired ratio of 0.851 across 31 pairs and retained the
+same layout, alpha, pixel, metadata and rejection controls.
+
+## Fifteen-capture Multifocus versus OpenCV
+
+Generate the verified reference PNG and registration report with the Multifocus example and
+`make examples-quality`. The comparator never consumes either oracle. Build it with OpenCV,
+FFmpeg development libraries and zlib:
+
+```sh
+clang++ -std=c++20 -O3 -DNDEBUG -mcpu=apple-m1 -ffp-contract=off \
+    benchmarks/multifocus_opencv.cpp -o /tmp/mforge-multifocus-opencv \
+    $(pkg-config --cflags --libs libavformat libavcodec libswscale libavutil) \
+    $(pkg-config --cflags --libs-only-L opencv4) \
+    -lopencv_imgcodecs -lopencv_imgproc -lopencv_core -lz
+python3 scripts/run_with_timeout.py --timeout-seconds 600 -- python3 benchmarks/multifocus_pair.py \
+    --mforge target/cli-bundle/mforge --opencv /tmp/mforge-multifocus-opencv \
+    --backend metal --warmups 5 --samples 31 --require-parity
+```
+
+Both commands decode the same original JPEG stack through the linked FFmpeg transport. OpenCV
+independently registers neighboring captures, composes and crops the transforms, warps each
+capture, and applies six-level focus fusion and sharpen. The harness checks every map against
+the verified example and compares decoded RGBA and PNG metadata. The initial OpenCV result
+matched the 1208×906 crop, stayed within 0.017 native pixels on the transform controls, and
+differed by at most four RGB levels, with exact alpha and PNG metadata. Three measured pairs
+gave 3265.23 ms median for MotionForge and 2906.96 ms for OpenCV. The paired ratio of 1.123
+exceeded 1.05.
+The subsequent 31-pair measurement kept that output accuracy and measured 2142.55 ms versus
+2069.56 ms, with paired ratio 1.064. A bounded parallel decoder reduced the measured input stage
+but did not materially reduce total time, so the default scheduling remains unchanged.
+
+Reusing exact axis coordinates reduced the median paired time by 4.5% against the prior
+MotionForge build. Visiting only supported row spans then reduced paired time by 6.6% over eight
+alternating build pairs. The following independent 31-pair OpenCV run measured 3,051.71 ms median
+and 4,044.17 ms p95 for MotionForge, and 2,801.89 ms median and 3,648.35 ms p95 for OpenCV.
+The paired ratio of 1.084 exceeded 1.05. MotionForge matched all decoded fixture pixels exactly.
+OpenCV stayed within four RGB levels and matched all alpha and metadata.
+
+Skipping stationary duplicate refinement reduced the median paired build-to-build time by 6.5%.
+The 31-pair OpenCV comparison then gave 2,768.15 ms versus 2,629.29 ms and a paired ratio of 1.0592.
+Reusing exact score overlap between moving stencils reduced the paired build-to-build time by
+8.9% in eight further pairs, with every decoded MotionForge result matching the verified example.
+The following 31 cold OpenCV pairs met the 1.05 threshold with a median paired ratio of 0.954.
+MotionForge measured 3,804.83 ms median and 4,969.16 ms p95. OpenCV measured 3,955.14 ms median
+and 4,953.70 ms p95. Both pair orders met the threshold. MotionForge matched the verified example
+exactly, and OpenCV stayed within four RGB levels with exact alpha and color metadata.
+
 ## Object contour baseline
 
 Run the deterministic cell-edge contour workloads with a GPU from the Nix development shell:
@@ -1098,3 +1450,128 @@ establish a production selector or a full Object Marker speedup. Exact CPU parit
 tie, long-path, and seam-crossing contracts are covered separately by the strict GPU test. Run a
 larger sample count and a complete-session comparison only if the short pilot clears its
 predeclared end-to-end promotion threshold.
+
+## Exposure and scalar-snapshot pilot
+
+Run the bounded Release comparison on Metal with:
+
+```sh
+MOTIONFORGE_REQUIRE_GPU=1 WGPU_BACKEND=metal make bench-exposure
+```
+
+`exposure_compare` checks the optimized OpenCV 4.13.0 RGB `convert_to` plus RGBA reassembly against
+the independent `exposure_rgba8` reference for 0.5 and 1.0 stops before timing. It requires exact
+OpenCV byte parity; the MotionForge GPU output must preserve alpha exactly and stay within one RGB
+byte of the CPU result. The run uses an Apple M1 Pro with Metal, release mode, OpenCV optimized
+execution enabled with eight threads, five warmups, and 31 alternating pairs. It reports medians,
+p95, raw samples, setup time, dispatch count, logical transfer/payload estimates, and device/runtime
+identity. Raw output is retained in
+the local ignored session audit and is not a stable benchmark archive.
+
+This run is **exploratory only**. OpenCV measures resident host conversion, RGBA reassembly, and
+output copy; MotionForge measures one `GraphSession` upload, GPU dispatch, and readback. The paths
+are not equivalent production frame pipelines, and payload values are descriptor-derived estimates,
+not runtime allocation counters. Do not treat these numbers as external performance parity:
+
+| Workload | Stops | OpenCV median | MotionForge median | Paired median delta |
+|---|---:|---:|---:|---:|
+| 640×360 | 1.0 | 0.282 ms | 0.622 ms | +0.341 ms |
+| 640×360 | 0.5 | 0.282 ms | 0.620 ms | +0.337 ms |
+| 1920×1080 | 1.0 | 2.592 ms | 3.042 ms | +0.454 ms |
+| 1920×1080 | 0.5 | 2.592 ms | 3.057 ms | +0.462 ms |
+
+The separate parameter pilot compares static graph-declared Exposure with changing immutable scalar
+snapshots on one reused graph/session: paired median delta was −0.004 ms at 640×360 and −0.029 ms
+at 1920×1080. Snapshot construction medians were 0.208 μs and 1.041 μs respectively. These are
+snapshot-transport figures only; they do not include animation file parsing,
+stable-ID binding, or keyframe evaluation and do not establish keyframe overhead. The 5% slowdown
+threshold remains unverified for the CLI keyframe path. Production parity requires a balanced
+equivalent full-path benchmark, and keyframe overhead requires direct CLI track parse/bind/evaluate
+measurements; both gates remain open.
+
+## Glow versus OpenCV
+
+Run the matched comparison in the development shell with a required GPU:
+
+```sh
+MOTIONFORGE_REQUIRE_GPU=1 WGPU_BACKEND=metal nix develop --command \
+  python3 scripts/run_with_timeout.py --timeout-seconds 1500 -- \
+  cargo run --release -p motionforge-benchmarks --features opencv-glow-bench --bin glow_compare
+```
+
+Set `MOTIONFORGE_GLOW_COMPARE_PILOT=1` for one warmup and three alternating pairs.
+The pilot can reject a workload. The default five warmups and 31 alternating measured pairs
+provide the release parity evidence. Each workload must have a paired median
+MotionForge/OpenCV latency ratio of 1.05 or less. The harness also reports p95 without
+treating it as a pass threshold.
+
+Both sides process the same host RGBA8 pixels into complete host RGBA8 output. Workloads are
+640×360 with a 7-pixel radius and 1920×1080 with a 21-pixel radius, each using both Add and
+Screen, intensity 1.25, and a linear luminance gate of 0.3. OpenCV applies optimized
+`sep_filter_2d` to alpha-weighted linear RGB using normalized Gaussian weights, sigma
+radius/3 and replicated borders. The comparator includes seed extraction, convolution,
+linear compositing and sRGB encoding. It reuses its float Mats, output buffer and transfer
+lookup tables. The inverse transfer table uses 65,536 equally spaced linear samples.
+MotionForge timing includes submitting borrowed host pixels to the warmed GraphSession and
+waiting for packed output readback. Session and OpenCV buffer setup are reported separately.
+Raw sample timings, median and p95, OpenCV CPU stages, GPU adapter and execution report,
+and declared resource byte estimates appear in the output.
+
+A direct f64 two-dimensional convolution independently checks both implementations first
+on a 17×13 workload for each mode. Every timed output is also compared across implementations.
+The RGB error limit is two bytes per channel. Alpha and fully transparent pixels must match
+the source exactly. The harness assumes straight-alpha sRGB input and does not establish
+results for a different color contract, backend or effect.
+
+On Apple M1 Pro (Metal, macOS arm64, OpenCV 4.13.0 optimized with eight CPU threads), the
+comparison included the MotionForge upload and readback and passed the paired median threshold in all four workloads. RGB
+differed by at most one byte per channel and alpha and hidden RGB were exact.
+
+| Workload | OpenCV median (ms) | MotionForge median (ms) | Paired median ratio | MotionForge p95 (ms) |
+| --- | ---: | ---: | ---: | ---: |
+| 640×360 Add | 2.164 | 1.690 | 0.798 | 10.838 |
+| 640×360 Screen | 2.636 | 2.056 | 0.747 | 11.317 |
+| 1920×1080 Add | 43.537 | 12.203 | 0.270 | 23.315 |
+| 1920×1080 Screen | 47.657 | 12.487 | 0.265 | 18.974 |
+
+At 640×360, OpenCV p95 was 2.319 ms for Add and 3.064 ms for Screen. The measured Glow
+median advantage did not extend to those p95 values.
+
+## Bloom versus OpenCV
+
+```sh
+MOTIONFORGE_REQUIRE_GPU=1 WGPU_BACKEND=metal nix develop --command \
+  python3 scripts/run_with_timeout.py --timeout-seconds 1500 -- \
+  cargo run --release -p motionforge-benchmarks --features opencv-bloom-bench --bin bloom_compare
+```
+
+Set `MOTIONFORGE_BLOOM_COMPARE_PILOT=1` for one warmup and three alternating pairs. This is a
+rejection pilot. The default run uses five warmups and 31 counterbalanced measured pairs.
+The required paired median MotionForge/OpenCV latency ratio is at most 1.05 in each workload.
+Raw samples and p95 are reported separately.
+
+Both sides process matching host RGBA8 to completed host RGBA8 at 640×360 with radius 8 and at
+1920×1080 with radius 32. Parameters are intensity 1.25, linear luminance threshold 0.22 and
+soft knee 0.12. The OpenCV implementation fuses its pointwise emission and first exact 2×2
+replicated-edge average, derives subsequent levels from unblurred data with the same averaging,
+and uses optimized `sep_filter_2d` with radius 2, sigma 1 and replicated borders on each level.
+For restoration it uses `resize` with linear interpolation to exactly double each axis, then
+crops the result to the parent extent while adding the next finer band. The final composite
+uses equal weights across all actual levels and a 65,536-entry inverse sRGB transfer table.
+Scratch is preallocated. OpenCV timing includes all CPU processing and host result assembly.
+The MotionForge timing includes the warmed GraphSession submission, execution and readback.
+Setup, CPU processing stages, actual available runtime counters and logical payload estimates
+are separate fields in the output.
+
+A direct f64 two-dimensional Gaussian and bilinear-coordinate reference checks 17×13, 1×17 and
+1×1 before timing. Each pair requires all RGB channels within two bytes and exact alpha and
+hidden RGB. The results describe this straight-alpha sRGB workload and the selected native backend.
+
+
+On the same Apple M1 Pro/Metal configuration, the release run met the paired median threshold
+at both extents. RGB differed by at most one byte per channel and alpha and hidden RGB were exact.
+
+| Workload | OpenCV median (ms) | MotionForge median (ms) | Paired median ratio | OpenCV / MotionForge p95 (ms) |
+| --- | ---: | ---: | ---: | ---: |
+| 640×360, radius 8 | 1.815 | 1.690 | 0.924 | 1.889 / 1.944 |
+| 1920×1080, radius 32 | 15.339 | 5.826 | 0.376 | 16.629 / 6.289 |

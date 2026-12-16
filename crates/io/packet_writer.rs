@@ -1,9 +1,10 @@
-use std::path::PathBuf;
+use std::{collections::HashMap, path::PathBuf};
 
-use ffmpeg_next::{Rational, codec, encoder, format, frame, media, picture};
+use ffmpeg_next::{Rational, codec, encoder, format, frame, media, picture, util::error::EAGAIN};
 
 use crate::{
-    Error, FrameEnvelope, FrameSink, PackedImage, PixelFormat, Result, TimeBase, VideoCodec,
+    Error, FrameEnvelope, FrameRate, FrameSink, PackedImage, PixelFormat, Result, TimeBase,
+    VideoCodec,
 };
 
 /// Exact timestamp-aware video writer backed by libavcodec and libavformat.
@@ -21,12 +22,23 @@ pub struct VideoPacketWriter {
     width: Option<u32>,
     height: Option<u32>,
     last_pts: Option<i64>,
+    timed: Option<TimedMatroska>,
+    failed: bool,
 }
+
+struct TimedMatroska {
+    nominal_frame_rate: Rational,
+    last_end: Option<i64>,
+    pending_durations: HashMap<i64, i64>,
+}
+
+const MAX_PENDING_TIMED_PACKETS: usize = 64;
+const MAX_TIMED_TICK: i64 = 1 << 42;
 
 impl VideoPacketWriter {
     /// Creates a lazy packet writer. The codec and output stream are opened on the first frame.
     pub fn open(path: impl Into<PathBuf>, codec: VideoCodec, time_base: TimeBase) -> Result<Self> {
-        ffmpeg_next::init().map_err(|error| Error::EncoderFailed(error.to_string()))?;
+        crate::init_ffmpeg().map_err(|error| Error::EncoderFailed(error.to_string()))?;
         codec.require_available()?;
         Ok(Self {
             path: path.into(),
@@ -38,11 +50,94 @@ impl VideoPacketWriter {
             width: None,
             height: None,
             last_pts: None,
+            timed: None,
+            failed: false,
         })
+    }
+
+    /// Creates a lazy FFV1 Matroska writer with exact millisecond presentation intervals.
+    ///
+    /// The nominal rate supplies container metadata and must have an integral millisecond
+    /// period. It does not control frame cadence. Use
+    /// [`Self::write_envelope_with_end`] to submit every packed RGBA8 frame.
+    pub fn open_timed_ffv1(
+        path: impl Into<PathBuf>,
+        nominal_frame_rate: FrameRate,
+    ) -> Result<Self> {
+        let path = path.into();
+        if !path
+            .extension()
+            .and_then(std::ffi::OsStr::to_str)
+            .is_some_and(|extension| extension.eq_ignore_ascii_case("mkv"))
+        {
+            return Err(Error::InvalidArgument(
+                "timed FFV1 output requires a Matroska (.mkv) destination".into(),
+            ));
+        }
+        let numerator = nominal_frame_rate.numerator();
+        let denominator = nominal_frame_rate.denominator();
+        if !(u64::from(denominator) * 1000).is_multiple_of(u64::from(numerator))
+            || numerator > i32::MAX as u32
+            || denominator > i32::MAX as u32
+        {
+            return Err(Error::InvalidArgument(
+                "timed FFV1 output requires a nominal rate with an integral millisecond period"
+                    .into(),
+            ));
+        }
+        let mut writer = Self::open(path, VideoCodec::Ffv1, TimeBase::new(1, 1000)?)?;
+        writer.timed = Some(TimedMatroska {
+            nominal_frame_rate: Rational::new(numerator as i32, denominator as i32),
+            last_end: None,
+            pending_durations: HashMap::new(),
+        });
+        Ok(writer)
     }
 
     /// Encodes a frame with its envelope timestamp as the packet presentation timestamp.
     pub fn write_envelope(&mut self, envelope: &FrameEnvelope) -> Result<()> {
+        if self.timed.is_some() {
+            return Err(Error::InvalidArgument(
+                "timed FFV1 frames require an explicit end timestamp".into(),
+            ));
+        }
+        let pts = self.time_base.ticks(envelope.pts_seconds)?;
+        self.write_frame(envelope, pts, None)
+    }
+
+    /// Writes the half-open presentation interval `[envelope.pts_seconds, end_seconds)`.
+    ///
+    /// Both endpoints use the same absolute, nonnegative millisecond clock. Intervals
+    /// must be positive and ordered without overlap. The final interval end defines the
+    /// last frame's presentation bound. Complete the stream with [`Self::finish`].
+    pub fn write_envelope_with_end(
+        &mut self,
+        envelope: &FrameEnvelope,
+        end_seconds: f64,
+    ) -> Result<()> {
+        let timed = self.timed.as_ref().ok_or_else(|| {
+            Error::InvalidArgument("explicit frame ends require the timed FFV1 writer".into())
+        })?;
+        let pts = exact_millisecond_tick(envelope.pts_seconds)?;
+        let end = exact_millisecond_tick(end_seconds)?;
+        if end <= pts || timed.last_end.is_some_and(|last_end| pts < last_end) {
+            return Err(Error::InvalidArgument(
+                "timed FFV1 frame intervals must be positive and must not overlap".into(),
+            ));
+        }
+        if timed.pending_durations.len() >= MAX_PENDING_TIMED_PACKETS {
+            self.failed = true;
+            return Err(Error::EncoderFailed(
+                "timed FFV1 encoder exceeded the pending packet limit".into(),
+            ));
+        }
+        self.write_frame(envelope, pts, Some(end))
+    }
+
+    fn write_frame(&mut self, envelope: &FrameEnvelope, pts: i64, end: Option<i64>) -> Result<()> {
+        if self.failed {
+            return Err(Error::EncoderFailed("packet writer has failed".into()));
+        }
         let frame = envelope.packed()?;
         frame.validate()?;
         if frame.pixel_format != PixelFormat::Rgba8 {
@@ -50,12 +145,14 @@ impl VideoPacketWriter {
                 actual: frame.pixel_format,
             });
         }
-        let pts = self.time_base.ticks(envelope.pts_seconds)?;
         if self.last_pts.is_some_and(|previous| pts <= previous) {
             return Err(Error::VariableFrameRate);
         }
-        if self.output.is_none() {
-            self.start(frame)?;
+        if self.output.is_none()
+            && let Err(error) = self.start(frame)
+        {
+            self.failed = true;
+            return Err(error);
         }
         let (width, height) = (
             self.width.expect("packet writer width initialized"),
@@ -85,17 +182,28 @@ impl VideoPacketWriter {
         encoded_frame.set_pts(Some(pts));
         encoded_frame.set_kind(picture::Type::None);
         let encoder = self.encoder.as_mut().expect("packet encoder initialized");
-        encoder
-            .send_frame(&encoded_frame)
-            .map_err(|error| Error::EncoderFailed(error.to_string()))?;
-        self.drain_packets()?;
+        if let Err(error) = encoder.send_frame(&encoded_frame) {
+            self.failed = true;
+            return Err(Error::EncoderFailed(error.to_string()));
+        }
+        if let (Some(timed), Some(end)) = (&mut self.timed, end) {
+            timed.pending_durations.insert(pts, end - pts);
+            timed.last_end = Some(end);
+        }
+        if let Err(error) = self.drain_packets(false) {
+            self.failed = true;
+            return Err(error);
+        }
         self.last_pts = Some(pts);
         Ok(())
     }
 
     /// Flushes the encoder and writes the container trailer.
     pub fn finish(mut self) -> Result<()> {
-        let Some(mut encoder) = self.encoder.take() else {
+        if self.failed {
+            return Err(Error::EncoderFailed("packet writer has failed".into()));
+        }
+        let Some(encoder) = self.encoder.as_mut() else {
             return Err(Error::EncoderFailed(
                 "packet writer received no frames".into(),
             ));
@@ -103,22 +211,15 @@ impl VideoPacketWriter {
         encoder
             .send_eof()
             .map_err(|error| Error::EncoderFailed(error.to_string()))?;
-        let mut packet = ffmpeg_next::Packet::empty();
-        while encoder.receive_packet(&mut packet).is_ok() {
-            packet.set_stream(self.stream_index);
-            packet.rescale_ts(
-                Rational::new(
-                    self.time_base.numerator() as i32,
-                    self.time_base.denominator() as i32,
-                ),
-                Rational::new(
-                    self.time_base.numerator() as i32,
-                    self.time_base.denominator() as i32,
-                ),
-            );
-            packet
-                .write_interleaved(self.output.as_mut().expect("output initialized"))
-                .map_err(|error| Error::EncoderFailed(error.to_string()))?;
+        self.drain_packets(true)?;
+        if self
+            .timed
+            .as_ref()
+            .is_some_and(|timed| !timed.pending_durations.is_empty())
+        {
+            return Err(Error::EncoderFailed(
+                "timed FFV1 encoder did not return a packet for every frame".into(),
+            ));
         }
         self.output
             .as_mut()
@@ -154,10 +255,16 @@ impl VideoPacketWriter {
         context.set_height(frame.height);
         context.set_format(format::Pixel::BGRA);
         context.set_time_base(rational);
-        context.set_frame_rate(Some(Rational::new(
-            self.time_base.denominator() as i32,
-            self.time_base.numerator() as i32,
-        )));
+        let nominal_frame_rate = self.timed.as_ref().map_or_else(
+            || {
+                Rational::new(
+                    self.time_base.denominator() as i32,
+                    self.time_base.numerator() as i32,
+                )
+            },
+            |timed| timed.nominal_frame_rate,
+        );
+        context.set_frame_rate(Some(nominal_frame_rate));
         if global_header {
             context.set_flags(codec::Flags::GLOBAL_HEADER);
         }
@@ -170,12 +277,27 @@ impl VideoPacketWriter {
                 .map_err(|error| Error::EncoderFailed(error.to_string()))?;
             stream.set_parameters(&opened);
             stream.set_time_base(rational);
+            if self.timed.is_some() {
+                stream.set_avg_frame_rate(nominal_frame_rate);
+            }
             stream_index = stream.index();
         }
         self.stream_index = stream_index;
         output
             .write_header()
             .map_err(|error| Error::EncoderFailed(error.to_string()))?;
+        if self.timed.is_some()
+            && (opened.time_base() != rational
+                || output
+                    .stream(stream_index)
+                    .expect("stream initialized")
+                    .time_base()
+                    != rational)
+        {
+            return Err(Error::EncoderFailed(
+                "timed FFV1 output did not retain the millisecond time base".into(),
+            ));
+        }
         self.width = Some(frame.width);
         self.height = Some(frame.height);
         self.encoder = Some(opened);
@@ -183,11 +305,28 @@ impl VideoPacketWriter {
         Ok(())
     }
 
-    fn drain_packets(&mut self) -> Result<()> {
+    fn drain_packets(&mut self, flushing: bool) -> Result<()> {
         let encoder = self.encoder.as_mut().expect("packet encoder initialized");
         let output = self.output.as_mut().expect("output initialized");
         let mut packet = ffmpeg_next::Packet::empty();
-        while encoder.receive_packet(&mut packet).is_ok() {
+        loop {
+            match encoder.receive_packet(&mut packet) {
+                Ok(()) => {}
+                Err(ffmpeg_next::Error::Other { errno: EAGAIN }) if !flushing => return Ok(()),
+                Err(ffmpeg_next::Error::Eof) if flushing => return Ok(()),
+                Err(error) => return Err(Error::EncoderFailed(error.to_string())),
+            }
+            if let Some(timed) = &mut self.timed {
+                let duration = packet
+                    .pts()
+                    .and_then(|pts| timed.pending_durations.remove(&pts))
+                    .ok_or_else(|| {
+                        Error::EncoderFailed(
+                            "timed FFV1 packet has no matching presentation interval".into(),
+                        )
+                    })?;
+                packet.set_duration(duration);
+            }
             packet.set_stream(self.stream_index);
             packet.rescale_ts(
                 encoder.time_base(),
@@ -200,8 +339,24 @@ impl VideoPacketWriter {
                 .write_interleaved(output)
                 .map_err(|error| Error::EncoderFailed(error.to_string()))?;
         }
-        Ok(())
     }
+}
+
+fn exact_millisecond_tick(seconds: f64) -> Result<i64> {
+    let tick = (seconds * 1000.0).round();
+    if !seconds.is_finite() || seconds < 0.0 || tick > MAX_TIMED_TICK as f64 {
+        return Err(Error::InvalidArgument(
+            "timed FFV1 timestamp is outside the supported millisecond range".into(),
+        ));
+    }
+    let expected = tick / 1000.0;
+    let representation_tolerance = 2.0 * (expected.next_up() - expected);
+    if (seconds - expected).abs() > representation_tolerance {
+        return Err(Error::InvalidArgument(
+            "timed FFV1 timestamps must be on the millisecond grid".into(),
+        ));
+    }
+    Ok(tick as i64)
 }
 
 impl FrameSink for VideoPacketWriter {

@@ -148,6 +148,10 @@ impl FrameStream for CacheReader {
     fn frame_rate(&self) -> Option<crate::FrameRate> {
         self.frame_rate
     }
+
+    fn source_end_pts_seconds(&self) -> Option<f64> {
+        None
+    }
 }
 
 /// A stream decorator that writes every frame it yields to a raw-frame cache.
@@ -188,6 +192,10 @@ impl<S: FrameStream> FrameStream for CachingFrameStream<S> {
 
     fn frame_rate(&self) -> Option<crate::FrameRate> {
         self.source.frame_rate()
+    }
+
+    fn source_end_pts_seconds(&self) -> Option<f64> {
+        self.source.source_end_pts_seconds()
     }
 }
 
@@ -246,6 +254,32 @@ impl FrameSequence {
             )?)),
         }
     }
+
+    /// Enables sparse ordinal checkpoints before the first read of a seekable local FFV1 movie.
+    ///
+    /// This opt-in mode requires a single-stream Matroska source with stable file contents
+    /// and trustworthy native packet positions. Other sources and cached streams remain sequential.
+    pub fn enable_video_ordinal_index(&mut self) -> bool {
+        match self {
+            Self::Decoder(decoder) => decoder.enable_video_ordinal_index(),
+            Self::Cache(_) | Self::DecodeAndCache(_) => false,
+        }
+    }
+
+    /// Attempts to recover an already observed frame by its zero-based presentation ordinal.
+    ///
+    /// On success this returns the exact frame and the number of decoded frames inspected during
+    /// the bounded seek. The stream is positioned at the following ordinal. If the seek returns
+    /// no frame or an error, reopen the source before continuing sequential access.
+    pub fn try_seek_observed_frame(
+        &mut self,
+        ordinal: u64,
+    ) -> Result<Option<(FrameEnvelope, u64)>> {
+        match self {
+            Self::Decoder(decoder) => decoder.try_seek_observed_frame(ordinal),
+            Self::Cache(_) | Self::DecodeAndCache(_) => Ok(None),
+        }
+    }
 }
 
 impl FrameStream for FrameSequence {
@@ -262,6 +296,14 @@ impl FrameStream for FrameSequence {
             Self::Decoder(stream) => stream.frame_rate(),
             Self::Cache(stream) => stream.frame_rate(),
             Self::DecodeAndCache(stream) => stream.frame_rate(),
+        }
+    }
+
+    fn source_end_pts_seconds(&self) -> Option<f64> {
+        match self {
+            Self::Decoder(stream) => stream.source_end_pts_seconds(),
+            Self::Cache(stream) => stream.source_end_pts_seconds(),
+            Self::DecodeAndCache(stream) => stream.source_end_pts_seconds(),
         }
     }
 }

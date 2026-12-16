@@ -1393,7 +1393,8 @@ fn optimizer_removes_passes_unrelated_to_selected_output() {
         | Pass::MixedCompute(_)
         | Pass::BufferCompute(_)
         | Pass::IndirectBufferCompute(_)
-        | Pass::ExternalInference(_) => {
+        | Pass::ExternalInference(_)
+        | Pass::CopyTexture { .. } => {
             panic!("expected compute pass")
         }
     }
@@ -1404,7 +1405,8 @@ fn optimizer_removes_passes_unrelated_to_selected_output() {
         | Pass::MixedCompute(_)
         | Pass::BufferCompute(_)
         | Pass::IndirectBufferCompute(_)
-        | Pass::ExternalInference(_) => {
+        | Pass::ExternalInference(_)
+        | Pass::CopyTexture { .. } => {
             panic!("expected compute pass")
         }
     }
@@ -2794,6 +2796,7 @@ fn schedules_a_reader_after_a_writer_added_later() {
             Pass::IndirectBufferCompute(compute) => compute.label.as_str(),
             Pass::MixedCompute(compute) => compute.label.as_str(),
             Pass::ExternalInference(inference) => inference.label.as_str(),
+            Pass::CopyTexture { .. } => "copy",
         })
         .collect::<Vec<_>>();
     assert_eq!(labels, ["writer declared second", "reader declared first"]);
@@ -2908,6 +2911,97 @@ fn rejects_upload_without_copy_destination_usage() {
             texture,
             required: TextureUsage::COPY_DST,
         })
+    );
+}
+
+#[test]
+fn texture_copy_rejects_missing_usage_and_incompatible_descriptors_without_adding_passes() {
+    let texture_desc = |width, height, format, usage| TextureDesc {
+        dimension: ResourceDimension::D2,
+        extent: Extent::new_2d(width, height),
+        format,
+        usage,
+        mip_levels: 1,
+        array_layers: 1,
+    };
+
+    let mut graph = RenderGraph::new();
+    let missing_source_usage = graph
+        .create_texture(texture_desc(
+            2,
+            2,
+            PixelFormat::R32Float,
+            TextureUsage::SAMPLED,
+        ))
+        .unwrap();
+    let valid_destination = graph
+        .create_texture(texture_desc(
+            2,
+            2,
+            PixelFormat::R32Float,
+            TextureUsage::COPY_DST,
+        ))
+        .unwrap();
+    assert_eq!(
+        graph.add_texture_copy(missing_source_usage, valid_destination),
+        Err(GraphError::MissingTextureUsage {
+            texture: missing_source_usage,
+            required: TextureUsage::COPY_SRC,
+        })
+    );
+
+    let valid_source = graph
+        .create_texture(texture_desc(
+            2,
+            2,
+            PixelFormat::R32Float,
+            TextureUsage::COPY_SRC,
+        ))
+        .unwrap();
+    let missing_destination_usage = graph
+        .create_texture(texture_desc(
+            2,
+            2,
+            PixelFormat::R32Float,
+            TextureUsage::SAMPLED,
+        ))
+        .unwrap();
+    assert_eq!(
+        graph.add_texture_copy(valid_source, missing_destination_usage),
+        Err(GraphError::MissingTextureUsage {
+            texture: missing_destination_usage,
+            required: TextureUsage::COPY_DST,
+        })
+    );
+
+    let wrong_format = graph
+        .create_texture(texture_desc(
+            2,
+            2,
+            PixelFormat::R16Float,
+            TextureUsage::COPY_DST,
+        ))
+        .unwrap();
+    assert!(matches!(
+        graph.add_texture_copy(valid_source, wrong_format),
+        Err(GraphError::TextureCopyDescriptorMismatch { .. })
+    ));
+
+    let wrong_extent = graph
+        .create_texture(texture_desc(
+            3,
+            2,
+            PixelFormat::R32Float,
+            TextureUsage::COPY_DST,
+        ))
+        .unwrap();
+    assert!(matches!(
+        graph.add_texture_copy(valid_source, wrong_extent),
+        Err(GraphError::TextureCopyDescriptorMismatch { .. })
+    ));
+    assert!(
+        graph.finish().unwrap().passes().is_empty(),
+        "failed copies must leave no partial graph pass"
     );
 }
 

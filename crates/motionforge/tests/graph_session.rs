@@ -1,7 +1,7 @@
 #![cfg(feature = "wgpu")]
 
 use motionforge::graph::{
-    KnownPayloadBudget, KnownPayloadBudgetCategory, KnownPayloadEstimate,
+    GraphAdapterIdentity, KnownPayloadBudget, KnownPayloadBudgetCategory, KnownPayloadEstimate,
     KnownSessionPayloadEstimate,
 };
 use motionforge::{
@@ -123,6 +123,16 @@ fn graph_session_known_payload_report_separates_plan_upload_and_idle_pool() {
         }
         Err(error) => panic!("known session payload setup failed: {error}"),
     };
+    let adapter: GraphAdapterIdentity = session
+        .adapter_identity()
+        .expect("a standard GPU session owns a selected adapter");
+    assert!(!adapter.backend.is_empty());
+    assert!(!adapter.device.trim().is_empty());
+    if cfg!(target_os = "macos")
+        && std::env::var("WGPU_BACKEND").is_ok_and(|value| value.eq_ignore_ascii_case("metal"))
+    {
+        assert!(adapter.backend.eq_ignore_ascii_case("metal"), "{adapter:?}");
+    }
 
     let estimate: KnownSessionPayloadEstimate = session
         .known_payload_estimate()
@@ -153,6 +163,7 @@ fn graph_session_known_payload_report_separates_plan_upload_and_idle_pool() {
         GraphOutputValue::Texture { pixels, .. } if pixels == &[5, 6, 7, 255]
     ));
     drop(completed);
+    assert_eq!(session.adapter_identity(), Some(adapter));
 
     let estimate = session
         .known_payload_estimate()

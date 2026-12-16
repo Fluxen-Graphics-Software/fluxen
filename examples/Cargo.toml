@@ -19,6 +19,10 @@ name = "color"
 path = "color/main.rs"
 
 [[bin]]
+name = "animated-exposure"
+path = "animated_exposure/main.rs"
+
+[[bin]]
 name = "color-management"
 path = "color_management/main.rs"
 
@@ -51,6 +55,10 @@ name = "blend"
 path = "blend/main.rs"
 
 [[bin]]
+name = "shuffle"
+path = "shuffle/main.rs"
+
+[[bin]]
 name = "motion"
 path = "motion/main.rs"
 
@@ -65,6 +73,14 @@ path = "tiles/main.rs"
 [[bin]]
 name = "optical-flare"
 path = "optical_flare/main.rs"
+
+[[bin]]
+name = "glow"
+path = "glow/main.rs"
+
+[[bin]]
+name = "bloom"
+path = "bloom/main.rs"
 
 [[bin]]
 name = "exr"
@@ -115,6 +131,14 @@ name = "allocation-plan"
 path = "allocation_plan/main.rs"
 
 [[bin]]
+name = "named-planes"
+path = "named_planes/main.rs"
+
+[[bin]]
+name = "aov-exr"
+path = "aov_exr/main.rs"
+
+[[bin]]
 name = "gpu-watershed"
 path = "gpu_watershed/main.rs"
 
@@ -148,6 +172,7 @@ path = "verify.rs"
 
 [dependencies]
 motionforge = { workspace = true, features = ["scientific", "onnx", "ome-tiff", "ome-zarr"] }
+serde_json = { workspace = true }
 
 [[bin]]
 name = "object-marker"

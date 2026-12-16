@@ -1,5 +1,11 @@
 //! Stable public shader sources backed by checked-in WGSL assets.
 
+/// WGSL shader for RGBA channel routing from one input image.
+pub const SHUFFLE_WGSL: &str = include_str!("shaders/shuffle_wgsl.wgsl");
+
+/// WGSL shader for RGBA channel routing from two input images.
+pub const SHUFFLE_DUAL_WGSL: &str = include_str!("shaders/shuffle_dual_wgsl.wgsl");
+
 /// WGSL source for a two-input temporal accumulation pass.
 pub const TEMPORAL_BLEND_WGSL: &str = include_str!("shaders/temporal_blend_wgsl.wgsl");
 
@@ -145,7 +151,16 @@ pub const WARP_BILINEAR_TRANSLATION_WGSL: &str =
     include_str!("shaders/warp_bilinear_translation_wgsl.wgsl");
 
 /// WGSL implementation of the first procedural lens-flare glow and halo slice.
-pub const LENS_FLARE_WGSL: &str = include_str!("shaders/lens_flare_wgsl.wgsl");
+pub const LENS_FLARE_WGSL: &str = concat!(
+    include_str!("shaders/lens_flare_glow_common.wgsl"),
+    include_str!("shaders/lens_flare_wgsl.wgsl"),
+);
+
+/// WGSL lens-flare renderer for one static, unoccluded Glow element.
+pub const LENS_FLARE_GLOW_WGSL: &str = concat!(
+    include_str!("shaders/lens_flare_glow_common.wgsl"),
+    include_str!("shaders/lens_flare_glow_wgsl.wgsl"),
+);
 
 /// WGSL lens-flare renderer with an external RGBA8 occlusion matte at binding three.
 pub const LENS_FLARE_OCCLUDED_WGSL: &str = include_str!("shaders/lens_flare_occluded_wgsl.wgsl");

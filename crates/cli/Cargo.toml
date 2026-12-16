@@ -5,11 +5,37 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 repository.workspace = true
+default-run = "mforge"
 
 [[bin]]
-name = "motionforge"
+name = "mforge"
 path = "main.rs"
+required-features = ["media"]
+
+[[bin]]
+name = "mforge-png"
+path = "native_png.rs"
+required-features = ["native-png"]
+test = false
+
+[features]
+default = ["media"]
+media = ["motionforge/ffmpeg"]
+native-png = ["dep:png"]
+onnx = ["motionforge/onnx"]
+scientific = ["motionforge/scientific"]
 
 [dependencies]
 clap.workspace = true
-motionforge = { workspace = true, features = ["wgpu", "ffmpeg"] }
+crossterm = "0.29.0"
+ratatui = { version = "0.30.2", features = ["crossterm"] }
+ratatui-image = { version = "11.1.0", default-features = false, features = ["crossterm"] }
+image = { version = "0.25", default-features = false }
+serde.workspace = true
+serde_json.workspace = true
+sha2 = "0.10"
+motionforge = { path = "../motionforge", version = "0.1.0", default-features = false, features = ["wgpu"] }
+png = { version = "0.18", optional = true }
+
+[target.'cfg(any(target_os = "linux", target_vendor = "apple"))'.dependencies]
+rustix = { version = "1.1.6", features = ["fs"] }

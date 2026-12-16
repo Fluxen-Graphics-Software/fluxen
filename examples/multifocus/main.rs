@@ -3,6 +3,7 @@ use std::{
     fs::{self, File},
     io::Write,
     path::Path,
+    process::Command,
     time::Instant,
 };
 
@@ -127,6 +128,7 @@ fn main() -> Result<(), Box<dyn Error>> {
         output.extent.width,
         output.extent.height,
     )?;
+    run_cli_multifocus(&root)?;
 
     println!(
         "multifocus fused {FRAME_COUNT} native 1280x960 frames into {}x{}; {pass_count} passes, {slot_count} planned slots, peak {peak_resources} live resources",
@@ -140,6 +142,54 @@ fn main() -> Result<(), Box<dyn Error>> {
         output.crop_origin[0],
         output.crop_origin[1],
         output.safe_scale
+    );
+    Ok(())
+}
+
+fn run_cli_multifocus(root: &Path) -> Result<(), Box<dyn Error>> {
+    let executable = std::env::var_os("MFORGE_BIN")
+        .ok_or("set MFORGE_BIN to a built mforge executable to run the CLI Multifocus example")?;
+    let output_directory = root.join("cli-output");
+    if output_directory.exists() {
+        fs::remove_dir_all(&output_directory)?;
+    }
+    let mut arguments = Vec::with_capacity(FRAME_COUNT * 2 + 5);
+    let mut input_labels = Vec::with_capacity(FRAME_COUNT);
+    for index in 0..FRAME_COUNT {
+        let label = format!("focus{index:02}");
+        input_labels.push(format!("[{label}]"));
+        arguments.push("-i".to_owned());
+        arguments.push(format!(
+            "{label}=still:{}",
+            root.join(format!("input/frame-{:03}.jpg", index + 1))
+                .display()
+        ));
+    }
+    let mut expression = input_labels.concat();
+    expression.push_str("multifocus=iterations=200:auto-crop=true:crop-inset=0.015:levels=6:sharpness=1:enhance-contrast=false[focus]");
+    arguments.extend([
+        "-filter-complex".to_owned(),
+        expression,
+        "-map".to_owned(),
+        "[focus]".to_owned(),
+        "-o".to_owned(),
+        output_directory
+            .join("frame-%03d.png")
+            .to_string_lossy()
+            .into_owned(),
+    ]);
+    let output = Command::new(executable).args(&arguments).output()?;
+    if !output.status.success() {
+        return Err(format!(
+            "mforge Multifocus example failed with {}: {}",
+            output.status,
+            String::from_utf8_lossy(&output.stderr)
+        )
+        .into());
+    }
+    println!(
+        "mforge Multifocus CLI rendered all {FRAME_COUNT} still captures to {}",
+        output_directory.display()
     );
     Ok(())
 }

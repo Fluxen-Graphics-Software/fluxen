@@ -7,7 +7,7 @@ use exr::prelude::{
     self, AnyChannel, AnyChannels, Blocks, Encoding, FlatSamples, Layer, LayerAttributes,
     WritableImage,
 };
-use motionforge_core::{TextureDesc, TextureUsage};
+use motionforge_core::{PixelFormat, TextureDesc, TextureUsage};
 
 use crate::{Error, Result};
 
@@ -278,6 +278,30 @@ pub struct ImageChannel {
     pub samples: Vec<f32>,
 }
 
+/// One named flat EXR channel encoded as a scalar GPU texture payload.
+#[derive(Clone, Debug, PartialEq)]
+pub struct ExrScalarPlane {
+    /// Exact EXR channel name.
+    pub channel_name: String,
+    /// Plane width in pixels.
+    pub width: u32,
+    /// Plane height in pixels.
+    pub height: u32,
+    /// Scalar storage format matching the EXR channel's sample type.
+    pub format: PixelFormat,
+    /// Tightly packed row-major little-endian samples.
+    pub pixels: Vec<u8>,
+}
+
+impl ExrScalarPlane {
+    fn expected_byte_len(&self) -> Option<usize> {
+        let bytes_per_sample = self.format.bytes_per_pixel();
+        (self.width as usize)
+            .checked_mul(self.height as usize)?
+            .checked_mul(bytes_per_sample)
+    }
+}
+
 impl ImageChannel {
     /// Creates a channel. Validation is performed when it is placed in a document.
     #[must_use]
@@ -420,6 +444,21 @@ impl ImageDocument {
                 Error::Exr(message)
             }
         })?;
+        let display_window = image.attributes.display_window;
+        if display_window.position != exr::prelude::Vec2(0, 0) {
+            return Err(Error::UnsupportedExrFeature(
+                "nonzero EXR display-window origins are not supported by ImageDocument".into(),
+            ));
+        }
+        for layer in &image.layer_data {
+            if layer.attributes.layer_position != display_window.position
+                || layer.size != display_window.size
+            {
+                return Err(Error::UnsupportedExrFeature(
+                    "EXR layer data windows must match the zero-origin display window".into(),
+                ));
+            }
+        }
         let metadata = image
             .layer_data
             .first()
@@ -603,6 +642,154 @@ impl ImageDocument {
             channel_names: selection.channels,
             samples,
         })
+    }
+
+    /// Selects flat EXR channels as ordered scalar texture payloads.
+    ///
+    /// Channel names follow the order in `selection`; each returned payload preserves the
+    /// channel's scalar storage precision and is tightly packed in little-endian byte order.
+    pub fn select_scalar_planes(&self, selection: PlaneSelection) -> Result<Vec<ExrScalarPlane>> {
+        self.validate()?;
+        if selection.channels.is_empty() {
+            return Err(Error::InvalidArgument(
+                "a scalar plane selection must contain at least one channel".into(),
+            ));
+        }
+        let layer = self
+            .layers
+            .iter()
+            .find(|layer| layer.name == selection.layer)
+            .ok_or_else(|| {
+                Error::InvalidArgument(format!("EXR layer not found: {}", selection.layer))
+            })?;
+        let pixel_count = (self.width as usize)
+            .checked_mul(self.height as usize)
+            .ok_or_else(|| Error::InvalidArgument("EXR dimensions overflow usize".into()))?;
+        let mut planes = Vec::with_capacity(selection.channels.len());
+        for (index, name) in selection.channels.iter().enumerate() {
+            if selection.channels[..index]
+                .iter()
+                .any(|previous| previous == name)
+            {
+                return Err(Error::InvalidArgument(format!(
+                    "EXR channel selected more than once: {name}"
+                )));
+            }
+            let channel = layer
+                .channels
+                .iter()
+                .find(|channel| channel.name == *name)
+                .ok_or_else(|| Error::InvalidArgument(format!("EXR channel not found: {name}")))?;
+            let (format, pixels) = match channel.sample_type {
+                ExrSampleType::Half => {
+                    let capacity = pixel_count.checked_mul(2).ok_or_else(|| {
+                        Error::InvalidArgument("EXR scalar plane size overflowed usize".into())
+                    })?;
+                    let mut bytes = Vec::with_capacity(capacity);
+                    for &sample in &channel.samples {
+                        bytes.extend_from_slice(
+                            &exr::prelude::f16::from_f32(sample).to_bits().to_le_bytes(),
+                        );
+                    }
+                    (PixelFormat::R16Float, bytes)
+                }
+                ExrSampleType::Float => {
+                    let capacity = pixel_count.checked_mul(4).ok_or_else(|| {
+                        Error::InvalidArgument("EXR scalar plane size overflowed usize".into())
+                    })?;
+                    let mut bytes = Vec::with_capacity(capacity);
+                    for &sample in &channel.samples {
+                        bytes.extend_from_slice(&sample.to_le_bytes());
+                    }
+                    (PixelFormat::R32Float, bytes)
+                }
+            };
+            planes.push(ExrScalarPlane {
+                channel_name: channel.name.clone(),
+                width: self.width,
+                height: self.height,
+                format,
+                pixels,
+            });
+        }
+        Ok(planes)
+    }
+
+    /// Replaces one named scalar channel while preserving its EXR sample type and other channels.
+    pub fn replace_scalar_plane(&mut self, layer_name: &str, plane: &ExrScalarPlane) -> Result<()> {
+        self.validate()?;
+        if plane.channel_name.is_empty() {
+            return Err(Error::InvalidArgument(
+                "scalar plane channel name must not be empty".into(),
+            ));
+        }
+        if plane.width != self.width || plane.height != self.height {
+            return Err(Error::InvalidArgument(
+                "replacement scalar plane dimensions do not match the document".into(),
+            ));
+        }
+        let expected_len = plane.expected_byte_len().ok_or_else(|| {
+            Error::InvalidArgument("replacement scalar plane byte size overflowed usize".into())
+        })?;
+        if plane.pixels.len() != expected_len {
+            return Err(Error::InvalidArgument(format!(
+                "replacement scalar plane contains {} bytes, expected {expected_len}",
+                plane.pixels.len()
+            )));
+        }
+        let layer_index = self
+            .layers
+            .iter()
+            .position(|layer| layer.name == layer_name)
+            .ok_or_else(|| Error::InvalidArgument(format!("EXR layer not found: {layer_name}")))?;
+        let channel_index = self.layers[layer_index]
+            .channels
+            .iter()
+            .position(|channel| channel.name == plane.channel_name)
+            .ok_or_else(|| {
+                Error::InvalidArgument(format!("EXR channel not found: {}", plane.channel_name))
+            })?;
+        let channel = &self.layers[layer_index].channels[channel_index];
+        let matching_format = matches!(
+            (channel.sample_type, plane.format),
+            (ExrSampleType::Half, PixelFormat::R16Float)
+                | (ExrSampleType::Float, PixelFormat::R32Float)
+        );
+        if !matching_format {
+            return Err(Error::InvalidArgument(format!(
+                "replacement scalar format {:?} does not match EXR channel sample type {:?}",
+                plane.format, channel.sample_type
+            )));
+        }
+
+        let samples = match plane.format {
+            PixelFormat::R16Float => plane
+                .pixels
+                .as_chunks::<2>()
+                .0
+                .iter()
+                .map(|bytes| exr::prelude::f16::from_bits(u16::from_le_bytes(*bytes)).to_f32())
+                .collect::<Vec<_>>(),
+            PixelFormat::R32Float => plane
+                .pixels
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .map(|bytes| f32::from_le_bytes(*bytes))
+                .collect::<Vec<_>>(),
+            _ => {
+                return Err(Error::InvalidArgument(
+                    "scalar EXR planes require R16Float or R32Float".into(),
+                ));
+            }
+        };
+        if samples.iter().any(|sample| !sample.is_finite()) {
+            return Err(Error::InvalidArgument(
+                "replacement scalar plane contains a non-finite sample".into(),
+            ));
+        }
+        self.layers[layer_index].channels[channel_index].samples = samples;
+        Ok(())
     }
 
     /// Replaces only the selected channels with samples from a processed plane.
@@ -1166,6 +1353,34 @@ fn f16_to_f32(value: exr::prelude::f16) -> f32 {
 mod tests {
     use super::*;
 
+    fn write_window_fixture(
+        path: &Path,
+        display_position: exr::prelude::Vec2<i32>,
+        layer_position: exr::prelude::Vec2<i32>,
+        display_size: (usize, usize),
+        layer_size: (usize, usize),
+    ) {
+        let sample_count = layer_size.0 * layer_size.1;
+        let channel = AnyChannel::new("Z", FlatSamples::F32(vec![1.0; sample_count]));
+        let layer_attributes = LayerAttributes {
+            layer_position,
+            ..LayerAttributes::default()
+        };
+        let layer = Layer::new(
+            layer_size,
+            layer_attributes,
+            Encoding::default(),
+            AnyChannels::sort(vec![channel].into()),
+        );
+        let mut image_attributes = prelude::ImageAttributes::with_size(display_size);
+        image_attributes.display_window =
+            exr::prelude::IntegerBounds::new(display_position, display_size);
+        prelude::Image::from_layers(image_attributes, vec![layer])
+            .write()
+            .to_file(path)
+            .unwrap();
+    }
+
     fn document() -> ImageDocument {
         ImageDocument::new(
             2,
@@ -1431,5 +1646,71 @@ mod tests {
             32
         );
         let _ = std::fs::remove_file(path);
+    }
+
+    #[test]
+    fn rejects_equal_nonzero_data_and_display_window_origins() {
+        let path = std::env::temp_dir().join(format!(
+            "motionforge-exr-nonzero-origin-{}.exr",
+            std::process::id()
+        ));
+        write_window_fixture(
+            &path,
+            exr::prelude::Vec2(3, -2),
+            exr::prelude::Vec2(3, -2),
+            (2, 2),
+            (2, 2),
+        );
+
+        let result = ImageDocument::read(&path);
+        let _ = std::fs::remove_file(path);
+        assert!(
+            matches!(result, Err(Error::UnsupportedExrFeature(_))),
+            "a nonzero EXR origin must not be silently discarded: {result:?}"
+        );
+    }
+
+    #[test]
+    fn rejects_data_window_origin_different_from_display_window_origin() {
+        let path = std::env::temp_dir().join(format!(
+            "motionforge-exr-mismatched-origin-{}.exr",
+            std::process::id()
+        ));
+        write_window_fixture(
+            &path,
+            exr::prelude::Vec2(0, 0),
+            exr::prelude::Vec2(1, 0),
+            (2, 2),
+            (2, 2),
+        );
+
+        let result = ImageDocument::read(&path);
+        let _ = std::fs::remove_file(path);
+        assert!(
+            matches!(result, Err(Error::UnsupportedExrFeature(_))),
+            "a data/display window offset must not be silently discarded: {result:?}"
+        );
+    }
+
+    #[test]
+    fn rejects_layer_data_window_size_different_from_display_window() {
+        let path = std::env::temp_dir().join(format!(
+            "motionforge-exr-mismatched-window-size-{}.exr",
+            std::process::id()
+        ));
+        write_window_fixture(
+            &path,
+            exr::prelude::Vec2(0, 0),
+            exr::prelude::Vec2(0, 0),
+            (2, 2),
+            (1, 2),
+        );
+
+        let result = ImageDocument::read(&path);
+        let _ = std::fs::remove_file(path);
+        assert!(
+            matches!(result, Err(Error::UnsupportedExrFeature(_))),
+            "a layer/display window size mismatch must not be flattened: {result:?}"
+        );
     }
 }

@@ -1,0 +1,19 @@
+{
+  "schema_version": 1,
+  "tracks": [
+    {
+      "node_id": "node-000001",
+      "param_id": "motionforge.lens_flare.source.x",
+      "time_domain": "frame_index",
+      "interpolation": "linear",
+      "keys": [{ "time": 0, "value": 0.1 }, { "time": 3, "value": 0.9 }]
+    },
+    {
+      "node_id": "node-000001",
+      "param_id": "motionforge.lens_flare.source.y",
+      "time_domain": "frame_index",
+      "interpolation": "smooth",
+      "keys": [{ "time": 0, "value": 0.15 }, { "time": 3, "value": 0.85 }]
+    }
+  ]
+}

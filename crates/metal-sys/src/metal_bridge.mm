@@ -18,6 +18,8 @@ static MTLPixelFormat pixel_format(uint32_t format) {
         case 2: return MTLPixelFormatRGBA16Unorm;
         case 3: return MTLPixelFormatRGBA16Float;
         case 4: return MTLPixelFormatRGBA32Float;
+        case 5: return MTLPixelFormatR16Float;
+        case 6: return MTLPixelFormatR32Float;
         default: return MTLPixelFormatInvalid;
     }
 }
@@ -47,7 +49,7 @@ void mf_command_buffer_wait(mf_handle value) { [command_buffer(value) waitUntilC
 int32_t mf_command_buffer_status(mf_handle value) { return (int32_t)[command_buffer(value) status]; }
 
 mf_handle mf_texture_create(mf_handle value, uint32_t width, uint32_t height, uint32_t depth,
-                            uint32_t dimension, uint32_t format) {
+                            uint32_t dimension, uint32_t format, uint32_t usage) {
     MTLPixelFormat pixel = pixel_format(format);
     if (pixel == MTLPixelFormatInvalid) return NULL;
     MTLTextureDescriptor* descriptor;
@@ -65,7 +67,11 @@ mf_handle mf_texture_create(mf_handle value, uint32_t width, uint32_t height, ui
                                                                          height:height
                                                                       mipmapped:NO];
     }
-    descriptor.usage = MTLTextureUsageShaderRead | MTLTextureUsageShaderWrite;
+    MTLTextureUsage texture_usage = MTLTextureUsageUnknown;
+    if (usage & 1u) texture_usage |= MTLTextureUsageShaderRead;
+    if (usage & 2u) texture_usage |= MTLTextureUsageShaderWrite;
+    if (usage & 4u) texture_usage |= MTLTextureUsageRenderTarget;
+    descriptor.usage = texture_usage;
     descriptor.storageMode = MTLStorageModePrivate;
     return retained([device(value) newTextureWithDescriptor:descriptor]);
 }
@@ -135,6 +141,18 @@ bool mf_blit_readback(mf_handle command, mf_handle source, mf_handle destination
     [encoder copyFromTexture:texture(source) sourceSlice:0 sourceLevel:0 sourceOrigin:MTLOriginMake(0, 0, 0)
                sourceSize:MTLSizeMake(width, height, depth) toBuffer:buffer(destination) destinationOffset:0
        destinationBytesPerRow:width * bytes_per_pixel destinationBytesPerImage:width * height * bytes_per_pixel];
+    [encoder endEncoding];
+    return true;
+}
+
+bool mf_blit_copy(mf_handle command, mf_handle source, mf_handle destination,
+                  uint32_t width, uint32_t height, uint32_t depth) {
+    id<MTLBlitCommandEncoder> encoder = [command_buffer(command) blitCommandEncoder];
+    [encoder copyFromTexture:texture(source) sourceSlice:0 sourceLevel:0
+                 sourceOrigin:MTLOriginMake(0, 0, 0)
+                  sourceSize:MTLSizeMake(width, height, depth)
+                    toTexture:texture(destination) destinationSlice:0 destinationLevel:0
+           destinationOrigin:MTLOriginMake(0, 0, 0)];
     [encoder endEncoding];
     return true;
 }

@@ -57,6 +57,16 @@ fn shader_sources_have_a_dedicated_advanced_path() {
 }
 
 #[test]
+fn io_namespace_exposes_a_typed_single_png_output() {
+    let output = motionforge::io::Output::Image {
+        path: "result.png".into(),
+        format: motionforge::io::StillImageFormat::Png,
+    };
+    assert!(matches!(output, motionforge::io::Output::Image { .. }));
+    assert_eq!(motionforge::io::StillImageFormat::Png.extension(), "png");
+}
+
+#[test]
 fn graph_namespace_exposes_custom_pointwise_semantics() {
     let semantics = PointwiseSemantics::for_operation(PointwiseOperation::Exposure);
     assert_eq!(semantics.operation, PointwiseOperation::Exposure);

@@ -8,7 +8,7 @@ use std::fmt;
 
 use motionforge::advanced::EffectError;
 use motionforge::graph::{
-    BlendNode, GraphNode, ImageToTensorNode, TemporalNode, TensorConversionKind,
+    BlendMaskFit, BlendNode, GraphNode, ImageToTensorNode, TemporalNode, TensorConversionKind,
     TensorConversionPlacement, TensorToImageNode,
 };
 use motionforge::{
@@ -222,7 +222,7 @@ fn blend_node_rejects_formats_not_supported_by_its_rgba8_shader() {
 }
 
 #[test]
-fn masked_blend_validates_sources_before_declaring_the_mask_pass() {
+fn masked_blend_validates_sources_before_declaring_the_blend_pass() {
     let mut graph = RenderGraph::new();
     let unsupported = TextureDesc {
         format: motionforge::PixelFormat::Rgba16,
@@ -251,7 +251,7 @@ fn masked_blend_validates_sources_before_declaring_the_mask_pass() {
 }
 
 #[test]
-fn masked_blend_keeps_explicit_mask_and_blend_passes() {
+fn masked_blend_fuses_matte_sampling_into_one_blend_pass() {
     let (mut graph, background) = graph_with_input();
     let foreground = graph.import_texture(image_descriptor()).unwrap();
     let mask = graph.import_texture(image_descriptor()).unwrap();
@@ -267,23 +267,83 @@ fn masked_blend_keeps_explicit_mask_and_blend_passes() {
         .unwrap();
     let plan = graph.finish().unwrap();
 
-    assert_eq!(plan.passes().len(), 2);
-    let masked_foreground = match &plan.passes()[0] {
-        motionforge::Pass::Compute(pass) => {
-            assert_eq!(pass.shader.as_str(), "motionforge.apply-mask");
-            assert_eq!(pass.reads, [foreground, mask]);
-            assert_eq!(pass.writes.len(), 1);
-            pass.writes[0]
-        }
-        pass => panic!("expected mask compute pass, got {pass:?}"),
-    };
-    match &plan.passes()[1] {
+    assert_eq!(plan.passes().len(), 1);
+    match &plan.passes()[0] {
         motionforge::Pass::Compute(pass) => {
             assert_eq!(pass.shader.as_str(), "motionforge.blend");
-            assert_eq!(pass.reads, [background, masked_foreground]);
+            assert_eq!(pass.reads, [background, foreground, mask]);
             assert_eq!(pass.writes, [output]);
+            assert_eq!(pass.workgroups, [2, 1, 1]);
+            assert_eq!(
+                u32::from_ne_bytes(pass.parameters[8..12].try_into().unwrap()),
+                1
+            );
+            assert_eq!(pass.parameters.len(), 32);
         }
-        pass => panic!("expected blend compute pass, got {pass:?}"),
+        pass => panic!("expected fused mask and blend pass, got {pass:?}"),
+    }
+}
+
+#[test]
+fn blend_mask_fit_declares_mask_resource_fit_parameters_and_output_extent() {
+    let mut graph = RenderGraph::new();
+    let image = image_descriptor();
+    let background = graph.import_texture(image).unwrap();
+    let foreground = graph.import_texture(image).unwrap();
+    let matte = graph
+        .import_texture(TextureDesc {
+            extent: motionforge::Extent::new_2d(7, 5),
+            ..image
+        })
+        .unwrap();
+
+    let output = graph
+        .attach(
+            BlendNode::new(
+                background,
+                foreground,
+                Blend::new(BlendMode::Screen, 0.75).unwrap(),
+            )
+            .with_mask(matte)
+            .with_mask_fit(BlendMaskFit::Contain)
+            .with_mask_offset(3, -2),
+        )
+        .unwrap();
+    let plan = graph.finish().unwrap();
+
+    assert_eq!(
+        plan.textures()
+            .iter()
+            .find(|resource| resource.id == output)
+            .unwrap()
+            .desc
+            .extent,
+        image.extent
+    );
+    assert_eq!(plan.passes().len(), 1);
+    match &plan.passes()[0] {
+        motionforge::Pass::Compute(pass) => {
+            assert_eq!(pass.shader.as_str(), "motionforge.blend");
+            assert_eq!(pass.reads, [background, foreground, matte]);
+            assert_eq!(pass.writes, [output]);
+            assert_eq!(pass.workgroups, [2, 1, 1]);
+            assert_eq!(
+                pass.parameters,
+                [
+                    6_u32.to_ne_bytes(),
+                    0.75_f32.to_ne_bytes(),
+                    1_u32.to_ne_bytes(),
+                    (BlendMaskFit::Contain as u32).to_ne_bytes(),
+                    3_i32.to_ne_bytes(),
+                    (-2_i32).to_ne_bytes(),
+                    0_u32.to_ne_bytes(),
+                    0_u32.to_ne_bytes(),
+                ]
+                .concat()
+            );
+            assert_eq!(pass.parameters.len(), 32);
+        }
+        pass => panic!("expected fused mask and blend compute pass, got {pass:?}"),
     }
 }
 

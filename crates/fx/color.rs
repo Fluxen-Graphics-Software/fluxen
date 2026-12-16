@@ -49,6 +49,47 @@ impl ExposureEffect {
     pub const fn new(config: Exposure) -> Self {
         Self { config }
     }
+
+    #[doc(hidden)]
+    pub fn build_animatable_stops(
+        &mut self,
+        context: &mut EffectContext<'_>,
+        input: TextureId,
+    ) -> Result<TextureId, EffectError> {
+        self.build_with_parameter_mode(context, input, true)
+    }
+
+    fn build_with_parameter_mode(
+        &mut self,
+        context: &mut EffectContext<'_>,
+        input: TextureId,
+        animatable_stops: bool,
+    ) -> Result<TextureId, EffectError> {
+        if animatable_stops {
+            let shape = DispatchShape::new([16, 16, 1])?;
+            let pass = ShaderPass::new(
+                "motionforge.exposure",
+                "motionforge.exposure",
+                EXPOSURE_WGSL,
+                input,
+                self.config.parameters(),
+                shape,
+            );
+            context.add_shader_with_dynamic_f32_parameter(
+                pass,
+                DynamicF32ParameterSlot::new("exposure.stops", 0, -32.0, 32.0, "stops"),
+            )
+        } else {
+            context.add_shader(
+                "motionforge.exposure",
+                "motionforge.exposure",
+                EXPOSURE_WGSL,
+                input,
+                self.config.parameters(),
+                [16, 16, 1],
+            )
+        }
+    }
 }
 
 /// Applies a host-measured temporal luminance correction to one frame.
@@ -108,14 +149,7 @@ impl EffectNode for ExposureEffect {
         context: &mut EffectContext<'_>,
         input: TextureId,
     ) -> Result<TextureId, EffectError> {
-        context.add_shader(
-            "motionforge.exposure",
-            "motionforge.exposure",
-            EXPOSURE_WGSL,
-            input,
-            self.config.parameters(),
-            [16, 16, 1],
-        )
+        self.build_with_parameter_mode(context, input, false)
     }
 }
 

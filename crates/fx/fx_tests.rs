@@ -224,6 +224,149 @@ fn lens_flare_effect_declares_a_portable_shader_pass() {
 }
 
 #[test]
+fn static_single_glow_uses_the_specialized_lens_flare_pass() {
+    let source = motionforge_algorithms::FlareSource::new(0.625, 0.375).unwrap();
+    let flare = LensFlare::new(
+        source,
+        vec![FlareElement::Glow {
+            radius: 0.24,
+            intensity: 0.8,
+            color: motionforge_algorithms::FlareColor::WARM_WHITE,
+        }],
+    )
+    .unwrap();
+    let descriptor = TextureDesc::rgba8_2d(17, 19, TextureUsage::SAMPLED | TextureUsage::COPY_DST);
+
+    for output_format in [
+        FlareOutput::Rgba8,
+        FlareOutput::Rgba16Float,
+        FlareOutput::Rgba32Float,
+    ] {
+        let mut graph = RenderGraph::new();
+        let input = graph.import_texture(descriptor).unwrap();
+        let flare = flare.clone().with_output(output_format);
+        let static_output = LensFlareEffect::new(flare.clone())
+            .build(&mut EffectContext::new(&mut graph), input)
+            .unwrap();
+        let dynamic_output = LensFlareEffect::new(flare)
+            .with_animatable_source()
+            .build(&mut EffectContext::new(&mut graph), input)
+            .unwrap();
+        assert!(graph.parameters_for_output(static_output).is_empty());
+        let dynamic_parameters = graph.parameters_for_output(dynamic_output);
+        assert_eq!(dynamic_parameters.len(), 2);
+        assert_eq!(dynamic_parameters[0].name, "lens_flare.source.x");
+        assert_eq!(dynamic_parameters[1].name, "lens_flare.source.y");
+        let expected_output_descriptor = TextureDesc {
+            format: output_format.pixel_format(),
+            usage: TextureUsage::SAMPLED | TextureUsage::STORAGE | TextureUsage::COPY_SRC,
+            ..descriptor
+        };
+        for output in [static_output, dynamic_output] {
+            assert_eq!(graph.texture_desc(output), Some(expected_output_descriptor));
+        }
+
+        let plan = graph.finish().unwrap();
+        let [
+            motionforge_gpu::Pass::Compute(static_pass),
+            motionforge_gpu::Pass::Compute(dynamic_pass),
+        ] = plan.passes()
+        else {
+            panic!("each Lens Flare output must have exactly one compute pass");
+        };
+        assert_eq!(static_pass.shader.as_str(), "motionforge.lens_flare.glow");
+        assert_eq!(dynamic_pass.shader.as_str(), "motionforge.lens_flare");
+        assert_eq!(
+            plan.shader_source(&dynamic_pass.shader),
+            Some(LENS_FLARE_WGSL)
+        );
+        assert_ne!(
+            plan.shader_source(&static_pass.shader)
+                .expect("register specialized WGSL"),
+            LENS_FLARE_WGSL,
+        );
+        for (pass, output) in [(static_pass, static_output), (dynamic_pass, dynamic_output)] {
+            assert_eq!(pass.reads, [input]);
+            assert_eq!(pass.writes, [output]);
+            assert_eq!(pass.workgroups, [2, 2, 1]);
+        }
+        assert_eq!(static_pass.label, dynamic_pass.label);
+        assert_eq!(static_pass.parameters.len(), 528);
+        assert_eq!(static_pass.parameters, dynamic_pass.parameters);
+        let header: [f32; 4] = std::array::from_fn(|channel| {
+            let byte = channel * 4;
+            f32::from_ne_bytes(static_pass.parameters[byte..byte + 4].try_into().unwrap())
+        });
+        let extended_range = if output_format == FlareOutput::Rgba8 {
+            0.0
+        } else {
+            1.0
+        };
+        assert_eq!(header, [source.x, source.y, 0.0, extended_range]);
+    }
+}
+
+#[test]
+fn lens_flare_single_source_uniform_keeps_source_y_and_alpha_policy_separate() {
+    let source = motionforge_algorithms::FlareSource::new(0.62, 0.35).unwrap();
+    let flare = LensFlare::new(
+        source,
+        vec![FlareElement::Glow {
+            radius: 0.15,
+            intensity: 0.8,
+            color: motionforge_algorithms::FlareColor::WARM_WHITE,
+        }],
+    )
+    .unwrap();
+
+    for (use_alpha_occlusion, expected_alpha_policy) in [(false, 0.0), (true, 1.0)] {
+        let mut graph = RenderGraph::new();
+        let input = graph
+            .import_texture(TextureDesc::rgba8_2d(
+                17,
+                13,
+                TextureUsage::SAMPLED | TextureUsage::COPY_DST,
+            ))
+            .unwrap();
+        let effect = if use_alpha_occlusion {
+            let matte = graph
+                .import_texture(TextureDesc::rgba8_2d(
+                    17,
+                    13,
+                    TextureUsage::SAMPLED | TextureUsage::COPY_DST,
+                ))
+                .unwrap();
+            let policy = FlareOcclusion::new(0.5, 0.25, FlareOcclusionChannel::Alpha).unwrap();
+            LensFlareEffect::new(flare.clone()).with_occlusion_texture(matte, policy)
+        } else {
+            LensFlareEffect::new(flare.clone())
+        };
+        let mut effect = effect;
+        effect
+            .build(&mut EffectContext::new(&mut graph), input)
+            .unwrap();
+        let plan = graph.finish().unwrap();
+        let motionforge_gpu::Pass::Compute(pass) = &plan.passes()[0] else {
+            panic!("lens flare must compile to one compute pass");
+        };
+        let header: [f32; 4] = std::array::from_fn(|index| {
+            let start = index * 4;
+            f32::from_ne_bytes(pass.parameters[start..start + 4].try_into().unwrap())
+        });
+
+        assert_eq!(header[0], source.x, "source x must occupy header.x");
+        assert_eq!(
+            header[1], source.y,
+            "source y must occupy header.y regardless of occlusion"
+        );
+        assert_eq!(
+            header[2], expected_alpha_policy,
+            "alpha-channel policy must occupy its independent header slot"
+        );
+    }
+}
+
+#[test]
 fn lens_flare_batches_multiple_sources_in_one_graph_pass() {
     let flare = LensFlare::new(
         motionforge_algorithms::FlareSource::new(0.5, 0.5).unwrap(),
@@ -459,6 +602,36 @@ fn lens_flare_animation_changes_only_the_declared_frame_payload() {
 }
 
 #[test]
+fn lens_flare_rejects_build_time_and_frame_scoped_animation_modes_together() {
+    let flare = LensFlare::new(
+        motionforge_algorithms::FlareSource::new(0.5, 0.5).unwrap(),
+        vec![FlareElement::Glow {
+            radius: 0.2,
+            intensity: 1.0,
+            color: motionforge_algorithms::FlareColor::WARM_WHITE,
+        }],
+    )
+    .unwrap();
+    let mut graph = RenderGraph::new();
+    let input = graph
+        .import_texture(TextureDesc::rgba8_2d(
+            17,
+            13,
+            TextureUsage::SAMPLED | TextureUsage::COPY_DST,
+        ))
+        .unwrap();
+    let mut effect = LensFlareEffect::new(flare)
+        .with_animation(FlareAnimation::new(7))
+        .with_animatable_source();
+
+    let error = effect
+        .build(&mut EffectContext::new(&mut graph), input)
+        .unwrap_err();
+
+    assert_eq!(error, EffectError::ConflictingFlareAnimationModes);
+}
+
+#[test]
 fn lens_flare_can_read_a_graph_local_occlusion_matte() {
     let flare = LensFlare::new(
         motionforge_algorithms::FlareSource::new(0.5, 0.5).unwrap(),
@@ -642,9 +815,14 @@ fn blend_effect_composes_two_layer_inputs_without_backend_types() {
     let plan = graph.finish().unwrap();
 
     assert_eq!(plan.passes().len(), 1);
-    assert!(matches!(
-        &plan.passes()[0],
-        motionforge_gpu::Pass::Compute(pass)
-            if pass.reads == vec![background, foreground] && pass.writes == vec![output]
-    ));
+    assert!(
+        matches!(
+            &plan.passes()[0],
+            motionforge_gpu::Pass::Compute(pass)
+                if pass.reads == vec![background, foreground, foreground]
+                    && pass.writes == vec![output]
+        ),
+        "unexpected Blend pass resources: {:#?}",
+        plan.passes()[0]
+    );
 }

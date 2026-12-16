@@ -1,6 +1,8 @@
 fn main() {
     #[cfg(target_os = "macos")]
     {
+        println!("cargo:rerun-if-changed=src/metal_bridge.mm");
+        println!("cargo:rerun-if-changed=src/metal_bridge.h");
         cc::Build::new()
             .file("src/metal_bridge.mm")
             .cpp(true)

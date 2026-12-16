@@ -6,18 +6,22 @@ use motionforge_gpu::{
     TensorResource, TensorShape,
 };
 use motionforge_onnx::{
-    InferenceNode, InferencePlacement as OnnxPlacement, ModelDescriptor, OnnxExternalExecutor,
-    OnnxModel, ProviderCapabilities, RuntimeConfig, Tensor, TensorBinding,
+    InferenceError, InferenceNode, InferencePlacement as OnnxPlacement, ModelDescriptor,
+    OnnxExternalExecutor, OnnxModel, ProviderCapabilities, RuntimeConfig, Tensor, TensorBinding,
 };
 use std::{fs, path::PathBuf};
 
 fn fixture_path(label: &str) -> PathBuf {
+    fixture_path_with_bias(label, 1.0)
+}
+
+fn fixture_path_with_bias(label: &str, bias: f32) -> PathBuf {
     let path = std::env::temp_dir().join(format!(
         "motionforge-add-relu-{}-{}.onnx",
         label,
         std::process::id()
     ));
-    let model = add_relu_model();
+    let model = add_relu_model_with_bias(bias);
     fs::write(&path, model).expect("write deterministic ONNX fixture");
     path
 }
@@ -89,16 +93,16 @@ fn node(inputs: &[&str], output: &str, name: &str, op_type: &str) -> Vec<u8> {
     value
 }
 
-fn initializer() -> Vec<u8> {
+fn initializer(bias: f32) -> Vec<u8> {
     let mut value = Vec::new();
     field_varint(1, 1, &mut value);
     field_varint(2, 1, &mut value);
     string_field(8, "bias", &mut value);
-    value.extend_from_slice(&[0x22, 0x04, 0x00, 0x00, 0x80, 0x3f]);
+    field_bytes(4, &bias.to_le_bytes(), &mut value);
     value
 }
 
-fn add_relu_model() -> Vec<u8> {
+fn add_relu_model_with_bias(bias: f32) -> Vec<u8> {
     let mut graph = Vec::new();
     field_bytes(
         1,
@@ -107,7 +111,7 @@ fn add_relu_model() -> Vec<u8> {
     );
     field_bytes(1, &node(&["sum"], "output", "relu", "Relu"), &mut graph);
     string_field(2, "add_relu", &mut graph);
-    field_bytes(5, &initializer(), &mut graph);
+    field_bytes(5, &initializer(bias), &mut graph);
     field_bytes(11, &value_info("input", &[1, 1, 2, 1]), &mut graph);
     field_bytes(12, &value_info("output", &[1, 1, 2, 1]), &mut graph);
 
@@ -118,6 +122,70 @@ fn add_relu_model() -> Vec<u8> {
     field_bytes(7, &graph, &mut model);
     field_bytes(8, &opset, &mut model);
     model
+}
+
+#[test]
+fn real_models_share_one_runtime_and_keep_independent_sessions() {
+    let discovered = RuntimeConfig::from_env().unwrap();
+    let runtime_path = match discovered.runtime_path {
+        Some(path) => path,
+        None if !discovered.require_runtime => {
+            eprintln!("SKIP: explicit ONNX Runtime library required for runtime identity test");
+            return;
+        }
+        None => panic!("MOTIONFORGE_REQUIRE_ONNX=1 requires an explicit ONNX Runtime library"),
+    };
+    let canonical = fs::canonicalize(&runtime_path).expect("configured runtime must exist");
+    let config = |runtime_path| RuntimeConfig {
+        runtime_path,
+        provider_policy: GraphProviderPolicy::required(GraphProvider::Cpu),
+        require_runtime: discovered.require_runtime,
+    };
+    let first_path = fixture_path("reuse-first");
+    let second_path = fixture_path_with_bias("reuse-second", 3.0);
+    let invalid_model = fixture_path("reuse-corrupt");
+    fs::write(&invalid_model, [0xff]).unwrap();
+
+    assert!(matches!(
+        OnnxModel::load(
+            &first_path,
+            config(Some(first_path.with_extension("missing")))
+        ),
+        Err(InferenceError::RuntimeUnavailable { .. })
+    ));
+    let first = OnnxModel::load(&first_path, config(Some(runtime_path))).unwrap();
+    assert!(matches!(
+        OnnxModel::load(&invalid_model, config(Some(canonical.clone()))),
+        Err(InferenceError::Runtime { .. })
+    ));
+    assert!(matches!(
+        OnnxModel::load(&first_path, config(Some(second_path.clone()))),
+        Err(InferenceError::RuntimeLibraryConflict { .. })
+    ));
+    let second = OnnxModel::load(&second_path, config(Some(canonical))).unwrap();
+    assert_ne!(
+        first.descriptor().model_hash(),
+        second.descriptor().model_hash()
+    );
+
+    let input = Tensor::f32(
+        vec![1, 1, 2, 1],
+        motionforge_onnx::TensorLayout::NHWC,
+        vec![-2.0, 2.0],
+    )
+    .unwrap();
+    let (actual, _) = first.run("input", &input).unwrap();
+    assert_eq!(actual.f32_values().unwrap(), &[0.0, 3.0]);
+    let (actual, _) = second.run("input", &input).unwrap();
+    assert_eq!(actual.f32_values().unwrap(), &[1.0, 5.0]);
+    drop((first, second));
+
+    let next = OnnxModel::load(&first_path, config(None)).unwrap();
+    let (actual, _) = next.run("input", &input).unwrap();
+    assert_eq!(actual.f32_values().unwrap(), &[0.0, 3.0]);
+    for path in [first_path, second_path, invalid_model] {
+        fs::remove_file(path).unwrap();
+    }
 }
 
 #[test]

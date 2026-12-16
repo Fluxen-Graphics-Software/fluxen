@@ -15,10 +15,41 @@ full-frame-hybrid-candidate-bench = ["frontier-candidate-bench"]
 worklist-candidate-bench = ["motionforge/internal-candidate-tests"]
 tile-local-candidate-bench = ["motionforge/internal-candidate-tests"]
 compact-contour-candidate-bench = ["motionforge/internal-candidate-tests"]
+opencv-shuffle-bench = ["dep:opencv"]
+opencv-blend-mask-bench = ["dep:opencv"]
+opencv-exposure-bench = ["dep:opencv"]
+opencv-glow-bench = ["dep:opencv"]
+opencv-bloom-bench = ["dep:opencv"]
 
 [dependencies]
 libc = "0.2.189"
 motionforge = { path = "../crates/motionforge", version = "0.1.0", default-features = false, features = ["wgpu", "onnx", "scientific"] }
+opencv = { version = "0.101.1", default-features = false, features = ["clang-runtime", "imgproc"], optional = true }
+
+[[bin]]
+name = "shuffle_compare"
+path = "src/bin/shuffle_compare.rs"
+required-features = ["opencv-shuffle-bench"]
+
+[[bin]]
+name = "blend_mask_fit_compare"
+path = "src/bin/blend_mask_fit_compare.rs"
+required-features = ["opencv-blend-mask-bench"]
+
+[[bin]]
+name = "exposure_compare"
+path = "src/bin/exposure_compare.rs"
+required-features = ["opencv-exposure-bench"]
+
+[[bin]]
+name = "glow_compare"
+path = "src/bin/glow_compare.rs"
+required-features = ["opencv-glow-bench"]
+
+[[bin]]
+name = "bloom_compare"
+path = "src/bin/bloom_compare.rs"
+required-features = ["opencv-bloom-bench"]
 
 [[bin]]
 name = "object_marker_worklist_compare"

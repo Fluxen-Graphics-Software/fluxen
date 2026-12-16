@@ -4,7 +4,7 @@ use motionforge::{
     AlphaMode, ColorMetadata, ColorSpace, ImageBuffer, Pass, PixelFormat, TextureDesc,
     TextureUsage,
     algorithms::{AffineWarp, FocusStack, warp_rgba8_affine},
-    graph::{MultifocusError, MultifocusNode, MultifocusOutput, RenderGraph},
+    graph::{MultifocusError, MultifocusNode, MultifocusOutput, RenderGraph, SobelNode},
 };
 
 #[test]
@@ -169,6 +169,78 @@ fn multifocus_graph_node_lowers_configured_native_frames_and_reports_registratio
         plan.shader_sources()
             .any(|(shader, _)| { shader.as_str() == "motionforge.statistics.auto-levels-lut" })
     );
+}
+
+#[test]
+fn multifocus_reuses_ordered_graph_inputs_without_static_uploads() {
+    const WIDTH: u32 = 128;
+    const HEIGHT: u32 = 96;
+    let reference_pixels = textured_fixture(WIDTH, HEIGHT);
+    let moving_pixels = warp_rgba8_affine(
+        &reference_pixels,
+        WIDTH,
+        HEIGHT,
+        similarity_about_center(WIDTH, HEIGHT, 0.012, 1.01, 1.25, -0.75),
+    )
+    .expect("fixture transform should be valid");
+    let images = [
+        rgba8_image(WIDTH, HEIGHT, reference_pixels),
+        rgba8_image(WIDTH, HEIGHT, moving_pixels),
+    ];
+    let descriptor = TextureDesc::rgba8_2d(
+        WIDTH,
+        HEIGHT,
+        TextureUsage::SAMPLED | TextureUsage::COPY_DST,
+    );
+    let mut graph = RenderGraph::new();
+    let input_textures = (0..images.len())
+        .map(|_| graph.import_texture(descriptor).unwrap())
+        .collect::<Vec<_>>();
+    let borrowed_images = images.iter().collect::<Vec<_>>();
+    let output = graph
+        .attach(
+            MultifocusNode::from_borrowed_images(borrowed_images)
+                .with_input_textures(input_textures.clone())
+                .with_focus_levels(3),
+        )
+        .expect("graph-bound Multifocus inputs should attach");
+    let downstream = graph
+        .attach(SobelNode::new(output.texture))
+        .expect("Multifocus output should compose with Sobel");
+    let plan = graph.finish().expect("graph-bound inputs should compile");
+
+    assert_eq!(output.extent.depth, 1);
+    assert_ne!(downstream, output.texture);
+    let affine_passes = plan
+        .passes()
+        .iter()
+        .filter_map(|pass| match pass {
+            Pass::Compute(pass) if pass.shader.as_str() == "motionforge.warp.affine" => Some(pass),
+            _ => None,
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(affine_passes.len(), input_textures.len());
+    for (index, (pass, input)) in affine_passes.iter().zip(&input_textures).enumerate() {
+        assert_eq!(pass.reads, [*input], "source {index} resource identity");
+        assert_eq!(
+            pass.writes.len(),
+            1,
+            "source {index} produces one aligned image"
+        );
+    }
+    assert!(
+        plan.passes().iter().all(
+            |pass| !matches!(pass, Pass::Upload { texture, .. } if input_textures.contains(texture))
+        ),
+        "caller-owned dynamic graph inputs must not add static source uploads"
+    );
+    assert!(plan.passes().iter().any(|pass| matches!(
+        pass,
+        Pass::Compute(pass)
+            if pass.shader.as_str() == "motionforge.sobel.gradient"
+                && pass.reads == [output.texture]
+                && pass.writes == [downstream]
+    )));
 }
 
 #[test]

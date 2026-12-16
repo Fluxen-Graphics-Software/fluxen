@@ -25,6 +25,7 @@ mod native {
             depth: u32,
             dimension: u32,
             format: u32,
+            usage: u32,
         ) -> Handle;
         pub fn mf_buffer_create(device: Handle, size: usize, data: *const u8) -> Handle;
         pub fn mf_buffer_contents(buffer: Handle) -> *const u8;
@@ -52,6 +53,14 @@ mod native {
             height: u32,
             depth: u32,
             bytes_per_pixel: usize,
+        ) -> bool;
+        pub fn mf_blit_copy(
+            command_buffer: Handle,
+            source: Handle,
+            destination: Handle,
+            width: u32,
+            height: u32,
+            depth: u32,
         ) -> bool;
         pub fn mf_compute_create(command_buffer: Handle, pipeline: Handle) -> Handle;
         pub fn mf_compute_set_texture(encoder: Handle, index: usize, texture: Handle);

@@ -26,6 +26,7 @@ pub(crate) struct GraphicsContext {
 
 #[derive(Debug)]
 pub(crate) enum GraphicsContextError {
+    EmptyBackendSelection,
     Adapter(wgpu::RequestAdapterError),
     Device(wgpu::RequestDeviceError),
 }
@@ -33,6 +34,9 @@ pub(crate) enum GraphicsContextError {
 impl fmt::Display for GraphicsContextError {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
+            Self::EmptyBackendSelection => {
+                write!(formatter, "WGPU_BACKEND selects no recognized backend")
+            }
             Self::Adapter(error) => write!(formatter, "failed to acquire a GPU adapter: {error}"),
             Self::Device(error) => write!(formatter, "failed to create the GPU device: {error}"),
         }
@@ -43,7 +47,12 @@ impl Error for GraphicsContextError {}
 
 impl GraphicsContext {
     pub(crate) fn new() -> Result<Self, GraphicsContextError> {
-        let instance = wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle());
+        let mut descriptor = wgpu::InstanceDescriptor::new_without_display_handle();
+        descriptor.backends = descriptor.backends.with_env();
+        if descriptor.backends.is_empty() {
+            return Err(GraphicsContextError::EmptyBackendSelection);
+        }
+        let instance = wgpu::Instance::new(descriptor);
         let adapter =
             pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions::default()))
                 .map_err(GraphicsContextError::Adapter)?;

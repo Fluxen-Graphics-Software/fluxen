@@ -14,12 +14,14 @@ use motionforge_gpu::{
 };
 
 mod blend;
+mod bloom;
 mod blur;
 mod classic;
 mod color;
 mod color_management;
 mod flare;
 mod flare_tracking;
+mod glow;
 mod gpu_statistics;
 mod gpu_watershed;
 mod morphology;
@@ -37,16 +39,19 @@ mod object_watershed_tile_local;
 mod object_watershed_worklist;
 mod panorama;
 mod scratch_io;
+mod shuffle;
 mod similarity_registration;
 mod statistics;
 
 pub use blend::*;
+pub use bloom::{Bloom, BloomError};
 pub use blur::*;
 pub use classic::*;
 pub use color::*;
 pub use color_management::*;
 pub use flare::*;
 pub use flare_tracking::*;
+pub use glow::{Glow, GlowError, GlowMode};
 pub use gpu_statistics::*;
 pub use gpu_watershed::*;
 pub use morphology::*;
@@ -95,6 +100,7 @@ pub use object_watershed_worklist::{
 };
 pub use panorama::*;
 pub use scratch_io::{CountedScratchIo, ScratchIoByteCounts};
+pub use shuffle::{ChannelShuffle, RgbaChannel, ShuffleError, ShuffleSource};
 pub use similarity_registration::*;
 pub use statistics::*;
 

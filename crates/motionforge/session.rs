@@ -1,5 +1,5 @@
 use std::{
-    collections::VecDeque,
+    collections::{HashMap, HashSet, VecDeque},
     error::Error,
     fmt,
     path::PathBuf,
@@ -29,13 +29,14 @@ use motionforge_algorithms::{
     add_object_label_contour_edges_sparse_slots_to_graph,
 };
 use motionforge_core::{
-    BufferDesc, BufferRange, BufferRangeError, BufferUsage, CancellationToken, Frame, FrameDesc,
-    FrameError, ImageBuffer, PixelFormat, ResourceDimension, TemporalFrameAction,
+    BufferDesc, BufferRange, BufferRangeError, BufferUsage, CancellationToken, Extent, Frame,
+    FrameDesc, FrameError, ImageBuffer, PixelFormat, ResourceDimension, Roi, TemporalFrameAction,
     TemporalRequirements, TextureDesc, TextureUsage,
 };
 use motionforge_gpu::{
-    BufferId, ExecutionReport, Executor, GraphError, GraphOutputs, OutputBinding,
-    OutputBindingError, OutputResource, Pass, RenderGraph, ReportValue, SegmentedExecutionError,
+    AllocationResource, BufferId, ExecutionReport, Executor, GraphError, GraphInputs, GraphOutputs,
+    GraphParameterError, GraphParameterSnapshot, InputResource, OutputBinding, OutputBindingError,
+    OutputResource, Pass, RenderGraph, ReportValue, SegmentedExecutionError,
     SegmentedExecutionReport, SegmentedExecutor, SubmissionStatus,
 };
 use motionforge_wgpu::{
@@ -124,6 +125,7 @@ enum PendingOutputReadback {
     Texture {
         binding: OutputBinding,
         descriptor: TextureDesc,
+        region: Option<Roi>,
         ticket: OutputReadbackTicket,
     },
     Buffer {
@@ -187,6 +189,15 @@ pub struct GraphSessionOutput {
     pub descriptor: TextureDesc,
 }
 
+/// Diagnostic names reported by the adapter already selected for a graph session.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct GraphAdapterIdentity {
+    /// Graphics backend API selected by the runtime.
+    pub backend: String,
+    /// Device name reported by the selected adapter.
+    pub device: String,
+}
+
 /// A typed value returned by a unified graph output batch.
 #[derive(Debug, PartialEq)]
 pub enum GraphOutputValue {
@@ -195,6 +206,15 @@ pub enum GraphOutputValue {
         /// Descriptor of the logical texture that was read back.
         descriptor: TextureDesc,
         /// Tightly packed texture bytes.
+        pixels: Vec<u8>,
+    },
+    /// Tightly packed bytes for a source-pixel region of a graph texture.
+    TextureRegion {
+        /// Descriptor of the complete logical texture that was read back.
+        descriptor: TextureDesc,
+        /// Exact top-left-origin region represented by `pixels`.
+        region: Roi,
+        /// Tightly packed region pixels in the texture's declared format.
         pixels: Vec<u8>,
     },
     /// Asynchronously read storage-buffer bytes.
@@ -212,6 +232,218 @@ pub struct GraphOutput {
     pub value: GraphOutputValue,
 }
 
+/// Requests exact readback of a named graph texture region.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct OutputReadbackRegion {
+    /// Name of the texture output in the session's current output selection.
+    pub output: String,
+    /// Non-empty top-left-origin region in source texture pixel coordinates.
+    pub region: Roi,
+}
+
+impl OutputReadbackRegion {
+    /// Creates a regional readback request for a named output.
+    pub fn new(output: impl Into<String>, region: Roi) -> Self {
+        Self {
+            output: output.into(),
+            region,
+        }
+    }
+}
+
+/// A region request does not match the current session output selection.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum OutputReadbackRegionError {
+    /// The same output was configured more than once.
+    DuplicateOutput { output: String },
+    /// No output with this name is selected by the session.
+    UnknownOutput { output: String },
+    /// The selected output is not a graph texture.
+    NonTextureOutput { output: String },
+    /// The requested source-pixel region exceeds the complete texture extent.
+    OutOfBounds {
+        output: String,
+        region: Roi,
+        extent: motionforge_core::Extent,
+    },
+    /// The requested region has overflowing end coordinates.
+    InvalidRegion { output: String },
+}
+
+impl fmt::Display for OutputReadbackRegionError {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::DuplicateOutput { output } => {
+                write!(formatter, "output {output:?} has multiple readback regions")
+            }
+            Self::UnknownOutput { output } => {
+                write!(formatter, "unknown output {output:?} for regional readback")
+            }
+            Self::NonTextureOutput { output } => {
+                write!(formatter, "output {output:?} is not a texture")
+            }
+            Self::OutOfBounds {
+                output,
+                region,
+                extent,
+            } => write!(
+                formatter,
+                "readback region {region:?} for output {output:?} exceeds source extent {extent:?}"
+            ),
+            Self::InvalidRegion { output } => {
+                write!(
+                    formatter,
+                    "readback region for output {output:?} is invalid"
+                )
+            }
+        }
+    }
+}
+
+impl Error for OutputReadbackRegionError {}
+
+/// How a selected graph texture represents pixels in its original image coordinates.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum GraphPreviewGeometry {
+    /// The selected texture covers the entire original image at full resolution.
+    Full,
+    /// The graph prepared a texture with both image dimensions halved and rounded up.
+    Half,
+    /// The graph prepared a full-resolution rectangle of the original image for regional readback.
+    Region {
+        /// The host's requested readback rectangle in original image pixels.
+        source_roi: Roi,
+        /// The rectangle represented by the selected graph texture, in original image pixels.
+        rendered_roi: Roi,
+    },
+}
+
+/// Selects an existing graph texture and describes how to read it for preview.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct GraphPreviewRequest {
+    /// A texture owned by the graph supplied to [`GraphSession::new_for_preview`].
+    pub texture: motionforge_gpu::TextureId,
+    /// The selected image's full extent before a preview scale or crop, independent of the
+    /// primary input frame's extent.
+    pub original_extent: Extent,
+    /// The coordinate mapping for the selected texture.
+    pub geometry: GraphPreviewGeometry,
+}
+
+/// A preview request is inconsistent with the selected image or its declared coordinates.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum GraphPreviewGeometryError {
+    /// The original image extent is empty or has a depth other than one.
+    InvalidOriginalExtent { extent: Extent },
+    /// A declared rectangle is empty, overflows its coordinates, or exceeds the original extent.
+    InvalidRegion {
+        region: Roi,
+        original_extent: Extent,
+    },
+    /// The requested rectangle does not fit within the rectangle prepared by the graph.
+    SourceOutsideRendered { source_roi: Roi, rendered_roi: Roi },
+    /// The selected texture extent does not match the declared preview geometry.
+    TextureExtentMismatch { expected: Extent, actual: Extent },
+}
+
+impl fmt::Display for GraphPreviewGeometryError {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::InvalidOriginalExtent { extent } => {
+                write!(
+                    formatter,
+                    "preview requires a nonempty 2D original extent, received {extent:?}"
+                )
+            }
+            Self::InvalidRegion {
+                region,
+                original_extent,
+            } => {
+                write!(
+                    formatter,
+                    "preview region {region:?} is invalid for original extent {original_extent:?}"
+                )
+            }
+            Self::SourceOutsideRendered {
+                source_roi,
+                rendered_roi,
+            } => {
+                write!(
+                    formatter,
+                    "requested preview region {source_roi:?} exceeds rendered region {rendered_roi:?}"
+                )
+            }
+            Self::TextureExtentMismatch { expected, actual } => {
+                write!(
+                    formatter,
+                    "preview texture extent {actual:?} differs from expected {expected:?}"
+                )
+            }
+        }
+    }
+}
+
+impl Error for GraphPreviewGeometryError {}
+
+impl GraphPreviewRequest {
+    fn validate_readback(
+        self,
+        texture_extent: Extent,
+    ) -> Result<Option<Roi>, GraphPreviewGeometryError> {
+        let Extent {
+            width,
+            height,
+            depth,
+        } = self.original_extent;
+        if width == 0 || height == 0 || depth != 1 {
+            return Err(GraphPreviewGeometryError::InvalidOriginalExtent {
+                extent: self.original_extent,
+            });
+        }
+
+        let (expected, readback) = match self.geometry {
+            GraphPreviewGeometry::Full => (self.original_extent, None),
+            GraphPreviewGeometry::Half => {
+                (Extent::new_2d(width.div_ceil(2), height.div_ceil(2)), None)
+            }
+            GraphPreviewGeometry::Region {
+                source_roi,
+                rendered_roi,
+            } => {
+                for region in [source_roi, rendered_roi] {
+                    if region.clipped_to(self.original_extent) != Some(region) {
+                        return Err(GraphPreviewGeometryError::InvalidRegion {
+                            region,
+                            original_extent: self.original_extent,
+                        });
+                    }
+                }
+                let outside = GraphPreviewGeometryError::SourceOutsideRendered {
+                    source_roi,
+                    rendered_roi,
+                };
+                let local_roi = Roi {
+                    x: source_roi.x.checked_sub(rendered_roi.x).ok_or(outside)?,
+                    y: source_roi.y.checked_sub(rendered_roi.y).ok_or(outside)?,
+                    ..source_roi
+                };
+                let extent = Extent::new_2d(rendered_roi.width, rendered_roi.height);
+                if local_roi.clipped_to(extent) != Some(local_roi) {
+                    return Err(outside);
+                }
+                (extent, Some(local_roi))
+            }
+        };
+        if texture_extent != expected {
+            return Err(GraphPreviewGeometryError::TextureExtentMismatch {
+                expected,
+                actual: texture_extent,
+            });
+        }
+        Ok(readback)
+    }
+}
+
 /// Completed outputs from one graph submission.
 #[derive(Debug, PartialEq)]
 pub struct GraphOutputBatch {
@@ -220,7 +452,18 @@ pub struct GraphOutputBatch {
     /// Outputs in the exact order declared in [`GraphOutputs`].
     pub outputs: Vec<GraphOutput>,
     /// Runtime metrics for this one submission and its readbacks.
+    /// For texture frame submissions, `host_input_bytes` counts the logical payload lengths of
+    /// caller inputs uploaded for this batch. Graph-owned static uploads are excluded.
     pub report: ExecutionReport,
+}
+
+/// Borrowed pixels for one named texture input in a synchronized frame batch.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct GraphSessionInput<'a> {
+    /// Name matching the corresponding ordered [`GraphInputs`] binding.
+    pub name: &'a str,
+    /// Tightly packed pixel bytes for the named texture.
+    pub pixels: &'a [u8],
 }
 
 /// One owned range from a paged storage-buffer graph output.
@@ -377,6 +620,8 @@ pub enum BufferOutputStreamEvent {
 /// A graph requirement that the texture-only [`GraphSession`] cannot execute yet.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SessionCapability {
+    /// The selected specialized session mode cannot bind per-frame graph parameters.
+    DynamicParameters,
     /// The graph contains storage-buffer resources or passes.
     Buffers,
     /// The graph contains tensor resources.
@@ -399,15 +644,23 @@ pub enum SessionCapability {
     MultipleRuntimeRepeatRegions,
     /// The selected buffer output cannot be read back by this wgpu session contract.
     BufferReadback,
+    /// The session was not created with a reusable selectable-output source plan.
+    SelectableOutputs,
     /// The graph input is not a two-dimensional texture.
     InputDimension,
+    /// A frame input uses more than one mip level or array layer.
+    InputTopology,
     /// The graph output is not a two-dimensional texture.
     OutputDimension,
     /// The graph input format is not supported by this session API. The current wgpu session
-    /// accepts packed RGBA8, unsigned RGBA16, RGBA16F, and RGBA32F textures.
+    /// accepts packed RGBA8, unsigned RGBA16, RGBA16F, RGBA32F, R16F, and R32F textures.
     InputFormat,
+    /// Two named dynamic inputs alias the same logical texture resource.
+    AliasedDynamicInputs,
+    /// One named dynamic input has more than one graph upload pass.
+    MultipleDynamicInputUploads,
     /// The graph output format is not supported by this session API. The current wgpu session
-    /// accepts packed RGBA8, RGBA16F, and RGBA32F textures.
+    /// accepts packed RGBA8, unsigned RGBA16, RGBA16F, RGBA32F, R16F, and R32F textures.
     OutputFormat,
 }
 
@@ -418,6 +671,8 @@ pub enum ProcessingSessionError {
     Backend(WgpuBackendError),
     /// The graph contract was invalid.
     Graph(GraphError),
+    /// A frame-scoped graph parameter snapshot failed validation.
+    GraphParameter(GraphParameterError),
     /// Known packed-payload accounting overflowed while preflighting a plan.
     PayloadEstimate(motionforge_gpu::KnownPayloadEstimateError),
     /// A tensor conversion could not be resolved into an executable boundary.
@@ -426,6 +681,12 @@ pub enum ProcessingSessionError {
     Effect(motionforge_fx::EffectError),
     /// The input byte length did not match the frame descriptor.
     InputLength { expected: usize, actual: usize },
+    /// Named dynamic input payloads do not match the declared binding count or order.
+    NamedInputMismatch {
+        index: usize,
+        expected: Option<String>,
+        actual: Option<String>,
+    },
     /// The plan's known packed payload exceeds an explicit pre-allocation budget.
     PlanPayloadBudgetExceeded {
         /// Maximum packed plan payload accepted by the caller.
@@ -451,6 +712,8 @@ pub enum ProcessingSessionError {
     },
     /// The bounded queue is full and must be polled before another submission.
     QueueFull { capacity: usize },
+    /// Output selection cannot change while submitted work still occupies the session.
+    SessionBusy { pending: usize },
     /// A runtime algorithm returned a terminal status outside its success/continue contract.
     RuntimeAlgorithmStatus { status: u32 },
     /// The session currently accepts only two-dimensional image frames.
@@ -492,6 +755,10 @@ pub enum ProcessingSessionError {
     },
     /// A named graph output binding is invalid for this session.
     OutputBinding(OutputBindingError),
+    /// A regional readback request is invalid for the selected graph outputs.
+    OutputReadbackRegion(OutputReadbackRegionError),
+    /// The preview geometry is invalid for the selected graph texture.
+    PreviewGeometry(GraphPreviewGeometryError),
     /// A paged Object Marker stage failed; no intermediate output was published.
     ObjectMarkerPaged(Box<ObjectWatershedPagedSessionError>),
     /// The selected resources do not satisfy the paged Object Marker graph contract.
@@ -548,6 +815,12 @@ impl fmt::Display for ProcessingSessionError {
         match self {
             Self::Backend(error) => write!(formatter, "processing backend failed: {error}"),
             Self::Graph(error) => write!(formatter, "processing graph failed: {error}"),
+            Self::GraphParameter(error) => {
+                write!(
+                    formatter,
+                    "frame-scoped graph parameters are invalid: {error}"
+                )
+            }
             Self::PayloadEstimate(error) => {
                 write!(formatter, "graph payload estimate failed: {error}")
             }
@@ -558,6 +831,14 @@ impl fmt::Display for ProcessingSessionError {
             Self::InputLength { expected, actual } => {
                 write!(formatter, "input has {actual} bytes, expected {expected}")
             }
+            Self::NamedInputMismatch {
+                index,
+                expected,
+                actual,
+            } => write!(
+                formatter,
+                "named input at position {index} is {actual:?}, expected {expected:?}"
+            ),
             Self::PlanPayloadBudgetExceeded {
                 limit_bytes,
                 estimated_bytes,
@@ -582,6 +863,12 @@ impl fmt::Display for ProcessingSessionError {
             ),
             Self::QueueFull { capacity } => {
                 write!(formatter, "processing queue is full ({capacity} frames)")
+            }
+            Self::SessionBusy { pending } => {
+                write!(
+                    formatter,
+                    "processing session has {pending} pending frame(s)"
+                )
             }
             Self::RuntimeAlgorithmStatus { status } => {
                 write!(
@@ -630,6 +917,13 @@ impl fmt::Display for ProcessingSessionError {
             Self::OutputBinding(error) => {
                 write!(formatter, "graph output binding is invalid: {error}")
             }
+            Self::OutputReadbackRegion(error) => {
+                write!(
+                    formatter,
+                    "graph output readback region is invalid: {error}"
+                )
+            }
+            Self::PreviewGeometry(error) => error.fmt(formatter),
             Self::ObjectMarkerPaged(error) => {
                 write!(formatter, "paged Object Marker pipeline failed: {error}")
             }
@@ -644,6 +938,9 @@ impl Error for ProcessingSessionError {
     fn source(&self) -> Option<&(dyn Error + 'static)> {
         match self {
             Self::ObjectMarkerPaged(error) => Some(error.as_ref()),
+            Self::GraphParameter(error) => Some(error),
+            Self::OutputReadbackRegion(error) => Some(error),
+            Self::PreviewGeometry(error) => Some(error),
             _ => None,
         }
     }
@@ -658,6 +955,12 @@ impl From<WgpuBackendError> for ProcessingSessionError {
 impl From<GraphError> for ProcessingSessionError {
     fn from(error: GraphError) -> Self {
         Self::Graph(error)
+    }
+}
+
+impl From<GraphParameterError> for ProcessingSessionError {
+    fn from(error: GraphParameterError) -> Self {
+        Self::GraphParameter(error)
     }
 }
 
@@ -714,6 +1017,7 @@ pub struct GraphSession {
     pending: VecDeque<PendingFrame>,
     pending_output_batches: VecDeque<PendingOutputBatch>,
     input_pool: Vec<Vec<u8>>,
+    dynamic_inputs: Vec<(String, motionforge_gpu::TextureId)>,
     capacity: usize,
     temporal: Option<TemporalRuntime>,
     buffer_output: Option<BufferOutputSelection>,
@@ -722,10 +1026,17 @@ pub struct GraphSession {
     completed_buffer_stream_events: VecDeque<BufferOutputStreamEvent>,
     output_bindings: GraphOutputs,
     output_ranges: Vec<Option<BufferRange>>,
+    output_readback_regions: HashMap<String, Roi>,
     host_staged: bool,
     known_payload_budget: Option<KnownPayloadBudget>,
     object_marker_paged: Option<Box<ObjectMarkerPagedPipeline>>,
     object_marker_out_of_core: Option<ObjectMarkerOutOfCoreWorker>,
+    selectable_output_source: Option<SelectableOutputSource>,
+}
+
+struct SelectableOutputSource {
+    plan: motionforge_gpu::RenderPlan,
+    input_byte_len: usize,
 }
 
 struct TemporalRuntime {
@@ -734,6 +1045,31 @@ struct TemporalRuntime {
 }
 
 impl GraphSession {
+    /// Returns the current adapter's diagnostic identity without requesting another device.
+    ///
+    /// Sessions without an owned local executor return no identity.
+    pub fn adapter_identity(&self) -> Option<GraphAdapterIdentity> {
+        let info = self.executor.as_ref()?.backend().adapter().get_info();
+        Some(GraphAdapterIdentity {
+            backend: format!("{:?}", info.backend),
+            device: info.name,
+        })
+    }
+
+    #[cfg(test)]
+    fn dynamic_upload_capacity(
+        plan: &motionforge_gpu::RenderPlan,
+        input: motionforge_gpu::TextureId,
+    ) -> usize {
+        plan.passes()
+            .iter()
+            .find_map(|pass| match pass {
+                Pass::Upload { texture, data } if *texture == input => Some(data.capacity()),
+                _ => None,
+            })
+            .unwrap_or(0)
+    }
+
     fn require_standard_executor(&self) -> Result<(), ProcessingSessionError> {
         if self.executor.is_none() {
             return Err(ProcessingSessionError::UnsupportedCapability {
@@ -756,7 +1092,8 @@ impl GraphSession {
         let plan_upload_bytes = plan.passes().iter().try_fold(0_u64, |total, pass| {
             let capacity = match pass {
                 Pass::Upload { data, .. } | Pass::BufferUpload { data, .. } => data.capacity(),
-                Pass::Compute(_)
+                Pass::CopyTexture { .. }
+                | Pass::Compute(_)
                 | Pass::MixedCompute(_)
                 | Pass::BufferCompute(_)
                 | Pass::IndirectBufferCompute(_)
@@ -851,6 +1188,7 @@ impl GraphSession {
             &self.compiled_plan.plan,
             &self.output_bindings,
             &self.output_ranges,
+            &self.output_readback_regions,
             self.buffer_output_stream.map(|stream| stream.page_bytes),
         )
     }
@@ -859,6 +1197,7 @@ impl GraphSession {
         plan: &motionforge_gpu::RenderPlan,
         output_bindings: &GraphOutputs,
         output_ranges: &[Option<BufferRange>],
+        output_readback_regions: &HashMap<String, Roi>,
         stream_page_bytes: Option<u64>,
     ) -> Result<(u64, u64), ProcessingSessionError> {
         if let Some(page_bytes) = stream_page_bytes {
@@ -876,17 +1215,35 @@ impl GraphSession {
                         .find(|resource| resource.id == texture)
                         .expect("validated output texture")
                         .desc;
-                    let host = u64::try_from(descriptor.byte_size().ok_or(
-                        ProcessingSessionError::PayloadEstimate(
-                            motionforge_gpu::KnownPayloadEstimateError::TextureSizeOverflow,
+                    let region = output_readback_regions.get(&binding.name).copied();
+                    let (width, height, depth) = region.map_or(
+                        (
+                            descriptor.extent.width,
+                            descriptor.extent.height,
+                            descriptor.extent.depth,
                         ),
-                    )?)
-                    .map_err(|_| {
-                        ProcessingSessionError::PayloadEstimate(
+                        |region| (region.width, region.height, 1),
+                    );
+                    let bytes_per_texel = u64::try_from(descriptor.format.bytes_per_texel())
+                        .map_err(|_| {
+                            ProcessingSessionError::PayloadEstimate(
+                                motionforge_gpu::KnownPayloadEstimateError::TextureSizeOverflow,
+                            )
+                        })?;
+                    let host = u64::from(width)
+                        .checked_mul(u64::from(height))
+                        .and_then(|pixels| pixels.checked_mul(u64::from(depth)))
+                        .and_then(|pixels| pixels.checked_mul(bytes_per_texel))
+                        .ok_or(ProcessingSessionError::PayloadEstimate(
                             motionforge_gpu::KnownPayloadEstimateError::TextureSizeOverflow,
-                        )
-                    })?;
-                    (Self::texture_readback_staging_bytes(descriptor)?, host)
+                        ))?;
+                    let mut staging_descriptor = descriptor;
+                    staging_descriptor.extent =
+                        motionforge_core::Extent::new_3d(width, height, depth);
+                    (
+                        Self::texture_readback_staging_bytes(staging_descriptor)?,
+                        host,
+                    )
                 }
                 OutputResource::Buffer(_) => {
                     let bytes = range.expect("validated buffer output range").size;
@@ -962,6 +1319,7 @@ impl GraphSession {
             &compiled_plan.plan,
             output_bindings,
             output_ranges,
+            &HashMap::new(),
             stream_page_bytes,
         )?;
         let transfer_staging = Self::checked_budget_capacity(staging_per_frame, capacity)?;
@@ -1065,6 +1423,7 @@ impl GraphSession {
                         Some(data.capacity())
                     }
                     Pass::Upload { .. }
+                    | Pass::CopyTexture { .. }
                     | Pass::BufferUpload { .. }
                     | Pass::Compute(_)
                     | Pass::MixedCompute(_)
@@ -1117,6 +1476,108 @@ impl GraphSession {
         Ok(())
     }
 
+    fn check_known_payload_budget_for_input_batch(
+        &self,
+        primary_capacity: usize,
+        auxiliary_uploads: &[(motionforge_gpu::TextureId, usize)],
+    ) -> Result<(), ProcessingSessionError> {
+        let Some(budget) = self.known_payload_budget else {
+            return Ok(());
+        };
+        let (active_gpu, transfer_staging, current_upload, host_owned) =
+            self.known_budget_requirements()?;
+        let primary_upload_capacity = self
+            .compiled_plan
+            .plan
+            .passes()
+            .iter()
+            .find_map(|pass| match pass {
+                Pass::Upload { texture, data } if *texture == self.compiled_plan.input => {
+                    Some(data.capacity())
+                }
+                _ => None,
+            })
+            .ok_or(GraphError::MissingUpload {
+                texture: self.compiled_plan.input,
+            })?;
+        let mut replaced_upload_bytes = Self::checked_capacity_bytes(primary_upload_capacity)?;
+        let mut staged_upload_bytes = Self::checked_capacity_bytes(primary_capacity)?;
+        for (texture, staged_capacity) in auxiliary_uploads {
+            let upload_capacity = self
+                .compiled_plan
+                .plan
+                .passes()
+                .iter()
+                .find_map(|pass| match pass {
+                    Pass::Upload {
+                        texture: upload_texture,
+                        data,
+                    } if *upload_texture == *texture => Some(data.capacity()),
+                    _ => None,
+                })
+                .ok_or(GraphError::MissingUpload { texture: *texture })?;
+            replaced_upload_bytes = Self::checked_payload_add(
+                replaced_upload_bytes,
+                Self::checked_capacity_bytes(upload_capacity)?,
+            )?;
+            staged_upload_bytes = Self::checked_payload_add(
+                staged_upload_bytes,
+                Self::checked_capacity_bytes(*staged_capacity)?,
+            )?;
+        }
+        let available_pool_slots = self.capacity.saturating_sub(self.input_pool.len());
+        let mut recyclable_old_bytes = 0_u64;
+        if available_pool_slots > 0 {
+            recyclable_old_bytes = Self::checked_payload_add(
+                recyclable_old_bytes,
+                Self::checked_capacity_bytes(primary_upload_capacity)?,
+            )?;
+        }
+        for (texture, _) in auxiliary_uploads
+            .iter()
+            .take(available_pool_slots.saturating_sub(1))
+        {
+            let old_capacity = self
+                .compiled_plan
+                .plan
+                .passes()
+                .iter()
+                .find_map(|pass| match pass {
+                    Pass::Upload {
+                        texture: upload_texture,
+                        data,
+                    } if upload_texture == texture => Some(data.capacity()),
+                    _ => None,
+                })
+                .ok_or(GraphError::MissingUpload { texture: *texture })?;
+            recyclable_old_bytes = Self::checked_payload_add(
+                recyclable_old_bytes,
+                Self::checked_capacity_bytes(old_capacity)?,
+            )?;
+        }
+        let projected_upload = current_upload
+            .checked_sub(replaced_upload_bytes)
+            .and_then(|bytes| bytes.checked_add(staged_upload_bytes))
+            .and_then(|bytes| bytes.checked_add(recyclable_old_bytes))
+            .ok_or(ProcessingSessionError::PayloadEstimate(
+                motionforge_gpu::KnownPayloadEstimateError::TotalOverflow,
+            ))?;
+        let output_reservations = host_owned.checked_sub(current_upload).ok_or(
+            ProcessingSessionError::PayloadEstimate(
+                motionforge_gpu::KnownPayloadEstimateError::TotalOverflow,
+            ),
+        )?;
+        let projected_host_owned =
+            Self::checked_payload_add(projected_upload, output_reservations)?;
+        Self::validate_known_payload_budget(
+            budget,
+            active_gpu,
+            transfer_staging,
+            current_upload,
+            projected_host_owned,
+        )
+    }
+
     fn known_pending_readback_staging_bytes(&self) -> Result<u64, ProcessingSessionError> {
         let temporal_bytes = self.pending.iter().try_fold(0_u64, |total, frame| {
             Self::checked_payload_add(total, frame.readback.staging_buffer_size_bytes())
@@ -1132,6 +1593,9 @@ impl GraphSession {
                 };
                 let bytes = match ticket {
                     OutputReadbackTicket::Texture(ticket) => ticket.staging_buffer_size_bytes(),
+                    OutputReadbackTicket::TextureRegion(ticket) => {
+                        ticket.staging_buffer_size_bytes()
+                    }
                     OutputReadbackTicket::Buffer(ticket) => ticket.staging_buffer_size_bytes(),
                 };
                 Self::checked_payload_add(total, bytes)
@@ -1154,6 +1618,9 @@ impl GraphSession {
                     batch.values.iter().try_fold(total, |total, value| {
                         let bytes = match value {
                             Some(GraphOutputValue::Texture { pixels, .. }) => pixels.capacity(),
+                            Some(GraphOutputValue::TextureRegion { pixels, .. }) => {
+                                pixels.capacity()
+                            }
                             Some(GraphOutputValue::Buffer(readback)) => readback.capacity_bytes(),
                             None => 0,
                         };
@@ -1291,6 +1758,14 @@ impl GraphSession {
             return Err(GraphError::EmptyOutputSelection.into());
         }
         let full_plan = graph.finish()?;
+        Self::compile_outputs_plan_from_full(full_plan, input, outputs)
+    }
+
+    fn compile_outputs_plan_from_full(
+        full_plan: motionforge_gpu::RenderPlan,
+        input: motionforge_gpu::TextureId,
+        outputs: &GraphOutputs,
+    ) -> Result<(CompiledPlan, Vec<Option<BufferRange>>, u64), ProcessingSessionError> {
         let full_payload = full_plan
             .known_execution_payload_estimate(&[])
             .map_err(ProcessingSessionError::PayloadEstimate)?
@@ -1567,6 +2042,7 @@ impl GraphSession {
             motionforge_gpu::Pass::Compute(compute) => compute.writes.len() > 1,
             motionforge_gpu::Pass::MixedCompute(compute) => compute.writes.len() > 1,
             motionforge_gpu::Pass::Upload { .. }
+            | motionforge_gpu::Pass::CopyTexture { .. }
             | motionforge_gpu::Pass::BufferUpload { .. }
             | motionforge_gpu::Pass::BufferCompute(_)
             | motionforge_gpu::Pass::IndirectBufferCompute(_)
@@ -1793,6 +2269,7 @@ impl GraphSession {
             Pass::Compute(compute) => compute.writes.len() > 1,
             Pass::MixedCompute(compute) => compute.writes.len() > 1,
             Pass::Upload { .. }
+            | Pass::CopyTexture { .. }
             | Pass::BufferUpload { .. }
             | Pass::BufferCompute(_)
             | Pass::IndirectBufferCompute(_)
@@ -2011,6 +2488,415 @@ impl GraphSession {
         Self::new_outputs_internal(graph, input, outputs, capacity, None, None, None)
     }
 
+    /// Creates a bounded image session whose texture output can be changed after submitted work
+    /// has retired.
+    ///
+    /// The graph is compiled once as a reusable source. Each selection derives a dependency-pruned
+    /// plan while preserving the graph's resource identities and the session's executor. Only
+    /// standard, non-temporal 2D texture outputs are supported. Call [`Self::select_outputs`]
+    /// after [`Self::pending_len`] reaches zero; a pending selection returns
+    /// [`ProcessingSessionError::SessionBusy`].
+    ///
+    /// Unlike [`Self::new_outputs`], this constructor retains a complete source plan so it can
+    /// rebuild output variants. Dynamic input upload bytes are removed from that retained source;
+    /// the active plan and its bounded reusable input pool own frame-sized upload storage. Static
+    /// upload payloads remain in both plans and are cloned temporarily while building a variant.
+    pub fn new_with_selectable_outputs(
+        mut graph: RenderGraph,
+        input: motionforge_gpu::TextureId,
+        outputs: GraphOutputs,
+        capacity: usize,
+    ) -> Result<Self, ProcessingSessionError> {
+        if capacity == 0 {
+            return Err(ProcessingSessionError::QueueFull { capacity });
+        }
+        if outputs
+            .bindings()
+            .iter()
+            .any(|binding| !matches!(binding.resource, OutputResource::Texture(_)))
+        {
+            return Err(ProcessingSessionError::UnsupportedCapability {
+                capability: SessionCapability::Buffers,
+            });
+        }
+        let input_desc = graph
+            .texture_desc(input)
+            .ok_or(GraphError::UnknownTexture { texture: input })?;
+        let input_byte_len = input_desc
+            .byte_size()
+            .ok_or(GraphError::UploadTooLarge { texture: input })?;
+        if graph.upload_count(input) > 1 {
+            return Err(ProcessingSessionError::UnsupportedCapability {
+                capability: SessionCapability::MultipleDynamicInputUploads,
+            });
+        }
+        if graph.upload_count(input) == 0 {
+            graph.add_upload(input, vec![0; input_byte_len])?;
+        }
+        let mut source = graph.finish()?;
+        let input_payload = source.take_upload(input)?;
+        if input_payload.len() != input_byte_len {
+            return Err(GraphError::UploadLength {
+                texture: input,
+                expected: input_byte_len,
+                actual: input_payload.len(),
+            }
+            .into());
+        }
+        let mut initial_source = source.clone();
+        initial_source.replace_upload(input, vec![0; input_byte_len])?;
+        let (mut compiled_plan, output_ranges, _) =
+            Self::compile_outputs_plan_from_full(initial_source, input, &outputs)?;
+        compiled_plan.plan.replace_upload(input, input_payload)?;
+        let backend = WgpuBackend::new()?.with_max_in_flight(capacity)?;
+        backend.preflight_plan_capabilities(&compiled_plan.plan)?;
+        let session = Self {
+            executor: Some(Executor::new(backend)),
+            compiled_plan,
+            pending: VecDeque::new(),
+            pending_output_batches: VecDeque::new(),
+            input_pool: Vec::new(),
+            dynamic_inputs: Vec::new(),
+            capacity,
+            temporal: None,
+            buffer_output: None,
+            buffer_output_stream: None,
+            buffer_page_lease: None,
+            completed_buffer_stream_events: VecDeque::new(),
+            output_bindings: outputs,
+            output_ranges,
+            output_readback_regions: HashMap::new(),
+            host_staged: false,
+            known_payload_budget: None,
+            object_marker_paged: None,
+            object_marker_out_of_core: None,
+            selectable_output_source: Some(SelectableOutputSource {
+                plan: source,
+                input_byte_len,
+            }),
+        };
+        Ok(session)
+    }
+
+    /// Changes the selected texture outputs after all submitted work has retired.
+    ///
+    /// Validation and plan compilation complete before the active plan or output binding changes.
+    /// The graph's resource IDs and the current executor are preserved. This operation is
+    /// available only on sessions created by [`Self::new_with_selectable_outputs`].
+    pub fn select_outputs(&mut self, outputs: GraphOutputs) -> Result<(), ProcessingSessionError> {
+        if self.pending_len() != 0 {
+            return Err(ProcessingSessionError::SessionBusy {
+                pending: self.pending_len(),
+            });
+        }
+        let source = self.selectable_output_source.as_ref().ok_or(
+            ProcessingSessionError::UnsupportedCapability {
+                capability: SessionCapability::SelectableOutputs,
+            },
+        )?;
+        if outputs
+            .bindings()
+            .iter()
+            .any(|binding| !matches!(binding.resource, OutputResource::Texture(_)))
+        {
+            return Err(ProcessingSessionError::UnsupportedCapability {
+                capability: SessionCapability::Buffers,
+            });
+        }
+        let mut candidate_source = source.plan.clone();
+        candidate_source
+            .replace_upload(self.compiled_plan.input, vec![0; source.input_byte_len])?;
+        let (candidate, ranges, _) = Self::compile_outputs_plan_from_full(
+            candidate_source,
+            self.compiled_plan.input,
+            &outputs,
+        )?;
+        self.executor()
+            .backend()
+            .preflight_plan_capabilities(&candidate.plan)?;
+        self.compiled_plan = candidate;
+        self.output_bindings = outputs;
+        self.output_ranges = ranges;
+        self.output_readback_regions.clear();
+        Ok(())
+    }
+
+    /// Configures exact regional readback for selected texture outputs.
+    ///
+    /// The graph still computes every selected texture in full. A configured region changes
+    /// only the GPU texture-to-buffer copy and returned host payload. Regions use top-left-origin
+    /// source pixel coordinates, must be non-empty and fully inside the source extent, and are
+    /// returned as tightly packed bytes with the original texture descriptor and explicit region
+    /// metadata. Outputs omitted from `regions` retain full-frame readback. The update is atomic
+    /// and cannot be made while submissions are pending.
+    pub fn set_output_readback_regions(
+        &mut self,
+        regions: &[OutputReadbackRegion],
+    ) -> Result<(), ProcessingSessionError> {
+        let pending = self.pending_len();
+        if pending != 0 {
+            return Err(ProcessingSessionError::SessionBusy { pending });
+        }
+        if self.executor.is_none() {
+            return Err(ProcessingSessionError::UnsupportedCapability {
+                capability: SessionCapability::OutOfCoreObjectMarker,
+            });
+        }
+        if self.temporal.is_some() {
+            return Err(ProcessingSessionError::UnsupportedCapability {
+                capability: SessionCapability::TemporalHistory,
+            });
+        }
+
+        let mut candidate = HashMap::with_capacity(regions.len());
+        for request in regions {
+            if candidate.contains_key(&request.output) {
+                return Err(ProcessingSessionError::OutputReadbackRegion(
+                    OutputReadbackRegionError::DuplicateOutput {
+                        output: request.output.clone(),
+                    },
+                ));
+            }
+            let binding = self
+                .output_bindings
+                .bindings()
+                .iter()
+                .find(|binding| binding.name == request.output)
+                .ok_or_else(|| {
+                    ProcessingSessionError::OutputReadbackRegion(
+                        OutputReadbackRegionError::UnknownOutput {
+                            output: request.output.clone(),
+                        },
+                    )
+                })?;
+            let OutputResource::Texture(texture) = binding.resource else {
+                return Err(ProcessingSessionError::OutputReadbackRegion(
+                    OutputReadbackRegionError::NonTextureOutput {
+                        output: request.output.clone(),
+                    },
+                ));
+            };
+            let descriptor = self
+                .compiled_plan
+                .plan
+                .textures()
+                .iter()
+                .find(|resource| resource.id == texture)
+                .ok_or(GraphError::UnknownTexture { texture })?
+                .desc;
+            let Some((end_x, end_y)) = request
+                .region
+                .end()
+                .ok()
+                .filter(|_| request.region.width != 0 && request.region.height != 0)
+            else {
+                return Err(ProcessingSessionError::OutputReadbackRegion(
+                    OutputReadbackRegionError::InvalidRegion {
+                        output: request.output.clone(),
+                    },
+                ));
+            };
+            if end_x > descriptor.extent.width || end_y > descriptor.extent.height {
+                return Err(ProcessingSessionError::OutputReadbackRegion(
+                    OutputReadbackRegionError::OutOfBounds {
+                        output: request.output.clone(),
+                        region: request.region,
+                        extent: descriptor.extent,
+                    },
+                ));
+            }
+            candidate.insert(request.output.clone(), request.region);
+        }
+
+        let previous = std::mem::replace(&mut self.output_readback_regions, candidate);
+        if let Some(budget) = self.known_payload_budget {
+            let checked = self.known_budget_requirements().and_then(
+                |(active_gpu, staging, upload, host_owned)| {
+                    Self::validate_known_payload_budget(
+                        budget, active_gpu, staging, upload, host_owned,
+                    )
+                },
+            );
+            if let Err(error) = checked {
+                self.output_readback_regions = previous;
+                return Err(error);
+            }
+        }
+        Ok(())
+    }
+
+    /// Creates a bounded named-input session with one selected texture output named `preview`.
+    ///
+    /// The graph supplies the complete, scaled, or cropped texture. This constructor validates the
+    /// preview geometry before backend initialization and translates any regional readback to the
+    /// selected texture's local pixel coordinates. Graph work is limited to the selected output,
+    /// and unrelated texture and buffer allocations are discarded. A regional output reports that
+    /// local rectangle.
+    /// Keep the request's geometry to map it back to original image coordinates. Input submissions
+    /// and frame metadata follow [`Self::new_with_inputs`].
+    pub fn new_for_preview(
+        graph: RenderGraph,
+        inputs: GraphInputs,
+        primary_input: &str,
+        request: GraphPreviewRequest,
+        capacity: usize,
+    ) -> Result<Self, ProcessingSessionError> {
+        let extent = graph
+            .texture_desc(request.texture)
+            .ok_or(GraphError::UnknownTexture {
+                texture: request.texture,
+            })?
+            .extent;
+        let readback = request
+            .validate_readback(extent)
+            .map_err(ProcessingSessionError::PreviewGeometry)?;
+        let outputs = GraphOutputs::try_new(vec![OutputBinding::new(
+            "preview",
+            OutputResource::Texture(request.texture),
+        )])
+        .expect("the fixed preview output binding is valid");
+        let mut session = Self::new_with_inputs(graph, inputs, primary_input, outputs, capacity)?;
+        let mut retained = session
+            .dynamic_inputs
+            .iter()
+            .map(|(_, texture)| AllocationResource::Texture(*texture))
+            .collect::<Vec<_>>();
+        retained.push(AllocationResource::Texture(request.texture));
+        session
+            .compiled_plan
+            .plan
+            .discard_unused_allocations(&retained);
+        if let Some(region) = readback {
+            session.set_output_readback_regions(&[OutputReadbackRegion::new("preview", region)])?;
+        }
+        Ok(session)
+    }
+
+    /// Creates a bounded session for an ordered set of dynamic texture inputs.
+    ///
+    /// Each submission supplies one synchronized pixel payload per binding in `inputs`; the
+    /// `primary_input` binding supplies frame metadata and its descriptor must match
+    /// [`FrameDesc::image`]. Inputs must be single-mip, single-layer 2D textures. Payloads are
+    /// validated against their declared descriptors. Input extents must match the primary input,
+    /// except for the third sampled resource of a Blend pass, whose matte may have a different
+    /// extent while its background and foreground match. A single extent-preserving Shuffle
+    /// may prepare the matte's alpha channel. Scalar `R16Float` and `R32Float` inputs
+    /// may be mixed in one batch. Buffer and tensor inputs are not accepted by this frame-oriented
+    /// session API.
+    pub fn new_with_inputs(
+        mut graph: RenderGraph,
+        inputs: GraphInputs,
+        primary_input: &str,
+        outputs: GraphOutputs,
+        capacity: usize,
+    ) -> Result<Self, ProcessingSessionError> {
+        let mut dynamic_inputs = Vec::with_capacity(inputs.bindings().len());
+        let mut input_descriptors = Vec::with_capacity(inputs.bindings().len());
+        let mut dynamic_textures = HashSet::with_capacity(inputs.bindings().len());
+        let mut primary_texture = None;
+        let mut primary_descriptor = None;
+        for binding in inputs.bindings() {
+            let InputResource::Texture(texture) = binding.resource else {
+                return Err(ProcessingSessionError::UnsupportedCapability {
+                    capability: SessionCapability::Buffers,
+                });
+            };
+            if !dynamic_textures.insert(texture) {
+                return Err(ProcessingSessionError::UnsupportedCapability {
+                    capability: SessionCapability::AliasedDynamicInputs,
+                });
+            }
+            let upload_count = graph.upload_count(texture);
+            if upload_count > 1 {
+                return Err(ProcessingSessionError::UnsupportedCapability {
+                    capability: SessionCapability::MultipleDynamicInputUploads,
+                });
+            }
+            let descriptor = graph
+                .texture_desc(texture)
+                .ok_or(GraphError::UnknownTexture { texture })?;
+            if descriptor.dimension != ResourceDimension::D2 {
+                return Err(ProcessingSessionError::UnsupportedCapability {
+                    capability: SessionCapability::InputDimension,
+                });
+            }
+            if descriptor.extent.depth != 1 {
+                return Err(ProcessingSessionError::UnsupportedCapability {
+                    capability: SessionCapability::InputDimension,
+                });
+            }
+            if descriptor.mip_levels != 1 || descriptor.array_layers != 1 {
+                return Err(ProcessingSessionError::UnsupportedCapability {
+                    capability: SessionCapability::InputTopology,
+                });
+            }
+            if !supports_graph_session_format(descriptor.format) {
+                return Err(ProcessingSessionError::UnsupportedCapability {
+                    capability: SessionCapability::InputFormat,
+                });
+            }
+            if binding.name == primary_input {
+                primary_texture = Some(texture);
+                primary_descriptor = Some(descriptor);
+            }
+            let byte_len = descriptor
+                .byte_size()
+                .ok_or(ProcessingSessionError::InputLength {
+                    expected: usize::MAX,
+                    actual: 0,
+                })?;
+            if upload_count == 0 {
+                graph.add_upload(texture, vec![0; byte_len])?;
+            }
+            input_descriptors.push(descriptor);
+            dynamic_inputs.push((binding.name.clone(), texture));
+        }
+        let primary_texture =
+            primary_texture.ok_or_else(|| ProcessingSessionError::NamedInputMismatch {
+                index: 0,
+                expected: Some(primary_input.to_owned()),
+                actual: None,
+            })?;
+        let primary_descriptor = primary_descriptor.expect("primary binding set its descriptor");
+        let differing_extent_inputs = dynamic_inputs
+            .iter()
+            .zip(&input_descriptors)
+            .filter_map(|((_, texture), descriptor)| {
+                (descriptor.extent != primary_descriptor.extent).then_some((*texture, *descriptor))
+            })
+            .collect();
+        let all_scalar_planes = input_descriptors.iter().all(|descriptor| {
+            matches!(
+                descriptor.format,
+                PixelFormat::R16Float | PixelFormat::R32Float
+            )
+        });
+        let descriptors_share_format = input_descriptors
+            .iter()
+            .all(|descriptor| descriptor.format == primary_descriptor.format);
+        for descriptor in input_descriptors {
+            if !descriptors_share_format && !all_scalar_planes {
+                return Err(ProcessingSessionError::InputDescriptorMismatch {
+                    expected: primary_descriptor,
+                    actual: descriptor,
+                });
+            }
+        }
+        let mut session = Self::new_outputs_internal_with_matte_extents(
+            graph,
+            primary_texture,
+            outputs,
+            capacity,
+            None,
+            None,
+            None,
+            primary_descriptor,
+            differing_extent_inputs,
+        )?;
+        session.dynamic_inputs = dynamic_inputs;
+        Ok(session)
+    }
+
     /// Creates a bounded multi-output session after known payload preflight and before backend
     /// creation.
     pub fn new_outputs_with_known_payload_budget(
@@ -2199,6 +3085,7 @@ impl GraphSession {
             pending: VecDeque::new(),
             pending_output_batches: VecDeque::new(),
             input_pool: Vec::new(),
+            dynamic_inputs: Vec::new(),
             capacity: 1,
             temporal: None,
             buffer_output: None,
@@ -2207,6 +3094,7 @@ impl GraphSession {
             completed_buffer_stream_events: VecDeque::new(),
             output_bindings: upstream_outputs,
             output_ranges,
+            output_readback_regions: HashMap::new(),
             host_staged: false,
             known_payload_budget: Some(budget),
             object_marker_paged: Some(Box::new(ObjectMarkerPagedPipeline {
@@ -2220,6 +3108,7 @@ impl GraphSession {
                 inject_page_readback_failure_for_test: false,
             })),
             object_marker_out_of_core: None,
+            selectable_output_source: None,
         })
     }
 
@@ -3095,6 +3984,7 @@ impl GraphSession {
             pending: VecDeque::new(),
             pending_output_batches: VecDeque::new(),
             input_pool: Vec::new(),
+            dynamic_inputs: Vec::new(),
             capacity: 1,
             temporal: None,
             buffer_output: None,
@@ -3103,10 +3993,12 @@ impl GraphSession {
             completed_buffer_stream_events: VecDeque::new(),
             output_bindings: bindings,
             output_ranges: vec![None],
+            output_readback_regions: HashMap::new(),
             host_staged: false,
             known_payload_budget: None,
             object_marker_paged: None,
             object_marker_out_of_core: Some(worker),
+            selectable_output_source: None,
         })
     }
 
@@ -3140,10 +4032,46 @@ impl GraphSession {
         stream_page_bytes: Option<u64>,
         backend: Option<WgpuBackend>,
     ) -> Result<Self, ProcessingSessionError> {
+        let primary_descriptor = graph
+            .texture_desc(input)
+            .ok_or(GraphError::UnknownTexture { texture: input })?;
+        Self::new_outputs_internal_with_matte_extents(
+            graph,
+            input,
+            outputs,
+            capacity,
+            budget,
+            stream_page_bytes,
+            backend,
+            primary_descriptor,
+            Vec::new(),
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn new_outputs_internal_with_matte_extents(
+        graph: RenderGraph,
+        input: motionforge_gpu::TextureId,
+        outputs: GraphOutputs,
+        capacity: usize,
+        budget: Option<KnownPayloadBudget>,
+        stream_page_bytes: Option<u64>,
+        backend: Option<WgpuBackend>,
+        primary_descriptor: TextureDesc,
+        differing_extent_inputs: Vec<(motionforge_gpu::TextureId, TextureDesc)>,
+    ) -> Result<Self, ProcessingSessionError> {
         if capacity == 0 {
             return Err(ProcessingSessionError::QueueFull { capacity });
         }
         let (compiled_plan, output_ranges) = Self::compile_outputs_plan(graph, input, &outputs)?;
+        for (matte, actual) in differing_extent_inputs {
+            if !graph_declares_blend_matte(&compiled_plan.plan, input, matte) {
+                return Err(ProcessingSessionError::InputDescriptorMismatch {
+                    expected: primary_descriptor,
+                    actual,
+                });
+            }
+        }
         if let Some(budget) = budget {
             Self::validate_compiled_outputs_budget(
                 &compiled_plan,
@@ -3167,6 +4095,7 @@ impl GraphSession {
             pending: VecDeque::new(),
             pending_output_batches: VecDeque::new(),
             input_pool: Vec::new(),
+            dynamic_inputs: Vec::new(),
             capacity,
             temporal: None,
             buffer_output: None,
@@ -3176,10 +4105,12 @@ impl GraphSession {
             completed_buffer_stream_events: VecDeque::new(),
             output_bindings: outputs,
             output_ranges,
+            output_readback_regions: HashMap::new(),
             host_staged: false,
             known_payload_budget: budget,
             object_marker_paged: None,
             object_marker_out_of_core: None,
+            selectable_output_source: None,
         })
     }
 
@@ -3210,6 +4141,7 @@ impl GraphSession {
             pending: VecDeque::new(),
             pending_output_batches: VecDeque::new(),
             input_pool: Vec::new(),
+            dynamic_inputs: Vec::new(),
             capacity,
             temporal: None,
             buffer_output: None,
@@ -3218,10 +4150,12 @@ impl GraphSession {
             completed_buffer_stream_events: VecDeque::new(),
             output_bindings: outputs,
             output_ranges: vec![None],
+            output_readback_regions: HashMap::new(),
             host_staged: true,
             known_payload_budget: None,
             object_marker_paged: None,
             object_marker_out_of_core: None,
+            selectable_output_source: None,
         })
     }
 
@@ -3270,6 +4204,7 @@ impl GraphSession {
             pending: VecDeque::new(),
             pending_output_batches: VecDeque::new(),
             input_pool: Vec::new(),
+            dynamic_inputs: Vec::new(),
             capacity,
             temporal: None,
             buffer_output: None,
@@ -3278,10 +4213,12 @@ impl GraphSession {
             completed_buffer_stream_events: VecDeque::new(),
             output_bindings: outputs,
             output_ranges: vec![None],
+            output_readback_regions: HashMap::new(),
             host_staged: false,
             known_payload_budget: None,
             object_marker_paged: None,
             object_marker_out_of_core: None,
+            selectable_output_source: None,
         })
     }
 
@@ -3319,6 +4256,7 @@ impl GraphSession {
             pending: VecDeque::new(),
             pending_output_batches: VecDeque::new(),
             input_pool: Vec::new(),
+            dynamic_inputs: Vec::new(),
             capacity,
             temporal: None,
             buffer_output: None,
@@ -3327,10 +4265,12 @@ impl GraphSession {
             completed_buffer_stream_events: VecDeque::new(),
             output_bindings: outputs,
             output_ranges: vec![None],
+            output_readback_regions: HashMap::new(),
             host_staged: false,
             known_payload_budget: None,
             object_marker_paged: None,
             object_marker_out_of_core: None,
+            selectable_output_source: None,
         })
     }
 
@@ -3670,6 +4610,7 @@ impl GraphSession {
             pending: VecDeque::new(),
             pending_output_batches: VecDeque::new(),
             input_pool: Vec::new(),
+            dynamic_inputs: Vec::new(),
             capacity: options.capacity,
             temporal: Some(TemporalRuntime {
                 session: temporal,
@@ -3685,10 +4626,12 @@ impl GraphSession {
             )])
             .expect("single output binding has a valid name"),
             output_ranges: vec![None],
+            output_readback_regions: HashMap::new(),
             host_staged: false,
             known_payload_budget: budget,
             object_marker_paged: None,
             object_marker_out_of_core: None,
+            selectable_output_source: None,
         })
     }
 
@@ -4036,11 +4979,22 @@ impl GraphSession {
                         .find(|resource| resource.id == texture)
                         .ok_or(GraphError::UnknownTexture { texture })?
                         .desc;
-                    Ok(OutputReadbackRequest::Texture {
+                    let request = OutputReadbackRequest::Texture {
                         texture,
                         width: descriptor.extent.width,
                         height: descriptor.extent.height,
-                    })
+                    };
+                    Ok(self
+                        .output_readback_regions
+                        .get(&binding.name)
+                        .copied()
+                        .map(|region| OutputReadbackRequest::TextureRegion {
+                            texture,
+                            width: descriptor.extent.width,
+                            height: descriptor.extent.height,
+                            region,
+                        })
+                        .unwrap_or(request))
                 }
                 OutputResource::Buffer(buffer) => {
                     let range = range.ok_or(ProcessingSessionError::UnsupportedCapability {
@@ -4063,6 +5017,7 @@ impl GraphSession {
     fn pending_output_readbacks(
         output_bindings: &GraphOutputs,
         plan: &motionforge_gpu::RenderPlan,
+        output_readback_regions: &HashMap<String, Roi>,
         tickets: Vec<OutputReadbackTicket>,
     ) -> Result<Vec<PendingOutputReadback>, ProcessingSessionError> {
         if tickets.len() != output_bindings.bindings().len() {
@@ -4085,9 +5040,32 @@ impl GraphSession {
                             .ok_or(GraphError::UnknownTexture { texture })?
                             .desc;
                         Ok(PendingOutputReadback::Texture {
+                            region: None,
                             binding,
                             descriptor,
                             ticket: OutputReadbackTicket::Texture(ticket),
+                        })
+                    }
+                    (
+                        OutputResource::Texture(texture),
+                        OutputReadbackTicket::TextureRegion(ticket),
+                    ) => {
+                        let descriptor = plan
+                            .textures()
+                            .iter()
+                            .find(|resource| resource.id == texture)
+                            .ok_or(GraphError::UnknownTexture { texture })?
+                            .desc;
+                        let region = output_readback_regions.get(&binding.name).copied().ok_or(
+                            ProcessingSessionError::UnsupportedCapability {
+                                capability: SessionCapability::MultiOutput,
+                            },
+                        )?;
+                        Ok(PendingOutputReadback::Texture {
+                            binding,
+                            descriptor,
+                            region: Some(region),
+                            ticket: OutputReadbackTicket::TextureRegion(ticket),
                         })
                     }
                     (OutputResource::Buffer(_), OutputReadbackTicket::Buffer(ticket)) => {
@@ -4110,6 +5088,31 @@ impl GraphSession {
         descriptor: FrameDesc,
         pixels: Vec<u8>,
     ) -> Result<(), ProcessingSessionError> {
+        self.submit_outputs_with_parameters(descriptor, pixels, GraphParameterSnapshot::empty())
+    }
+
+    /// Starts one frame execution with an immutable graph-parameter snapshot for this submission.
+    ///
+    /// Every update is validated before the input upload is replaced or GPU work is queued. The
+    /// graph plan remains unchanged; parameter values are copied into the per-frame backend
+    /// uniform storage while commands are encoded.
+    pub fn submit_outputs_with_parameters(
+        &mut self,
+        descriptor: FrameDesc,
+        pixels: Vec<u8>,
+        parameters: GraphParameterSnapshot,
+    ) -> Result<(), ProcessingSessionError> {
+        let input_bytes = Self::checked_capacity_bytes(pixels.len())?;
+        self.submit_output_batch(descriptor, pixels, parameters, input_bytes)
+    }
+
+    fn submit_output_batch(
+        &mut self,
+        descriptor: FrameDesc,
+        pixels: Vec<u8>,
+        parameters: GraphParameterSnapshot,
+        input_bytes: u64,
+    ) -> Result<(), ProcessingSessionError> {
         self.require_standard_executor()?;
         if self.host_staged {
             return Err(ProcessingSessionError::UnsupportedCapability {
@@ -4126,6 +5129,22 @@ impl GraphSession {
                 capacity: self.capacity,
             });
         }
+        if !parameters.is_empty()
+            && (self.temporal.is_some()
+                || self.buffer_output.is_some()
+                || self.buffer_output_stream.is_some()
+                || self.object_marker_paged.is_some()
+                || !self.compiled_plan.plan.runtime_repeat_regions().is_empty()
+                || self
+                    .output_bindings
+                    .bindings()
+                    .iter()
+                    .any(|binding| !matches!(binding.resource, OutputResource::Texture(_))))
+        {
+            return Err(ProcessingSessionError::UnsupportedCapability {
+                capability: SessionCapability::DynamicParameters,
+            });
+        }
         let input_desc = self
             .compiled_plan
             .plan
@@ -4138,7 +5157,9 @@ impl GraphSession {
             })
             .map_err(ProcessingSessionError::from)?;
         Self::validate_frame(&descriptor, pixels.len(), input_desc)?;
-        let input_bytes = pixels.len();
+        self.compiled_plan
+            .plan
+            .validate_parameter_snapshot(&parameters)?;
         if self.object_marker_paged.is_some() {
             let input_capacity = Self::checked_capacity_bytes(pixels.capacity())?;
             let budget = self
@@ -4156,6 +5177,7 @@ impl GraphSession {
                         Some(data.capacity())
                     }
                     Pass::Upload { .. }
+                    | Pass::CopyTexture { .. }
                     | Pass::BufferUpload { .. }
                     | Pass::Compute(_)
                     | Pass::MixedCompute(_)
@@ -4217,11 +5239,22 @@ impl GraphSession {
                             .find(|resource| resource.id == texture)
                             .expect("validated output texture")
                             .desc;
-                        requests.push(OutputReadbackRequest::Texture {
-                            texture,
-                            width: descriptor.extent.width,
-                            height: descriptor.extent.height,
-                        });
+                        requests.push(
+                            self.output_readback_regions
+                                .get(&binding.name)
+                                .copied()
+                                .map(|region| OutputReadbackRequest::TextureRegion {
+                                    texture,
+                                    width: descriptor.extent.width,
+                                    height: descriptor.extent.height,
+                                    region,
+                                })
+                                .unwrap_or(OutputReadbackRequest::Texture {
+                                    texture,
+                                    width: descriptor.extent.width,
+                                    height: descriptor.extent.height,
+                                }),
+                        );
                     }
                     OutputResource::Buffer(buffer) => {
                         requests.push(OutputReadbackRequest::Buffer {
@@ -4240,6 +5273,14 @@ impl GraphSession {
             }
         }
         let (submission, tickets, status_only) = if let Some(index) = runtime_region_index {
+            let pinned_readback_textures = requests
+                .iter()
+                .filter_map(|request| match request {
+                    OutputReadbackRequest::Texture { texture, .. } => Some(*texture),
+                    OutputReadbackRequest::TextureRegion { texture, .. } => Some(*texture),
+                    OutputReadbackRequest::Buffer { .. } => None,
+                })
+                .collect::<Vec<_>>();
             let (submission, ticket) = self
                 .executor
                 .as_mut()
@@ -4249,6 +5290,7 @@ impl GraphSession {
                     &descriptor,
                     &self.compiled_plan.plan,
                     index,
+                    &pinned_readback_textures,
                 )?;
             (submission, vec![ticket], true)
         } else if self.buffer_output_stream.is_some() {
@@ -4260,12 +5302,25 @@ impl GraphSession {
                 .execute_for_buffer_output_stream(&descriptor, &self.compiled_plan.plan)?;
             (submission, Vec::new(), false)
         } else {
-            let (submission, tickets) = self
+            let backend = self
                 .executor
                 .as_mut()
                 .expect("guarded standard session executor")
-                .backend_mut()
-                .execute_with_output_readbacks(&descriptor, &self.compiled_plan.plan, &requests)?;
+                .backend_mut();
+            let (submission, tickets) = if parameters.is_empty() {
+                backend.execute_with_output_readbacks(
+                    &descriptor,
+                    &self.compiled_plan.plan,
+                    &requests,
+                )?
+            } else {
+                backend.execute_with_output_readbacks_and_parameters(
+                    &descriptor,
+                    &self.compiled_plan.plan,
+                    &requests,
+                    parameters,
+                )?
+            };
             (submission, tickets, false)
         };
         let mut readbacks = Vec::with_capacity(tickets.len());
@@ -4283,7 +5338,8 @@ impl GraphSession {
                         OutputReadbackTicket::Buffer(ticket) => {
                             OutputReadbackTicket::Buffer(ticket)
                         }
-                        OutputReadbackTicket::Texture(_) => {
+                        OutputReadbackTicket::Texture(_)
+                        | OutputReadbackTicket::TextureRegion(_) => {
                             return Err(ProcessingSessionError::UnsupportedCapability {
                                 capability: SessionCapability::Buffers,
                             });
@@ -4308,7 +5364,34 @@ impl GraphSession {
                     readbacks.push(PendingOutputReadback::Texture {
                         binding: binding.clone(),
                         descriptor: texture_descriptor,
+                        region: None,
                         ticket: OutputReadbackTicket::Texture(ticket),
+                    });
+                }
+                (OutputResource::Texture(texture), OutputReadbackTicket::TextureRegion(ticket)) => {
+                    let texture_descriptor = self
+                        .compiled_plan
+                        .plan
+                        .textures()
+                        .iter()
+                        .find(|resource| resource.id == *texture)
+                        .expect("validated output texture")
+                        .desc;
+                    let region = self
+                        .output_readback_regions
+                        .get(&binding.name)
+                        .copied()
+                        .expect("regional ticket has a configured source region");
+                    output_bytes = output_bytes.saturating_add(
+                        u64::from(region.width)
+                            .saturating_mul(u64::from(region.height))
+                            .saturating_mul(texture_descriptor.format.bytes_per_texel() as u64),
+                    );
+                    readbacks.push(PendingOutputReadback::Texture {
+                        binding: binding.clone(),
+                        descriptor: texture_descriptor,
+                        region: Some(region),
+                        ticket: OutputReadbackTicket::TextureRegion(ticket),
                     });
                 }
                 (OutputResource::Buffer(buffer), OutputReadbackTicket::Buffer(ticket)) => {
@@ -4341,7 +5424,7 @@ impl GraphSession {
         }
         let mut report = ExecutionReport::unavailable();
         report.submissions = ReportValue::Available(1);
-        report.host_input_bytes = ReportValue::Available(input_bytes as u64);
+        report.host_input_bytes = ReportValue::Available(input_bytes);
         report.host_output_bytes = ReportValue::Available(output_bytes);
         report.gpu_copy_count = ReportValue::Available(readbacks.len());
         let runtime_repeats_remaining = runtime_region_index
@@ -4732,6 +5815,28 @@ impl GraphSession {
                         },
                         pixels,
                     },
+                    OutputReadback::TextureRegion(pixels) => GraphOutputValue::TextureRegion {
+                        descriptor: match &front.readbacks[index] {
+                            PendingOutputReadback::Texture {
+                                descriptor,
+                                region: Some(_),
+                                ..
+                            } => *descriptor,
+                            PendingOutputReadback::Texture { .. }
+                            | PendingOutputReadback::Buffer { .. }
+                            | PendingOutputReadback::RuntimeStatus { .. } => unreachable!(),
+                        },
+                        region: match &front.readbacks[index] {
+                            PendingOutputReadback::Texture {
+                                region: Some(region),
+                                ..
+                            } => *region,
+                            PendingOutputReadback::Texture { .. }
+                            | PendingOutputReadback::Buffer { .. }
+                            | PendingOutputReadback::RuntimeStatus { .. } => unreachable!(),
+                        },
+                        pixels,
+                    },
                     OutputReadback::Buffer(readback) => GraphOutputValue::Buffer(readback),
                 });
             }
@@ -4771,6 +5876,9 @@ impl GraphSession {
                     u32::from_ne_bytes(bytes[..4].try_into().expect("four-byte status word"))
                 }
                 GraphOutputValue::Texture { .. } => unreachable!("runtime status is a buffer"),
+                GraphOutputValue::TextureRegion { .. } => {
+                    unreachable!("runtime status is a buffer")
+                }
             };
             if status > 1 {
                 self.executor
@@ -4896,6 +6004,7 @@ impl GraphSession {
                     match Self::pending_output_readbacks(
                         &self.output_bindings,
                         &self.compiled_plan.plan,
+                        &self.output_readback_regions,
                         tickets,
                     ) {
                         Ok(readbacks) => readbacks,
@@ -4954,6 +6063,22 @@ impl GraphSession {
                                 .find(|resource| resource.id == *texture)
                                 .and_then(|resource| resource.desc.byte_size())
                                 .unwrap_or_default() as u64,
+                            OutputReadbackRequest::TextureRegion {
+                                texture, region, ..
+                            } => self
+                                .compiled_plan
+                                .plan
+                                .textures()
+                                .iter()
+                                .find(|resource| resource.id == *texture)
+                                .map(|resource| {
+                                    u64::from(region.width)
+                                        .saturating_mul(u64::from(region.height))
+                                        .saturating_mul(
+                                            resource.desc.format.bytes_per_texel() as u64
+                                        )
+                                })
+                                .unwrap_or_default(),
                         })
                         .fold(0_u64, u64::saturating_add);
                     front.report.host_output_bytes =
@@ -5011,6 +6136,9 @@ impl GraphSession {
             {
                 GraphOutputValue::Buffer(readback) => readback,
                 GraphOutputValue::Texture { .. } => unreachable!("stream output is a buffer"),
+                GraphOutputValue::TextureRegion { .. } => {
+                    unreachable!("stream output is a buffer")
+                }
             };
             let byte_len = readback.as_bytes().len() as u64;
             let descriptor = front.descriptor;
@@ -5198,6 +6326,7 @@ impl GraphSession {
             .find_map(|output| match output.value {
                 GraphOutputValue::Buffer(readback) => Some(readback),
                 GraphOutputValue::Texture { .. } => None,
+                GraphOutputValue::TextureRegion { .. } => None,
             })
             .expect("streamed buffer batch contains one buffer page");
         let offset = readback.offset();
@@ -5249,6 +6378,7 @@ impl GraphSession {
             .find_map(|output| match output.value {
                 GraphOutputValue::Buffer(readback) => Some(readback),
                 GraphOutputValue::Texture { .. } => None,
+                GraphOutputValue::TextureRegion { .. } => None,
             })
             .expect("buffer session has a buffer output");
         Ok(Some((descriptor, output)))
@@ -5323,6 +6453,25 @@ impl GraphSession {
         Ok(())
     }
 
+    fn validate_texture_payload(
+        pixels_len: usize,
+        expected: TextureDesc,
+    ) -> Result<(), ProcessingSessionError> {
+        let expected_len = expected
+            .byte_size()
+            .ok_or(ProcessingSessionError::InputLength {
+                expected: usize::MAX,
+                actual: pixels_len,
+            })?;
+        if pixels_len != expected_len {
+            return Err(ProcessingSessionError::InputLength {
+                expected: expected_len,
+                actual: pixels_len,
+            });
+        }
+        Ok(())
+    }
+
     /// Returns a reusable host upload buffer with at least `len` bytes of capacity.
     pub fn acquire_input_buffer(&mut self, len: usize) -> Vec<u8> {
         self.input_pool
@@ -5360,6 +6509,202 @@ impl GraphSession {
         self.submit(descriptor, buffer)
     }
 
+    /// Submits one synchronized frame batch for the ordered named texture inputs.
+    ///
+    /// Names and payloads must exactly match the order passed to [`Self::new_with_inputs`]. Each
+    /// payload is checked against its own graph texture descriptor; [`FrameDesc::image`] must
+    /// match the configured primary input. All sources share the supplied frame timestamp and
+    /// index, and the caller is responsible for synchronizing streams. Only inputs whose uploads
+    /// contribute to a selected output are copied into session-owned upload storage. Every
+    /// declared input still requires a matching name and valid payload. No format conversion
+    /// or channel interleaving is done.
+    pub fn submit_inputs(
+        &mut self,
+        descriptor: FrameDesc,
+        inputs: &[GraphSessionInput<'_>],
+    ) -> Result<(), ProcessingSessionError> {
+        self.submit_inputs_with_parameters(descriptor, inputs, GraphParameterSnapshot::empty())
+    }
+
+    /// Submits synchronized named inputs with a frame-scoped graph-parameter snapshot.
+    ///
+    /// Parameter and input validation completes before session-owned upload data is changed.
+    /// Each invocation binds its own immutable values to the GPU commands encoded for that frame.
+    pub fn submit_inputs_with_parameters(
+        &mut self,
+        descriptor: FrameDesc,
+        inputs: &[GraphSessionInput<'_>],
+        parameters: GraphParameterSnapshot,
+    ) -> Result<(), ProcessingSessionError> {
+        if inputs.len() != self.dynamic_inputs.len() {
+            return Err(ProcessingSessionError::NamedInputMismatch {
+                index: inputs.len().min(self.dynamic_inputs.len()),
+                expected: self
+                    .dynamic_inputs
+                    .get(inputs.len())
+                    .map(|(name, _)| name.clone()),
+                actual: inputs
+                    .get(self.dynamic_inputs.len())
+                    .map(|input| input.name.to_owned()),
+            });
+        }
+        let mut primary_pixels = None;
+        for (index, ((expected_name, texture), input)) in
+            self.dynamic_inputs.iter().zip(inputs.iter()).enumerate()
+        {
+            if input.name != expected_name {
+                return Err(ProcessingSessionError::NamedInputMismatch {
+                    index,
+                    expected: Some(expected_name.clone()),
+                    actual: Some(input.name.to_owned()),
+                });
+            }
+            let expected = self
+                .compiled_plan
+                .plan
+                .textures()
+                .iter()
+                .find(|resource| resource.id == *texture)
+                .map(|resource| resource.desc)
+                .ok_or(GraphError::UnknownTexture { texture: *texture })?;
+            if *texture == self.compiled_plan.input {
+                Self::validate_frame(&descriptor, input.pixels.len(), expected)?;
+            } else {
+                Self::validate_texture_payload(input.pixels.len(), expected)?;
+            }
+            if *texture == self.compiled_plan.input {
+                primary_pixels = Some(input.pixels);
+            }
+        }
+        self.require_standard_executor()?;
+        if self.host_staged || self.temporal.is_some() {
+            return Err(ProcessingSessionError::UnsupportedCapability {
+                capability: if self.host_staged {
+                    SessionCapability::ExternalExecution
+                } else {
+                    SessionCapability::TemporalHistory
+                },
+            });
+        }
+        if self.pending_len() >= self.capacity {
+            return Err(ProcessingSessionError::QueueFull {
+                capacity: self.capacity,
+            });
+        }
+        if !parameters.is_empty()
+            && (self.buffer_output.is_some()
+                || self.buffer_output_stream.is_some()
+                || self.object_marker_paged.is_some()
+                || self
+                    .output_bindings
+                    .bindings()
+                    .iter()
+                    .any(|binding| !matches!(binding.resource, OutputResource::Texture(_))))
+        {
+            return Err(ProcessingSessionError::UnsupportedCapability {
+                capability: SessionCapability::DynamicParameters,
+            });
+        }
+        self.compiled_plan
+            .plan
+            .validate_parameter_snapshot(&parameters)?;
+        let primary_pixels =
+            primary_pixels.ok_or_else(|| ProcessingSessionError::NamedInputMismatch {
+                index: 0,
+                expected: Some("primary input texture".to_owned()),
+                actual: None,
+            })?;
+        let mut input_bytes = Self::checked_capacity_bytes(primary_pixels.len())?;
+        let mut auxiliary_inputs = Vec::with_capacity(inputs.len().saturating_sub(1));
+        for ((_, texture), input) in self.dynamic_inputs.iter().zip(inputs.iter()) {
+            if *texture == self.compiled_plan.input {
+                continue;
+            }
+            let Some(upload_len) =
+                self.compiled_plan
+                    .plan
+                    .passes()
+                    .iter()
+                    .find_map(|pass| match pass {
+                        Pass::Upload {
+                            texture: upload_texture,
+                            data,
+                        } if upload_texture == texture => Some(data.len()),
+                        _ => None,
+                    })
+            else {
+                continue;
+            };
+            let expected_len = input.pixels.len();
+            if upload_len != expected_len {
+                return Err(ProcessingSessionError::InputLength {
+                    expected: expected_len,
+                    actual: upload_len,
+                });
+            }
+            input_bytes = Self::checked_payload_add(
+                input_bytes,
+                Self::checked_capacity_bytes(expected_len)?,
+            )?;
+            auxiliary_inputs.push((*texture, input.pixels));
+        }
+
+        let mut primary_payload = self.acquire_input_buffer(primary_pixels.len());
+        primary_payload.clear();
+        primary_payload.extend_from_slice(primary_pixels);
+        let mut staged_auxiliary = Vec::with_capacity(auxiliary_inputs.len());
+        for (texture, pixels) in auxiliary_inputs {
+            let mut replacement = self.acquire_input_buffer(pixels.len());
+            replacement.clear();
+            replacement.extend_from_slice(pixels);
+            staged_auxiliary.push((texture, replacement));
+        }
+        let auxiliary_capacities = staged_auxiliary
+            .iter()
+            .map(|(texture, payload)| (*texture, payload.capacity()))
+            .collect::<Vec<_>>();
+        if let Err(error) = self.check_known_payload_budget_for_input_batch(
+            primary_payload.capacity(),
+            &auxiliary_capacities,
+        ) {
+            self.recycle_input_buffer(primary_payload);
+            for (_, payload) in staged_auxiliary {
+                self.recycle_input_buffer(payload);
+            }
+            return Err(error);
+        }
+
+        let mut replaced_uploads = Vec::with_capacity(staged_auxiliary.len());
+        for (texture, replacement) in staged_auxiliary {
+            match self.compiled_plan.plan.replace_upload(texture, replacement) {
+                Ok(previous) => replaced_uploads.push((texture, previous)),
+                Err(error) => {
+                    for (replaced_texture, previous) in replaced_uploads.into_iter().rev() {
+                        let _ = self
+                            .compiled_plan
+                            .plan
+                            .replace_upload(replaced_texture, previous);
+                    }
+                    self.recycle_input_buffer(primary_payload);
+                    return Err(error.into());
+                }
+            }
+        }
+
+        let result = self.submit_output_batch(descriptor, primary_payload, parameters, input_bytes);
+        if result.is_err() {
+            for (texture, previous) in replaced_uploads.into_iter().rev() {
+                let current = self.compiled_plan.plan.replace_upload(texture, previous)?;
+                self.recycle_input_buffer(current);
+            }
+        } else {
+            for (_, previous) in replaced_uploads {
+                self.recycle_input_buffer(previous);
+            }
+        }
+        result
+    }
+
     /// Submits one frame without waiting for GPU completion.
     pub fn submit(
         &mut self,
@@ -5379,6 +6724,11 @@ impl GraphSession {
                 });
             }
             return self.submit_outputs(descriptor, pixels);
+        }
+        if !self.output_readback_regions.is_empty() {
+            return Err(ProcessingSessionError::UnsupportedCapability {
+                capability: SessionCapability::TemporalHistory,
+            });
         }
         if self.buffer_output.is_some() {
             return Err(ProcessingSessionError::UnsupportedCapability {
@@ -5479,6 +6829,11 @@ impl GraphSession {
     /// Polls the oldest frame and returns it after GPU completion and readback.
     pub fn poll_completed(&mut self) -> Result<Option<ProcessedFrame>, ProcessingSessionError> {
         self.require_standard_executor()?;
+        if self.temporal.is_none() && !self.output_readback_regions.is_empty() {
+            return Err(ProcessingSessionError::UnsupportedCapability {
+                capability: SessionCapability::SelectableOutputs,
+            });
+        }
         if self.temporal.is_none() {
             if self.buffer_output.is_some() {
                 return Err(ProcessingSessionError::UnsupportedCapability {
@@ -5494,6 +6849,7 @@ impl GraphSession {
                 .into_iter()
                 .find_map(|output| match output.value {
                     GraphOutputValue::Texture { descriptor, pixels } => Some((descriptor, pixels)),
+                    GraphOutputValue::TextureRegion { .. } => None,
                     GraphOutputValue::Buffer(_) => None,
                 })
                 .expect("texture session has a texture output");
@@ -5750,6 +7106,23 @@ impl GraphSession {
         Ok(())
     }
 
+    /// Submits one frame with graph parameters that belong only to this frame.
+    ///
+    /// Empty snapshots retain the behavior of [`Self::submit`]. Non-empty snapshots are
+    /// supported for the standard texture-output path; temporal and specialized session modes
+    /// return a typed unsupported-capability error.
+    pub fn submit_with_parameters(
+        &mut self,
+        descriptor: FrameDesc,
+        pixels: Vec<u8>,
+        parameters: GraphParameterSnapshot,
+    ) -> Result<(), ProcessingSessionError> {
+        if parameters.is_empty() {
+            return self.submit(descriptor, pixels);
+        }
+        self.submit_outputs_with_parameters(descriptor, pixels, parameters)
+    }
+
     /// Drains all in-flight frames in submission order.
     pub fn finish(&mut self) -> Result<Vec<ProcessedFrame>, ProcessingSessionError> {
         if self.buffer_output.is_some() {
@@ -5769,6 +7142,64 @@ impl GraphSession {
     }
 }
 
+fn graph_declares_blend_matte(
+    plan: &motionforge_gpu::RenderPlan,
+    primary: motionforge_gpu::TextureId,
+    matte: motionforge_gpu::TextureId,
+) -> bool {
+    let texture_desc = |texture| {
+        plan.textures()
+            .iter()
+            .find(|resource| resource.id == texture)
+            .map(|resource| resource.desc)
+    };
+    plan.passes().iter().enumerate().any(|(index, pass)| {
+        let Pass::Compute(blend) = pass else {
+            return false;
+        };
+        let [background, foreground, sampled_matte] = blend.reads.as_slice() else {
+            return false;
+        };
+        if blend.shader.as_str() != "motionforge.blend"
+            || *background != primary
+            || !texture_desc(*background)
+                .zip(texture_desc(*foreground))
+                .is_some_and(|(background, foreground)| foreground.extent == background.extent)
+        {
+            return false;
+        }
+        if *sampled_matte == matte {
+            return true;
+        }
+        let same_geometry = texture_desc(matte)
+            .zip(texture_desc(*sampled_matte))
+            .is_some_and(|(source, prepared)| {
+                source
+                    == TextureDesc {
+                        usage: source.usage,
+                        ..prepared
+                    }
+            });
+        same_geometry
+            && plan.passes()[..index]
+                .iter()
+                .rev()
+                .find(|pass| match pass {
+                    Pass::Upload { texture, .. } => texture == sampled_matte,
+                    Pass::CopyTexture { destination, .. } => destination == sampled_matte,
+                    Pass::Compute(pass) => pass.writes.contains(sampled_matte),
+                    Pass::MixedCompute(pass) => pass.writes.contains(sampled_matte),
+                    _ => false,
+                })
+                .is_some_and(|pass| {
+                    matches!(pass, Pass::Compute(shuffle)
+                        if shuffle.shader.as_str() == "motionforge.shuffle.single"
+                            && shuffle.reads == [matte]
+                            && shuffle.writes == [*sampled_matte])
+                })
+    })
+}
+
 fn supports_graph_session_format(format: motionforge_core::PixelFormat) -> bool {
     matches!(
         format,
@@ -5776,6 +7207,8 @@ fn supports_graph_session_format(format: motionforge_core::PixelFormat) -> bool 
             | motionforge_core::PixelFormat::Rgba16
             | motionforge_core::PixelFormat::Rgba16Float
             | motionforge_core::PixelFormat::Rgba32Float
+            | motionforge_core::PixelFormat::R16Float
+            | motionforge_core::PixelFormat::R32Float
     )
 }
 
@@ -5808,6 +7241,170 @@ fn processed_to_frame(processed: ProcessedFrame) -> Result<Frame, ProcessingSess
 mod input_pool_tests {
     use super::*;
     use motionforge_core::{AlphaMode, ColorMetadata, ColorSpace, Timestamp};
+
+    #[test]
+    fn selectable_output_variants_keep_only_the_requested_dependency_closure() {
+        use crate::graph::{BlurNode, SobelNode};
+        use motionforge_algorithms::GaussianBlur;
+
+        let descriptor = TextureDesc::rgba8_2d(
+            17,
+            13,
+            TextureUsage::SAMPLED | TextureUsage::COPY_DST | TextureUsage::COPY_SRC,
+        );
+        let mut graph = RenderGraph::new();
+        let input = graph.import_texture(descriptor).expect("import input");
+        graph
+            .add_upload(input, vec![0; descriptor.byte_size().unwrap()])
+            .expect("add dynamic frame upload");
+        let edge = graph.attach(SobelNode::new(input)).expect("attach Sobel");
+        let edge_blur = graph
+            .attach(BlurNode::new(
+                edge,
+                GaussianBlur::new(2, 1.0).expect("valid blur"),
+            ))
+            .expect("attach output blur");
+        let unrelated_blur = graph
+            .attach(BlurNode::new(
+                input,
+                GaussianBlur::new(1, 0.75).expect("valid blur"),
+            ))
+            .expect("attach unrelated branch");
+        let full_plan = graph.finish().expect("finish complete graph");
+        let full_pass_ids = full_plan.pass_ids().to_vec();
+
+        let selected = GraphOutputs::try_new(vec![OutputBinding::new(
+            "edge",
+            OutputResource::Texture(edge),
+        )])
+        .expect("valid intermediate output");
+        let (edge_plan, ranges, _) =
+            GraphSession::compile_outputs_plan_from_full(full_plan.clone(), input, &selected)
+                .expect("compile intermediate output variant");
+
+        assert_eq!(ranges, [None]);
+        assert_eq!(edge_plan.output, edge);
+        assert_eq!(edge_plan.output_desc.extent, descriptor.extent);
+        assert_eq!(edge_plan.output_desc.format, descriptor.format);
+        assert_eq!(
+            edge_plan.plan.pass_ids(),
+            &[full_pass_ids[0], full_pass_ids[1]]
+        );
+        let [Pass::Upload { texture, data }, Pass::Compute(sobel)] = edge_plan.plan.passes() else {
+            panic!("Sobel output variant must contain only its upload and Sobel dispatch");
+        };
+        assert_eq!(*texture, input);
+        assert_eq!(data.len(), descriptor.byte_size().unwrap());
+        assert_eq!(sobel.shader.as_str(), "motionforge.sobel.gradient");
+        assert_eq!(sobel.reads, [input]);
+        assert_eq!(sobel.writes, [edge]);
+        assert_eq!(sobel.workgroups, [2, 1, 1]);
+        assert_eq!(sobel.parameters.len(), 16);
+        assert_eq!(&sobel.parameters[..4], &17_u32.to_ne_bytes());
+        assert_eq!(&sobel.parameters[4..8], &13_u32.to_ne_bytes());
+
+        let final_output = GraphOutputs::try_new(vec![OutputBinding::new(
+            "edge_blur",
+            OutputResource::Texture(edge_blur),
+        )])
+        .expect("valid terminal output");
+        let (final_plan, _, _) =
+            GraphSession::compile_outputs_plan_from_full(full_plan, input, &final_output)
+                .expect("compile terminal output variant");
+        assert_eq!(final_plan.output, edge_blur);
+        assert_eq!(final_plan.plan.pass_ids(), &full_pass_ids[..4]);
+        assert_eq!(final_plan.plan.passes().len(), 4);
+        let final_compute = final_plan
+            .plan
+            .passes()
+            .iter()
+            .filter_map(|pass| match pass {
+                Pass::Compute(pass) => Some(pass),
+                _ => None,
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(final_compute.len(), 3);
+        assert_eq!(
+            final_compute[0].shader.as_str(),
+            "motionforge.sobel.gradient"
+        );
+        assert_eq!(
+            final_compute[1].shader.as_str(),
+            "motionforge.gaussian.horizontal"
+        );
+        assert_eq!(
+            final_compute[2].shader.as_str(),
+            "motionforge.gaussian.vertical"
+        );
+        assert_eq!(final_compute[0].writes, [edge]);
+        assert_eq!(final_compute[1].reads, [edge]);
+        assert_eq!(final_compute[2].writes, [edge_blur]);
+        assert!(
+            final_compute
+                .iter()
+                .all(|pass| pass.workgroups == [2, 1, 1])
+        );
+        assert_eq!(
+            final_compute[1].parameters, final_compute[2].parameters,
+            "the two blur axes must carry the same declared radius and sigma"
+        );
+        assert!(
+            final_compute
+                .iter()
+                .all(|pass| !pass.writes.contains(&unrelated_blur))
+        );
+    }
+
+    #[test]
+    fn selectable_source_does_not_retain_dynamic_input_upload_capacity() {
+        let image = TextureDesc::rgba8_2d(
+            17,
+            13,
+            motionforge_core::TextureUsage::SAMPLED
+                | motionforge_core::TextureUsage::COPY_DST
+                | motionforge_core::TextureUsage::COPY_SRC,
+        );
+        let input_bytes = image.byte_size().expect("known image byte size");
+        let mut graph = RenderGraph::new();
+        let input = graph.import_texture(image).expect("import input");
+        graph
+            .add_upload(input, vec![17; input_bytes])
+            .expect("add dynamic input");
+        let outputs = GraphOutputs::try_new(vec![OutputBinding::new(
+            "input",
+            OutputResource::Texture(input),
+        )])
+        .expect("valid output binding");
+        let session = match GraphSession::new_with_selectable_outputs(graph, input, outputs, 1) {
+            Ok(session) => session,
+            Err(ProcessingSessionError::Backend(error))
+                if std::env::var("MOTIONFORGE_REQUIRE_GPU").as_deref() != Ok("1") =>
+            {
+                eprintln!("skipping selectable output upload retention contract: {error}");
+                return;
+            }
+            Err(error) => panic!("selectable output session setup failed: {error}"),
+        };
+        let source_capacity = GraphSession::dynamic_upload_capacity(
+            &session
+                .selectable_output_source
+                .as_ref()
+                .expect("selectable source is retained")
+                .plan,
+            input,
+        );
+        let active_capacity =
+            GraphSession::dynamic_upload_capacity(&session.compiled_plan.plan, input);
+        assert_eq!(
+            source_capacity, 0,
+            "retained source omits frame payload bytes"
+        );
+        assert_eq!(
+            active_capacity, input_bytes,
+            "only the active plan retains a frame-sized upload allocation"
+        );
+        assert_eq!(source_capacity + active_capacity, input_bytes);
+    }
 
     #[test]
     fn paged_object_marker_gpu_reservation_covers_overlapping_phase_backends() {

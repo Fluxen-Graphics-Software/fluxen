@@ -28,9 +28,13 @@ use motionforge_gpu::BufferId;
 use motionforge_gpu::{GraphError, GraphNode, RenderGraph, TextureId};
 
 use motionforge_core::{
-    BufferError, ColorMetadata, Extent, ImageBuffer, PixelFormat, TextureDesc, TextureUsage,
+    BufferError, ColorMetadata, Extent, ImageBuffer, PixelFormat, ResourceDimension, TextureDesc,
+    TextureUsage,
 };
-use std::time::{Duration, Instant};
+use std::{
+    borrow::Cow,
+    time::{Duration, Instant},
+};
 
 use crate::compositing::{SharpenNode, TemporalNode};
 
@@ -455,8 +459,9 @@ impl GraphNode for ObjectMarkerNode {
 /// Attachment performs CPU similarity-registration and crop control synchronously, then adds
 /// uploads and GPU warp, focus-fusion, and optional post-processing passes to the graph. It never
 /// submits GPU work. File decoding, graph execution, and output readback remain host operations.
-pub struct MultifocusNode {
-    images: Vec<ImageBuffer>,
+pub struct MultifocusNode<'a> {
+    images: Vec<Cow<'a, ImageBuffer>>,
+    input_textures: Option<Vec<TextureId>>,
     maximum_iterations: usize,
     automatic_crop: bool,
     crop_inset_fraction: f32,
@@ -502,6 +507,12 @@ pub struct MultifocusOutput {
 pub enum MultifocusError {
     /// At least two source images are required.
     InputCount { minimum: usize, actual: usize },
+    /// Supplied graph textures do not correspond one-to-one with the CPU registration images.
+    InputTextureCount { expected: usize, actual: usize },
+    /// A supplied graph texture is not a unique sampled, single-layer RGBA8 image of the expected extent.
+    InvalidInputTexture { index: usize },
+    /// Two Multifocus inputs refer to the same graph texture.
+    DuplicateInputTexture { index: usize },
     /// An input image's public fields do not satisfy its packed-buffer contract.
     InvalidImage { index: usize, source: BufferError },
     /// The node currently supports packed RGBA8 input frames only.
@@ -549,14 +560,28 @@ pub enum MultifocusError {
     RegistrationWorkerPanicked,
 }
 
-impl MultifocusNode {
+impl<'a> MultifocusNode<'a> {
     /// Creates a registered focus-fusion node from owned CPU image buffers.
     ///
     /// Defaults match the native multifocus example: 200 maximum refinement rounds, automatic
     /// crop with a 1.5% inward inset, six focus levels, sharpen amount 1.0, and contrast disabled.
     pub fn new(images: Vec<ImageBuffer>) -> Self {
+        Self::with_images(images.into_iter().map(Cow::Owned).collect())
+    }
+
+    /// Creates a node that borrows decoded CPU images during synchronous graph attachment.
+    ///
+    /// Borrowed images must outlive `RenderGraph::attach`. This avoids copying host pixels when
+    /// caller-imported graph textures are supplied. Without external textures, graph upload data
+    /// still owns a copy of the pixel bytes after attachment.
+    pub fn from_borrowed_images(images: Vec<&'a ImageBuffer>) -> Self {
+        Self::with_images(images.into_iter().map(Cow::Borrowed).collect())
+    }
+
+    fn with_images(images: Vec<Cow<'a, ImageBuffer>>) -> Self {
         Self {
             images,
+            input_textures: None,
             maximum_iterations: 200,
             automatic_crop: true,
             crop_inset_fraction: 0.015,
@@ -564,6 +589,19 @@ impl MultifocusNode {
             sharpness: 1.0,
             enhance_contrast: false,
         }
+    }
+
+    /// Uses caller-imported graph textures for the images supplied to [`Self::new`].
+    ///
+    /// Each texture must contain the same RGBA8 pixels and extent as its corresponding CPU image.
+    /// CPU image color metadata is validated independently and inherited by the output. The CPU
+    /// images remain available for registration and crop preparation; the
+    /// supplied graph textures are reused for GPU warping and focus fusion instead of adding
+    /// static upload passes. The caller owns binding those textures at execution time, for
+    /// example through `GraphSession`.
+    pub fn with_input_textures(mut self, input_textures: Vec<TextureId>) -> Self {
+        self.input_textures = Some(input_textures);
+        self
     }
 
     /// Sets the maximum total similarity-refinement rounds for each registered frame.
@@ -609,7 +647,7 @@ impl MultifocusNode {
     }
 }
 
-impl GraphNode for MultifocusNode {
+impl GraphNode for MultifocusNode<'_> {
     type Output = MultifocusOutput;
     type Error = MultifocusError;
 
@@ -627,6 +665,20 @@ impl std::fmt::Display for MultifocusError {
                     "multifocus requires at least {minimum} frames, got {actual}"
                 )
             }
+            Self::InputTextureCount { expected, actual } => write!(
+                formatter,
+                "multifocus requires {expected} graph input textures, got {actual}"
+            ),
+            Self::InvalidInputTexture { index } => write!(
+                formatter,
+                "multifocus graph input texture {} must be a sampled single-layer RGBA8 image matching the source extent",
+                index + 1
+            ),
+            Self::DuplicateInputTexture { index } => write!(
+                formatter,
+                "multifocus graph input texture {} duplicates an earlier input",
+                index + 1
+            ),
             Self::InvalidImage { index, source } => {
                 write!(
                     formatter,
@@ -730,7 +782,7 @@ impl std::fmt::Display for MultifocusError {
 impl std::error::Error for MultifocusError {}
 
 fn attach_multifocus(
-    node: MultifocusNode,
+    node: MultifocusNode<'_>,
     graph: &mut RenderGraph,
 ) -> Result<MultifocusOutput, MultifocusError> {
     const TARGET_PROXY_WIDTH: u32 = 160;
@@ -741,6 +793,14 @@ fn attach_multifocus(
         return Err(MultifocusError::InputCount {
             minimum: 2,
             actual: node.images.len(),
+        });
+    }
+    if let Some(input_textures) = &node.input_textures
+        && input_textures.len() != node.images.len()
+    {
+        return Err(MultifocusError::InputTextureCount {
+            expected: node.images.len(),
+            actual: input_textures.len(),
         });
     }
     if node.maximum_iterations == 0 {
@@ -782,6 +842,26 @@ fn attach_multifocus(
         }
         if image.color != color {
             return Err(MultifocusError::MismatchedColor { index });
+        }
+    }
+    if let Some(input_textures) = &node.input_textures {
+        let expected_extent = Extent::new_2d(width, height);
+        for (index, &texture) in input_textures.iter().enumerate() {
+            if input_textures[..index].contains(&texture) {
+                return Err(MultifocusError::DuplicateInputTexture { index });
+            }
+            let desc = graph.texture_desc(texture).ok_or(MultifocusError::Graph(
+                GraphError::UnknownTexture { texture },
+            ))?;
+            if desc.dimension != ResourceDimension::D2
+                || desc.extent != expected_extent
+                || desc.format != PixelFormat::Rgba8
+                || !desc.usage.contains(TextureUsage::SAMPLED)
+                || desc.mip_levels != 1
+                || desc.array_layers != 1
+            {
+                return Err(MultifocusError::InvalidInputTexture { index });
+            }
         }
     }
 
@@ -890,18 +970,28 @@ fn attach_multifocus(
         .collect::<Vec<_>>();
     let preparation_duration = preparation_start.elapsed();
 
+    let input_textures = node.input_textures;
     let mut aligned = Vec::with_capacity(node.images.len());
-    for (image, warp) in node.images.into_iter().zip(&final_warps) {
-        let source = graph
-            .import_texture(TextureDesc::rgba8_2d(
-                width,
-                height,
-                TextureUsage::SAMPLED | TextureUsage::COPY_DST,
-            ))
-            .map_err(MultifocusError::Graph)?;
-        graph
-            .add_upload(source, image.pixels)
-            .map_err(MultifocusError::Graph)?;
+    for (index, (image, warp)) in node.images.into_iter().zip(&final_warps).enumerate() {
+        let source = if let Some(input_textures) = &input_textures {
+            input_textures[index]
+        } else {
+            let source = graph
+                .import_texture(TextureDesc::rgba8_2d(
+                    width,
+                    height,
+                    TextureUsage::SAMPLED | TextureUsage::COPY_DST,
+                ))
+                .map_err(MultifocusError::Graph)?;
+            let pixels = match image {
+                Cow::Owned(image) => image.pixels,
+                Cow::Borrowed(image) => image.pixels.clone(),
+            };
+            graph
+                .add_upload(source, pixels)
+                .map_err(MultifocusError::Graph)?;
+            source
+        };
         aligned.push(
             warp.add_to_graph_with_extent(graph, source, output_extent)
                 .map_err(MultifocusError::Graph)?,

@@ -1,7 +1,7 @@
-use motionforge_core::{Extent, PixelFormat, ResourceDimension, TextureDesc};
+use motionforge_core::{Extent, PixelFormat, ResourceDimension, Roi, TextureDesc};
 use motionforge_gpu::{
-    BufferId, HostTensorPayloadError, TensorConversionExecutionError, TensorConversionKind,
-    TensorDescriptorError, TensorId, TensorLayout, TextureId,
+    BufferId, GraphParameterError, HostTensorPayloadError, TensorConversionExecutionError,
+    TensorConversionKind, TensorDescriptorError, TensorId, TensorLayout, TextureId,
 };
 use std::{error::Error, fmt};
 
@@ -33,6 +33,15 @@ pub enum WgpuBackendError {
         expected: Extent,
         /// Requested copy extent.
         actual: Extent,
+    },
+    /// A regional texture readback extends beyond the declared source texture.
+    ReadbackRegionOutOfBounds {
+        /// Texture being copied.
+        texture: TextureId,
+        /// Requested source-image region.
+        region: Roi,
+        /// Declared source texture extent.
+        source_extent: Extent,
     },
     /// A readback size overflowed the host representation.
     ReadbackTooLarge { texture: TextureId },
@@ -69,6 +78,8 @@ pub enum WgpuBackendError {
     },
     /// The neutral conversion contract was invalid at the backend boundary.
     InvalidTensorConversion(TensorConversionExecutionError),
+    /// A frame-scoped graph parameter snapshot or pass slot is invalid.
+    GraphParameter(GraphParameterError),
     /// The host bridge received a tensor descriptor that cannot be represented by this backend.
     InvalidHostTensorDescriptor(TensorDescriptorError),
     /// A host tensor payload failed descriptor or byte-length validation.
@@ -192,6 +203,14 @@ impl fmt::Display for WgpuBackendError {
                 formatter,
                 "readback for texture {texture:?} requested {actual:?}, expected {expected:?}"
             ),
+            Self::ReadbackRegionOutOfBounds {
+                texture,
+                region,
+                source_extent,
+            } => write!(
+                formatter,
+                "readback region {region:?} for texture {texture:?} exceeds source extent {source_extent:?}"
+            ),
             Self::ReadbackTooLarge { texture } => {
                 write!(formatter, "readback for texture {texture:?} is too large")
             }
@@ -233,6 +252,9 @@ impl fmt::Display for WgpuBackendError {
                     formatter,
                     "invalid tensor conversion at wgpu boundary: {error}"
                 )
+            }
+            Self::GraphParameter(error) => {
+                write!(formatter, "invalid frame-scoped graph parameter: {error}")
             }
             Self::InvalidHostTensorDescriptor(error) => {
                 write!(formatter, "invalid host tensor descriptor: {error}")
@@ -340,6 +362,7 @@ impl Error for WgpuBackendError {
     fn source(&self) -> Option<&(dyn Error + 'static)> {
         match self {
             Self::InvalidTensorConversion(error) => Some(error),
+            Self::GraphParameter(error) => Some(error),
             Self::InvalidHostTensorDescriptor(error) => Some(error),
             Self::HostTensorPayload(error) => Some(error),
             _ => None,

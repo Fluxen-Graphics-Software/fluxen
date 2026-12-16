@@ -186,6 +186,9 @@ fn append_pixel(format: PixelFormat, pixel: [f32; 4], bytes: &mut Vec<u8>) {
                 bytes.extend_from_slice(&channel.to_le_bytes());
             }
         }
+        PixelFormat::R16Float | PixelFormat::R32Float => {
+            panic!("scalar formats are not RGBA object-marker fixtures")
+        }
     }
 }
 
@@ -255,6 +258,9 @@ fn decode_pixel(format: PixelFormat, bytes: &[u8]) -> [f32; 4] {
             let offset = channel * 4;
             f32::from_le_bytes(bytes[offset..offset + 4].try_into().unwrap())
         }),
+        PixelFormat::R16Float | PixelFormat::R32Float => {
+            panic!("scalar formats are not RGBA object-marker fixtures")
+        }
     }
 }
 

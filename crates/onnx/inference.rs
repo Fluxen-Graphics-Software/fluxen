@@ -12,7 +12,7 @@ use motionforge_gpu::{ExternalTensorBinding, GraphError, PassId, RenderGraph, Te
 pub use motionforge_gpu::{InferencePlacement, ProviderKind, ProviderPolicy};
 #[cfg(any(feature = "cuda", feature = "coreml"))]
 use ort::ep::ExecutionProvider;
-use ort::{session::Session, value::TensorRef as OrtTensorRef};
+use ort::{environment::Environment, session::Session, value::TensorRef as OrtTensorRef};
 use sha2::{Digest, Sha256};
 use std::{
     collections::HashMap,
@@ -173,6 +173,12 @@ impl CudaZeroCopyRuntime {
         }
         #[cfg(feature = "cuda")]
         {
+            let path = env::var_os("MOTIONFORGE_ONNX_RUNTIME").map(PathBuf::from);
+            runtime_environment(path.as_deref()).map_err(|error| {
+                CudaZeroCopyError::RuntimeUnavailable {
+                    message: error.to_string(),
+                }
+            })?;
             let available = ort::ep::CUDA::is_available().map_err(|error| {
                 CudaZeroCopyError::RuntimeUnavailable {
                     message: error.to_string(),
@@ -476,7 +482,9 @@ impl TensorBinding {
 /// Configuration for loading the runtime without downloading binaries.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct RuntimeConfig {
-    /// Optional path to `onnxruntime` when using the `load-dynamic` policy.
+    /// Optional path to the process-wide ONNX Runtime library.
+    ///
+    /// Explicit paths must identify a regular file and agree with any library already loaded.
     pub runtime_path: Option<PathBuf>,
     /// Provider selection policy.
     pub provider_policy: ProviderPolicy,
@@ -502,6 +510,118 @@ impl RuntimeConfig {
             provider_policy,
             require_runtime: env_truthy("MOTIONFORGE_REQUIRE_ONNX")?,
         })
+    }
+}
+
+struct RuntimeState {
+    library: Option<RuntimeLibrary>,
+    environment: Option<Environment>,
+}
+
+struct RuntimeLibrary {
+    canonical_path: Option<PathBuf>,
+}
+
+static RUNTIME_STATE: Mutex<RuntimeState> = Mutex::new(RuntimeState {
+    library: None,
+    environment: None,
+});
+
+fn runtime_environment(explicit_path: Option<&Path>) -> Result<Environment, InferenceError> {
+    let requested = explicit_path.map(canonical_runtime_path).transpose()?;
+    let mut state = RUNTIME_STATE.lock().map_err(runtime_unavailable)?;
+    if let (Some(requested), Some(loaded)) = (&requested, &state.library)
+        && loaded.canonical_path.as_ref() != Some(requested)
+    {
+        return Err(InferenceError::RuntimeLibraryConflict {
+            requested: requested.clone(),
+            loaded: loaded.canonical_path.clone(),
+        });
+    }
+    if let Some(environment) = &state.environment {
+        return Ok(environment.clone());
+    }
+
+    let builder = if state.library.is_some() {
+        ort::init()
+    } else {
+        let (path, canonical_path) = match requested {
+            Some(path) => (path.clone(), Some(path)),
+            None => discover_runtime_library(),
+        };
+        let builder = catch_runtime_error(|| ort::init_from(&path).map_err(runtime_unavailable))?;
+        // ORT pins its dynamic library before it builds the environment. A failed build
+        // may be retried, while the original library identity must remain fixed.
+        state.library = Some(RuntimeLibrary { canonical_path });
+        builder
+    };
+    let environment = catch_runtime_error(|| builder.build().map_err(runtime_unavailable))?;
+    // ORT allows only one environment build per process, even after all sessions drop.
+    state.environment = Some(environment.clone());
+    Ok(environment)
+}
+
+fn canonical_runtime_path(path: &Path) -> Result<PathBuf, InferenceError> {
+    let path = resolve_runtime_path(path);
+    let canonical = path.canonicalize().map_err(|error| {
+        runtime_unavailable(format!(
+            "could not resolve library {}: {error}",
+            path.display()
+        ))
+    })?;
+    if !canonical.is_file() {
+        return Err(runtime_unavailable(format!(
+            "library {} is not a regular file",
+            canonical.display()
+        )));
+    }
+    Ok(canonical)
+}
+
+fn discover_runtime_library() -> (PathBuf, Option<PathBuf>) {
+    let path = env::var("ORT_DYLIB_PATH")
+        .ok()
+        .filter(|path| !path.is_empty())
+        .unwrap_or_else(|| {
+            format!(
+                "{}onnxruntime{}",
+                env::consts::DLL_PREFIX,
+                env::consts::DLL_SUFFIX
+            )
+        });
+    let path = resolve_runtime_path(Path::new(&path));
+    if (path.is_absolute() || path.components().count() > 1)
+        && let Ok(canonical) = path.canonicalize()
+        && canonical.is_file()
+    {
+        return (canonical.clone(), Some(canonical));
+    }
+    (path, None)
+}
+
+fn resolve_runtime_path(path: &Path) -> PathBuf {
+    if path.is_relative()
+        && let Ok(executable) = env::current_exe()
+        && let Some(directory) = executable.parent()
+    {
+        let candidate = directory.join(path);
+        if candidate.exists() {
+            return candidate;
+        }
+    }
+    path.to_path_buf()
+}
+
+fn catch_runtime_error<T>(
+    operation: impl FnOnce() -> Result<T, InferenceError>,
+) -> Result<T, InferenceError> {
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(operation))
+        .map_err(|panic| runtime_unavailable(panic_message(panic)))?
+}
+
+fn runtime_unavailable(error: impl std::fmt::Display) -> InferenceError {
+    InferenceError::RuntimeUnavailable {
+        message: error.to_string(),
     }
 }
 
@@ -1115,7 +1235,6 @@ pub struct OnnxModel {
     capabilities: ProviderCapabilities,
     provider: ProviderKind,
     session: Mutex<Session>,
-    _environment: ort::environment::Environment,
 }
 
 impl std::fmt::Debug for OnnxModel {
@@ -1136,25 +1255,7 @@ impl OnnxModel {
             path: path.display().to_string(),
             message: error.to_string(),
         })?;
-        let environment =
-            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| match config.runtime_path {
-                Some(runtime_path) => ort::init_from(runtime_path)
-                    .map_err(|error| InferenceError::RuntimeUnavailable {
-                        message: error.to_string(),
-                    })?
-                    .build()
-                    .map_err(|error| InferenceError::RuntimeUnavailable {
-                        message: error.to_string(),
-                    }),
-                None => ort::init()
-                    .build()
-                    .map_err(|error| InferenceError::RuntimeUnavailable {
-                        message: error.to_string(),
-                    }),
-            }))
-            .map_err(|panic| InferenceError::RuntimeUnavailable {
-                message: panic_message(panic),
-            })??;
+        let environment = runtime_environment(config.runtime_path.as_deref())?;
         let available = advertised_providers(&config.provider_policy)?;
         let provider = resolve_provider(&config.provider_policy, &available).map_err(|error| {
             if matches!(
@@ -1254,7 +1355,6 @@ impl OnnxModel {
             capabilities: ProviderCapabilities::new(available),
             provider,
             session: Mutex::new(session),
-            _environment: environment,
         })
     }
 
@@ -2081,6 +2181,14 @@ pub enum InferenceError {
     ModelRead { path: String, message: String },
     #[error("ONNX Runtime is unavailable: {message}")]
     RuntimeUnavailable { message: String },
+    /// An explicit library path disagrees with the runtime already loaded in this process.
+    #[error("ONNX Runtime library {requested:?} conflicts with the process library {loaded:?}")]
+    RuntimeLibraryConflict {
+        /// Canonical path of the newly requested library.
+        requested: PathBuf,
+        /// Canonical path of the process library, when it could be resolved at discovery.
+        loaded: Option<PathBuf>,
+    },
     #[error("ONNX Runtime failed: {message}")]
     Runtime { message: String },
     #[error("CoreML support is disabled; enable the `coreml` feature")]

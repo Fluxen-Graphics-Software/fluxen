@@ -29,6 +29,14 @@ pub trait FrameStream {
     fn frame_rate(&self) -> Option<FrameRate> {
         None
     }
+
+    /// Returns the absolute presentation timestamp where the source ends, when known.
+    ///
+    /// The value uses the same seconds coordinate system as `FrameEnvelope::pts_seconds`.
+    /// Streams without reliable end metadata return `None`; callers must not infer it from EOF.
+    fn source_end_pts_seconds(&self) -> Option<f64> {
+        None
+    }
 }
 
 /// Decorates a frame stream with deterministic index/timestamp continuity tracking.
@@ -90,6 +98,10 @@ impl<S: FrameStream> FrameStream for TimelineStream<S> {
 
     fn frame_rate(&self) -> Option<FrameRate> {
         self.source.frame_rate()
+    }
+
+    fn source_end_pts_seconds(&self) -> Option<f64> {
+        self.source.source_end_pts_seconds()
     }
 }
 
@@ -190,5 +202,23 @@ mod tests {
             stream.last_continuity(),
             Some(FrameContinuity::Discontinuity { .. })
         ));
+    }
+
+    #[test]
+    fn timeline_stream_preserves_source_end_metadata() {
+        struct TimedStream;
+
+        impl FrameStream for TimedStream {
+            fn next_envelope(&mut self) -> Result<Option<FrameEnvelope>> {
+                Ok(None)
+            }
+
+            fn source_end_pts_seconds(&self) -> Option<f64> {
+                Some(3.25)
+            }
+        }
+
+        let stream = TimelineStream::new(TimedStream, None, 0.0).unwrap();
+        assert_eq!(stream.source_end_pts_seconds(), Some(3.25));
     }
 }

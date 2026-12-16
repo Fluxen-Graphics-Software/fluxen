@@ -19,7 +19,7 @@ void mf_command_buffer_commit(mf_handle command_buffer);
 void mf_command_buffer_wait(mf_handle command_buffer);
 int32_t mf_command_buffer_status(mf_handle command_buffer);
 mf_handle mf_texture_create(mf_handle device, uint32_t width, uint32_t height, uint32_t depth,
-                            uint32_t dimension, uint32_t format);
+                            uint32_t dimension, uint32_t format, uint32_t usage);
 mf_handle mf_buffer_create(mf_handle device, size_t size, const uint8_t* data);
 const uint8_t* mf_buffer_contents(mf_handle buffer);
 mf_handle mf_pipeline_create(mf_handle device, const char* source, size_t source_length,
@@ -28,6 +28,8 @@ bool mf_blit_upload(mf_handle command_buffer, mf_handle buffer, mf_handle textur
                     uint32_t width, uint32_t height, uint32_t depth, size_t bytes_per_pixel);
 bool mf_blit_readback(mf_handle command_buffer, mf_handle texture, mf_handle buffer,
                       uint32_t width, uint32_t height, uint32_t depth, size_t bytes_per_pixel);
+bool mf_blit_copy(mf_handle command_buffer, mf_handle source, mf_handle destination,
+                  uint32_t width, uint32_t height, uint32_t depth);
 mf_handle mf_compute_create(mf_handle command_buffer, mf_handle pipeline);
 void mf_compute_set_texture(mf_handle encoder, size_t index, mf_handle texture);
 void mf_compute_set_bytes(mf_handle encoder, size_t index, const uint8_t* data, size_t size);

@@ -19,6 +19,146 @@ use motionforge::{
 };
 use std::time::{SystemTime, UNIX_EPOCH};
 
+#[test]
+fn facade_frame_stream_exposes_absolute_source_end_pts() {
+    use motionforge::io::FrameStream as _;
+
+    struct TimedStream;
+
+    impl motionforge::io::FrameStream for TimedStream {
+        fn next_envelope(
+            &mut self,
+        ) -> motionforge::io::Result<Option<motionforge::io::FrameEnvelope>> {
+            Ok(None)
+        }
+
+        fn source_end_pts_seconds(&self) -> Option<f64> {
+            Some(5.5)
+        }
+    }
+
+    let stream = TimedStream;
+    assert_eq!(stream.source_end_pts_seconds(), Some(5.5));
+}
+
+#[test]
+fn facade_exposes_animatable_lens_flare_source_parameters_through_sobel() {
+    use motionforge::algorithms::{FlareElement, FlareSource};
+    use motionforge::graph::{GraphParameterType, OpticalFlareNode, Pass, SobelNode};
+
+    let flare = LensFlare::new(
+        FlareSource::new(0.625, 0.375).expect("source should be valid"),
+        vec![FlareElement::Glow {
+            radius: 0.24,
+            intensity: 0.8,
+            color: FlareColor::WARM_WHITE,
+        }],
+    )
+    .expect("flare should be valid");
+    let mut graph = RenderGraph::new();
+    let input = graph
+        .import_texture(TextureDesc::rgba8_2d(
+            17,
+            13,
+            TextureUsage::SAMPLED | TextureUsage::COPY_DST | TextureUsage::COPY_SRC,
+        ))
+        .unwrap();
+    let flare_output = graph
+        .attach(OpticalFlareNode::with_animatable_source(input, flare))
+        .unwrap();
+    let output = graph.attach(SobelNode::new(flare_output)).unwrap();
+
+    let slots = graph.parameters_for_output(output);
+    assert_eq!(
+        slots.len(),
+        2,
+        "only primary source X/Y should be animatable"
+    );
+    let x = slots
+        .iter()
+        .find(|slot| slot.name == "lens_flare.source.x")
+        .expect("source X slot should be exposed by the facade");
+    let y = slots
+        .iter()
+        .find(|slot| slot.name == "lens_flare.source.y")
+        .expect("source Y slot should be exposed by the facade");
+    for slot in [x, y] {
+        assert_eq!(slot.value_type, GraphParameterType::F32);
+        assert_eq!(slot.minimum(), 0.0);
+        assert_eq!(slot.maximum(), 1.0);
+        assert!(slot.unit.contains("normalized"));
+    }
+    assert_eq!(x.byte_offset, 0);
+    assert_eq!(y.byte_offset, 4);
+
+    let plan = graph.finish().unwrap();
+    assert_eq!(plan.passes().len(), 2, "animation adds no image pass");
+    let Pass::Compute(flare_pass) = &plan.passes()[0] else {
+        panic!("Lens Flare should lower to a compute pass");
+    };
+    assert_eq!(flare_pass.shader.as_str(), "motionforge.lens_flare");
+    assert_eq!(flare_pass.reads, vec![input]);
+    assert_eq!(flare_pass.writes, vec![flare_output]);
+    assert_eq!(flare_pass.workgroups, [2, 1, 1]);
+    let Pass::Compute(sobel_pass) = &plan.passes()[1] else {
+        panic!("Sobel should lower to a compute pass");
+    };
+    assert_eq!(sobel_pass.shader.as_str(), "motionforge.sobel.gradient");
+    assert_eq!(sobel_pass.reads, vec![flare_output]);
+    assert_eq!(sobel_pass.writes, vec![output]);
+
+    let multi_source_flare = LensFlare::new(
+        FlareSource::new(0.2, 0.2).unwrap(),
+        vec![FlareElement::Glow {
+            radius: 0.24,
+            intensity: 0.8,
+            color: FlareColor::WARM_WHITE,
+        }],
+    )
+    .unwrap()
+    .with_sources(
+        motionforge::FlareSourceSet::new(vec![
+            FlareSource::new(0.2, 0.2).unwrap(),
+            FlareSource::new(0.8, 0.8).unwrap(),
+        ])
+        .unwrap(),
+    );
+    let mut multi_graph = RenderGraph::new();
+    let multi_input = multi_graph
+        .import_texture(TextureDesc::rgba8_2d(
+            17,
+            13,
+            TextureUsage::SAMPLED | TextureUsage::COPY_DST | TextureUsage::COPY_SRC,
+        ))
+        .unwrap();
+    let multi_output = multi_graph
+        .attach(OpticalFlareNode::with_animatable_source(
+            multi_input,
+            multi_source_flare,
+        ))
+        .unwrap();
+    let multi_slots = multi_graph.parameters_for_output(multi_output);
+    assert_eq!(multi_slots.len(), 2);
+    assert_eq!(
+        multi_slots
+            .iter()
+            .find(|slot| slot.name == "lens_flare.source.x")
+            .unwrap()
+            .byte_offset,
+        16,
+        "multi-source coordinates begin after the existing 16-byte header"
+    );
+    assert_eq!(
+        multi_slots
+            .iter()
+            .find(|slot| slot.name == "lens_flare.source.y")
+            .unwrap()
+            .byte_offset,
+        20,
+        "the second coordinate follows the primary source X field"
+    );
+}
+
 const COPY_SHADER: &str = "test shader source";
 
 #[test]
@@ -501,7 +641,8 @@ fn facade_exposes_stabilization_as_a_graph_effect() {
         | motionforge::Pass::BufferCompute(_)
         | motionforge::Pass::IndirectBufferCompute(_)
         | motionforge::Pass::MixedCompute(_)
-        | motionforge::Pass::ExternalInference(_) => {
+        | motionforge::Pass::ExternalInference(_)
+        | motionforge::Pass::CopyTexture { .. } => {
             panic!("stabilization must emit a compute pass")
         }
     }
@@ -529,10 +670,10 @@ fn facade_blend_supports_a_reusable_alpha_mask() {
         .unwrap();
     let plan = graph.finish().unwrap();
     assert_ne!(output, foreground);
-    assert_eq!(plan.passes().len(), 2);
+    assert_eq!(plan.passes().len(), 1);
     assert!(
         plan.shader_sources()
-            .any(|(id, _)| id.as_str() == "motionforge.apply-mask")
+            .any(|(id, _)| id.as_str() == "motionforge.blend")
     );
 }
 

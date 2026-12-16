@@ -145,7 +145,7 @@ API.
 | --- | --- |
 | Color | Levels, exposure, gamma, curves, lift/gamma/gain, white balance, saturation, vibrance, hue rotation, LUT3D, HDR transfer functions and profiles |
 | Image effects | Gaussian blur, Sobel, sharpen, affine/bilinear/projective warp, rolling-shutter correction |
-| Multi-image graph nodes | `MultifocusNode` for focus stacks, `PanoramaNode` for unordered translation-only captures, and `BlendNode` for independent image layers |
+| Multi-image graph nodes | `ShuffleNode` for RGBA channel routing, `MultifocusNode` for focus stacks, `PanoramaNode` for unordered translation-only captures, and `BlendNode` for independent image layers |
 | Object markers | GPU object selection, mask cleanup, distance fields, marker generation, watershed labels and contour output |
 | Temporal processing | Temporal blend, denoise, deflicker, interpolation contracts, stabilization, motion estimation, frame history and scheduling |
 | Compositing | Photoshop-style blend modes, opacity, alpha modes, masks and layer-oriented graph operations |
@@ -277,6 +277,7 @@ The suite covers:
 
 - blur, Sobel, custom WGSL, warping and 3D volume processing;
 - 15-image multifocus, shuffled nine-image panorama, and GPU Object Marker segmentation;
+- GPU channel Shuffle with two named synchronized image inputs;
 - professional color management, curves, LUTs and post-correction;
 - temporal blend, denoise, interpolation and rolling-shutter references;
 - Photoshop-style compositing and optical flares;
@@ -305,7 +306,7 @@ nix develop --command cargo build -p motionforge-cli --bin mforge
 nix develop --command cargo run -p motionforge-cli -- filters
 ```
 
-The current video and image-sequence commands support Gaussian Blur and Sobel:
+The legacy video and image-sequence commands support Gaussian Blur and Sobel:
 
 ```sh
 nix develop --command cargo run -p motionforge-cli -- video input.mp4 cache/stem \
@@ -314,6 +315,63 @@ nix develop --command cargo run -p motionforge-cli -- video input.mp4 cache/stem
 
 `mforge --help` lists the available commands. The filter catalogue lists only operations that this
 CLI build can currently execute.
+
+### Interactive node editor
+
+Run `mforge` in an interactive terminal to open the node editor. Non-interactive invocations keep
+printing help. Open a saved graph and bind its invocation-local media paths like this:
+
+```sh
+mforge tui graph.mfg -i base='frames/frame-%03d.png'
+```
+
+The editor can also start with a blank graph. Press `i` and enter `LABEL=PATH` to add a source.
+Use `n`, `e`, `h`, or `b` to add Gaussian Blur, Sobel, Shuffle, or Blend. New nodes connect to the selected
+node output or selected source. The canvas can edit Blur radius, sigma, Blend mode/opacity, and matte fit/offset, rename output
+labels, select mapped outputs, arrange nodes, and save the graph. Only operations listed by
+`mforge filters` are available as executable nodes.
+
+Mouse controls drag nodes and connect an output socket to an input socket. Keyboard controls are
+shown in the footer: Tab selects nodes, arrow keys move the selection, `o` selects an output,
+`1`/`2`/`3` select an input, `B` cycles Blend mode, `F` cycles matte fit, uppercase `I/J/K/L` move the matte one output pixel, `[`/`]` adjust Blur radius or Blend opacity, `c` connects, `r` reconnects, `x` disconnects, `d` deletes a removable
+node, `m` toggles its output map, `l` renames its output, `z`/`y` undo and redo, and `v` validates
+the graph. `p` previews the selected node output; the viewer shows a full-frame half-block image
+from the first input frame, and `Esc` returns to the canvas. Preview execution uses the production
+`RenderGraph`/`GraphSession` path and includes unsaved edits. Multi-input video preview uses the
+same primary-PTS sampler and default-clear policy as headless rendering; numbered sequences retain
+their lockstep rules. `w` saves; `S` saves to a path; `F5` runs the
+current graph without saving; `F6` requests cooperative cancellation; `q` exits. On Blend nodes, `B`
+cycles the supported standalone blend modes, `F` cycles matte fit, uppercase `I/J/K/L` move the matte,
+and `[`/`]` adjust opacity in 0.05 steps. An optional third input supplies the matte. The editor
+supports image alpha and grayscale coverage, and the CLI also accepts categorical label mattes.
+The mouse wheel pans and `+`/`-` changes zoom.
+
+Graph semantics and stable node IDs are saved in `.mfg`; node positions and viewport are saved
+beside it in `.mfg.ui.json`. Input file paths remain invocation-local and are not stored. Editing,
+layout, and validation do not initialize a GPU. For an interactive render, press `F5` and enter a
+video path such as `output.mp4` or a new directory for a numbered PNG sequence. Sequence output is
+published as a whole directory and an existing target directory is rejected without modification.
+Video output is staged beside its destination and published after successful encoding. `F6` stops
+new frame submissions, drains GPU work already in flight, and removes staged output; it cannot
+interrupt an active GPU dispatch. The status header shows processed frame count and elapsed wall
+time, not per-node GPU timing. After a run, the TUI keeps a one-shot result summary with outcome,
+completed/known-total frames, and end-to-end host elapsed time. Press `R` to explicitly save a
+versioned JSON report. It contains those run facts and a structural graph summary (source count,
+node count, built-in operation names); paths, labels, parameters, media metadata, and raw error text
+are omitted. The report includes measured stages, adapter identity, and resource counters
+when available. Unavailable measurements are `null`. Saving requires a new destination.
+
+The equivalent headless filtergraph command remains available:
+
+```sh
+mforge --filter-complex-file graph.mfg -i base='frames/frame-%03d.png' \
+  --fps 25/1 -o 'output/frame-%03d.png'
+```
+
+The TUI can execute its current unsaved graph through the same production graph runner as the
+headless command and preview the selected intermediate output. The viewer supports Unicode half
+blocks and optional terminal graphics protocols. The [CLI guide](docs/cli.md) documents Viewer
+controls, run reports, and repeatable benchmark history.
 
 The root filtergraph options parse and validate a graph without opening its inputs or starting a
 backend when `--print-graph` is selected. The graph form accepts named inputs, FFmpeg-style chains,
@@ -326,12 +384,141 @@ nix develop --command cargo run -p motionforge-cli -- \
   -map '[edges]' --print-graph
 ```
 
-An omitted intermediate label in an FFmpeg comma chain is generated in source order using the
+The filtergraph supports GPU layer blending with `[background][foreground]blend=mode=screen:opacity=0.8[out]`.
+Add an optional RGBA8 alpha matte as the third input. Its extent may differ from the layers:
+
+```sh
+mforge -i base='base-%03d.png' -i foreground='foreground-%03d.png' \
+  -i matte='matte-%03d.png' --fps 25/1 \
+  -filter-complex '[base][foreground][matte]blend=mode=screen:opacity=0.8[out]' \
+  -map '[out]' -o 'composite-%03d.png'
+```
+
+The matte's alpha channel multiplies foreground alpha; its RGB channels are ignored. Blend accepts
+synchronized RGBA8 numbered sequences and explicitly marked still images, and composes with other
+graph operations. Base and foreground must match in size, while each input keeps a stable size across
+frames. `mask-fit` supports `native`
+(1:1, centered), `contain` (preserve the full matte), `cover` (preserve aspect ratio and crop), and
+`stretch`; all are centered before signed integer `mask-x`/`mask-y` offsets are applied in output
+pixels. Sampling is bilinear at pixel centers and contributes zero alpha outside the matte. `native`
+with zero offset is the default and preserves same-size behavior. For example:
+
+```sh
+mforge -i base='base-%03d.png' -i foreground='foreground-%03d.png' \
+  -i matte='matte-%03d.png' --fps 25/1 \
+  -filter-complex '[base][foreground][matte]blend=mode=screen:mask-fit=contain:mask-x=40:mask-y=-12[out]' \
+  -map '[out]' -o 'composite-%03d.png'
+```
+
+Mark a single-image secondary input with `still:` to broadcast it over a moving primary source. The
+primary video or numbered sequence determines output timing and length; stillness is never inferred
+from a one-frame video. The prefix currently accepts PNG, JPEG, TIFF, BMP, and WebP stills that decode
+to exactly one RGBA8 frame. For example, use a still overlay or a still matte:
+
+```sh
+mforge -i base='shot.mp4' -i foreground=still:overlay.png \
+  -filter-complex '[base][foreground]blend=mode=screen:opacity=0.8[out]' \
+  -map '[out]' -o 'composite-%03d.png'
+
+mforge -i base='shot.mp4' -i foreground='foreground-%03d.png' \
+  -i matte=still:matte.png \
+  -filter-complex '[base][foreground][matte]blend=mode=screen:mask-fit=contain[out]' \
+  -map '[out]' -o 'masked-%03d.png'
+```
+
+Multiple moving video inputs are aligned by absolute presentation timestamps (PTS). The primary
+input sets output timing; each secondary selects its latest frame at or before the primary PTS.
+Before the secondary's first frame and at or after its declared end, the default `clear` policy
+supplies transparent RGBA pixels (so a matte contributes zero). Numbered sequences retain their
+existing lockstep frame-count/index/PTS contract, and video cannot be mixed with a moving sequence
+in one synchronized graph. The standalone CLI does not expose the library's group-only
+`PassThrough` mode.
+
+Choose a secondary video's out-of-range behavior with a repeatable `--input-policy label=policy`:
+
+```sh
+mforge -i base='shot.mp4' -i foreground='foreground.mp4' --input-policy foreground=hold -filter-complex '[base][foreground]blend=mode=screen[out]' -map '[out]' -o 'composite-%03d.png'
+```
+
+Policies are `clear` (default), `hold` (extend the first/last decoded frame), `loop` (repeat the
+secondary interval `[first PTS, end PTS)`; before its first PTS, it clears), and `trim` (stop primary
+rendering at the earliest trimmed secondary end). `hold` can operate without reliable end metadata;
+`clear`, `loop`, and `trim` require the decoder to report an exact source end PTS. This metadata may
+be unavailable for cached inputs and multi-stream files whose audio duration exceeds the video duration; those policies
+fail before creating output rather than guessing from EOF or frame rate. Decoded video frames must
+have finite, strictly increasing PTS. Multiple moving video inputs share the primary's absolute PTS
+timeline; there is no implicit start-time normalization. The primary must be CFR at its resolved
+output rate because this CLI path writes CFR video/sequence outputs; irregular primary PTS are
+rejected and VFR primary output is not supported yet. VFR secondary inputs are supported.
+Compact syntax is also accepted as `blend=mode:screen,opacity:0.8`; printed and saved graph bodies
+use the canonical FFmpeg-style `key=value` form. Opacity defaults to `1` when omitted.
+
+The filtergraph also supports Nuke-style RGBA Shuffle routing from one or two ordered image inputs,
+including black and white constants. One-input Shuffle and multi-input Shuffle over synchronized,
+same-rate numbered PNG sequences execute on the GPU through `RenderGraph` and `GraphSession`:
+
+```sh
+mforge -i base='base-%03d.png' -i detail='detail-%03d.png' \
+  --fps 25/1 \
+  -filter-complex '[base][detail]shuffle=red=secondary.blue:green=primary.alpha:blue=black:alpha=white[out]' \
+  -map '[out]' -o shuffled-%03d.png
+```
+
+For multi-input sequence execution, bind both inputs to numbered PNG patterns with the same frame
+count. Moving videos use the PTS synchronization and `--input-policy` rules above.
+
+Single-input Gaussian Blur and Sobel filtergraphs also execute through `RenderGraph` and a reusable
+`GraphSession`. For example, process a numbered PNG sequence and write another sequence:
+
+```sh
+nix develop --command cargo run -p motionforge-cli -- \
+  -i base='examples/blur/input/frame-%03d.png' --fps 25/1 \
+  -vf 'blur=radius=3:sigma=1.2,sobel' -map '[out]' \
+  -o '/tmp/mforge-%03d.png'
+```
+
+The CLI also exposes composable `exposure=stops=…` and deterministic Exposure keyframes through
+`--animation` sidecars or repeatable `--keyframe` options. See the [CLI guide](docs/cli.md) for the
+schema, interpolation, time domains, and runnable example.
+
+Long graphs can be stored in a `.mfg` file and run with fresh per-invocation source paths. Versioned
+documents keep stable node IDs and default output maps in a metadata comment while leaving the
+FFmpeg-style body readable. Input paths are never saved. Legacy graph text without a metadata
+header is accepted; if it has no `-map`, terminal graph outputs are inferred in body order.
+
+```text
+# mforge-document: {"schema_version":1,"inputs":["base"],"nodes":[{"id":"blur-node","output":"soft"}],"outputs":["soft"]}
+[base]blur=radius=3:sigma=1.2[soft]
+```
+
+```sh
+mforge --filter-complex-file graph.mfg -i base='frames-%03d.png' \
+  --fps 25/1 -o '/tmp/soft-%03d.png'
+```
+
+The saved `outputs` are used by default; repeat `-map '[label]'` to override them for one run.
+`--filter-complex-file -` reads the graph document from standard input. Loading requires one `-i`
+binding for each declared input label, in the same order.
+
+Pair each `-map` with an `-o` path in declaration order. Inputs containing an FFmpeg
+`%` sequence pattern are read as numbered image sequences; other unprefixed inputs are treated as
+video. Prefix a secondary still path with `still:` to broadcast it across the primary moving source.
+Use `--fps`/`-r` to declare the rate of numbered sequence inputs (default `25/1`; video inputs ignore
+this option). Multiple moving sequence inputs require matching frame counts and synchronized indices/PTS;
+multiple moving video inputs synchronize by absolute PTS using the primary clock. The existing Blend
+matte-only extent exception still applies. Timestamp-synchronized graph output is staged, so a PTS,
+decode, or cancellation failure does not publish a partial result. Sequence frame counts are checked
+before rendering. Outputs containing a `%` pattern are numbered PNG sequences. A bare `.png`
+path accepts exactly one frame. Video paths select the corresponding video container.
+Use `--dry-run` to inspect resolved destinations and the logical plan without writing artifacts.
+
+An omitted intermediate link label in an FFmpeg comma chain is generated in source order using the
 `node-NNNN.image` form. Generation skips bracketed labels already present in the expression, input
-labels, and maps; these labels are parse-time names rather than persistent IDs across graph edits.
+labels, and maps. Link labels describe connections in the readable graph body; versioned `.mfg`
+documents store separate stable node IDs in the metadata header.
 The `Mapped outputs` summary follows the graph text and lists outputs in `-map` order. The summary
-is CLI output metadata, not part of the graph syntax. This mode is for graph inspection; it does not
-render the graph.
+is CLI output metadata, not part of the graph syntax. `--print-graph` parses and validates without
+opening inputs or starting a GPU backend; it does not render the graph.
 
 ## Architecture
 
@@ -377,7 +564,9 @@ nix develop --command make ci
 
 - `cargo fmt --all -- --check` to enforce formatting;
 - workspace Clippy with warnings denied;
-- all workspace tests and targets;
+- unit and integration tests for all non-example workspace crates and targets; example binaries are
+  validated by the separate example-quality gate because their Cargo test harnesses contain no
+  tests;
 - `make examples-quality` for runnable examples and decoded-pixel assertions;
 - `make check-external-consumer` to verify that a fresh downstream crate can use the public
   `motionforge` facade.
@@ -402,11 +591,14 @@ nix develop --command make test-gpu-required
 This target sets `MOTIONFORGE_REQUIRE_GPU=1` for the wgpu crate tests. The variable makes GPU
 availability mandatory: a missing adapter or skipped required execution fails the gate. Set the
 target backend when the test needs a specific adapter, for example `WGPU_BACKEND=metal` on macOS.
-For required GPU coverage across the whole workspace, run:
+For required GPU coverage across workspace tests, run:
 
 ```sh
 nix develop --command env MOTIONFORGE_REQUIRE_GPU=1 make test
 ```
+
+Run `make examples-quality` as well to execute all example binaries and verify their decoded-pixel
+behavior; `make ci` runs both gates.
 
 FFmpeg, codec, platform, and ONNX Runtime prerequisites apply to their respective tests. Set
 `MOTIONFORGE_REQUIRE_ONNX=1` when ONNX Runtime execution is mandatory; otherwise report unavailable

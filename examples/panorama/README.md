@@ -21,12 +21,16 @@ observable. Regenerate fixtures with `python3 examples/panorama/generate_fixture
 Run with:
 
 ```sh
-cargo run -p motionforge-examples --bin panorama
+cargo build -p motionforge-cli
+MFORGE_BIN=target/debug/mforge cargo run -p motionforge-examples --bin panorama
 ```
 
 The output is `examples/panorama/output/frame-001.png`. `make examples-quality` compares decoded
 output pixels with an independent weighted RGBA CPU oracle, checks four exclusive markers, and
-checks all six overlap seams.
+checks all six overlap seams. The example also invokes `mforge` with the nine shuffled captures as
+still inputs, composes the same graph-native Panorama operation with Sobel, and writes one frame to
+`examples/panorama/cli-output/`. The verifier checks that decoded CLI result against the CPU Sobel
+reference; both generated output directories are ignored.
 
 `PanoramaNode::new(Vec<TextureId>)` accepts any runtime number of same-size RGBA8 captures, subject
 to the quadratic all-pairs registration cost and graph/backend memory limits. Registration is

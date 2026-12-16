@@ -1,25 +1,215 @@
 //! Canonical graph-level compositing helpers.
 
 use motionforge_algorithms::{
-    AffineWarp, BilinearTranslationWarp, Blend, BrightnessContrast, ColorConversion, ColorGrade,
-    Curves, Deflicker, Exposure, Gamma, GaussianBlur, HueRotate, LensFlare, Levels, LiftGammaGain,
-    Lut3d, MorphologyConfig, MorphologyOperation, MorphologyTransform, ProjectiveWarp, Saturation,
-    Sharpen, TranslationWarp, Vibrance, WhiteBalance,
+    AffineWarp, BilinearTranslationWarp, Blend, BlendMaskFit, Bloom, BrightnessContrast,
+    ChannelShuffle, ColorConversion, ColorGrade, Curves, Deflicker, Exposure, Gamma, GaussianBlur,
+    Glow, HueRotate, LensFlare, Levels, LiftGammaGain, Lut3d, MorphologyConfig,
+    MorphologyOperation, MorphologyTransform, ProjectiveWarp, RgbaChannel, SHUFFLE_DUAL_WGSL,
+    SHUFFLE_WGSL, Saturation, Sharpen, ShuffleError, ShuffleSource, TranslationWarp, Vibrance,
+    WhiteBalance,
 };
-use motionforge_core::{Extent, ResourceDimension, TensorLayout};
+use motionforge_core::{Extent, ResourceDimension, TensorLayout, TextureUsage};
 use motionforge_fx::{
-    AffineWarpEffect, BilinearTranslationWarpEffect, BlendEffect, BrightnessContrastEffect,
-    ColorGradeEffect, CurvesEffect, DeflickerEffect, EffectChain, EffectContext, EffectError,
-    EffectNode, ExposureEffect, FrameInterpolationEffect, GammaEffect, GaussianBlurEffect,
-    HueRotateEffect, LensFlareEffect, LevelsEffect, LiftGammaGainEffect, Lut3dEffect,
-    MorphologyEffect, ProjectiveWarpEffect, SaturationEffect, ShaderEffect, SharpenEffect,
-    SobelEffect, TranslationWarpEffect, VibranceEffect, WhiteBalanceEffect,
+    AffineWarpEffect, BilinearTranslationWarpEffect, BlendEffect, BloomEffect,
+    BrightnessContrastEffect, ColorGradeEffect, CurvesEffect, DeflickerEffect, EffectChain,
+    EffectContext, EffectError, EffectNode, ExposureEffect, FrameInterpolationEffect, GammaEffect,
+    GaussianBlurEffect, GlowEffect, HueRotateEffect, LensFlareEffect, LevelsEffect,
+    LiftGammaGainEffect, Lut3dEffect, MorphologyEffect, ProjectiveWarpEffect, SaturationEffect,
+    ShaderEffect, SharpenEffect, SobelEffect, TranslationWarpEffect, VibranceEffect,
+    WhiteBalanceEffect,
 };
 use motionforge_gpu::{
-    GraphError, GraphNode, RenderGraph, ScalarType, TensorConversionKind, TensorConversionPass,
-    TensorConversionPlacement, TensorDescriptor, TensorDescriptorError, TensorId, TensorMemory,
-    TensorResource, TensorShape, TextureId,
+    ComputePass, GraphError, GraphNode, RenderGraph, ScalarType, ShaderId, TensorConversionKind,
+    TensorConversionPass, TensorConversionPlacement, TensorDescriptor, TensorDescriptorError,
+    TensorId, TensorMemory, TensorResource, TensorShape, TextureId,
 };
+
+/// A graph operation that routes four RGBA8 output channels from one or two image inputs.
+pub struct ShuffleNode {
+    primary: TextureId,
+    secondary: Option<TextureId>,
+    config: ChannelShuffle,
+}
+
+/// Materializes a compatible texture into an independent graph resource using a native copy pass.
+pub struct TextureCopyNode {
+    source: TextureId,
+}
+
+impl TextureCopyNode {
+    /// Creates a graph copy operation for `source`.
+    pub const fn new(source: TextureId) -> Self {
+        Self { source }
+    }
+}
+
+impl GraphNode for TextureCopyNode {
+    type Output = TextureId;
+    type Error = GraphError;
+
+    fn attach(self, graph: &mut RenderGraph) -> Result<Self::Output, Self::Error> {
+        let mut descriptor = graph
+            .texture_desc(self.source)
+            .ok_or(GraphError::UnknownTexture {
+                texture: self.source,
+            })?;
+        if !descriptor.usage.contains(TextureUsage::COPY_SRC) {
+            return Err(GraphError::MissingTextureUsage {
+                texture: self.source,
+                required: TextureUsage::COPY_SRC,
+            });
+        }
+        descriptor.usage |= TextureUsage::COPY_DST | TextureUsage::COPY_SRC;
+        let destination = if let Some(mut image) = graph.image_desc(self.source).cloned() {
+            image.texture = descriptor;
+            graph.create_image(image)?
+        } else {
+            graph.create_texture(descriptor)?
+        };
+        graph.add_texture_copy(self.source, destination)?;
+        Ok(destination)
+    }
+}
+
+impl ShuffleNode {
+    /// Creates a channel mapping from a primary input image.
+    pub const fn new(primary: TextureId, config: ChannelShuffle) -> Self {
+        Self {
+            primary,
+            secondary: None,
+            config,
+        }
+    }
+
+    /// Supplies a second image for output channels configured with `Secondary` selectors.
+    pub const fn with_secondary(mut self, secondary: TextureId) -> Self {
+        self.secondary = Some(secondary);
+        self
+    }
+}
+
+impl GraphNode for ShuffleNode {
+    type Output = TextureId;
+    type Error = ShuffleError;
+
+    fn attach(self, graph: &mut RenderGraph) -> Result<Self::Output, Self::Error> {
+        let primary_desc = graph
+            .texture_desc(self.primary)
+            .ok_or(GraphError::UnknownTexture {
+                texture: self.primary,
+            })?;
+        validate_shuffle_texture(self.primary, primary_desc)?;
+        if primary_desc.dimension != ResourceDimension::D2 {
+            return Err(ShuffleError::UnsupportedDimension {
+                texture: self.primary,
+            });
+        }
+        let reads_secondary = self.config.uses_secondary();
+        let secondary_desc = if reads_secondary {
+            let secondary = self.secondary.ok_or(ShuffleError::MissingSecondaryInput)?;
+            let descriptor = graph
+                .texture_desc(secondary)
+                .ok_or(GraphError::UnknownTexture { texture: secondary })?;
+            validate_shuffle_texture(secondary, descriptor)?;
+            if descriptor.dimension != ResourceDimension::D2 {
+                return Err(ShuffleError::UnsupportedDimension { texture: secondary });
+            }
+            if descriptor.extent != primary_desc.extent {
+                return Err(ShuffleError::ExtentMismatch {
+                    primary: primary_desc.extent,
+                    secondary: descriptor.extent,
+                });
+            }
+            Some((secondary, descriptor))
+        } else {
+            None
+        };
+        let selectors = [
+            RgbaChannel::Red,
+            RgbaChannel::Green,
+            RgbaChannel::Blue,
+            RgbaChannel::Alpha,
+        ]
+        .map(|channel| match self.config.source_for(channel) {
+            ShuffleSource::Primary(channel) => match channel {
+                RgbaChannel::Red => 0_u32,
+                RgbaChannel::Green => 1,
+                RgbaChannel::Blue => 2,
+                RgbaChannel::Alpha => 3,
+            },
+            ShuffleSource::Secondary(channel) => {
+                4_u32
+                    + match channel {
+                        RgbaChannel::Red => 0_u32,
+                        RgbaChannel::Green => 1,
+                        RgbaChannel::Blue => 2,
+                        RgbaChannel::Alpha => 3,
+                    }
+            }
+            ShuffleSource::Black => 8,
+            ShuffleSource::White => 9,
+        });
+        let mut output_desc = primary_desc;
+        output_desc.usage |= TextureUsage::SAMPLED | TextureUsage::STORAGE | TextureUsage::COPY_SRC;
+        let output = if let Some(mut image) = graph.image_desc(self.primary).cloned() {
+            image.texture = output_desc;
+            graph.create_image(image)?
+        } else {
+            graph.create_texture(output_desc)?
+        };
+        let mut parameters = Vec::with_capacity(16);
+        for selector in selectors {
+            parameters.extend_from_slice(&selector.to_le_bytes());
+        }
+        let (shader, source, reads) = if let Some((secondary, _)) = secondary_desc {
+            (
+                "motionforge.shuffle.dual",
+                SHUFFLE_DUAL_WGSL,
+                vec![self.primary, secondary],
+            )
+        } else {
+            (
+                "motionforge.shuffle.single",
+                SHUFFLE_WGSL,
+                vec![self.primary],
+            )
+        };
+        graph.register_wgsl(ShaderId::new(shader), source)?;
+        graph.add_compute_pass(ComputePass {
+            label: "shuffle.rgba8".to_owned(),
+            shader: ShaderId::new(shader),
+            reads,
+            writes: vec![output],
+            workgroups: [
+                primary_desc.extent.width.div_ceil(16),
+                primary_desc.extent.height.div_ceil(16),
+                1,
+            ],
+            parameters,
+        })?;
+        Ok(output)
+    }
+}
+
+fn validate_shuffle_texture(
+    texture: TextureId,
+    descriptor: motionforge_core::TextureDesc,
+) -> Result<(), ShuffleError> {
+    if descriptor.format != motionforge_core::PixelFormat::Rgba8 {
+        return Err(ShuffleError::UnsupportedFormat {
+            texture,
+            format: descriptor.format,
+        });
+    }
+    if !descriptor.usage.contains(TextureUsage::SAMPLED) {
+        return Err(GraphError::MissingTextureUsage {
+            texture,
+            required: TextureUsage::SAMPLED,
+        }
+        .into());
+    }
+    Ok(())
+}
 
 /// A two-input layer-compositing operation for [`crate::graph::RenderGraph`].
 ///
@@ -31,6 +221,8 @@ pub struct BlendNode {
     background: TextureId,
     foreground: TextureId,
     mask: Option<TextureId>,
+    mask_fit: BlendMaskFit,
+    mask_offset: [i32; 2],
     config: Blend,
 }
 
@@ -502,6 +694,20 @@ define_unary_effect_node!(
     GaussianBlur
 );
 
+define_unary_effect_node!(
+    /// An sRGB RGBA8 glow with a separable Gaussian halo and preserved source coverage.
+    GlowNode,
+    GlowEffect,
+    Glow
+);
+
+define_unary_effect_node!(
+    /// An sRGB RGBA8 highlight bloom with a multiscale halo and preserved source coverage.
+    BloomNode,
+    BloomEffect,
+    Bloom
+);
+
 /// A graph node for the existing Sobel edge-gradient effect.
 pub struct SobelNode {
     inner: UnaryEffectNode<SobelEffect>,
@@ -681,12 +887,57 @@ define_unary_effect_node!(
     ProjectiveWarp
 );
 
-define_unary_effect_node!(
-    /// A graph node for exposure adjustment.
-    ExposureNode,
-    ExposureEffect,
-    Exposure
-);
+/// A graph node for exposure adjustment.
+pub struct ExposureNode {
+    input: TextureId,
+    effect: ExposureEffect,
+    animatable_stops: bool,
+}
+
+impl ExposureNode {
+    /// Creates a statically configured exposure node.
+    pub const fn new(input: TextureId, config: Exposure) -> Self {
+        Self {
+            input,
+            effect: ExposureEffect::new(config),
+            animatable_stops: false,
+        }
+    }
+
+    /// Creates an exposure node whose stops can vary on each graph frame submission.
+    pub const fn with_animatable_stops(input: TextureId, config: Exposure) -> Self {
+        Self {
+            input,
+            effect: ExposureEffect::new(config),
+            animatable_stops: true,
+        }
+    }
+
+    /// Creates the node from a configured exposure effect.
+    pub const fn from_effect(input: TextureId, effect: ExposureEffect) -> Self {
+        Self {
+            input,
+            effect,
+            animatable_stops: false,
+        }
+    }
+}
+
+impl GraphNode for ExposureNode {
+    type Output = TextureId;
+    type Error = EffectError;
+
+    fn attach(self, graph: &mut RenderGraph) -> Result<Self::Output, Self::Error> {
+        let mut context = EffectContext::new(graph);
+        if self.animatable_stops {
+            let mut effect = self.effect;
+            effect.build_animatable_stops(&mut context, self.input)
+        } else {
+            let mut effect = self.effect;
+            effect.build(&mut context, self.input)
+        }
+    }
+}
 
 define_unary_effect_node!(
     /// A graph node for brightness and contrast adjustment.
@@ -751,12 +1002,42 @@ define_unary_effect_node!(
     Lut3d
 );
 
-define_unary_effect_node!(
-    /// A graph node for a procedural optical flare.
-    OpticalFlareNode,
-    LensFlareEffect,
-    LensFlare
-);
+/// A graph node for a procedural optical flare.
+pub struct OpticalFlareNode {
+    inner: UnaryEffectNode<LensFlareEffect>,
+}
+
+impl OpticalFlareNode {
+    /// Creates a static Lens Flare node from a validated scene.
+    pub const fn new(input: TextureId, scene: LensFlare) -> Self {
+        Self::from_effect(input, LensFlareEffect::new(scene))
+    }
+
+    /// Creates a Lens Flare node whose primary source coordinates vary per frame submission.
+    ///
+    /// The graph declares `lens_flare.source.x` and `lens_flare.source.y` scalar parameters on
+    /// the existing Lens Flare pass. Callers update them through `GraphSession` parameter
+    /// snapshots. Additional configured sources remain static.
+    pub const fn with_animatable_source(input: TextureId, scene: LensFlare) -> Self {
+        Self::from_effect(input, LensFlareEffect::new(scene).with_animatable_source())
+    }
+
+    /// Creates a Lens Flare node from a fully configured effect.
+    pub const fn from_effect(input: TextureId, effect: LensFlareEffect) -> Self {
+        Self {
+            inner: UnaryEffectNode::new(input, effect),
+        }
+    }
+}
+
+impl GraphNode for OpticalFlareNode {
+    type Output = TextureId;
+    type Error = EffectError;
+
+    fn attach(self, graph: &mut RenderGraph) -> Result<Self::Output, Self::Error> {
+        self.inner.attach(graph)
+    }
+}
 
 /// A graph node for host-measured deflicker correction.
 pub struct DeflickerNode {
@@ -854,6 +1135,8 @@ impl BlendNode {
             background,
             foreground,
             mask: None,
+            mask_fit: BlendMaskFit::Native,
+            mask_offset: [0, 0],
             config,
         }
     }
@@ -861,6 +1144,18 @@ impl BlendNode {
     /// Adds an RGBA8 mask that controls the foreground contribution.
     pub const fn with_mask(mut self, mask: TextureId) -> Self {
         self.mask = Some(mask);
+        self
+    }
+
+    /// Selects how the alpha matte is fitted to the Blend output extent.
+    pub const fn with_mask_fit(mut self, fit: BlendMaskFit) -> Self {
+        self.mask_fit = fit;
+        self
+    }
+
+    /// Moves the fitted alpha matte by signed output-pixel offsets.
+    pub const fn with_mask_offset(mut self, x: i32, y: i32) -> Self {
+        self.mask_offset = [x, y];
         self
     }
 }
@@ -873,9 +1168,14 @@ impl GraphNode for BlendNode {
         let mut effect = BlendEffect::new(self.config);
         let mut context = EffectContext::new(graph);
         match self.mask {
-            Some(mask) => {
-                effect.build_layers_with_mask(&mut context, self.background, self.foreground, mask)
-            }
+            Some(mask) => effect.build_layers_with_mask_transform(
+                &mut context,
+                self.background,
+                self.foreground,
+                mask,
+                self.mask_fit,
+                self.mask_offset,
+            ),
             None => effect.build_layers(&mut context, self.background, self.foreground),
         }
     }

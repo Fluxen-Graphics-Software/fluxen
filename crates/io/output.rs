@@ -135,6 +135,22 @@ pub enum SequenceFormat {
     Hdr,
 }
 
+/// A supported destination format for one still image.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum StillImageFormat {
+    /// Lossless PNG output matching the packed RGBA8 writer input.
+    Png,
+}
+
+impl StillImageFormat {
+    /// Returns the required lower-case file extension.
+    pub const fn extension(self) -> &'static str {
+        match self {
+            Self::Png => "png",
+        }
+    }
+}
+
 /// A destination for processed frames.
 #[derive(Debug, Clone)]
 pub enum Output {
@@ -145,6 +161,11 @@ pub enum Output {
     },
     /// A timestamp-preserving video output for irregular presentation timestamps.
     VideoVfr { path: PathBuf, codec: VideoCodec },
+    /// A single still image. The writer accepts exactly one frame.
+    Image {
+        path: PathBuf,
+        format: StillImageFormat,
+    },
     Sequence {
         pattern: PathBuf,
         format: SequenceFormat,

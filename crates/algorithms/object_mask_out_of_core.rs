@@ -956,6 +956,7 @@ fn decode_channel(format: PixelFormat, pixel: &[u8], channel: usize) -> Option<f
                 pixel.get(offset..offset + 4)?.try_into().ok()?,
             ))
         }
+        PixelFormat::R16Float | PixelFormat::R32Float => None,
     }
 }
 

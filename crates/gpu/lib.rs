@@ -473,6 +473,331 @@ impl Hash for PassId {
     }
 }
 
+/// An opaque graph-local identity for one typed, frame-varying parameter.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct GraphParameterId {
+    graph_id: u64,
+    index: u32,
+}
+
+impl Hash for GraphParameterId {
+    fn hash<H: Hasher>(&self, state: &mut H) {
+        self.graph_id.hash(state);
+        self.index.hash(state);
+    }
+}
+
+/// The value shape accepted by a graph parameter slot.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum GraphParameterType {
+    /// One 32-bit floating-point value.
+    F32,
+    /// Two 32-bit floating-point values.
+    F32x2,
+    /// Three 32-bit floating-point values.
+    F32x3,
+    /// Four 32-bit floating-point values.
+    F32x4,
+}
+
+/// A typed floating-point value supplied for one graph parameter.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum GraphParameterValue {
+    /// One 32-bit floating-point value.
+    F32(f32),
+    /// Two 32-bit floating-point values.
+    F32x2([f32; 2]),
+    /// Three 32-bit floating-point values.
+    F32x3([f32; 3]),
+    /// Four 32-bit floating-point values.
+    F32x4([f32; 4]),
+}
+
+impl GraphParameterValue {
+    fn value_type(self) -> GraphParameterType {
+        match self {
+            Self::F32(_) => GraphParameterType::F32,
+            Self::F32x2(_) => GraphParameterType::F32x2,
+            Self::F32x3(_) => GraphParameterType::F32x3,
+            Self::F32x4(_) => GraphParameterType::F32x4,
+        }
+    }
+
+    fn finite_components(self) -> bool {
+        match self {
+            Self::F32(value) => value.is_finite(),
+            Self::F32x2(values) => values.into_iter().all(f32::is_finite),
+            Self::F32x3(values) => values.into_iter().all(f32::is_finite),
+            Self::F32x4(values) => values.into_iter().all(f32::is_finite),
+        }
+    }
+}
+
+/// One typed value update for a graph-local parameter.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct GraphParameterUpdate {
+    /// Graph-local parameter to update.
+    pub id: GraphParameterId,
+    /// Value to apply to this submission.
+    pub value: GraphParameterValue,
+}
+
+impl GraphParameterUpdate {
+    /// Creates an update for one graph parameter.
+    pub const fn new(id: GraphParameterId, value: GraphParameterValue) -> Self {
+        Self { id, value }
+    }
+}
+
+/// Immutable parameter values owned by one graph submission.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct GraphParameterSnapshot {
+    updates: Vec<GraphParameterUpdate>,
+}
+
+impl GraphParameterSnapshot {
+    /// Creates a snapshot and rejects duplicate parameter identities.
+    pub fn try_new(updates: Vec<GraphParameterUpdate>) -> Result<Self, GraphParameterError> {
+        let mut seen = HashSet::with_capacity(updates.len());
+        for update in &updates {
+            if !seen.insert(update.id) {
+                return Err(GraphParameterError::DuplicateUpdate { id: update.id });
+            }
+        }
+        Ok(Self { updates })
+    }
+
+    /// Creates an empty snapshot, which preserves each pass's graph-declared defaults.
+    pub const fn empty() -> Self {
+        Self {
+            updates: Vec::new(),
+        }
+    }
+
+    /// Returns whether this snapshot contains no per-submission changes.
+    pub fn is_empty(&self) -> bool {
+        self.updates.is_empty()
+    }
+
+    /// Returns the immutable updates in this snapshot.
+    pub fn updates(&self) -> &[GraphParameterUpdate] {
+        &self.updates
+    }
+}
+
+/// A typed fixed-layout parameter slot declared by a graph node.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub struct GraphParameterSlot {
+    /// Opaque graph-local identity used in snapshots.
+    pub id: GraphParameterId,
+    /// Semantic name used for diagnostics and document binding.
+    pub name: String,
+    /// Executable pass that owns this byte range.
+    pub pass: PassId,
+    /// Byte offset in the owning pass's uniform payload.
+    pub byte_offset: usize,
+    /// Declared value shape.
+    pub value_type: GraphParameterType,
+    /// Unit associated with this value, such as `stops`.
+    pub unit: String,
+    minimum_bits: u32,
+    maximum_bits: u32,
+}
+
+/// Application-facing description of a parameter reachable from a graph output.
+pub type GraphParameterDescriptor = GraphParameterSlot;
+
+impl GraphParameterSlot {
+    /// Returns the inclusive minimum accepted value for an F32 slot.
+    pub fn minimum(&self) -> f32 {
+        f32::from_bits(self.minimum_bits)
+    }
+
+    /// Returns the inclusive maximum accepted value for an F32 slot.
+    pub fn maximum(&self) -> f32 {
+        f32::from_bits(self.maximum_bits)
+    }
+
+    fn accepts(&self, value: GraphParameterValue) -> Result<f32, GraphParameterError> {
+        if value.value_type() != self.value_type {
+            return Err(GraphParameterError::WrongValueType {
+                id: self.id,
+                expected: self.value_type,
+                actual: value.value_type(),
+            });
+        }
+        if !value.finite_components() {
+            return Err(GraphParameterError::NonFiniteValue { id: self.id });
+        }
+        let GraphParameterValue::F32(value) = value else {
+            return Err(GraphParameterError::UnsupportedValueShape {
+                id: self.id,
+                value_type: value.value_type(),
+            });
+        };
+        let minimum = self.minimum();
+        let maximum = self.maximum();
+        if !(minimum..=maximum).contains(&value) {
+            return Err(GraphParameterError::OutOfRange {
+                id: self.id,
+                value,
+                minimum,
+                maximum,
+            });
+        }
+        Ok(value)
+    }
+}
+
+/// A typed parameter-schema or snapshot validation failure.
+#[derive(Clone, Debug, PartialEq)]
+pub enum GraphParameterError {
+    /// A semantic parameter name is empty.
+    EmptyName,
+    /// A snapshot contains the same graph-local parameter more than once.
+    DuplicateUpdate { id: GraphParameterId },
+    /// The selected parameter belongs to a different graph generation.
+    ForeignGraph { id: GraphParameterId },
+    /// The selected pass belongs to another graph.
+    ForeignGraphParameterPass { pass: PassId },
+    /// No matching parameter declaration exists in the plan.
+    UnknownParameter { id: GraphParameterId },
+    /// The update's value shape differs from the declaration.
+    WrongValueType {
+        id: GraphParameterId,
+        expected: GraphParameterType,
+        actual: GraphParameterType,
+    },
+    /// A declared shape is not yet supported by the runtime encoding.
+    UnsupportedValueShape {
+        id: GraphParameterId,
+        value_type: GraphParameterType,
+    },
+    /// An updated numeric component is not finite.
+    NonFiniteValue { id: GraphParameterId },
+    /// An updated scalar is outside its inclusive declared range.
+    OutOfRange {
+        id: GraphParameterId,
+        value: f32,
+        minimum: f32,
+        maximum: f32,
+    },
+    /// A parameter range declaration has invalid endpoints.
+    InvalidRange { minimum: f32, maximum: f32 },
+    /// The pass's initial value is not finite.
+    NonFiniteDefault { pass: PassId, byte_offset: usize },
+    /// The pass's initial value falls outside the declared range.
+    DefaultOutOfRange {
+        pass: PassId,
+        byte_offset: usize,
+        value: f32,
+        minimum: f32,
+        maximum: f32,
+    },
+    /// A slot does not point at a compute pass in this graph.
+    InvalidPass { pass: PassId },
+    /// A dynamic slot must be aligned to a four-byte F32 boundary.
+    MisalignedSlot { byte_offset: usize },
+    /// The slot extends beyond its pass's parameter payload.
+    SlotOutOfBounds {
+        pass: PassId,
+        byte_offset: usize,
+        parameter_bytes: usize,
+    },
+    /// Two declared slots overlap in the same pass payload.
+    OverlappingSlots {
+        pass: PassId,
+        first: GraphParameterId,
+        second: GraphParameterId,
+    },
+}
+
+impl fmt::Display for GraphParameterError {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::EmptyName => formatter.write_str("parameter name must not be empty"),
+            Self::DuplicateUpdate { id } => {
+                write!(formatter, "parameter {id:?} is updated more than once")
+            }
+            Self::ForeignGraph { id } => {
+                write!(formatter, "parameter {id:?} belongs to another graph")
+            }
+            Self::ForeignGraphParameterPass { pass } => {
+                write!(formatter, "pass {pass:?} belongs to another graph")
+            }
+            Self::UnknownParameter { id } => {
+                write!(formatter, "parameter {id:?} is not declared in this plan")
+            }
+            Self::WrongValueType {
+                id,
+                expected,
+                actual,
+            } => write!(
+                formatter,
+                "parameter {id:?} expects {expected:?}, got {actual:?}"
+            ),
+            Self::UnsupportedValueShape { id, value_type } => write!(
+                formatter,
+                "parameter {id:?} does not support value shape {value_type:?}"
+            ),
+            Self::NonFiniteValue { id } => write!(formatter, "parameter {id:?} must be finite"),
+            Self::OutOfRange {
+                id,
+                value,
+                minimum,
+                maximum,
+            } => write!(
+                formatter,
+                "parameter {id:?} value {value} is outside [{minimum}, {maximum}]"
+            ),
+            Self::InvalidRange { minimum, maximum } => write!(
+                formatter,
+                "parameter range [{minimum}, {maximum}] is invalid"
+            ),
+            Self::NonFiniteDefault { pass, byte_offset } => write!(
+                formatter,
+                "default parameter value at byte {byte_offset} in pass {pass:?} must be finite"
+            ),
+            Self::DefaultOutOfRange {
+                pass,
+                byte_offset,
+                value,
+                minimum,
+                maximum,
+            } => write!(
+                formatter,
+                "default parameter value {value} at byte {byte_offset} in pass {pass:?} is outside [{minimum}, {maximum}]"
+            ),
+            Self::InvalidPass { pass } => write!(
+                formatter,
+                "pass {pass:?} cannot own a dynamic F32 parameter"
+            ),
+            Self::MisalignedSlot { byte_offset } => write!(
+                formatter,
+                "parameter byte offset {byte_offset} is not four-byte aligned"
+            ),
+            Self::SlotOutOfBounds {
+                pass,
+                byte_offset,
+                parameter_bytes,
+            } => write!(
+                formatter,
+                "parameter slot at byte {byte_offset} exceeds {parameter_bytes}-byte payload for pass {pass:?}"
+            ),
+            Self::OverlappingSlots {
+                pass,
+                first,
+                second,
+            } => write!(
+                formatter,
+                "parameter slots {first:?} and {second:?} overlap on pass {pass:?}"
+            ),
+        }
+    }
+}
+
+impl Error for GraphParameterError {}
+
 /// Stable identity of one ordered execution step in a render plan.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct StepId {
@@ -721,6 +1046,255 @@ impl GraphOutputs {
     /// Consumes the set and returns bindings in their stable order.
     pub fn into_bindings(self) -> Vec<OutputBinding> {
         self.bindings
+    }
+}
+
+/// A named reference to one scalar texture resource in a render graph.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct NamedPlane {
+    /// Exact, case-sensitive plane name.
+    pub name: String,
+    /// Existing graph texture that stores this plane.
+    pub texture: TextureId,
+}
+
+impl NamedPlane {
+    /// Creates a named reference to an existing graph texture.
+    pub fn new(name: impl Into<String>, texture: TextureId) -> Self {
+        Self {
+            name: name.into(),
+            texture,
+        }
+    }
+}
+
+/// Ordered collection of named scalar texture resources from one render graph.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct NamedPlaneSet {
+    graph_id: u64,
+    extent: Extent,
+    planes: Vec<NamedPlane>,
+}
+
+impl NamedPlaneSet {
+    /// Validates and stores an ordered set of scalar planes declared by `graph`.
+    pub fn try_new(graph: &RenderGraph, planes: Vec<NamedPlane>) -> Result<Self, PlaneSetError> {
+        if planes.is_empty() {
+            return Err(PlaneSetError::EmptySet);
+        }
+
+        let mut names = HashSet::with_capacity(planes.len());
+        let mut common_extent = None;
+
+        for plane in &planes {
+            if plane.name.is_empty() {
+                return Err(PlaneSetError::EmptyName);
+            }
+            if !names.insert(plane.name.as_str()) {
+                return Err(PlaneSetError::DuplicateName {
+                    name: plane.name.clone(),
+                });
+            }
+
+            let Some(descriptor) = graph.texture_desc(plane.texture) else {
+                return Err(PlaneSetError::UnknownTexture {
+                    texture: plane.texture,
+                });
+            };
+            if descriptor.dimension != ResourceDimension::D2 {
+                return Err(PlaneSetError::UnsupportedDimension {
+                    actual: descriptor.dimension,
+                });
+            }
+            if descriptor.mip_levels != 1 || descriptor.array_layers != 1 {
+                return Err(PlaneSetError::UnsupportedTopology {
+                    mip_levels: descriptor.mip_levels,
+                    array_layers: descriptor.array_layers,
+                });
+            }
+            if !matches!(
+                descriptor.format,
+                PixelFormat::R16Float | PixelFormat::R32Float
+            ) {
+                return Err(PlaneSetError::UnsupportedFormat {
+                    format: descriptor.format,
+                });
+            }
+            if let Some(expected) = common_extent {
+                if descriptor.extent != expected {
+                    return Err(PlaneSetError::ExtentMismatch {
+                        expected,
+                        actual: descriptor.extent,
+                    });
+                }
+            } else {
+                common_extent = Some(descriptor.extent);
+            }
+        }
+
+        Ok(Self {
+            graph_id: graph.graph_id,
+            extent: common_extent.expect("nonempty plane set has an extent"),
+            planes,
+        })
+    }
+
+    /// Returns the common two-dimensional extent of every plane.
+    pub const fn extent(&self) -> Extent {
+        self.extent
+    }
+
+    /// Returns planes in their stable insertion order.
+    pub fn planes(&self) -> &[NamedPlane] {
+        &self.planes
+    }
+
+    /// Selects one plane by its exact, case-sensitive name.
+    pub fn select(&self, name: &str) -> Result<&NamedPlane, PlaneSetError> {
+        self.planes
+            .iter()
+            .find(|plane| plane.name == name)
+            .ok_or_else(|| PlaneSetError::MissingName {
+                name: name.to_owned(),
+            })
+    }
+
+    /// Merges sets in caller order while preserving each set's plane order.
+    pub fn merge(sets: impl IntoIterator<Item = NamedPlaneSet>) -> Result<Self, PlaneSetError> {
+        let mut sets = sets.into_iter();
+        let Some(first) = sets.next() else {
+            return Err(PlaneSetError::EmptySet);
+        };
+
+        let graph_id = first.graph_id;
+        let extent = first.extent;
+        let mut planes = first.planes;
+        let mut names = HashSet::with_capacity(planes.len());
+        for plane in &planes {
+            names.insert(plane.name.clone());
+        }
+
+        for set in sets {
+            if set.graph_id != graph_id {
+                return Err(PlaneSetError::DifferentGraphs);
+            }
+            if set.extent != extent {
+                return Err(PlaneSetError::ExtentMismatch {
+                    expected: extent,
+                    actual: set.extent,
+                });
+            }
+            for plane in &set.planes {
+                if !names.insert(plane.name.clone()) {
+                    return Err(PlaneSetError::DuplicateName {
+                        name: plane.name.clone(),
+                    });
+                }
+            }
+            planes.extend(set.planes);
+        }
+
+        Ok(Self {
+            graph_id,
+            extent,
+            planes,
+        })
+    }
+
+    /// Maps each plane to a named ordinary graph output without copying its pixels.
+    pub fn graph_outputs(&self) -> Result<GraphOutputs, PlaneSetError> {
+        GraphOutputs::try_new(
+            self.planes
+                .iter()
+                .map(|plane| {
+                    OutputBinding::new(plane.name.clone(), OutputResource::Texture(plane.texture))
+                })
+                .collect(),
+        )
+        .map_err(PlaneSetError::GraphOutputs)
+    }
+}
+
+/// Validation failures for named scalar plane sets.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum PlaneSetError {
+    /// A plane set must contain at least one plane.
+    EmptySet,
+    /// A plane name is empty.
+    EmptyName,
+    /// A plane name occurs more than once.
+    DuplicateName { name: String },
+    /// The requested exact plane name is not present.
+    MissingName { name: String },
+    /// A texture does not belong to the graph used to construct the set.
+    UnknownTexture { texture: TextureId },
+    /// A texture format is not a scalar floating-point plane format.
+    UnsupportedFormat { format: PixelFormat },
+    /// A texture is not two-dimensional.
+    UnsupportedDimension { actual: ResourceDimension },
+    /// A scalar plane must contain exactly one mip and one array layer.
+    UnsupportedTopology { mip_levels: u32, array_layers: u32 },
+    /// Plane extents do not match.
+    ExtentMismatch { expected: Extent, actual: Extent },
+    /// Sets from different graphs cannot be merged.
+    DifferentGraphs,
+    /// Existing graph output validation rejected the generated bindings.
+    GraphOutputs(GraphBindingError),
+}
+
+impl fmt::Display for PlaneSetError {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::EmptySet => formatter.write_str("a named plane set must not be empty"),
+            Self::EmptyName => formatter.write_str("plane name must not be empty"),
+            Self::DuplicateName { name } => write!(formatter, "plane name {name:?} is duplicated"),
+            Self::MissingName { name } => write!(formatter, "plane name {name:?} was not found"),
+            Self::UnknownTexture { texture } => {
+                write!(
+                    formatter,
+                    "texture {:?} does not belong to this graph",
+                    texture.index()
+                )
+            }
+            Self::UnsupportedFormat { format } => {
+                write!(
+                    formatter,
+                    "texture format {format:?} is not a scalar plane format"
+                )
+            }
+            Self::UnsupportedDimension { actual } => {
+                write!(
+                    formatter,
+                    "texture dimension {actual:?} is not two-dimensional"
+                )
+            }
+            Self::UnsupportedTopology {
+                mip_levels,
+                array_layers,
+            } => write!(
+                formatter,
+                "scalar plane requires one mip and one array layer, got {mip_levels} mip levels and {array_layers} layers"
+            ),
+            Self::ExtentMismatch { expected, actual } => {
+                write!(
+                    formatter,
+                    "plane extent {actual:?} does not match {expected:?}"
+                )
+            }
+            Self::DifferentGraphs => formatter.write_str("plane sets belong to different graphs"),
+            Self::GraphOutputs(error) => {
+                write!(formatter, "invalid graph output bindings: {error}")
+            }
+        }
+    }
+}
+
+impl Error for PlaneSetError {
+    fn source(&self) -> Option<&(dyn Error + 'static)> {
+        match self {
+            Self::GraphOutputs(error) => Some(error),
+            _ => None,
+        }
     }
 }
 
@@ -1316,6 +1890,13 @@ pub enum Pass {
         /// Packed source bytes.
         data: Vec<u8>,
     },
+    /// Copies one texture resource into a distinct, compatible destination allocation.
+    CopyTexture {
+        /// Source texture that must declare `COPY_SRC` usage.
+        source: TextureId,
+        /// Destination texture that must declare `COPY_DST` usage.
+        destination: TextureId,
+    },
     /// Uploads tightly packed bytes into a logical buffer.
     BufferUpload {
         /// Destination buffer.
@@ -1667,6 +2248,7 @@ pub struct RenderPlan {
     tensors: Vec<TensorResource>,
     passes: Vec<Pass>,
     pass_ids: Vec<PassId>,
+    parameter_slots: Vec<GraphParameterSlot>,
     steps: Vec<PlanStep>,
     tensor_conversions: Vec<TensorConversionPass>,
     shader_sources: Vec<(ShaderId, String)>,
@@ -2275,6 +2857,43 @@ impl RenderPlan {
             .collect()
     }
 
+    /// Drops texture and buffer declarations unused by executable steps unless retained by the
+    /// caller. Resource IDs and the order of remaining declarations stay unchanged. History
+    /// textures and runtime-repeat condition buffers keep their descriptors.
+    pub fn discard_unused_allocations(&mut self, retained: &[AllocationResource]) {
+        let mut used = retained.iter().copied().collect::<HashSet<_>>();
+        used.extend(
+            self.history_textures
+                .iter()
+                .copied()
+                .map(AllocationResource::Texture),
+        );
+        used.extend(
+            self.runtime_repeat_regions
+                .iter()
+                .map(|region| AllocationResource::Buffer(region.condition_buffer)),
+        );
+        for step in &self.steps {
+            match step {
+                PlanStep::Pass { pass, .. } => {
+                    used.extend(pass_textures(pass).map(AllocationResource::Texture));
+                    used.extend(
+                        pass_buffers(pass)
+                            .into_iter()
+                            .map(AllocationResource::Buffer),
+                    );
+                }
+                PlanStep::TensorConversion { conversion, .. } => {
+                    used.insert(AllocationResource::Texture(conversion.texture));
+                }
+            }
+        }
+        self.textures
+            .retain(|resource| used.contains(&AllocationResource::Texture(resource.id)));
+        self.buffers
+            .retain(|resource| used.contains(&AllocationResource::Buffer(resource.id)));
+    }
+
     /// Builds a deterministic transient allocation schedule for textures and storage buffers.
     ///
     /// Resources are considered in first-use order, then by resource kind and graph-local index.
@@ -2722,6 +3341,67 @@ impl RenderPlan {
         &self.pass_ids
     }
 
+    /// Returns typed frame-varying slots retained by this optimized plan.
+    pub fn parameter_slots(&self) -> &[GraphParameterSlot] {
+        &self.parameter_slots
+    }
+
+    /// Validates every update against this plan without changing plan or session state.
+    pub fn validate_parameter_snapshot(
+        &self,
+        snapshot: &GraphParameterSnapshot,
+    ) -> Result<(), GraphParameterError> {
+        for update in &snapshot.updates {
+            if update.id.graph_id != self.graph_id {
+                return Err(GraphParameterError::ForeignGraph { id: update.id });
+            }
+            let Some(slot) = self
+                .parameter_slots
+                .iter()
+                .find(|slot| slot.id == update.id)
+            else {
+                return Err(GraphParameterError::UnknownParameter { id: update.id });
+            };
+            slot.accepts(update.value)?;
+        }
+        Ok(())
+    }
+
+    /// Materializes one pass's parameter bytes with this snapshot's validated overrides.
+    ///
+    /// The immutable plan remains untouched. `None` means this pass has no update in the
+    /// snapshot, allowing a backend to use its existing parameter slice without allocation.
+    pub fn resolve_parameter_bytes_for_pass(
+        &self,
+        pass: PassId,
+        snapshot: &GraphParameterSnapshot,
+    ) -> Result<Option<Vec<u8>>, GraphParameterError> {
+        if pass.graph_id != self.graph_id {
+            return Err(GraphParameterError::ForeignGraphParameterPass { pass });
+        }
+        let Some(pass_index) = self
+            .pass_ids
+            .iter()
+            .position(|candidate| *candidate == pass)
+        else {
+            return Err(GraphParameterError::InvalidPass { pass });
+        };
+        let Pass::Compute(compute) = &self.passes[pass_index] else {
+            return Err(GraphParameterError::InvalidPass { pass });
+        };
+        let mut resolved = None;
+        for slot in self.parameter_slots.iter().filter(|slot| slot.pass == pass) {
+            let Some(update) = snapshot.updates.iter().find(|update| update.id == slot.id) else {
+                continue;
+            };
+            let value = slot.accepts(update.value)?;
+            let bytes = resolved.get_or_insert_with(|| compute.parameters.clone());
+            let end = slot.byte_offset + std::mem::size_of::<f32>();
+            bytes[slot.byte_offset..end].copy_from_slice(&value.to_ne_bytes());
+        }
+        Ok(resolved)
+    }
+
     /// Returns the semantic operation sequence attached to a generated fused pass.
     pub fn fused_operations(&self, pass: &PassId) -> Option<&[PointwiseOperation]> {
         self.fused_operations
@@ -2893,12 +3573,17 @@ impl RenderPlan {
                 shader: second_pass.shader.clone(),
             });
         }
-        let first_format = self.textures[first_pass.writes[0].index() as usize]
-            .desc
-            .format;
-        let second_format = self.textures[second_pass.writes[0].index() as usize]
-            .desc
-            .format;
+        let texture_format = |id: TextureId| {
+            self.textures
+                .get(id.index() as usize)
+                .filter(|resource| resource.id == id)
+                .or_else(|| self.textures.iter().find(|resource| resource.id == id))
+                .expect("validated compute output has a texture descriptor")
+                .desc
+                .format
+        };
+        let first_format = texture_format(first_pass.writes[0]);
+        let second_format = texture_format(second_pass.writes[0]);
         if first_format != second_format {
             return Err(PointwiseFusionError::FormatMismatch {
                 first,
@@ -2969,6 +3654,14 @@ impl RenderPlan {
                 ..
             } => format!("upload.buffer.{}", buffer.index()),
             PlanStep::Pass {
+                pass:
+                    Pass::CopyTexture {
+                        source,
+                        destination,
+                    },
+                ..
+            } => format!("copy.texture.{}.{}", source.index(), destination.index()),
+            PlanStep::Pass {
                 pass: Pass::Compute(pass),
                 ..
             } => pass.label.clone(),
@@ -3026,6 +3719,7 @@ impl RenderPlan {
     }
 
     fn refresh_pass_steps(&mut self) {
+        self.retain_parameter_slots_for_passes();
         self.steps.retain(|step| match step {
             PlanStep::Pass { pass_id, .. } => self.pass_ids.contains(pass_id),
             PlanStep::TensorConversion { .. } => true,
@@ -3048,13 +3742,21 @@ impl RenderPlan {
             .collect();
     }
 
+    fn retain_parameter_slots_for_passes(&mut self) {
+        self.parameter_slots
+            .retain(|slot| self.pass_ids.contains(&slot.pass));
+    }
+
     /// Returns storage-buffer compute passes in plan order.
     pub fn buffer_passes(&self) -> Vec<&BufferComputePass> {
         self.passes
             .iter()
             .filter_map(|pass| match pass {
                 Pass::BufferCompute(pass) => Some(pass),
-                Pass::Upload { .. } | Pass::BufferUpload { .. } | Pass::Compute(_) => None,
+                Pass::Upload { .. }
+                | Pass::CopyTexture { .. }
+                | Pass::BufferUpload { .. }
+                | Pass::Compute(_) => None,
                 Pass::MixedCompute(_)
                 | Pass::IndirectBufferCompute(_)
                 | Pass::ExternalInference(_) => None,
@@ -3094,6 +3796,7 @@ impl RenderPlan {
                 Pass::Upload { data, .. } if !data.is_empty() => Some(std::mem::take(data)),
                 Pass::BufferUpload { data, .. } if !data.is_empty() => Some(std::mem::take(data)),
                 Pass::Compute(_)
+                | Pass::CopyTexture { .. }
                 | Pass::MixedCompute(_)
                 | Pass::BufferCompute(_)
                 | Pass::IndirectBufferCompute(_)
@@ -3104,6 +3807,32 @@ impl RenderPlan {
             .collect();
         self.refresh_pass_steps();
         uploads
+    }
+
+    /// Takes the host payload for one texture upload while retaining the upload pass.
+    ///
+    /// This is intended for hosts that retain a reusable graph plan but keep dynamic frame
+    /// payloads separately. The pass remains present with an empty payload and can be restored
+    /// with [`Self::replace_upload`].
+    pub fn take_upload(&mut self, texture: TextureId) -> Result<Vec<u8>, GraphError> {
+        let mut payload = None;
+        for pass in &mut self.passes {
+            if let Pass::Upload {
+                texture: upload_texture,
+                data,
+            } = pass
+                && *upload_texture == texture
+            {
+                payload = Some(std::mem::take(data));
+                break;
+            }
+        }
+        if let Some(payload) = payload {
+            self.refresh_pass_steps();
+            Ok(payload)
+        } else {
+            Err(GraphError::MissingUpload { texture })
+        }
     }
 
     /// Replaces one upload payload while retaining the validated graph topology.
@@ -3240,6 +3969,18 @@ impl RenderPlan {
                 workgroups: first.workgroups,
                 parameters,
             });
+            let mut parameter_offset = 0;
+            for (source_pass_id, source_pass) in pass_ids.iter().zip(&passes) {
+                for slot in self
+                    .parameter_slots
+                    .iter_mut()
+                    .filter(|slot| slot.pass == *source_pass_id)
+                {
+                    slot.pass = pass_ids[0];
+                    slot.byte_offset += parameter_offset;
+                }
+                parameter_offset += pass_parameter_len(source_pass);
+            }
             self.passes.drain(index + 1..end);
             self.pass_ids.drain(index + 1..end);
             self.fused_operations
@@ -3313,6 +4054,7 @@ impl RenderPlan {
                 Pass::MixedCompute(_) | Pass::BufferCompute(_) | Pass::IndirectBufferCompute(_) => {
                     Some(TilePassRejection::Global)
                 }
+                Pass::CopyTexture { .. } => Some(TilePassRejection::Unsupported),
                 Pass::ExternalInference(_) => Some(TilePassRejection::Barrier),
             };
             if let Some(reason) = rejection {
@@ -3521,6 +4263,9 @@ impl RenderPlan {
             }) {
                 match pass {
                     Pass::Compute(compute) => live_textures.extend(compute.writes.iter().copied()),
+                    Pass::CopyTexture { destination, .. } => {
+                        live_textures.insert(*destination);
+                    }
                     Pass::MixedCompute(compute) => {
                         live_textures.extend(compute.writes.iter().copied());
                         live_buffers.extend(compute.buffer_writes.iter().copied());
@@ -3576,6 +4321,13 @@ impl RenderPlan {
                                 }
                                 live_textures.extend(compute.reads.iter().copied());
                             }
+                            Pass::CopyTexture {
+                                source,
+                                destination,
+                            } => {
+                                live_textures.remove(destination);
+                                live_textures.insert(*source);
+                            }
                             Pass::MixedCompute(compute) => {
                                 for texture in &compute.writes {
                                     live_textures.remove(texture);
@@ -3614,6 +4366,17 @@ impl RenderPlan {
                     } else {
                         match pass {
                             Pass::Upload { texture, .. } => live_textures.contains(texture),
+                            Pass::CopyTexture {
+                                source,
+                                destination,
+                            } => {
+                                if live_textures.remove(destination) {
+                                    live_textures.insert(*source);
+                                    true
+                                } else {
+                                    false
+                                }
+                            }
                             Pass::BufferUpload { buffer, .. } => live_buffers.contains(buffer),
                             Pass::Compute(compute) => {
                                 if compute
@@ -3855,6 +4618,7 @@ impl RenderPlan {
                 texture: written, ..
             } => *written == texture,
             Pass::Compute(compute) => compute.writes.contains(&texture),
+            Pass::CopyTexture { destination, .. } => *destination == texture,
             Pass::MixedCompute(compute) => compute.writes.contains(&texture),
             Pass::BufferUpload { .. }
             | Pass::BufferCompute(_)
@@ -3873,7 +4637,10 @@ impl RenderPlan {
             Pass::MixedCompute(compute) => compute.buffer_writes.contains(&buffer),
             Pass::BufferCompute(compute) => compute.writes.contains(&buffer),
             Pass::IndirectBufferCompute(compute) => compute.writes.contains(&buffer),
-            Pass::Upload { .. } | Pass::Compute(_) | Pass::ExternalInference(_) => false,
+            Pass::Upload { .. }
+            | Pass::CopyTexture { .. }
+            | Pass::Compute(_)
+            | Pass::ExternalInference(_) => false,
         })
     }
 
@@ -3941,6 +4708,7 @@ impl RenderPlan {
             .enumerate()
             .filter_map(|(index, pass_id)| keep[index].then_some(pass_id))
             .collect();
+        self.retain_parameter_slots_for_passes();
         Ok((
             self,
             OptimizationReport {
@@ -3953,7 +4721,8 @@ impl RenderPlan {
     /// Computes a stable process-local cache key for this plan and backend capability set.
     ///
     /// The key changes when resource descriptors, semantic metadata, upload sizes, pass
-    /// parameters, shader identities or sources, and advertised backend capabilities change.
+    /// parameters and declared parameter schemas, shader identities or sources, and advertised
+    /// backend capabilities change.
     /// Per-frame upload contents are deliberately excluded so a reusable plan cache does not
     /// miss on every frame. The key is a cache index, not a cryptographic digest or a
     /// cross-process serialization format.
@@ -3989,6 +4758,14 @@ impl RenderPlan {
                     0_u8.hash(&mut hasher);
                     texture.hash(&mut hasher);
                     data.len().hash(&mut hasher);
+                }
+                Pass::CopyTexture {
+                    source,
+                    destination,
+                } => {
+                    8_u8.hash(&mut hasher);
+                    source.hash(&mut hasher);
+                    destination.hash(&mut hasher);
                 }
                 Pass::Compute(compute) => {
                     1_u8.hash(&mut hasher);
@@ -4041,6 +4818,16 @@ impl RenderPlan {
                     inference.hash(&mut hasher);
                 }
             }
+        }
+        for slot in &self.parameter_slots {
+            slot.id.index.hash(&mut hasher);
+            slot.pass.index.hash(&mut hasher);
+            slot.name.hash(&mut hasher);
+            slot.byte_offset.hash(&mut hasher);
+            slot.value_type.hash(&mut hasher);
+            slot.unit.hash(&mut hasher);
+            slot.minimum_bits.hash(&mut hasher);
+            slot.maximum_bits.hash(&mut hasher);
         }
         for step in &self.steps {
             match step {
@@ -4107,6 +4894,7 @@ fn pass_shader(pass: &Pass) -> Option<&ShaderId> {
     match pass {
         Pass::Compute(compute) => Some(&compute.shader),
         Pass::Upload { .. }
+        | Pass::CopyTexture { .. }
         | Pass::BufferUpload { .. }
         | Pass::MixedCompute(_)
         | Pass::BufferCompute(_)
@@ -4119,6 +4907,7 @@ fn pass_parameter_len(pass: &Pass) -> usize {
     match pass {
         Pass::Compute(compute) => compute.parameters.len(),
         Pass::Upload { .. }
+        | Pass::CopyTexture { .. }
         | Pass::BufferUpload { .. }
         | Pass::MixedCompute(_)
         | Pass::BufferCompute(_)
@@ -4193,7 +4982,7 @@ fn generate_fused_wgsl(operations: &[PointwiseOperation]) -> String {
         parameter_offset += operation.parameter_size();
     }
     format!(
-        "struct Params {{ values: array<vec4<f32>, {parameter_slots}>; }};\n\
+        "struct Params {{ values: array<vec4<f32>, {parameter_slots}>, }};\n\
          @group(0) @binding(0) var input_texture: texture_2d<f32>;\n\
          @group(0) @binding(1) var output_texture: texture_storage_2d<rgba8unorm, write>;\n\
          @group(0) @binding(2) var<uniform> params: Params;\n\
@@ -5080,6 +5869,9 @@ impl TileExecutionPlan {
         for (pass_index, pass) in plan.passes.iter().enumerate() {
             match pass {
                 Pass::Upload { .. } | Pass::BufferUpload { .. } => {}
+                Pass::CopyTexture { .. } => {
+                    return Err(TilePlanError::NonTileablePass { pass_index });
+                }
                 Pass::Compute(_) if tile_pass_positions.contains_key(&pass_index) => {}
                 Pass::Compute(_)
                 | Pass::MixedCompute(_)
@@ -5296,6 +6088,12 @@ fn validate_tensor_conversion_contract(
         | PixelFormat::Rgba16
         | PixelFormat::Rgba16Float
         | PixelFormat::Rgba32Float => {}
+        PixelFormat::R16Float | PixelFormat::R32Float => {
+            return Err(TensorConversionExecutionError::UnsupportedTextureFormat {
+                texture: conversion.texture,
+                format: texture_desc.format,
+            });
+        }
     }
     tensor_desc
         .validate()
@@ -5382,6 +6180,7 @@ pub struct RenderGraph {
     buffers: Vec<BufferResource>,
     tensors: Vec<TensorResource>,
     passes: Vec<Pass>,
+    parameter_slots: Vec<GraphParameterSlot>,
     steps: Vec<PlanStep>,
     tensor_conversions: Vec<TensorConversionPass>,
     shader_sources: Vec<(ShaderId, String)>,
@@ -5399,6 +6198,7 @@ struct GraphCheckpoint {
     buffer_count: usize,
     tensor_count: usize,
     pass_count: usize,
+    parameter_slot_count: usize,
     step_count: usize,
     tensor_conversion_count: usize,
     shader_source_count: usize,
@@ -5415,6 +6215,7 @@ impl GraphCheckpoint {
             buffer_count: graph.buffers.len(),
             tensor_count: graph.tensors.len(),
             pass_count: graph.passes.len(),
+            parameter_slot_count: graph.parameter_slots.len(),
             step_count: graph.steps.len(),
             tensor_conversion_count: graph.tensor_conversions.len(),
             shader_source_count: graph.shader_sources.len(),
@@ -5430,6 +6231,7 @@ impl GraphCheckpoint {
         graph.buffers.truncate(self.buffer_count);
         graph.tensors.truncate(self.tensor_count);
         graph.passes.truncate(self.pass_count);
+        graph.parameter_slots.truncate(self.parameter_slot_count);
         graph.steps.truncate(self.step_count);
         graph
             .tensor_conversions
@@ -5454,6 +6256,7 @@ impl RenderGraph {
             buffers: Vec::new(),
             tensors: Vec::new(),
             passes: Vec::new(),
+            parameter_slots: Vec::new(),
             steps: Vec::new(),
             tensor_conversions: Vec::new(),
             shader_sources: Vec::new(),
@@ -5539,6 +6342,168 @@ impl RenderGraph {
         }
         self.runtime_repeat_regions.push(region);
         Ok(())
+    }
+
+    /// Declares one finite F32 field in a compute pass as frame-varying.
+    ///
+    /// The field must be four-byte aligned, lie within the pass's existing parameter payload,
+    /// and not overlap another declared slot. This does not change the pass ABI or allocate
+    /// resources. The returned ID is local to this graph and is not suitable for persistence.
+    pub fn register_f32_parameter(
+        &mut self,
+        pass: PassId,
+        name: impl Into<String>,
+        byte_offset: usize,
+        minimum: f32,
+        maximum: f32,
+        unit: impl Into<String>,
+    ) -> Result<GraphParameterId, GraphParameterError> {
+        let name = name.into();
+        let unit = unit.into();
+        if name.is_empty() {
+            return Err(GraphParameterError::EmptyName);
+        }
+        if !minimum.is_finite() || !maximum.is_finite() || minimum > maximum {
+            return Err(GraphParameterError::InvalidRange { minimum, maximum });
+        }
+        if pass.graph_id != self.graph_id {
+            return Err(GraphParameterError::ForeignGraphParameterPass { pass });
+        }
+        let Some(Pass::Compute(compute)) = self.passes.get(pass.index as usize) else {
+            return Err(GraphParameterError::InvalidPass { pass });
+        };
+        if !byte_offset.is_multiple_of(std::mem::size_of::<f32>()) {
+            return Err(GraphParameterError::MisalignedSlot { byte_offset });
+        }
+        let end = byte_offset.checked_add(std::mem::size_of::<f32>()).ok_or(
+            GraphParameterError::SlotOutOfBounds {
+                pass,
+                byte_offset,
+                parameter_bytes: compute.parameters.len(),
+            },
+        )?;
+        if end > compute.parameters.len() {
+            return Err(GraphParameterError::SlotOutOfBounds {
+                pass,
+                byte_offset,
+                parameter_bytes: compute.parameters.len(),
+            });
+        }
+        let id = GraphParameterId {
+            graph_id: self.graph_id,
+            index: u32::try_from(self.parameter_slots.len())
+                .expect("graph parameter identity space exhausted"),
+        };
+        if let Some(existing) = self.parameter_slots.iter().find(|slot| {
+            slot.pass == pass
+                && byte_offset < slot.byte_offset + std::mem::size_of::<f32>()
+                && slot.byte_offset < end
+        }) {
+            return Err(GraphParameterError::OverlappingSlots {
+                pass,
+                first: existing.id,
+                second: id,
+            });
+        }
+        let default = f32::from_ne_bytes(
+            compute.parameters[byte_offset..end]
+                .try_into()
+                .expect("validated four-byte parameter range"),
+        );
+        if !default.is_finite() {
+            return Err(GraphParameterError::NonFiniteDefault { pass, byte_offset });
+        }
+        if !(minimum..=maximum).contains(&default) {
+            return Err(GraphParameterError::DefaultOutOfRange {
+                pass,
+                byte_offset,
+                value: default,
+                minimum,
+                maximum,
+            });
+        }
+        self.parameter_slots.push(GraphParameterSlot {
+            id,
+            name,
+            pass,
+            byte_offset,
+            value_type: GraphParameterType::F32,
+            unit,
+            minimum_bits: minimum.to_bits(),
+            maximum_bits: maximum.to_bits(),
+        });
+        Ok(id)
+    }
+
+    /// Returns parameter declarations that contribute to the selected output texture.
+    ///
+    /// Results retain graph declaration order. IDs are graph-local and must be rebound after
+    /// rebuilding or loading a graph document.
+    pub fn parameters_for_output(&self, output: TextureId) -> Vec<GraphParameterDescriptor> {
+        if !self.has_texture(output) {
+            return Vec::new();
+        }
+        let mut live_textures = HashSet::from([output]);
+        let mut reachable_passes = HashSet::new();
+        for (index, pass) in self.passes.iter().enumerate().rev() {
+            let writes_live_texture = match pass {
+                Pass::Upload { texture, .. } => live_textures.contains(texture),
+                Pass::CopyTexture { destination, .. } => live_textures.contains(destination),
+                Pass::Compute(compute) => compute
+                    .writes
+                    .iter()
+                    .any(|texture| live_textures.contains(texture)),
+                Pass::MixedCompute(compute) => compute
+                    .writes
+                    .iter()
+                    .any(|texture| live_textures.contains(texture)),
+                Pass::BufferUpload { .. }
+                | Pass::BufferCompute(_)
+                | Pass::IndirectBufferCompute(_)
+                | Pass::ExternalInference(_) => false,
+            };
+            if !writes_live_texture {
+                continue;
+            }
+            let pass_id = PassId {
+                graph_id: self.graph_id,
+                index: index as u32,
+            };
+            reachable_passes.insert(pass_id);
+            match pass {
+                Pass::CopyTexture {
+                    source,
+                    destination,
+                } => {
+                    live_textures.remove(destination);
+                    live_textures.insert(*source);
+                }
+                Pass::Compute(compute) => {
+                    for texture in &compute.writes {
+                        live_textures.remove(texture);
+                    }
+                    live_textures.extend(compute.reads.iter().copied());
+                }
+                Pass::MixedCompute(compute) => {
+                    for texture in &compute.writes {
+                        live_textures.remove(texture);
+                    }
+                    live_textures.extend(compute.reads.iter().copied());
+                }
+                Pass::Upload { texture, .. } => {
+                    live_textures.remove(texture);
+                }
+                Pass::BufferUpload { .. }
+                | Pass::BufferCompute(_)
+                | Pass::IndirectBufferCompute(_)
+                | Pass::ExternalInference(_) => {}
+            }
+        }
+        self.parameter_slots
+            .iter()
+            .filter(|slot| reachable_passes.contains(&slot.pass))
+            .cloned()
+            .collect()
     }
 
     /// Validates and attaches a configured graph operation.
@@ -6274,6 +7239,68 @@ impl RenderGraph {
         Ok(self.push_pass(Pass::Upload { texture, data }))
     }
 
+    /// Adds a native texture copy between compatible resources.
+    pub fn add_texture_copy(
+        &mut self,
+        source: TextureId,
+        destination: TextureId,
+    ) -> Result<PassId, GraphError> {
+        let source_desc = self
+            .texture_desc(source)
+            .ok_or(GraphError::UnknownTexture { texture: source })?;
+        let destination_desc =
+            self.texture_desc(destination)
+                .ok_or(GraphError::UnknownTexture {
+                    texture: destination,
+                })?;
+        if !source_desc.usage.contains(TextureUsage::COPY_SRC) {
+            return Err(GraphError::MissingTextureUsage {
+                texture: source,
+                required: TextureUsage::COPY_SRC,
+            });
+        }
+        if !destination_desc.usage.contains(TextureUsage::COPY_DST) {
+            return Err(GraphError::MissingTextureUsage {
+                texture: destination,
+                required: TextureUsage::COPY_DST,
+            });
+        }
+        if source == destination {
+            return Err(GraphError::ReadWriteAlias {
+                label: "texture.copy".to_owned(),
+            });
+        }
+        if source_desc.dimension != ResourceDimension::D2
+            || destination_desc.dimension != ResourceDimension::D2
+            || source_desc.extent != destination_desc.extent
+            || source_desc.format != destination_desc.format
+            || source_desc.mip_levels != destination_desc.mip_levels
+            || source_desc.array_layers != destination_desc.array_layers
+            || source_desc.mip_levels != 1
+            || source_desc.array_layers != 1
+        {
+            return Err(GraphError::TextureCopyDescriptorMismatch {
+                source,
+                destination,
+            });
+        }
+        Ok(self.push_pass(Pass::CopyTexture {
+            source,
+            destination,
+        }))
+    }
+
+    /// Returns the number of graph upload passes currently targeting `texture`.
+    #[doc(hidden)]
+    pub fn upload_count(&self, texture: TextureId) -> usize {
+        self.passes
+            .iter()
+            .filter(
+                |pass| matches!(pass, Pass::Upload { texture: target, .. } if *target == texture),
+            )
+            .count()
+    }
+
     /// Adds a tightly packed upload operation for a logical buffer.
     pub fn add_buffer_upload(
         &mut self,
@@ -6312,6 +7339,9 @@ impl RenderGraph {
             match pass {
                 Pass::Upload { texture, .. } => {
                     writers.entry(*texture).or_default().push(index);
+                }
+                Pass::CopyTexture { destination, .. } => {
+                    writers.entry(*destination).or_default().push(index);
                 }
                 Pass::BufferUpload { buffer, .. } => {
                     buffer_writers.entry(*buffer).or_default().push(index);
@@ -6572,6 +7602,15 @@ impl RenderGraph {
                         }
                     }
                 }
+                Pass::CopyTexture { source, .. } => {
+                    let imported = self
+                        .textures
+                        .get(source.index() as usize)
+                        .is_some_and(|resource| resource.external);
+                    if !imported && !writers.contains_key(source) {
+                        return Err(GraphError::ReadBeforeWrite { texture: *source });
+                    }
+                }
                 Pass::Upload { .. } | Pass::BufferUpload { .. } => {}
             }
         }
@@ -6668,6 +7707,7 @@ impl RenderGraph {
             tensors: self.tensors,
             passes,
             pass_ids,
+            parameter_slots: self.parameter_slots,
             steps,
             tensor_conversions: self.tensor_conversions,
             shader_sources: self.shader_sources,
@@ -6717,6 +7757,7 @@ impl RenderGraph {
 
 fn pass_reads(pass: &Pass, texture: TextureId) -> bool {
     match pass {
+        Pass::CopyTexture { source, .. } => *source == texture,
         Pass::Upload { .. }
         | Pass::BufferUpload { .. }
         | Pass::BufferCompute(_)
@@ -6730,6 +7771,10 @@ fn pass_reads(pass: &Pass, texture: TextureId) -> bool {
 fn pass_textures(pass: &Pass) -> impl Iterator<Item = TextureId> + '_ {
     match pass {
         Pass::Upload { texture, .. } => EitherTextureIter::One(std::iter::once(*texture)),
+        Pass::CopyTexture {
+            source,
+            destination,
+        } => EitherTextureIter::Pair([*source, *destination].into_iter()),
         Pass::Compute(compute) => {
             EitherTextureIter::Many(compute.reads.iter().chain(compute.writes.iter()).copied())
         }
@@ -6773,13 +7818,17 @@ fn pass_buffers(pass: &Pass) -> Vec<BufferId> {
             .copied()
             .chain(std::iter::once(compute.dispatch.buffer))
             .collect(),
-        Pass::Upload { .. } | Pass::Compute(_) | Pass::ExternalInference(_) => Vec::new(),
+        Pass::Upload { .. }
+        | Pass::CopyTexture { .. }
+        | Pass::Compute(_)
+        | Pass::ExternalInference(_) => Vec::new(),
     }
 }
 
 enum EitherTextureIter<A, B> {
     Empty,
     One(A),
+    Pair(std::array::IntoIter<TextureId, 2>),
     Many(B),
 }
 
@@ -6794,6 +7843,7 @@ where
         match self {
             Self::Empty => None,
             Self::One(iterator) => iterator.next(),
+            Self::Pair(iterator) => iterator.next(),
             Self::Many(iterator) => iterator.next(),
         }
     }
@@ -6808,6 +7858,7 @@ fn pass_reads_buffer(pass: &Pass, buffer: BufferId) -> bool {
         Pass::MixedCompute(compute) => compute.buffer_reads.contains(&buffer),
         Pass::Upload { .. }
         | Pass::BufferUpload { .. }
+        | Pass::CopyTexture { .. }
         | Pass::Compute(_)
         | Pass::ExternalInference(_) => false,
     }
@@ -6969,6 +8020,13 @@ pub enum GraphError {
         texture: TextureId,
         /// Usage required by the graph operation.
         required: TextureUsage,
+    },
+    /// Two textures do not have compatible descriptors for a native copy pass.
+    TextureCopyDescriptorMismatch {
+        /// Copy source resource.
+        source: TextureId,
+        /// Copy destination resource.
+        destination: TextureId,
     },
     /// A runtime repeat region has invalid pass identities, bounds, or status range.
     InvalidRuntimeRepeatRegion,
@@ -7160,6 +8218,13 @@ impl fmt::Display for GraphError {
             Self::MissingTextureUsage { texture, required } => write!(
                 formatter,
                 "texture {texture:?} does not declare required usage {required:?}"
+            ),
+            Self::TextureCopyDescriptorMismatch {
+                source,
+                destination,
+            } => write!(
+                formatter,
+                "texture copy from {source:?} to {destination:?} requires matching 2D extent and format with one mip and one layer"
             ),
             Self::ShaderSourceConflict { shader } => {
                 write!(
@@ -8337,6 +9402,323 @@ impl<B: Backend> Executor<B> {
         submission: &mut B::Submission,
     ) -> Result<SubmissionStatus, B::Error> {
         self.backend.poll_submission(submission)
+    }
+}
+
+#[cfg(test)]
+mod graph_parameter_contract_tests {
+    use super::*;
+
+    fn parameter_graph() -> (
+        RenderGraph,
+        TextureId,
+        PassId,
+        PassId,
+        GraphParameterId,
+        GraphParameterId,
+    ) {
+        let mut graph = RenderGraph::new();
+        let sampled = TextureUsage::SAMPLED | TextureUsage::COPY_DST;
+        let input = graph
+            .import_texture(TextureDesc::rgba8_2d(1, 1, sampled))
+            .unwrap();
+        let first_output = graph
+            .create_texture(TextureDesc::rgba8_2d(
+                1,
+                1,
+                TextureUsage::SAMPLED | TextureUsage::STORAGE,
+            ))
+            .unwrap();
+        let second_output = graph
+            .create_texture(TextureDesc::rgba8_2d(
+                1,
+                1,
+                TextureUsage::SAMPLED | TextureUsage::STORAGE | TextureUsage::COPY_SRC,
+            ))
+            .unwrap();
+        let first = graph
+            .add_compute_pass(ComputePass {
+                label: "first exposure".into(),
+                shader: ShaderId::new("motionforge.exposure"),
+                reads: vec![input],
+                writes: vec![first_output],
+                workgroups: [1, 1, 1],
+                parameters: [0.0_f32, 0.0, 0.0, 0.0]
+                    .into_iter()
+                    .flat_map(f32::to_ne_bytes)
+                    .collect(),
+            })
+            .unwrap();
+        let first_parameter = graph
+            .register_f32_parameter(first, "first.exposure.stops", 0, -32.0, 32.0, "stops")
+            .unwrap();
+        let second = graph
+            .add_compute_pass(ComputePass {
+                label: "second exposure".into(),
+                shader: ShaderId::new("motionforge.exposure"),
+                reads: vec![first_output],
+                writes: vec![second_output],
+                workgroups: [1, 1, 1],
+                parameters: [0.0_f32, 0.0, 0.0, 0.0]
+                    .into_iter()
+                    .flat_map(f32::to_ne_bytes)
+                    .collect(),
+            })
+            .unwrap();
+        let second_parameter = graph
+            .register_f32_parameter(second, "second.exposure.stops", 0, -32.0, 32.0, "stops")
+            .unwrap();
+        (
+            graph,
+            second_output,
+            first,
+            second,
+            first_parameter,
+            second_parameter,
+        )
+    }
+
+    fn single_exposure_plan(declare_slot: bool) -> RenderPlan {
+        let mut graph = RenderGraph::new();
+        let input = graph
+            .import_texture(TextureDesc::rgba8_2d(
+                1,
+                1,
+                TextureUsage::SAMPLED | TextureUsage::COPY_DST,
+            ))
+            .unwrap();
+        let output = graph
+            .create_texture(TextureDesc::rgba8_2d(
+                1,
+                1,
+                TextureUsage::SAMPLED | TextureUsage::STORAGE | TextureUsage::COPY_SRC,
+            ))
+            .unwrap();
+        let pass = graph
+            .add_compute_pass(ComputePass {
+                label: "exposure".into(),
+                shader: ShaderId::new("motionforge.exposure"),
+                reads: vec![input],
+                writes: vec![output],
+                workgroups: [1, 1, 1],
+                parameters: [0.0_f32, 0.0, 0.0, 0.0]
+                    .into_iter()
+                    .flat_map(f32::to_ne_bytes)
+                    .collect(),
+            })
+            .unwrap();
+        if declare_slot {
+            graph
+                .register_f32_parameter(pass, "exposure.stops", 0, -32.0, 32.0, "stops")
+                .unwrap();
+        }
+        graph.finish().unwrap()
+    }
+
+    #[test]
+    fn parameter_slots_validate_graph_identity_ranges_and_payload_layout() {
+        let (graph, output, first, _, first_parameter, _) = parameter_graph();
+        let reachable = graph.parameters_for_output(output);
+        assert_eq!(reachable.len(), 2);
+        assert_eq!(reachable[0].id, first_parameter);
+        assert_eq!(reachable[0].minimum(), -32.0);
+
+        let plan = graph.finish().unwrap();
+        let valid = GraphParameterSnapshot::try_new(vec![GraphParameterUpdate::new(
+            first_parameter,
+            GraphParameterValue::F32(2.0),
+        )])
+        .unwrap();
+        assert!(plan.validate_parameter_snapshot(&valid).is_ok());
+        assert!(matches!(
+            plan.validate_parameter_snapshot(
+                &GraphParameterSnapshot::try_new(vec![GraphParameterUpdate::new(
+                    first_parameter,
+                    GraphParameterValue::F32(33.0),
+                )])
+                .unwrap()
+            ),
+            Err(GraphParameterError::OutOfRange { .. })
+        ));
+        assert!(matches!(
+            plan.validate_parameter_snapshot(
+                &GraphParameterSnapshot::try_new(vec![GraphParameterUpdate::new(
+                    first_parameter,
+                    GraphParameterValue::F32x2([1.0, 2.0]),
+                )])
+                .unwrap()
+            ),
+            Err(GraphParameterError::WrongValueType { .. })
+        ));
+        assert!(matches!(
+            graph_parameter_snapshot_duplicate(first_parameter),
+            Err(GraphParameterError::DuplicateUpdate { .. })
+        ));
+
+        let mut foreign = RenderGraph::new();
+        let foreign_input = foreign
+            .import_texture(TextureDesc::rgba8_2d(1, 1, TextureUsage::SAMPLED))
+            .unwrap();
+        let foreign_output = foreign
+            .create_texture(TextureDesc::rgba8_2d(
+                1,
+                1,
+                TextureUsage::SAMPLED | TextureUsage::STORAGE,
+            ))
+            .unwrap();
+        let foreign_pass = foreign
+            .add_compute_pass(ComputePass {
+                label: "foreign".into(),
+                shader: ShaderId::new("motionforge.exposure"),
+                reads: vec![foreign_input],
+                writes: vec![foreign_output],
+                workgroups: [1, 1, 1],
+                parameters: vec![0; 16],
+            })
+            .unwrap();
+        assert!(matches!(
+            foreign.register_f32_parameter(foreign_pass, "misaligned", 2, -1.0, 1.0, "stops"),
+            Err(GraphParameterError::MisalignedSlot { .. })
+        ));
+        assert!(matches!(
+            foreign.register_f32_parameter(foreign_pass, "outside", 16, -1.0, 1.0, "stops"),
+            Err(GraphParameterError::SlotOutOfBounds { .. })
+        ));
+        assert!(matches!(
+            foreign.register_f32_parameter(foreign_pass, "bad range", 0, f32::NAN, 1.0, "stops"),
+            Err(GraphParameterError::InvalidRange { .. })
+        ));
+        let foreign_parameter = foreign
+            .register_f32_parameter(foreign_pass, "overlap", 0, -1.0, 1.0, "stops")
+            .unwrap();
+        assert!(matches!(
+            foreign.register_f32_parameter(foreign_pass, "overlap again", 0, -1.0, 1.0, "stops"),
+            Err(GraphParameterError::OverlappingSlots { .. })
+        ));
+        assert_ne!(first.graph_id, foreign_pass.graph_id);
+        assert!(matches!(
+            plan.validate_parameter_snapshot(
+                &GraphParameterSnapshot::try_new(vec![GraphParameterUpdate::new(
+                    foreign_parameter,
+                    GraphParameterValue::F32(0.0),
+                )])
+                .unwrap()
+            ),
+            Err(GraphParameterError::ForeignGraph { .. })
+        ));
+    }
+
+    #[test]
+    fn fused_parameter_slots_remap_offsets_without_mutating_base_payloads() {
+        let (graph, _output, first, second, first_parameter, second_parameter) = parameter_graph();
+        let mut plan = graph.finish().unwrap();
+        let fusion = plan.fuse_pointwise();
+        assert_eq!(fusion.fused_passes, 1);
+        assert_eq!(plan.passes().len(), 1);
+        assert_eq!(plan.parameter_slots().len(), 2);
+        assert_eq!(plan.parameter_slots()[0].pass, first);
+        assert_eq!(plan.parameter_slots()[1].pass, first);
+        assert_eq!(plan.parameter_slots()[0].byte_offset, 0);
+        assert_eq!(plan.parameter_slots()[1].byte_offset, 16);
+        assert!(
+            plan.parameter_slots()
+                .iter()
+                .any(|slot| slot.id == first_parameter)
+        );
+        assert!(
+            plan.parameter_slots()
+                .iter()
+                .any(|slot| slot.id == second_parameter)
+        );
+
+        let original_parameters = match &plan.passes()[0] {
+            Pass::Compute(compute) => compute.parameters.clone(),
+            pass => panic!("expected fused compute pass, got {pass:?}"),
+        };
+        let snapshot = GraphParameterSnapshot::try_new(vec![
+            GraphParameterUpdate::new(first_parameter, GraphParameterValue::F32(3.0)),
+            GraphParameterUpdate::new(second_parameter, GraphParameterValue::F32(-2.0)),
+        ])
+        .unwrap();
+        plan.validate_parameter_snapshot(&snapshot).unwrap();
+        let patched = plan
+            .resolve_parameter_bytes_for_pass(first, &snapshot)
+            .unwrap()
+            .unwrap();
+        assert_eq!(f32::from_ne_bytes(patched[0..4].try_into().unwrap()), 3.0);
+        assert_eq!(
+            f32::from_ne_bytes(patched[16..20].try_into().unwrap()),
+            -2.0
+        );
+        assert!(matches!(
+            &plan.passes()[0],
+            Pass::Compute(compute) if compute.parameters == original_parameters
+        ));
+        assert!(
+            plan.resolve_parameter_bytes_for_pass(second, &snapshot)
+                .is_err()
+        );
+    }
+
+    #[test]
+    fn whole_plan_cache_key_includes_parameter_schema_and_ignores_snapshot_values() {
+        const DIMENSIONS: &[ResourceDimension] = &[ResourceDimension::D2];
+        const FORMATS: &[PixelFormat] = &[PixelFormat::Rgba8];
+        let capabilities = BackendCapabilities {
+            dimensions: DIMENSIONS,
+            formats: FORMATS,
+            max_additional_sampled_resources: 0,
+            supports_native_shaders: false,
+        };
+        let static_plan = single_exposure_plan(false);
+        let dynamic_plan = single_exposure_plan(true);
+        assert_ne!(
+            static_plan.cache_key(capabilities),
+            dynamic_plan.cache_key(capabilities),
+            "declared slot schema must affect whole-plan identity"
+        );
+
+        let parameter = dynamic_plan.parameter_slots()[0].id;
+        let first = GraphParameterSnapshot::try_new(vec![GraphParameterUpdate::new(
+            parameter,
+            GraphParameterValue::F32(-1.0),
+        )])
+        .unwrap();
+        let second = GraphParameterSnapshot::try_new(vec![GraphParameterUpdate::new(
+            parameter,
+            GraphParameterValue::F32(1.0),
+        )])
+        .unwrap();
+        dynamic_plan.validate_parameter_snapshot(&first).unwrap();
+        dynamic_plan.validate_parameter_snapshot(&second).unwrap();
+        assert_eq!(
+            dynamic_plan.cache_key(capabilities),
+            dynamic_plan.cache_key(capabilities),
+            "per-frame snapshots must not mutate the immutable plan key"
+        );
+    }
+
+    #[test]
+    fn generated_multi_operation_fusion_declares_uniform_fields_with_wgsl_commas() {
+        let source = generate_fused_wgsl(&[
+            PointwiseOperation::Exposure,
+            PointwiseOperation::Gamma,
+            PointwiseOperation::Exposure,
+        ]);
+        assert!(
+            source.contains("struct Params { values: array<vec4<f32>, 3>, };")
+                && !source.contains("array<vec4<f32>, 3>;}"),
+            "WGSL struct members require comma separators; generated source was:\n{source}"
+        );
+    }
+
+    fn graph_parameter_snapshot_duplicate(
+        id: GraphParameterId,
+    ) -> Result<GraphParameterSnapshot, GraphParameterError> {
+        GraphParameterSnapshot::try_new(vec![
+            GraphParameterUpdate::new(id, GraphParameterValue::F32(1.0)),
+            GraphParameterUpdate::new(id, GraphParameterValue::F32(2.0)),
+        ])
     }
 }
 

@@ -2,6 +2,8 @@
 //!
 //! This crate exposes MotionForge types only. FFmpeg is an implementation detail.
 
+mod audio_copy;
+mod audio_mix;
 mod cache;
 mod decoder;
 mod error;
@@ -15,17 +17,21 @@ mod scientific;
 mod stream;
 mod writer;
 
+pub use audio_copy::{
+    AudioCopyWindow, copy_video_audio, copy_video_audio_with_cancellation, has_audio_stream,
+};
+pub use audio_mix::{mix_video_audio, validate_audio_mix_inputs};
 pub use cache::{CachePaths, CacheReader, CachingFrameStream, FrameSequence};
-pub use decoder::FrameDecoder;
+pub use decoder::{FrameDecoder, read_still_rgba8};
 pub use error::{Error, Result};
 pub use exr::{
     DeepImageChannel, DeepImageLayer, ExrBlock, ExrCapabilities, ExrFeaturePolicy, ExrLayout,
-    ExrPartSpec, ExrSampleType, ImageChannel, ImageDocument, ImageLayer, ImageMetadata, ImagePart,
-    ImagePlane, MultipartImageDocument, PlaneSelection,
+    ExrPartSpec, ExrSampleType, ExrScalarPlane, ImageChannel, ImageDocument, ImageLayer,
+    ImageMetadata, ImagePart, ImagePlane, MultipartImageDocument, PlaneSelection,
 };
 pub use frame::{CorePixelFormat as PixelFormat, FrameEnvelope, FramePayload, PackedImage};
 pub use input::{FrameRate, FrameRateSpec, Input};
-pub use output::{Output, SequenceFormat, TimeBase, VideoCodec};
+pub use output::{Output, SequenceFormat, StillImageFormat, TimeBase, VideoCodec};
 pub use packet_writer::VideoPacketWriter;
 #[cfg(feature = "ome-zarr")]
 pub use scientific::{
@@ -37,3 +43,10 @@ pub use scientific::{ScientificDatasetFile, ScientificFormatError, ScientificFor
 pub use scientific::{read_ome_tiff, write_ome_tiff};
 pub use stream::{FrameStream, TimelineStream};
 pub use writer::{FrameSink, FrameWriter};
+
+fn init_ffmpeg() -> std::result::Result<(), ffmpeg_next::Error> {
+    // ffmpeg-next fills a global error-string table during initialization.
+    static INITIALIZED: std::sync::OnceLock<std::result::Result<(), ffmpeg_next::Error>> =
+        std::sync::OnceLock::new();
+    *INITIALIZED.get_or_init(ffmpeg_next::init)
+}

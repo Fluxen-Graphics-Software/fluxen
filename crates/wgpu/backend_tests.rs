@@ -6,20 +6,20 @@ use crate::{
 use motionforge_algorithms::{
     AffineWarp, AutoLevelsGpuConfig, BLEND_WGSL, BRIGHTNESS_CONTRAST_WGSL, BilinearTranslationWarp,
     BinaryMorphologyConfig, Blend, BlendMode, COLOR_GRADE_LUT_WGSL, COLOR_GRADE_WGSL, ColorGrade,
-    Complex32, DenseOpticalFlow, EXPOSURE_WGSL, EqualizationConfig, Fft2d, FocusStack, GAMMA_WGSL,
-    GaussianBlur, GpuStatisticsGraphBuilder, GpuWatershedConfig, GrayscaleMorphologyConfig,
-    HUE_ROTATE_WGSL, HistogramAlphaPolicy, LENS_FLARE_MULTI_WGSL, LENS_FLARE_WGSL, LEVELS_WGSL,
-    LIFT_GAMMA_GAIN_WGSL, LUMINANCE_SOURCE_REDUCTION_WGSL, LUMINANCE_SOURCE_WGSL, LUT3D_WGSL,
-    Lut3d, MorphologyConfig, MorphologyOperation, MorphologyRadius, MorphologyTransform,
-    PanoramaError, PanoramaGridAlignment, PanoramaRegistration, PanoramaStitch, PhaseCorrelation,
-    ProjectiveWarp, SATURATION_WGSL, SHARPEN_WGSL, Sharpen, SimilarityRegistration,
-    SimilarityRegistrationConfig, TranslationWarp, VIBRANCE_WGSL, WHITE_BALANCE_WGSL,
-    auto_levels_rgba8, black_hat_rgba8, blend_rgba8, blur_rgba8, closing_rgba8, dilate_rgba8,
-    equalize_rgb_rgba8, erode_rgba8, fft_2d, focus_stack_rgba8, morphological_gradient_rgba8,
-    opening_rgba8, phase_correlate_rgba8, resize_rgba8, stitch_panorama_grid_rgba8,
-    stitch_panorama_rgba8, top_hat_rgba8, translation_from_correlation_surface, warp_rgba8_affine,
-    warp_rgba8_affine_to_extent, warp_rgba8_bilinear_translation, warp_rgba8_projective,
-    warp_rgba8_translation,
+    Complex32, DenseOpticalFlow, EXPOSURE_WGSL, EqualizationConfig, Exposure, Fft2d, FocusStack,
+    GAMMA_WGSL, Gamma, GaussianBlur, GpuStatisticsGraphBuilder, GpuWatershedConfig,
+    GrayscaleMorphologyConfig, HUE_ROTATE_WGSL, HistogramAlphaPolicy, LENS_FLARE_MULTI_WGSL,
+    LENS_FLARE_WGSL, LEVELS_WGSL, LIFT_GAMMA_GAIN_WGSL, LUMINANCE_SOURCE_REDUCTION_WGSL,
+    LUMINANCE_SOURCE_WGSL, LUT3D_WGSL, Lut3d, MorphologyConfig, MorphologyOperation,
+    MorphologyRadius, MorphologyTransform, PanoramaError, PanoramaGridAlignment,
+    PanoramaRegistration, PanoramaStitch, PhaseCorrelation, ProjectiveWarp, SATURATION_WGSL,
+    SHARPEN_WGSL, Sharpen, SimilarityRegistration, SimilarityRegistrationConfig, TranslationWarp,
+    VIBRANCE_WGSL, WHITE_BALANCE_WGSL, auto_levels_rgba8, black_hat_rgba8, blend_rgba8, blur_rgba8,
+    closing_rgba8, dilate_rgba8, equalize_rgb_rgba8, erode_rgba8, exposure_rgba8, fft_2d,
+    focus_stack_rgba8, morphological_gradient_rgba8, opening_rgba8, phase_correlate_rgba8,
+    resize_rgba8, stitch_panorama_grid_rgba8, stitch_panorama_rgba8, top_hat_rgba8,
+    translation_from_correlation_surface, warp_rgba8_affine, warp_rgba8_affine_to_extent,
+    warp_rgba8_bilinear_translation, warp_rgba8_projective, warp_rgba8_translation,
 };
 use motionforge_core::{
     AlphaMode, BorderPolicy, ColorMetadata, ColorSpace, DiscontinuityPolicy, Extent, FrameDesc,
@@ -29,8 +29,9 @@ use motionforge_gpu::{
     Access, AllocationCapability, AllocationCapabilityUnavailable, Backend, BufferBinding,
     BufferComputePass, BufferDesc, BufferUsage, ComputePass, Executor, ExternalInferencePass,
     ExternalOperationIdentity, ExternalPassExecutor, ExternalResourceLease, ExternalTensorBinding,
-    IndirectBufferComputePass, IndirectDispatch, InferencePlacement, PlanStep, ProviderKind,
-    ProviderPolicy, RenderGraph, ReportValue, SegmentedEvent, SegmentedExecutor, ShaderId,
+    GraphParameterSnapshot, GraphParameterUpdate, GraphParameterValue, IndirectBufferComputePass,
+    IndirectDispatch, InferencePlacement, PlanStep, ProviderKind, ProviderPolicy, RenderGraph,
+    ReportValue, SegmentedEvent, SegmentedExecutor, ShaderId, SubmissionStatus,
     TensorConversionKind, TensorConversionPass, TensorConversionPlacement, TensorDescriptor,
     TensorMemory, TensorResource, TensorShape, TileExecutionError,
 };
@@ -41,6 +42,249 @@ fn active_graph_buffer_count(backend: &WgpuBackend) -> usize {
         .values()
         .map(|resources| resources.buffers.len())
         .sum()
+}
+
+#[test]
+fn direct_texture_readback_uses_backend_owned_copy_source_usage() {
+    let mut backend = match WgpuBackend::new() {
+        Ok(backend) => backend,
+        Err(error) if std::env::var("MOTIONFORGE_REQUIRE_GPU").as_deref() == Ok("1") => {
+            panic!("MOTIONFORGE_REQUIRE_GPU=1 requires wgpu: {error}");
+        }
+        Err(error) => {
+            eprintln!("skipping direct readback backend capability: {error}");
+            return;
+        }
+    };
+    let descriptor = TextureDesc::rgba8_2d(1, 1, TextureUsage::SAMPLED | TextureUsage::COPY_DST);
+    let mut graph = RenderGraph::new();
+    let texture = graph.import_texture(descriptor).unwrap();
+    graph.add_upload(texture, vec![0, 0, 0, 255]).unwrap();
+    let plan = graph.finish().unwrap();
+    let frame = FrameDesc {
+        image: descriptor,
+        color: ColorMetadata {
+            color_space: ColorSpace::Srgb,
+            alpha_mode: AlphaMode::Opaque,
+        },
+        timestamp: Timestamp(0.0),
+        index: 0,
+    };
+    let mut encoder = backend.begin_frame(&frame).unwrap();
+    backend.execute_plan(&plan, &mut encoder).unwrap();
+    let submission = backend.submit(encoder).unwrap();
+
+    let mut readback = backend
+        .begin_readback_for_submission(&submission, texture, 1, 1)
+        .expect("backend-owned COPY_SRC usage supports direct readback");
+    let mut pixels = Vec::new();
+    while !backend
+        .poll_readback_into(&mut readback, &mut pixels)
+        .expect("poll direct readback")
+    {}
+    assert_eq!(pixels, [0, 0, 0, 255]);
+}
+
+#[test]
+fn regional_texture_readback_returns_tightly_packed_non_origin_pixels() {
+    let mut backend = match WgpuBackend::new() {
+        Ok(backend) => backend,
+        Err(error) if std::env::var("MOTIONFORGE_REQUIRE_GPU").as_deref() == Ok("1") => {
+            panic!("MOTIONFORGE_REQUIRE_GPU=1 requires wgpu: {error}");
+        }
+        Err(error) => {
+            eprintln!("skipping regional texture readback: {error}");
+            return;
+        }
+    };
+    let descriptor = TextureDesc::rgba8_2d(17, 13, TextureUsage::SAMPLED | TextureUsage::COPY_DST);
+    let pixels = (0..13_u8)
+        .flat_map(|y| (0..17_u8).flat_map(move |x| [x, y, x.wrapping_add(y), 255]))
+        .collect::<Vec<_>>();
+    let mut graph = RenderGraph::new();
+    let texture = graph.import_texture(descriptor).unwrap();
+    graph.add_upload(texture, pixels.clone()).unwrap();
+    let plan = graph.finish().unwrap();
+    let frame = FrameDesc {
+        image: descriptor,
+        color: ColorMetadata {
+            color_space: ColorSpace::Srgb,
+            alpha_mode: AlphaMode::Opaque,
+        },
+        timestamp: Timestamp(0.0),
+        index: 0,
+    };
+    let region = Roi::new(5, 3, 7, 5).unwrap();
+    let invalid_region = Roi::new(14, 10, 8, 6).unwrap();
+    let invalid_result = backend.execute_with_output_readbacks(
+        &frame,
+        &plan,
+        &[OutputReadbackRequest::TextureRegion {
+            texture,
+            width: 17,
+            height: 13,
+            region: invalid_region,
+        }],
+    );
+    assert!(matches!(
+        invalid_result,
+        Err(WgpuBackendError::ReadbackRegionOutOfBounds {
+            texture: error_texture,
+            region,
+            source_extent: Extent { width: 17, height: 13, depth: 1 },
+        }) if error_texture == texture && region == invalid_region
+    ));
+
+    let edge_region = Roi::new(16, 12, 1, 1).unwrap();
+    let (_submission, mut tickets) = backend
+        .execute_with_output_readbacks(
+            &frame,
+            &plan,
+            &[
+                OutputReadbackRequest::TextureRegion {
+                    texture,
+                    width: 17,
+                    height: 13,
+                    region,
+                },
+                OutputReadbackRequest::TextureRegion {
+                    texture,
+                    width: 17,
+                    height: 13,
+                    region: edge_region,
+                },
+                OutputReadbackRequest::Texture {
+                    texture,
+                    width: 17,
+                    height: 13,
+                },
+            ],
+        )
+        .expect("regional readback submits");
+    let mut outputs = (0..tickets.len()).map(|_| None).collect::<Vec<_>>();
+    while outputs.iter().any(Option::is_none) {
+        for (index, ticket) in tickets.iter_mut().enumerate() {
+            if outputs[index].is_none() {
+                outputs[index] = backend
+                    .poll_output_readback(ticket)
+                    .expect("poll regional readback");
+            }
+        }
+        std::thread::yield_now();
+    }
+    let OutputReadback::TextureRegion(actual) = outputs[0].take().unwrap() else {
+        panic!("regional request returned a full-frame or non-texture output");
+    };
+    let source_pixels = &pixels;
+    let expected = (3..8_u32)
+        .flat_map(move |y| {
+            (5..12_u32).flat_map(move |x| {
+                let start = ((y * 17 + x) * 4) as usize;
+                source_pixels[start..start + 4].iter().copied()
+            })
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(actual.len(), 7 * 5 * 4);
+    assert_eq!(actual, expected);
+    let OutputReadback::TextureRegion(edge_actual) = outputs[1].take().unwrap() else {
+        panic!("1x1 regional request returned a full-frame or non-texture output");
+    };
+    assert_eq!(edge_actual, [16, 12, 28, 255]);
+    let OutputReadback::Texture(full_frame) = outputs[2].take().unwrap() else {
+        panic!("full-frame request returned a regional or non-texture output");
+    };
+    assert_eq!(full_frame, pixels);
+}
+
+#[test]
+fn frame_parameter_updates_change_uniform_values_without_rebuilding_pipeline() {
+    let mut backend = match WgpuBackend::new() {
+        Ok(backend) => backend,
+        Err(error) if std::env::var("MOTIONFORGE_REQUIRE_GPU").as_deref() == Ok("1") => {
+            panic!("MOTIONFORGE_REQUIRE_GPU=1 requires wgpu: {error}");
+        }
+        Err(error) => {
+            eprintln!("SKIP frame parameter backend test: no wgpu adapter: {error}");
+            return;
+        }
+    };
+    let adapter_info = backend.context.adapter().get_info();
+    eprintln!(
+        "frame parameter adapter: {} ({:?}), driver {}",
+        adapter_info.name, adapter_info.backend, adapter_info.driver
+    );
+    let pixels = [20, 40, 60, 77];
+    let descriptor = TextureDesc::rgba8_2d(
+        1,
+        1,
+        TextureUsage::SAMPLED | TextureUsage::COPY_DST | TextureUsage::STORAGE,
+    );
+    let mut graph = RenderGraph::new();
+    let input = graph.import_texture(descriptor).unwrap();
+    graph.add_upload(input, pixels.to_vec()).unwrap();
+    let output = graph.create_texture(descriptor).unwrap();
+    let shader = ShaderId::new("motionforge.exposure");
+    graph.register_wgsl(shader.clone(), EXPOSURE_WGSL).unwrap();
+    let pass = graph
+        .add_compute_pass(ComputePass {
+            label: "frame parameter exposure".into(),
+            shader,
+            reads: vec![input],
+            writes: vec![output],
+            workgroups: [1, 1, 1],
+            parameters: [0.0_f32, 0.0, 0.0, 0.0]
+                .into_iter()
+                .flat_map(f32::to_ne_bytes)
+                .collect(),
+        })
+        .unwrap();
+    let parameter = graph
+        .register_f32_parameter(pass, "exposure.stops", 0, -32.0, 32.0, "stops")
+        .unwrap();
+    let plan = graph.finish().unwrap();
+    let frame = FrameDesc {
+        image: descriptor,
+        color: ColorMetadata {
+            color_space: ColorSpace::Linear,
+            alpha_mode: AlphaMode::Straight,
+        },
+        timestamp: Timestamp(0.0),
+        index: 0,
+    };
+
+    for stops in [1.0_f32, -1.0] {
+        let snapshot = GraphParameterSnapshot::try_new(vec![GraphParameterUpdate::new(
+            parameter,
+            GraphParameterValue::F32(stops),
+        )])
+        .unwrap();
+        let (mut submission, mut readback) = backend
+            .execute_with_readback_and_parameters(&frame, &plan, output, 1, 1, snapshot)
+            .unwrap();
+        let mut actual = Vec::new();
+        while !backend
+            .poll_readback_into(&mut readback, &mut actual)
+            .unwrap()
+        {
+            std::thread::yield_now();
+        }
+        let expected = motionforge_algorithms::exposure_rgba8(
+            &pixels,
+            1,
+            1,
+            motionforge_algorithms::Exposure::new(stops).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(actual, expected, "exposure output for {stops} stops");
+        while backend.poll_submission(&mut submission).unwrap() == SubmissionStatus::Pending {
+            std::thread::yield_now();
+        }
+        assert_eq!(
+            backend.pipelines.len(),
+            1,
+            "uniform changes reuse the pipeline"
+        );
+    }
 }
 
 fn capability_preflight_resource_state(
@@ -699,7 +943,11 @@ fn graph_storage_binding_count_is_rejected_before_resource_allocation() {
 }
 
 fn execute_upload_only_plan_and_wait(backend: &mut WgpuBackend) {
-    let image = TextureDesc::rgba8_2d(1, 1, TextureUsage::SAMPLED | TextureUsage::COPY_DST);
+    let image = TextureDesc::rgba8_2d(
+        1,
+        1,
+        TextureUsage::SAMPLED | TextureUsage::COPY_DST | TextureUsage::COPY_SRC,
+    );
     let mut graph = RenderGraph::new();
     let input = graph.import_texture(image).unwrap();
     graph.add_upload(input, vec![12, 34, 56, 255]).unwrap();
@@ -733,7 +981,11 @@ fn idle_pool_budget_retains_a_texture_that_fits_exactly() {
             return;
         }
     };
-    let image = TextureDesc::rgba8_2d(1, 1, TextureUsage::SAMPLED | TextureUsage::COPY_DST);
+    let image = TextureDesc::rgba8_2d(
+        1,
+        1,
+        TextureUsage::SAMPLED | TextureUsage::COPY_DST | TextureUsage::COPY_SRC,
+    );
     let exact_bytes = image.byte_size().unwrap() as u64;
     backend.set_idle_pool_budget_bytes(Some(exact_bytes));
 
@@ -3448,6 +3700,220 @@ fn executes_fused_exposure_gamma_and_matches_unfused_plan() {
     let _ = fused.poll_submission(&mut second);
     assert_eq!(report.fused_passes, 1);
     assert_eq!(actual, expected);
+}
+
+#[test]
+fn frame_parameters_match_between_fused_and_unfused_exposure_gamma_graphs() {
+    let mut unfused_backend = match WgpuBackend::new() {
+        Ok(backend) => backend,
+        Err(error) if std::env::var("MOTIONFORGE_REQUIRE_GPU").as_deref() == Ok("1") => {
+            panic!("MOTIONFORGE_REQUIRE_GPU=1 requires wgpu: {error}");
+        }
+        Err(error) => {
+            eprintln!("SKIP fused frame parameters: no wgpu adapter: {error}");
+            return;
+        }
+    };
+    let mut fused_backend = WgpuBackend::new().expect("second backend uses the available adapter");
+    let adapter_info = unfused_backend.context.adapter().get_info();
+    eprintln!(
+        "fused frame parameters adapter: {} ({:?}), driver {}",
+        adapter_info.name, adapter_info.backend, adapter_info.driver
+    );
+
+    let width = 17_u32;
+    let height = 9_u32;
+    let descriptor = TextureDesc::rgba8_2d(
+        width,
+        height,
+        TextureUsage::SAMPLED | TextureUsage::COPY_DST | TextureUsage::STORAGE,
+    );
+    let input_pixels = [32_u8, 64, 96, 128].repeat((width * height) as usize);
+    let mut graph = RenderGraph::new();
+    let input = graph.import_texture(descriptor).unwrap();
+    graph.add_upload(input, input_pixels.clone()).unwrap();
+    let first = graph.create_texture(descriptor).unwrap();
+    let middle = graph.create_texture(descriptor).unwrap();
+    let output = graph.create_texture(descriptor).unwrap();
+    let exposure = ShaderId::new("motionforge.exposure");
+    let gamma = ShaderId::new("motionforge.gamma");
+    graph
+        .register_wgsl(exposure.clone(), EXPOSURE_WGSL)
+        .unwrap();
+    graph.register_wgsl(gamma.clone(), GAMMA_WGSL).unwrap();
+    let first_pass = graph
+        .add_compute_pass(ComputePass {
+            label: "first dynamic exposure".into(),
+            shader: exposure.clone(),
+            reads: vec![input],
+            writes: vec![first],
+            workgroups: [3, 2, 1],
+            parameters: [0.0_f32, 0.0, 0.0, 0.0]
+                .into_iter()
+                .flat_map(f32::to_ne_bytes)
+                .collect(),
+        })
+        .unwrap();
+    graph
+        .add_compute_pass(ComputePass {
+            label: "identity gamma".into(),
+            shader: gamma,
+            reads: vec![first],
+            writes: vec![middle],
+            workgroups: [3, 2, 1],
+            parameters: [1.0_f32, 0.0, 0.0, 0.0]
+                .into_iter()
+                .flat_map(f32::to_ne_bytes)
+                .collect(),
+        })
+        .unwrap();
+    let second_pass = graph
+        .add_compute_pass(ComputePass {
+            label: "second dynamic exposure".into(),
+            shader: exposure,
+            reads: vec![middle],
+            writes: vec![output],
+            workgroups: [3, 2, 1],
+            parameters: [0.0_f32, 0.0, 0.0, 0.0]
+                .into_iter()
+                .flat_map(f32::to_ne_bytes)
+                .collect(),
+        })
+        .unwrap();
+    let first_parameter = graph
+        .register_f32_parameter(first_pass, "exposure.first", 0, -32.0, 32.0, "stops")
+        .unwrap();
+    let second_parameter = graph
+        .register_f32_parameter(second_pass, "exposure.second", 0, -32.0, 32.0, "stops")
+        .unwrap();
+    let plan = graph.finish().unwrap();
+    assert_eq!(plan.parameter_slots().len(), 2);
+    assert_eq!(plan.parameter_slots()[0].pass, first_pass);
+    assert_eq!(plan.parameter_slots()[0].byte_offset, 0);
+    assert_eq!(plan.parameter_slots()[1].pass, second_pass);
+    assert_eq!(plan.parameter_slots()[1].byte_offset, 0);
+    assert_eq!(
+        plan.parameter_slots()[0].value_type,
+        motionforge_gpu::GraphParameterType::F32
+    );
+    assert_eq!(plan.passes().len(), 4, "upload plus three compute passes");
+
+    let mut fused_plan = plan.clone();
+    let fusion = fused_plan.fuse_pointwise();
+    assert_eq!(fusion.fused_passes, 1);
+    assert_eq!(
+        fused_plan.passes().len(),
+        2,
+        "upload plus fused compute pass"
+    );
+    assert_eq!(fused_plan.parameter_slots().len(), 2);
+    assert!(
+        fused_plan
+            .parameter_slots()
+            .iter()
+            .all(|slot| slot.pass == first_pass)
+    );
+    assert_eq!(fused_plan.parameter_slots()[0].byte_offset, 0);
+    assert_eq!(fused_plan.parameter_slots()[1].byte_offset, 32);
+    assert_eq!(
+        fused_plan.passes().iter().find_map(|pass| match pass {
+            motionforge_gpu::Pass::Compute(compute) => Some(compute.workgroups),
+            _ => None,
+        }),
+        Some([3, 2, 1]),
+        "fusion preserves the partial-workgroup dispatch"
+    );
+
+    let frame = FrameDesc {
+        image: descriptor,
+        color: ColorMetadata {
+            color_space: ColorSpace::Linear,
+            alpha_mode: AlphaMode::Straight,
+        },
+        timestamp: Timestamp(0.0),
+        index: 0,
+    };
+    for (index, stops) in [[1.0_f32, 0.0_f32], [0.0, -1.0]].into_iter().enumerate() {
+        let snapshot = GraphParameterSnapshot::try_new(vec![
+            GraphParameterUpdate::new(first_parameter, GraphParameterValue::F32(stops[0])),
+            GraphParameterUpdate::new(second_parameter, GraphParameterValue::F32(stops[1])),
+        ])
+        .unwrap();
+        let expected_first = exposure_rgba8(
+            &input_pixels,
+            width,
+            height,
+            Exposure::new(stops[0]).unwrap(),
+        )
+        .unwrap();
+        let expected_middle = motionforge_algorithms::gamma_rgba8(
+            &expected_first,
+            width,
+            height,
+            Gamma::new(1.0).unwrap(),
+        )
+        .unwrap();
+        let expected = exposure_rgba8(
+            &expected_middle,
+            width,
+            height,
+            Exposure::new(stops[1]).unwrap(),
+        )
+        .unwrap();
+
+        let (mut unfused_submission, mut unfused_readback) = unfused_backend
+            .execute_with_readback_and_parameters(
+                &frame,
+                &plan,
+                output,
+                width,
+                height,
+                snapshot.clone(),
+            )
+            .unwrap();
+        let mut unfused_pixels = Vec::new();
+        while !unfused_backend
+            .poll_readback_into(&mut unfused_readback, &mut unfused_pixels)
+            .unwrap()
+        {
+            std::thread::yield_now();
+        }
+        assert_eq!(unfused_pixels, expected, "unfused oracle case {index}");
+        while unfused_backend
+            .poll_submission(&mut unfused_submission)
+            .unwrap()
+            == SubmissionStatus::Pending
+        {
+            std::thread::yield_now();
+        }
+
+        let (mut fused_submission, mut fused_readback) = fused_backend
+            .execute_with_readback_and_parameters(
+                &frame,
+                &fused_plan,
+                output,
+                width,
+                height,
+                snapshot,
+            )
+            .unwrap();
+        let mut fused_pixels = Vec::new();
+        while !fused_backend
+            .poll_readback_into(&mut fused_readback, &mut fused_pixels)
+            .unwrap()
+        {
+            std::thread::yield_now();
+        }
+        assert_eq!(fused_pixels, expected, "fused oracle case {index}");
+        assert_eq!(fused_pixels, unfused_pixels, "fusion parity case {index}");
+        while fused_backend
+            .poll_submission(&mut fused_submission)
+            .unwrap()
+            == SubmissionStatus::Pending
+        {
+            std::thread::yield_now();
+        }
+    }
 }
 
 #[test]

@@ -18,6 +18,8 @@ const TRACE_FORMATS: &[PixelFormat] = &[
     PixelFormat::Rgba16,
     PixelFormat::Rgba16Float,
     PixelFormat::Rgba32Float,
+    PixelFormat::R16Float,
+    PixelFormat::R32Float,
 ];
 
 /// A backend event emitted by [`TraceBackend`].
@@ -214,6 +216,13 @@ impl Backend for TraceBackend {
                         Pass::BufferUpload { buffer, .. } => {
                             ("buffer-upload", format!("buffer-{}", buffer.index()))
                         }
+                        Pass::CopyTexture {
+                            source,
+                            destination,
+                        } => (
+                            "texture-copy",
+                            format!("texture-{}-to-{}", source.index(), destination.index()),
+                        ),
                         Pass::Compute(compute) => ("compute", compute.label.clone()),
                         Pass::MixedCompute(compute) => ("mixed-compute", compute.label.clone()),
                         Pass::BufferCompute(compute) => ("buffer-compute", compute.label.clone()),
@@ -277,6 +286,9 @@ impl Backend for TraceBackend {
                         kind: "buffer-upload",
                         label: format!("buffer-{}", buffer.index()),
                     });
+                }
+                Pass::CopyTexture { .. } => {
+                    return Err(TraceError);
                 }
                 Pass::Compute(compute) => {
                     for dispatch in tile_plan

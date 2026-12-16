@@ -384,9 +384,31 @@ fn unordered_pair_validation_reuses_per_source_full_resolution_features() {
         })
         .expect("one unordered source pair is validated");
     assert_eq!(pair_validation.workgroups, [1, 1, 1]);
-    assert_eq!(pair_validation.buffer_reads.len(), sources.len());
-    assert!(pair_validation.buffer_writes.is_empty());
-    assert_eq!(pair_validation.buffer_bindings.len(), sources.len());
+    assert_eq!(pair_validation.reads.len(), 1);
+    let raw_control = plan
+        .textures()
+        .iter()
+        .find(|texture| texture.id == pair_validation.reads[0])
+        .expect("the raw registration texture is declared");
+    assert_eq!(raw_control.desc.format, PixelFormat::Rgba32Float);
+    assert_eq!(raw_control.desc.extent, Extent::new_2d(1, 1));
+    assert_eq!(
+        pair_validation.parameters,
+        [512_u32, 512, 128, 128, 2, 0, 1, 8, 8, 0]
+            .into_iter()
+            .flat_map(u32::to_le_bytes)
+            .collect::<Vec<_>>(),
+        "the validator retains the raw control geometry and native search window"
+    );
+    assert!(pair_validation.writes.is_empty());
+    assert_eq!(pair_validation.buffer_reads.len(), sources.len() + 1);
+    let [pair_matrix] = pair_validation.buffer_writes.as_slice() else {
+        panic!("pair validation must write the existing signed pair matrix directly");
+    };
+    assert_eq!(pair_validation.buffer_bindings.len(), sources.len() + 1);
+    assert!(pair_validation.buffer_bindings.iter().any(|binding| {
+        binding.buffer == *pair_matrix && binding.access == motionforge::Access::ReadWrite
+    }));
     for feature in &feature_buffers {
         assert!(
             pair_validation.buffer_reads.contains(feature),
@@ -401,6 +423,7 @@ fn unordered_pair_validation_reuses_per_source_full_resolution_features() {
             .buffer_reads
             .iter()
             .copied()
+            .filter(|buffer| buffer != pair_matrix)
             .collect::<std::collections::HashSet<_>>(),
         feature_buffers.iter().copied().collect(),
         "pair validation reads exactly the two corresponding source feature buffers"
@@ -411,13 +434,26 @@ fn unordered_pair_validation_reuses_per_source_full_resolution_features() {
             .iter()
             .map(|binding| binding.slot)
             .collect::<Vec<_>>(),
-        [2, 3],
-        "feature buffers follow the registration and pair-record texture bindings"
+        [1, 2, 3],
+        "the matrix and feature buffers follow the raw registration texture binding"
     );
+    assert!(!plan.passes().iter().any(|pass| match pass {
+        motionforge::Pass::Compute(pass) => {
+            pass.shader.as_str() == "motionforge.panorama.unordered-control-pack"
+        }
+        motionforge::Pass::MixedCompute(pass) => {
+            pass.shader.as_str() == "motionforge.panorama.unordered-pair-pack"
+        }
+        _ => false,
+    }));
 
     let validation_source = plan
         .shader_source(&motionforge::ShaderId::new(PAIR_VALIDATE_SHADER))
         .expect("pair validation shader is registered");
+    assert!(
+        validation_source.contains("@workgroup_size(64, 1, 1)"),
+        "each pair dispatch must expose parallel candidate lanes"
+    );
     assert!(
         !validation_source.contains("luminance_high_pass"),
         "pair validation must use precomputed high-pass values instead of rebuilding 3x3 neighborhoods"
@@ -425,17 +461,165 @@ fn unordered_pair_validation_reuses_per_source_full_resolution_features() {
 }
 
 #[test]
+fn unordered_pair_validation_preserves_raw_ambiguous_and_invalid_records() {
+    use motionforge::{
+        graph::{Access, Backend, BufferBinding, MixedComputePass, SubmissionStatus},
+        prelude::{BufferDesc, BufferUsage},
+        wgpu::{OutputReadback, OutputReadbackRequest},
+    };
+
+    let mut backend = match WgpuBackend::new() {
+        Ok(backend) => backend,
+        Err(error) => {
+            assert_ne!(
+                std::env::var("MOTIONFORGE_REQUIRE_GPU").as_deref(),
+                Ok("1"),
+                "required Panorama pair validation GPU unavailable: {error}"
+            );
+            eprintln!("skipping Panorama pair validation GPU test: {error}");
+            return;
+        }
+    };
+    let shader = motionforge::ShaderId::new("motionforge.panorama.unordered-pair-validate");
+    let mut panorama = RenderGraph::new();
+    let sources = append_sources(&mut panorama, 2);
+    panorama
+        .attach(
+            PanoramaNode::new(sources)
+                .canvas(PanoramaCanvas::new(Extent::new_2d(96, 96), (0, 0)).unwrap()),
+        )
+        .unwrap();
+    let plan = panorama.finish().unwrap();
+    let source = plan.shader_source(&shader).expect("production pair shader");
+    let control_desc =
+        TextureDesc::rgba32_float_2d(1, 1, TextureUsage::SAMPLED | TextureUsage::COPY_DST);
+    let frame = FrameDesc {
+        image: control_desc,
+        color: ColorMetadata {
+            color_space: ColorSpace::Srgb,
+            alpha_mode: AlphaMode::Opaque,
+        },
+        timestamp: Timestamp(0.0),
+        index: 0,
+    };
+    let diagonal = [37_u32, 38, 39, 40];
+    for (control, forward, reverse) in [
+        (
+            [-3.0_f32, 2.0, 1.0, 1.0],
+            [24_i32, -16, 0, 2],
+            [-24_i32, 16, 0, 2],
+        ),
+        ([64.0, 0.0, 0.1, 0.096], [-512, 0, 0, 2], [512, 0, 0, 2]),
+        ([65.0, 0.0, 1.0, 0.0], [0, 0, 0, 5], [0, 0, 0, 5]),
+        ([0.5, 2.0, 1.0, 0.0], [0, 0, 0, 5], [0, 0, 0, 5]),
+        ([f32::NAN, 2.0, 1.0, 0.0], [0, 0, 0, 5], [0, 0, 0, 5]),
+    ] {
+        let mut graph = RenderGraph::new();
+        graph.register_wgsl(shader.clone(), source).unwrap();
+        let registration = graph.import_texture(control_desc).unwrap();
+        graph
+            .add_upload(
+                registration,
+                control.into_iter().flat_map(f32::to_le_bytes).collect(),
+            )
+            .unwrap();
+        let matrix = graph
+            .create_buffer(BufferDesc::new(
+                64,
+                BufferUsage::STORAGE | BufferUsage::COPY_DST | BufferUsage::COPY_SRC,
+            ))
+            .unwrap();
+        let features = [(); 2].map(|()| {
+            let buffer = graph
+                .create_buffer(BufferDesc::new(
+                    8,
+                    BufferUsage::STORAGE | BufferUsage::COPY_DST,
+                ))
+                .unwrap();
+            graph.add_buffer_upload(buffer, vec![0; 8]).unwrap();
+            buffer
+        });
+        graph
+            .add_buffer_upload(
+                matrix,
+                diagonal
+                    .repeat(4)
+                    .into_iter()
+                    .flat_map(u32::to_le_bytes)
+                    .collect(),
+            )
+            .unwrap();
+        graph
+            .add_mixed_compute_pass(MixedComputePass {
+                label: "validate raw Panorama pair control".into(),
+                shader: shader.clone(),
+                reads: vec![registration],
+                writes: vec![],
+                buffer_bindings: vec![
+                    BufferBinding::storage(1, matrix, Access::ReadWrite),
+                    BufferBinding::storage(2, features[0], Access::Read),
+                    BufferBinding::storage(3, features[1], Access::Read),
+                ],
+                buffer_reads: vec![matrix, features[0], features[1]],
+                buffer_writes: vec![matrix],
+                workgroups: [1, 1, 1],
+                parameters: [512_u32, 512, 128, 128, 2, 0, 1, 8, 8, 0]
+                    .into_iter()
+                    .flat_map(u32::to_le_bytes)
+                    .collect(),
+            })
+            .unwrap();
+        let plan = graph.finish().unwrap();
+        let readback = [OutputReadbackRequest::Buffer {
+            buffer: matrix,
+            range: 0..64,
+        }];
+        let (mut submission, mut tickets) = backend
+            .execute_with_output_readbacks(&frame, &plan, &readback)
+            .unwrap();
+        let matrix_bytes = loop {
+            if let Some(OutputReadback::Buffer(buffer)) =
+                backend.poll_output_readback(&mut tickets[0]).unwrap()
+            {
+                break buffer;
+            }
+            std::thread::yield_now();
+        };
+        while backend.poll_submission(&mut submission).unwrap() == SubmissionStatus::Pending {
+            std::thread::yield_now();
+        }
+        let words = matrix_bytes
+            .as_bytes()
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .copied()
+            .map(u32::from_le_bytes)
+            .collect::<Vec<_>>();
+        let expected = [
+            diagonal,
+            forward.map(|word| word as u32),
+            reverse.map(|word| word as u32),
+            diagonal,
+        ]
+        .concat();
+        assert_eq!(words, expected, "raw control {control:?}");
+    }
+}
+
+#[test]
 fn coarse_panorama_ncc_preserves_original_candidate_layout() {
     const COARSE_NCC_SHADER: &str = "motionforge.panorama.unordered-coarse-ncc";
 
     let mut graph = RenderGraph::new();
-    let sources = (0..2)
-        .map(|_| graph.import_texture(large_descriptor()).unwrap())
+    let source = TextureDesc::rgba8_2d(2048, 2048, TextureUsage::SAMPLED | TextureUsage::COPY_DST);
+    let sources = (0..9)
+        .map(|_| graph.import_texture(source).unwrap())
         .collect::<Vec<_>>();
     graph
         .attach(
             PanoramaNode::new(sources)
-                .canvas(PanoramaCanvas::new(Extent::new_2d(1024, 512), (0, 0)).unwrap()),
+                .canvas(PanoramaCanvas::new(Extent::new_2d(2048, 2048), (0, 0)).unwrap()),
         )
         .expect("large panorama attaches");
     let plan = graph.finish().unwrap();
@@ -453,7 +637,7 @@ fn coarse_panorama_ncc_preserves_original_candidate_layout() {
 
     assert_eq!(
         pass.workgroups,
-        [16, 16, 1],
+        [64, 64, 1],
         "each workgroup retains the original 8x8 candidate tile"
     );
     assert_eq!(
@@ -472,12 +656,12 @@ fn coarse_panorama_ncc_preserves_original_candidate_layout() {
             .find(|texture| texture.id == pass.writes[0])
             .expect("the NCC score surface is declared")
             .desc,
-        TextureDesc::rgba32_float_2d(128, 128, TextureUsage::SAMPLED | TextureUsage::STORAGE,),
-        "all 128x128 shift candidates retain one score texel each"
+        TextureDesc::rgba32_float_2d(512, 512, TextureUsage::SAMPLED | TextureUsage::STORAGE,),
+        "all fallback shift candidates retain one score texel each"
     );
     assert_eq!(
         pass.parameters,
-        [64_u32, 64, 128, 128]
+        [256_u32, 256, 512, 512]
             .into_iter()
             .flat_map(u32::to_le_bytes)
             .collect::<Vec<_>>(),
@@ -491,6 +675,131 @@ fn coarse_panorama_ncc_preserves_original_candidate_layout() {
         "each candidate keeps the original sequential 16x16 sample accumulation"
     );
     assert!(shader.contains("const SAMPLE_SIDE: u32 = 16u;"));
+}
+
+#[test]
+fn batched_coarse_panorama_binds_the_ordered_control_atlas_once() {
+    const NCC_SHADER: &str = "motionforge.panorama.batched-coarse-ncc";
+    const REDUCE_SHADER: &str = "motionforge.panorama.batched-coarse-reduce";
+    const PAIR_SHADER: &str = "motionforge.panorama.unordered-pair-validate";
+    let mut graph = RenderGraph::new();
+    let sources = (0..3)
+        .map(|_| graph.import_texture(large_descriptor()).unwrap())
+        .collect::<Vec<_>>();
+    graph
+        .attach(
+            PanoramaNode::new(sources)
+                .canvas(PanoramaCanvas::new(Extent::new_2d(1024, 512), (0, 0)).unwrap()),
+        )
+        .unwrap();
+    let plan = graph.finish().unwrap();
+    let passes = plan
+        .passes()
+        .iter()
+        .filter_map(|pass| match pass {
+            motionforge::Pass::MixedCompute(pass) => Some(pass),
+            _ => None,
+        })
+        .collect::<Vec<_>>();
+    let [score]: [&motionforge::graph::MixedComputePass; 1] = passes
+        .iter()
+        .copied()
+        .filter(|pass| pass.shader.as_str() == NCC_SHADER)
+        .collect::<Vec<_>>()
+        .try_into()
+        .expect("one coarse score dispatch");
+    let [reduce]: [&motionforge::graph::MixedComputePass; 1] = passes
+        .iter()
+        .copied()
+        .filter(|pass| pass.shader.as_str() == REDUCE_SHADER)
+        .collect::<Vec<_>>()
+        .try_into()
+        .expect("one coarse reduce dispatch");
+    assert_eq!(score.workgroups, [16, 16, 3]);
+    assert_eq!(reduce.workgroups, [3, 1, 1]);
+    assert_eq!(score.buffer_writes, reduce.buffer_reads);
+    let score_plane = plan
+        .buffers()
+        .iter()
+        .find(|resource| resource.id == score.buffer_writes[0])
+        .unwrap();
+    assert_eq!(score_plane.desc.size, 3 * 128 * 128 * 4);
+    let atlas = plan
+        .textures()
+        .iter()
+        .find(|resource| resource.id == reduce.writes[0])
+        .unwrap();
+    assert_eq!(
+        atlas.desc,
+        TextureDesc::rgba32_float_2d(3, 1, TextureUsage::SAMPLED | TextureUsage::STORAGE)
+    );
+    let controls = passes
+        .iter()
+        .filter(|pass| pass.shader.as_str() == PAIR_SHADER)
+        .enumerate()
+        .map(|(pair_index, pass)| {
+            assert_eq!(pass.reads, [atlas.id]);
+            let index = u32::from_le_bytes(pass.parameters[36..40].try_into().unwrap());
+            assert_eq!(index, pair_index as u32);
+            index
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(controls, [0, 1, 2]);
+}
+
+#[test]
+fn batched_panorama_native_refinement_uses_one_dispatch_for_all_pairs() {
+    const BATCHED_PAIR_SHADER: &str = "motionforge.panorama.batched-pair-validate";
+    const SOLO_PAIR_SHADER: &str = "motionforge.panorama.unordered-pair-validate";
+    let mut graph = RenderGraph::new();
+    let sources = (0..9)
+        .map(|_| graph.import_texture(large_descriptor()).unwrap())
+        .collect::<Vec<_>>();
+    graph
+        .attach(
+            PanoramaNode::new(sources)
+                .canvas(PanoramaCanvas::new(Extent::new_2d(896, 896), (0, 0)).unwrap()),
+        )
+        .unwrap();
+    let plan = graph.finish().unwrap();
+    let passes = plan
+        .passes()
+        .iter()
+        .filter_map(|pass| match pass {
+            motionforge::Pass::MixedCompute(pass) => Some(pass),
+            _ => None,
+        })
+        .collect::<Vec<_>>();
+    let [validator]: [&motionforge::graph::MixedComputePass; 1] = passes
+        .iter()
+        .copied()
+        .filter(|pass| pass.shader.as_str() == BATCHED_PAIR_SHADER)
+        .collect::<Vec<_>>()
+        .try_into()
+        .expect("all eligible native pairs share one dispatch");
+    assert_eq!(validator.workgroups, [36, 1, 1]);
+    assert_eq!(validator.reads.len(), 1);
+    assert!(validator.writes.is_empty());
+    let [matrix, features, pairs] = validator.buffer_bindings.as_slice() else {
+        panic!("expected the existing pair matrix, shared features and ordered pair table");
+    };
+    assert_eq!(validator.buffer_writes, [matrix.buffer]);
+    assert_eq!(matrix.access, motionforge::Access::ReadWrite);
+    let size = |buffer| {
+        plan.buffers()
+            .iter()
+            .find(|resource| resource.id == buffer)
+            .unwrap()
+            .desc
+            .size
+    };
+    assert_eq!(size(features.buffer), 9 * 512 * 512 * 8);
+    assert_eq!(size(pairs.buffer), 36 * 8);
+    assert!(
+        !passes
+            .iter()
+            .any(|pass| pass.shader.as_str() == SOLO_PAIR_SHADER)
+    );
 }
 
 #[test]

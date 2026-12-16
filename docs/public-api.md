@@ -31,11 +31,160 @@ Use the focused namespaces below when a pipeline grows beyond a small example:
   testing adapter; the optional ONNX CPU adapter is exposed separately through `inference` and
   keeps `ort` private;
 - `color` — profiles, transfer functions, professional color controls, and color effects;
-- `io` — optional FFmpeg/video transport, EXR document models, and feature-gated OME-TIFF/
+- `io` — optional FFmpeg/video transport, single-image and sequence destinations, EXR document models, and feature-gated OME-TIFF/
   OME-Zarr scientific dataset adapters;
 - `wgpu` / `metal` — concrete backend construction;
 - `testing` — deterministic trace backend for graph and effect contract tests.
 - `frame` — media-independent CPU-owned buffers for callers that supply their own pixels.
+
+## Standalone Bloom
+
+Attach `motionforge::graph::BloomNode::new(input, config)` to a `RenderGraph`. Configure the
+bounded pyramid with `motionforge::algorithms::Bloom`. Radius controls the scale budget, and the
+threshold and knee apply to linear luminance before Gaussian filtering at successive scales.
+Input and output use sRGB RGBA8 with straight or opaque alpha; the output retains source alpha
+and hidden RGB at zero coverage. See [the Bloom example](../examples/bloom/README.md).
+
+## Standalone Glow
+
+Attach `motionforge::graph::GlowNode::new(input, config)` to a `RenderGraph`. Construct
+`motionforge::algorithms::Glow` with a Gaussian radius in source pixels, linear intensity, optional
+linear Rec.709 luminance gate, and `GlowMode::Add` or `GlowMode::Screen`. The supported input is
+single-layer sRGB RGBA8 with straight or opaque alpha. The node interprets a plain RGBA8 texture
+as straight-alpha sRGB and validates semantic metadata when present. The graph retains linear
+float emission through the blur and preserves source alpha and hidden RGB. A zero intensity retains
+the input texture identity. See [the Glow example](../examples/glow/README.md).
+
+## Media stream timing
+
+`motionforge::io::FrameStream::source_end_pts_seconds()` reports an absolute source end PTS in
+seconds when the decoder can read it from stream metadata. It uses the same timestamp coordinate as
+`FrameEnvelope::pts_seconds`; it returns `None` when the source end is unknown. The decoder prefers
+the video stream's duration and uses the FFmpeg container endpoint only when the container has a
+single stream. Container duration is already expressed as an endpoint on the input timeline; it is
+not offset by the video stream's start PTS. Multi-stream inputs without video stream duration remain
+unknown because container duration may include a longer audio stream. Cached streams do not preserve source
+duration metadata and therefore report `None`. Hosts must not infer a precise source end from decoder
+EOF or a nominal frame rate. Decoded media frames without a presentation timestamp return
+`motionforge::io::Error::MissingFrameTimestamp` instead of being assigned PTS zero.
+
+### Exact variable-rate video output
+
+Use `motionforge::io::VideoPacketWriter::open_timed_ffv1(path, nominal_frame_rate)` for a
+streaming lossless FFV1 Matroska (`.mkv`) output with explicit presentation intervals.
+For each packed RGBA8 envelope, pass the absolute end of its presentation interval to
+`write_envelope_with_end(&envelope, end_seconds)`. Starts and ends must be on the
+nonnegative millisecond grid, up to two binary floating-point units of representation
+error. Every span has a positive duration and starts at or after the preceding span's end.
+The nominal frame rate supplies the Matroska track's default duration and must have an
+integral millisecond period. Each frame uses the supplied interval. The final frame's end
+sets the video's presentation bound.
+
+The writer borrows each envelope, copies its packed rows into encoder-owned frames, and
+retains at most 64 pending packet timings. Call `finish()` to flush packets and write the
+trailer. A native encode or mux failure prevents successful finalization. The caller owns
+temporary-file cleanup and transactional publication. Use the existing
+`VideoPacketWriter::open` and `write_envelope` pair for the timestamp-only packet interface.
+
+### Seeking previously decoded video frames
+
+For a local, seekable, single-stream FFV1 Matroska input, call
+`FrameSequence::enable_video_ordinal_index` before reading the first frame to opt in to observed
+ordinal seeking. `try_seek_observed_frame(ordinal)` returns an exact decoded envelope and the
+number of replayed frames on success. The next read continues at the following ordinal. The
+bounded index stores verified keyframe packet locations and checks presentation timestamps, keys
+and pixels on replay. It cannot estimate ordinals that were never decoded. Reopen after an
+unsuccessful attempt before reading again. A caller retaining the stream across requests is
+responsible for source-file identity and invalidation.
+
+### Copying encoded audio alongside an encoded video
+
+Use `motionforge::io::has_audio_stream(path)` to inspect a local media source before rendering.
+`AudioCopyWindow::new(input_origin_seconds, output_origin_seconds, duration_seconds)` defines
+the interval to keep on the audio source clock and its placement on the encoded video clock.
+Use `AudioCopyWindow::with_cfr_duration(input_origin_seconds, output_origin_seconds, frame_rate,
+frame_count)` when video has a known constant rate and frame count. This keeps the exact fractional
+duration for packet containment, including a packet ending on the boundary at 24 fps.
+`copy_video_audio(encoded_video, audio_source, destination, window)` maps the video from the
+first file and all audio tracks from the second. Supply a video-only encoded stage and a separate
+destination that is absent or reserved as an empty regular file. Use
+`copy_video_audio_with_cancellation` to pass an optional `motionforge::CancellationToken`.
+The caller owns staging, cleanup and publication after success.
+
+The operation keeps complete audio packets inside the requested interval and shifts their PTS
+and DTS by the difference between the two origins. Partially intersecting packets are dropped
+at either boundary. Both constructors round their origins to nanoseconds, and the seconds-based
+constructor also rounds its duration. Packet timestamps
+are projected to the muxer's actual output time base, rounding ties away from zero. Packet
+duration is the difference between projected end and start. The stage video keeps its own
+presentation origin. FFmpeg packet copying does not decode or mix samples. The muxer must be
+able to receive the original codec parameters. Missing packet timing, incompatible containers,
+decode-order violations, and clipped leading codec priming that cannot be represented return
+errors. The MP4 adapter can retain one fully skipped first AAC packet ending exactly at the
+input origin when the video stage starts at zero. Its negative timestamp and skip-sample
+data are preserved using an MP4 edit list. The skip count must cover the entire packet on
+the AAC sample clock. See the [numerical validation register](numerical-validation.md) for
+the tested codec/container combinations.
+
+For a constant-rate video stage created specifically for this operation, use
+`FrameWriter::open_for_audio_copy(output)`. It requests encoding without B-frames so the
+stage can retain explicit decode timestamps in containers such as Matroska. The regular
+`FrameWriter::open` uses the ordinary encoding options. The remux still validates the
+packet timestamps it reads. A timed FFV1 stage uses the exact variable-rate writer above.
+
+### Mixing named PCM audio sources
+
+Use `motionforge::io::validate_audio_mix_inputs(sources, destination)` to preflight two
+through sixteen distinct source files for a Matroska (`.mkv`) mix. The mixer uses each file's
+default-marked audio stream or its first audio stream. Every selected track must be native
+mono S16LE PCM at the same sample rate. Pass the same ordered paths to
+`mix_video_audio(encoded_video, sources, destination, window, cancellation)` after encoding
+the video-only stage. The existing `AudioCopyWindow` supplies the primary source origin,
+encoded video origin and final duration. The output origin and duration must lie on both
+the whole-millisecond and whole-sample grids. The input origin must be sample-aligned.
+
+The mixer places all tracks on that common clock and synthesizes silence for missing samples.
+Each output sample is the sum of aligned input samples divided by the number of requested
+tracks, rounded to nearest with ties away from zero. Silence stays in the denominator.
+On a coarser native clock, an inferred contiguous sample position must project back to the
+packet's actual timestamp. Gaps visible on the native clock become silence, and overlaps that
+cannot be explained by clock rounding are rejected.
+The mixer performs no sample-rate conversion, time stretching or channel conversion.
+
+Mixing processes fixed sample blocks and retains at most one capped PCM packet per source.
+It writes a temporary RIFF WAV and remuxes that audio without transcoding the encoded
+video. The WAV's data size must fit the RIFF length fields. The mixer removes its own scratch
+file on return. The caller owns the separate Matroska stage and publishes it after success.
+
+### Still-image input
+
+`motionforge::io::read_still_rgba8(path, cancellation)` reads one image frame into an owned packed
+RGBA8 `FrameEnvelope`. It preserves the media decoder's presentation timestamp and color metadata
+with straight alpha, and checks end of stream before returning. An empty source or one that
+decodes to multiple frames is rejected. The optional `CancellationToken` is checked before opening
+and between native calls. For eligible local PNGs, the linked FFmpeg demuxer and decoder can read
+the image without a separate stream discovery pass. Other inputs and failed shortcut attempts use
+the ordinary media decoder.
+
+```rust
+let image_frame = motionforge::io::read_still_rgba8("plate.png", None)?;
+let image = image_frame.packed()?;
+println!("{}x{}", image.width, image.height);
+```
+
+### Still-image output
+
+`motionforge::io::Output::Image { path, format }` and `FrameWriter` provide one-frame PNG output
+from a packed RGBA8 frame. `StillImageFormat::Png` requires a `.png` extension; the writer rejects a
+second frame and `finish()` rejects a writer that received no frame. The linked FFmpeg PNG codec
+encodes stills in process when available. PNG still and sequence outputs use lossless Up filtering
+and a low compression level for throughput. If the linked library lacks the PNG encoder, the writer
+uses the installed `ffmpeg` executable. The writer preserves the packed RGBA8 bytes and writes
+full-range RGB with BT.2020 primaries and BT.2020-10 transfer for Rec.2020 input, or BT.709 primaries
+and transfer for the other supported input color spaces. Use `Output::Sequence` for multiple
+numbered PNG frames.
+The CLI applies staged publication and refuses to replace an existing still-image destination;
+lower-level `FrameWriter` users own their destination-path policy.
 
 ## GPU-generated indirect dispatch
 
@@ -165,13 +314,32 @@ color conversion is performed, and the returned `color` value is metadata for th
 associate with the output texture.
 
 Attachment performs CPU similarity registration and crop calculation synchronously so the output
-extent is known before graph compilation. It then moves the source pixel buffers into graph uploads
-and declares the affine warps, GPU focus fusion, sharpening, and optional percentile auto-levels.
+extent is known before graph compilation. It then declares the affine warps, GPU focus fusion,
+sharpening, and optional percentile auto-levels. With `new`, source buffers are moved into graph
+uploads when no external input textures are supplied. With borrowed images and no external textures,
+their bytes are copied into graph-owned uploads. Supplying external input textures avoids those
+static uploads.
 Attachment does not submit GPU work; graph compilation and execution remain with `RenderGraph` and
 its executor. The registration estimator is deterministic and bounded, but is not equivalent to an
 ITK optimizer and does not correct parallax or moving subjects. The crop-aware warp maps output
 coordinates to each source; `warp_rgba8_affine_to_extent` and `focus_stack_rgba8` remain independent
 CPU references. The `examples/multifocus/` fixture exercises the complete 15-frame operation.
+
+Hosts that already own graph input textures can call `with_input_textures` with one ordered texture
+ID per CPU image. The CPU image bytes still drive registration and crop preparation; each supplied
+texture must contain the corresponding RGBA8 image, have the same extent, be a unique sampled
+single-layer resource, and be bound by the host during execution. When set, these graph textures
+are reused for warping/fusion and the node adds no static input uploads. This is the path used by
+`mforge` so `GraphSession` submits each still image once. The current registration implementation
+still needs host pixels before attachment, so a texture produced only by an upstream GPU node cannot
+be a Multifocus source without a future explicit CPU/registration boundary. Multifocus output can
+compose normally with downstream graph nodes.
+
+`MultifocusNode::from_borrowed_images` accepts `Vec<&ImageBuffer>` when the host needs to retain
+decoded pixels or avoid constructing another full-resolution owned set. The borrows need to remain
+valid only for the synchronous `RenderGraph::attach` call. Pair it with `with_input_textures` to
+avoid both owning another CPU image set and adding duplicate static uploads. If external textures
+are omitted, attachment copies borrowed pixels into graph-owned uploads before the borrows end.
 
 ## GPU object marker autosplit
 
@@ -489,6 +657,40 @@ migration path from the paged session, whose upstream stages retain O(P) state. 
 `GraphSession::set_idle_pool_budget_bytes` method now returns `Result`; standard sessions should
 propagate or handle it, while out-of-core mode returns a typed unsupported-capability error.
 
+`GraphSession::adapter_identity()` returns the backend API and device name reported by the
+session's selected runtime adapter as `motionforge::graph::GraphAdapterIdentity`. It queries the
+adapter already owned by the session. Out-of-core sessions without a local executor return
+`None`. Use the returned names for diagnostics.
+
+For a standard non-temporal image graph whose displayed output changes during an interactive
+session, use `GraphSession::new_with_selectable_outputs(graph, input, outputs, capacity)` and call
+`select_outputs` after `pending_len()` reaches zero. Selection is transactional: a foreign resource,
+unsupported output, or invalid plan leaves the active plan and bindings unchanged. Attempting to
+switch while work is pending returns `ProcessingSessionError::SessionBusy { pending }`; the caller
+must poll the existing output batch before retrying. Each selection derives a dependency-pruned
+plan from the retained graph source while preserving its logical resource IDs and the existing
+executor. This opt-in constructor supports 2D texture outputs only; `new_outputs` remains the
+ordinary fixed-output path. The retained source plan has its dynamic input upload payload removed,
+so it does not duplicate frame pixels. The session owns the frame-sized upload allocation through
+its active plan or bounded reusable input pool. Other static upload payloads remain in the source
+and active plans, and compiling a selected variant creates temporary copies of those payloads.
+The selectable-output constructor is intended for interactive output changes, not as a
+lower-memory replacement for `new_outputs`.
+
+Use `GraphSession::new_for_preview` with named inputs and a `GraphPreviewRequest` to bind one
+graph-owned texture for a host viewer. The request names the selected branch's original image
+extent and declares Full, Half, or regional geometry. Half requires a graph-produced texture
+with rounded-up half dimensions. Regional requests supply both the desired original-coordinate
+ROI and the original-coordinate rectangle represented by the selected texture. The session
+checks that the latter contains the former and reads back the corresponding texture-local ROI.
+The output is named `preview`, and the batch preserves the primary input's frame metadata.
+Build resizing and cropping operations explicitly in the graph before creating the session.
+An interactive host can store successful readbacks in `motionforge::graph::GraphPreviewCache`.
+Include the selected dependency revision, input identity, frame time, and preview geometry in
+the exact key. The cache owns its results and evicts least recent entries under the host's
+configured entry limit and logical byte charges. File identity, cancellation, and display remain
+the host's responsibility.
+
 `ObjectMarkerOutput::watershed_inputs` remains available for advanced callers that want to select
 the graph-local foreground and CCL resources directly. That lower-level route still requires
 caller-orchestrated sessions and is not the recommended application path for paged watershed.
@@ -659,6 +861,12 @@ The neutral allocation planner is available from both `motionforge::graph` and t
 values and `ResourceLifetime` intervals. The result is a backend-neutral scheduling contract: it
 identifies compatible non-overlapping transient resources, but does not claim physical GPU memory
 aliasing. Backends remain responsible for usage compatibility, synchronization, and ownership.
+
+Graph copy passes declare `COPY_SRC` on their source and `COPY_DST` on their destination. Backend
+readback is a transfer operation: WGPU provides physical `COPY_SRC` usage for its textures, and
+Metal uses its native blit-readback path. Low-level backend and executor callers can therefore read
+a submitted texture without adding a logical copy-source usage to its graph descriptor. This
+backend-owned readback capability does not grant any additional sampled, storage, or render usage.
 
 `RenderPlan::known_payload_estimate()` provides a checked backend-neutral logical payload estimate
 through `motionforge::graph::KnownPayloadEstimate`. It counts each transient texture slot once,
@@ -879,6 +1087,69 @@ surface for uploads, bounded submissions, ordered readback, streaming, and tempo
 `EffectChain` remains available under `motionforge::advanced` only as a reusable unary-effect
 adapter; it is not a second composition or execution model.
 
+For a selected image output, `GraphSession::set_output_readback_regions` can request exact
+top-left-origin pixel regions using `OutputReadbackRegion` and the existing `Roi` type. Regions
+must be non-empty and fully inside the source texture; duplicate names, unknown outputs, non-texture
+outputs, and changes while submissions are pending return typed errors without changing the prior
+configuration. Outputs without a region continue to return the complete image as
+`GraphOutputValue::Texture`. A regional result uses `GraphOutputValue::TextureRegion`, which
+retains the complete source `TextureDesc`, the exact source-coordinate `Roi`, and tightly packed
+pixels for that region. `select_outputs` clears prior region settings. The graph still executes the
+full image; this API reduces only staging and host readback payloads. It does not propagate ROI
+through graph dependencies or provide proxy-quality execution.
+
+Migration note: exhaustive matches on `GraphOutputValue` must handle the new `TextureRegion`
+variant. Existing full-frame results continue to use `Texture`.
+
+### Frame-scoped graph parameters
+
+An explicitly animatable node registers a typed slot in the compiled graph. For example,
+`ExposureNode::with_animatable_stops(input, exposure)` exposes its `exposure.stops` slot as an
+`f32` in inclusive stops range `[-32, 32]`; `ExposureNode::new` remains static. Resolve the
+graph-local ID from the selected output and bind each immutable snapshot to the frame submission:
+
+```rust
+let stops = graph
+    .parameters_for_output(output)
+    .into_iter()
+    .find(|parameter| parameter.name == "exposure.stops")
+    .expect("animatable Exposure declares its stops slot");
+let parameters = GraphParameterSnapshot::try_new(vec![GraphParameterUpdate::new(
+    stops.id,
+    GraphParameterValue::F32(0.75),
+)])?;
+session.submit_with_parameters(frame, pixels, parameters)?;
+```
+
+`GraphParameterSnapshot::try_new` rejects duplicate IDs. Submission validates graph ownership,
+type, finiteness, and the declared range before replacing upload data or queueing GPU work. Empty
+snapshots preserve graph-declared values. Each non-empty snapshot belongs to one submission; the
+compiled graph is not mutated, and pointwise fusion remaps its slots. Current node registration
+supports scalar `f32` slots. The public value enum includes fixed-vector shapes for typed schema
+evolution, but the current runtime rejects them with `UnsupportedValueShape` until a node declares
+and validates a concrete vector slot contract.
+
+The `mforge` CLI exposes animatable Exposure through its versioned animation sidecar and repeatable
+inline `--keyframe` options. `OpticalFlareNode::with_animatable_source(input, scene)` similarly
+declares `lens_flare.source.x` and `.y` as normalized `[0, 1]` scalar slots on its existing compute
+pass; `OpticalFlareNode::new` remains static. These slots animate the primary source only, while
+additional scene sources keep their configured coordinates. Stable document node IDs and semantic parameter IDs are resolved to
+fresh graph-local IDs after lowering; the CLI evaluates each track against the submitted primary
+frame descriptor and passes an immutable snapshot through the existing `GraphSession` API. This is
+host behavior, not a separate library animation API. See the [CLI keyframe contract](cli.md#exposure-keyframes).
+
+For a graph with synchronized named texture inputs, call
+`GraphSession::submit_inputs_with_parameters(frame, inputs, snapshot)` so the complete input set and
+its parameter values are validated and queued atomically. It uses the same graph-local descriptors
+and per-frame ownership contract as the single-input method.
+
+The parameter-aware `GraphSession` path currently supports standard texture outputs on the wgpu
+executor, including wgpu through Metal. Native `motionforge-metal`, temporal/history sessions,
+buffer outputs, host-staged tensor execution, runtime-repeat regions, and specialized paged Object
+Marker sessions reject non-empty snapshots with a typed unsupported-capability error. Dynamic
+values update per-frame uniform storage and do not alter pipeline identity. The graph-local IDs are
+runtime handles, not saved document IDs; a graph rebuild must resolve them again from its output.
+
 The canonical plan inspection surface is `RenderPlan::steps()`. It preserves ordinary passes and
 image/tensor conversions in one deterministic order through typed `PlanStep` and `StepId` values.
 `passes()` remains a compatibility projection containing ordinary passes, while `segments()` and
@@ -912,13 +1183,117 @@ Layer compositing is a graph operation because it consumes independent resources
 
 ```rust
 use motionforge::algorithms::{Blend, BlendMode};
-use motionforge::graph::{BlendNode, GraphNode, RenderGraph};
+use motionforge::graph::{BlendMaskFit, BlendNode, GraphNode, RenderGraph};
 
 let config = Blend::new(BlendMode::Screen, 0.75)?;
 let output = BlendNode::new(background, foreground, config)
     .with_mask(mask)
+    .with_mask_fit(BlendMaskFit::Contain)
+    .with_mask_offset(40, -12)
     .attach(&mut graph)?;
 ```
+
+`with_mask` consumes an RGBA8 2D texture and multiplies only the foreground alpha by the matte
+alpha before applying the selected blend equation. `with_mask_fit` chooses `Native`, `Contain`,
+`Cover`, or `Stretch`; the fitted matte is centered in the background/foreground output extent.
+`with_mask_offset` applies signed integer output-pixel translation after centering, with positive X
+moving right and positive Y moving down. The GPU samples matte alpha bilinearly at output pixel
+centers; positions outside the fitted matte contribute zero alpha. RGB is ignored. The default
+`Native` fit at zero offset preserves one-to-one same-size behavior. Base and foreground must have
+matching extents; matte extent may differ. `GraphSession::new_with_inputs` validates each input
+payload against its declared descriptor and accepts a differing extent only when that input is the
+third sampled matte of a `motionforge.blend` pass whose first two inputs share the primary extent.
+A single extent-preserving `ShuffleNode` may prepare that matte by routing one of its channels
+to alpha before the Blend.
+Other synchronized inputs retain the primary extent requirement. Matte sampling and compositing
+execute in one GPU Blend pass; the shader preserves the former RGBA8 masked-alpha quantization
+before applying the blend equation.
+
+### RGBA channel Shuffle
+
+`ChannelShuffle` maps each RGBA output component to a primary input component, an optional
+secondary input component, or a black/white constant. `ShuffleNode` is one pointwise GPU graph
+pass and does not convert color or alpha representations:
+
+```rust
+use motionforge::algorithms::{ChannelShuffle, RgbaChannel, ShuffleSource};
+use motionforge::graph::{GraphNode, RenderGraph, ShuffleNode};
+
+let output = graph.attach(
+    ShuffleNode::new(
+        primary,
+        ChannelShuffle::identity()
+            .with_red(ShuffleSource::Secondary(RgbaChannel::Blue))
+            .with_green(ShuffleSource::Primary(RgbaChannel::Alpha))
+            .with_blue(ShuffleSource::Black)
+            .with_alpha(ShuffleSource::White),
+    )
+    .with_secondary(secondary),
+)?;
+```
+
+The current graph texture model is RGBA8, so this node does not represent arbitrary Nuke layers,
+custom channel names, deep channels, or more than four output components. It copies stored values
+exactly. The output preserves the primary image descriptor; callers must update or avoid asserting
+`Premultiplied` alpha metadata when the mapping makes that declaration false.
+
+For changing sources, bind both imported textures once with ordered `GraphInputs` and create the
+session with `GraphSession::new_with_inputs`. Submit one `GraphSessionInput` per named binding via
+`submit_inputs`; the inputs must have matching dimensions and share the supplied frame timestamp
+and index. The host synchronizes source streams before submission. GraphSession validates the full
+batch before replacing uploads and retains FIFO/capacity behavior. Existing single-input session
+constructors remain available. A named binding may reuse exactly one upload already declared in
+the graph; aliasing two dynamic names to one texture or declaring multiple uploads for a dynamic
+texture is rejected as an unsupported session capability.
+
+Each completed batch reports the sum of the packed byte lengths for caller inputs uploaded for
+that frame as `report.host_input_bytes`. The counter excludes graph-owned static uploads and
+named inputs eliminated by output selection. Each declared binding still requires a valid payload.
+
+For scalar AOV streams, `GraphSession::new_with_inputs` also accepts a common-extent set mixing
+`R16Float` and `R32Float` textures, each with one 2D mip and one array layer. `FrameDesc.image`
+must match the selected primary texture; its timestamp and index identify the synchronized batch.
+Every payload is validated against its own graph texture descriptor, including its exact packed
+byte size. Invalid batches are rejected before any upload changes. The session copies borrowed
+bytes for live inputs once into its upload storage and performs no channel interleaving or format
+conversion.
+
+`motionforge::io::ImageDocument::select_scalar_planes(PlaneSelection)` converts explicitly selected
+flat EXR channels into ordered `ExrScalarPlane` payloads. Half channels use `R16Float`; Float
+channels use `R32Float`. The payload bytes are tightly packed little-endian values. Bind each
+payload by name to a graph texture with the matching format and extent, then pass its bytes through
+`GraphSessionInput`. `replace_scalar_plane(layer, plane)` writes one processed channel back while
+preserving that channel's EXR sample type and all unselected channels. Half values are quantized to
+binary16; exact original EXR bit patterns are not promised. Channel selection follows the requested
+order, while `ImageDocument` stores and writes channels in canonical lexicographic order. Flat
+document import rejects nonzero data/display origins, mismatched windows, and layer sizes that the
+current document model cannot preserve. Multipart/deep/integer EXR data is not accepted by this
+scalar graph bridge.
+
+### Scalar textures and graph copies
+
+`NamedPlane` and `NamedPlaneSet` provide an ordered graph-local view over existing scalar textures.
+Construct a set with `NamedPlaneSet::try_new(&graph, planes)`; it validates exact, nonempty unique
+names, graph ownership, R16Float/R32Float formats, 2D topology with one mip and one array layer,
+and a shared extent. `select(name)`
+uses exact case-sensitive matching and returns a borrowed plane. `NamedPlaneSet::merge` preserves
+the order of input sets and their planes, and rejects duplicate names or sets from different graphs.
+`graph_outputs()` maps the ordered names and existing texture IDs to `GraphOutputs`. These metadata
+operations create no GPU resource, graph pass, dispatch, or pixel copy; constructing or merging the
+owned host metadata may allocate CPU memory. Use `TextureCopyNode` when independent pixel storage
+is required.
+
+`PixelFormat::R16Float` and `PixelFormat::R32Float` describe one floating-point sample per texel.
+They are physical graph texture formats and can be uploaded, copied, and read back without
+interleaving samples into RGBA storage. `R16Float` stores IEEE binary16 values; readback returns the
+stored two-byte representation. Format availability does not guarantee every usage: a backend may
+support upload/copy/readback while rejecting shader storage access for a scalar format.
+
+`TextureCopyNode` explicitly materializes independent storage for a compatible 2D source. The
+source must declare `COPY_SRC`; the node's destination declares `COPY_DST` and `COPY_SRC`. Extent,
+format, mip count, and array-layer count must match, with one mip and one layer. The pass uses a
+native texture copy and preserves source bytes exactly. Scalar graph textures are not yet accepted by
+the FFmpeg frame decoder, RGBA image effects, or the tensor image conversion contract.
 
 ONNX follows the same graph rule: it is a multi-input/multi-output graph node, not an
 `EffectNode` or an `InferenceEffect`.
@@ -1128,8 +1503,12 @@ its typed inference report; the segmented executor reports submissions, provider
 host copy bytes. This path requires an externally supplied ONNX Runtime dynamic library through
 `MOTIONFORGE_ONNX_RUNTIME` or runtime discovery. The repository Nix development shell provides
 `pkgs.onnxruntime` and exports a discovered `libonnxruntime*` shared library through that variable
-without hardcoding a platform-specific filename. Tests skip with an explicit reason when the
-runtime or GPU is unavailable, unless `MOTIONFORGE_REQUIRE_ONNX=1` or
+without hardcoding a platform-specific filename. MotionForge uses one runtime environment for the
+process and creates a separate session for each model. Explicit runtime paths are canonicalized
+before loading. Later explicit requests must identify the same library or return
+`InferenceError::RuntimeLibraryConflict`. If platform discovery cannot identify the loaded file's
+canonical path, subsequent requests can reuse it through discovery. Tests skip with an explicit
+reason when the runtime or GPU is unavailable, unless `MOTIONFORGE_REQUIRE_ONNX=1` or
 `MOTIONFORGE_REQUIRE_GPU=1` makes that prerequisite mandatory.
 
 Low-level host-staged integrations can use `motionforge::inference::InferenceNode`,

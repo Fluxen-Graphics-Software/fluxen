@@ -1,12 +1,20 @@
+use std::{
+    collections::VecDeque,
+    ffi::{CStr, CString},
+    hash::{DefaultHasher, Hasher},
+    path::Path,
+    ptr,
+};
+
 use ffmpeg_next::{
-    Dictionary, Rational, codec, format, frame, media,
+    Dictionary, Packet, Rational, codec, format, frame, media,
     software::scaling::{context::Context as ScalingContext, flag::Flags},
     util::error::EAGAIN,
 };
-use motionforge_core::{AlphaMode, ColorMetadata, ColorSpace};
+use motionforge_core::{AlphaMode, CancellationToken, ColorMetadata, ColorSpace};
 
 use crate::{
-    FrameEnvelope, FramePayload, FrameRate, FrameRateSpec, FrameStream, Input, PackedImage,
+    Error, FrameEnvelope, FramePayload, FrameRate, FrameRateSpec, FrameStream, Input, PackedImage,
     PixelFormat, Result, error::decode_error,
 };
 
@@ -16,14 +24,228 @@ pub struct FrameDecoder {
     decoder: codec::decoder::Video,
     stream_index: usize,
     time_base: Rational,
-    scaler: ScalingContext,
+    scaler: Option<ScalingContext>,
+    target_format: ffmpeg_next::format::Pixel,
     decoded: frame::Video,
     rgba: frame::Video,
     pixel_format: PixelFormat,
-    color: ColorMetadata,
+    probed_color: Option<ColorMetadata>,
     frame_rate: Option<FrameRate>,
+    source_end_pts_seconds: Option<f64>,
     next_index: u64,
     sent_eof: bool,
+    seek_candidate: bool,
+    seek_invalid: bool,
+    ordinal_index: Option<OrdinalIndex>,
+    awaiting_packet_frame: bool,
+    packet_identity: Option<PacketIdentity>,
+}
+
+const MAX_ORDINAL_CHECKPOINTS: usize = 1024;
+const MIN_CHECKPOINT_DISTANCE: u64 = 16;
+const MAX_REPLAY_PACKETS: u64 = 128;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct PacketIdentity {
+    pts: i64,
+    position: isize,
+    key: bool,
+}
+
+impl PacketIdentity {
+    fn follows(self, previous: Self) -> bool {
+        self.pts > previous.pts && self.position > previous.position
+    }
+}
+
+#[derive(Clone, Copy)]
+struct OrdinalCheckpoint {
+    index: u64,
+    packet: PacketIdentity,
+    fingerprint: u64,
+}
+
+#[derive(Default)]
+struct OrdinalIndex {
+    checkpoints: VecDeque<OrdinalCheckpoint>,
+    observed_through: Option<u64>,
+    last_packet: Option<PacketIdentity>,
+}
+
+impl OrdinalIndex {
+    fn observe(&mut self, frame: &FrameEnvelope, packet: Option<PacketIdentity>) -> bool {
+        let Some(packet) = packet else {
+            return false;
+        };
+        if self
+            .last_packet
+            .is_some_and(|previous| !packet.follows(previous))
+        {
+            return false;
+        }
+        self.last_packet = Some(packet);
+        if self
+            .observed_through
+            .is_some_and(|previous| frame.index <= previous)
+        {
+            return self
+                .checkpoints
+                .iter()
+                .find(|checkpoint| checkpoint.index == frame.index)
+                .is_none_or(|checkpoint| checkpoint.matches(frame, packet));
+        }
+        self.observed_through = Some(frame.index);
+        if packet.key
+            && self
+                .checkpoints
+                .back()
+                .is_none_or(|last| frame.index - last.index >= MIN_CHECKPOINT_DISTANCE)
+        {
+            let Some(fingerprint) = frame_fingerprint(frame) else {
+                return false;
+            };
+            if self.checkpoints.len() == MAX_ORDINAL_CHECKPOINTS {
+                self.checkpoints.pop_front();
+            }
+            self.checkpoints.push_back(OrdinalCheckpoint {
+                index: frame.index,
+                packet,
+                fingerprint,
+            });
+        }
+        true
+    }
+
+    fn anchor(&self, ordinal: u64) -> Option<OrdinalCheckpoint> {
+        if ordinal > self.observed_through? {
+            return None;
+        }
+        self.checkpoints
+            .iter()
+            .rev()
+            .find(|checkpoint| {
+                checkpoint.index <= ordinal && ordinal - checkpoint.index < MAX_REPLAY_PACKETS
+            })
+            .copied()
+    }
+}
+
+impl OrdinalCheckpoint {
+    fn matches(self, frame: &FrameEnvelope, packet: PacketIdentity) -> bool {
+        packet == self.packet && frame_fingerprint(frame) == Some(self.fingerprint)
+    }
+}
+
+fn frame_fingerprint(frame: &FrameEnvelope) -> Option<u64> {
+    let packed = frame.packed().ok()?;
+    let mut hash = DefaultHasher::new();
+    hash.write_u32(packed.width);
+    hash.write_u32(packed.height);
+    hash.write(&packed.pixels);
+    Some(hash.finish())
+}
+
+/// Decodes exactly one packed RGBA8 frame from a still image path.
+///
+/// The returned envelope owns its pixels and preserves the ordinary media decoder's presentation
+/// timestamp and color metadata. The reader verifies that the stream ends after one frame.
+/// Cancellation is checked between native calls. Eligible local PNGs can skip stream discovery,
+/// with the ordinary decoder used when the shortcut is unavailable or cannot verify a still.
+pub fn read_still_rgba8(
+    path: impl AsRef<Path>,
+    cancellation: Option<&CancellationToken>,
+) -> Result<FrameEnvelope> {
+    check_still_cancellation(cancellation)?;
+    let path = path.as_ref();
+    let native_path = path
+        .to_str()
+        .and_then(|path| CString::new(path).ok())
+        .ok_or_else(|| Error::InvalidArgument(format!("invalid still image path: {path:?}")))?;
+
+    if path
+        .extension()
+        .is_some_and(|extension| extension.eq_ignore_ascii_case("png"))
+        && path.is_file()
+        && let Some(decoder) = open_png_without_stream_info(&native_path)
+    {
+        match read_single_frame(decoder, path, cancellation) {
+            Ok(frame) => return Ok(frame),
+            Err(Error::Cancelled) => return Err(Error::Cancelled),
+            Err(_) => {}
+        }
+    }
+
+    check_still_cancellation(cancellation)?;
+    let decoder = FrameDecoder::open(Input::video(path))?;
+    read_single_frame(decoder, path, cancellation)
+}
+
+fn check_still_cancellation(cancellation: Option<&CancellationToken>) -> Result<()> {
+    if cancellation.is_some_and(CancellationToken::is_cancelled) {
+        return Err(Error::Cancelled);
+    }
+    Ok(())
+}
+
+fn read_single_frame(
+    mut decoder: FrameDecoder,
+    path: &Path,
+    cancellation: Option<&CancellationToken>,
+) -> Result<FrameEnvelope> {
+    let mut next = || {
+        check_still_cancellation(cancellation)?;
+        decoder.next_envelope()
+    };
+    let frame = next()?.ok_or_else(|| {
+        Error::InvalidArgument(format!("still image contains no frame: {path:?}"))
+    })?;
+    if next()?.is_some() {
+        return Err(Error::InvalidArgument(format!(
+            "still source contains multiple frames: {path:?}"
+        )));
+    }
+    check_still_cancellation(cancellation)?;
+    Ok(frame)
+}
+
+fn open_png_without_stream_info(path: &CStr) -> Option<FrameDecoder> {
+    crate::init_ffmpeg().ok()?;
+    let mut input = ptr::null_mut();
+    // SAFETY: The C string is live for the call. FFmpeg opens a new input because the
+    // context, explicit demuxer and dictionary are all null.
+    let result = unsafe {
+        ffmpeg_next::ffi::avformat_open_input(
+            &mut input,
+            path.as_ptr(),
+            ptr::null_mut(),
+            ptr::null_mut(),
+        )
+    };
+    if result < 0 || input.is_null() {
+        return None;
+    }
+    // SAFETY: The successful call transferred ownership of a live input context.
+    let input = unsafe { format::context::Input::wrap(input) };
+    if input.format().name() != "png_pipe" || input.streams().count() != 1 {
+        return None;
+    }
+    let parameters = input.stream(0)?.parameters();
+    if parameters.medium() != media::Type::Video || parameters.id() != codec::Id::PNG {
+        return None;
+    }
+    FrameDecoder::from_input(input, Some(PixelFormat::Rgba8), None, false, false).ok()
+}
+
+fn color_metadata(space: ffmpeg_next::util::color::Space) -> ColorMetadata {
+    use ffmpeg_next::util::color::Space;
+    ColorMetadata {
+        color_space: match space {
+            Space::BT2020NCL | Space::BT2020CL => ColorSpace::Rec2020,
+            Space::BT709 => ColorSpace::Rec709,
+            _ => ColorSpace::Srgb,
+        },
+        alpha_mode: AlphaMode::Straight,
+    }
 }
 
 impl FrameDecoder {
@@ -46,7 +268,7 @@ impl FrameDecoder {
         source: Input,
         requested_pixel_format: Option<PixelFormat>,
     ) -> Result<Self> {
-        ffmpeg_next::init().map_err(decode_error)?;
+        crate::init_ffmpeg().map_err(decode_error)?;
 
         let sequence_frame_rate = match &source {
             Input::Sequence { frame_rate, .. } => match frame_rate {
@@ -55,6 +277,10 @@ impl FrameDecoder {
             },
             Input::Video { .. } => None,
         };
+        let local_regular_file = matches!(
+            &source,
+            Input::Video { path } if std::fs::metadata(path).is_ok_and(|metadata| metadata.is_file())
+        );
         let input = match source {
             Input::Video { path } => format::input(&path).map_err(decode_error)?,
             Input::Sequence {
@@ -63,7 +289,22 @@ impl FrameDecoder {
                 start_number,
             } => open_sequence(pattern, frame_rate, start_number)?,
         };
+        Self::from_input(
+            input,
+            requested_pixel_format,
+            sequence_frame_rate,
+            local_regular_file,
+            true,
+        )
+    }
 
+    fn from_input(
+        input: format::context::Input,
+        requested_pixel_format: Option<PixelFormat>,
+        sequence_frame_rate: Option<FrameRate>,
+        local_regular_file: bool,
+        has_stream_info: bool,
+    ) -> Result<Self> {
         let stream = input
             .streams()
             .best(media::Type::Video)
@@ -71,6 +312,14 @@ impl FrameDecoder {
         let stream_index = stream.index();
         let time_base = stream.time_base();
         let frame_rate = sequence_frame_rate.or_else(|| stream_frame_rate(&stream));
+        let stream_start_time = stream.start_time();
+        let source_end_pts_seconds = source_end_pts_seconds(
+            (stream_start_time != i64::MIN).then_some(stream_start_time),
+            stream.duration(),
+            time_base,
+            input.duration(),
+            input.streams().count() == 1,
+        );
         let decoder = codec::context::Context::from_parameters(stream.parameters())
             .map_err(decode_error)?
             .decoder()
@@ -78,47 +327,318 @@ impl FrameDecoder {
             .map_err(decode_error)?;
         let pixel_format =
             requested_pixel_format.unwrap_or_else(|| choose_auto_format(decoder.format()));
-        let color = ColorMetadata {
-            color_space: match decoder.color_space() {
-                ffmpeg_next::util::color::Space::BT2020NCL
-                | ffmpeg_next::util::color::Space::BT2020CL => ColorSpace::Rec2020,
-                ffmpeg_next::util::color::Space::BT709 => ColorSpace::Rec709,
-                _ => ColorSpace::Srgb,
-            },
-            alpha_mode: AlphaMode::Straight,
-        };
-        let scaler = ScalingContext::get(
-            decoder.format(),
-            decoder.width(),
-            decoder.height(),
-            ffmpeg_pixel_format(pixel_format),
-            decoder.width(),
-            decoder.height(),
-            Flags::BILINEAR,
-        )
-        .map_err(decode_error)?;
+        let seek_candidate = local_regular_file
+            && input.streams().count() == 1
+            && decoder.id() == codec::Id::FFV1
+            && input
+                .format()
+                .name()
+                .split(',')
+                .any(|name| name == "matroska");
+        let probed_color = has_stream_info.then(|| color_metadata(decoder.color_space()));
+        let target_format = ffmpeg_pixel_format(pixel_format)?;
 
         Ok(Self {
             input,
             decoder,
             stream_index,
             time_base,
-            scaler,
+            scaler: None,
+            target_format,
             decoded: frame::Video::empty(),
             rgba: frame::Video::empty(),
             pixel_format,
-            color,
+            probed_color,
             frame_rate,
+            source_end_pts_seconds,
             next_index: 0,
             sent_eof: false,
+            seek_candidate,
+            seek_invalid: false,
+            ordinal_index: None,
+            awaiting_packet_frame: false,
+            packet_identity: None,
         })
     }
+
+    pub(super) fn enable_video_ordinal_index(&mut self) -> bool {
+        if self.seek_invalid {
+            return false;
+        }
+        if self.ordinal_index.is_some() {
+            return true;
+        }
+        if !self.seek_candidate || self.next_index != 0 || self.sent_eof {
+            return false;
+        }
+        // Inspect the live native input's seek capability without retaining its I/O pointer.
+        let native_seekable = unsafe {
+            let io = (*self.input.as_ptr()).pb;
+            !io.is_null() && ((*io).seekable & ffmpeg_next::ffi::AVIO_SEEKABLE_NORMAL) != 0
+        };
+        if !native_seekable {
+            return false;
+        }
+        let Some(stream) = self.input.stream(self.stream_index) else {
+            return false;
+        };
+        let Ok(mut context) = codec::context::Context::from_parameters(stream.parameters()) else {
+            return false;
+        };
+        // FFV1 consumes one packet for each decoded frame. Disable frame threading for
+        // the index so a receive can be paired with the packet actually sent to it.
+        context.set_threading(codec::threading::Config::count(1));
+        let Ok(decoder) = context.decoder().video() else {
+            return false;
+        };
+        if decoder.format() != self.decoder.format()
+            || decoder.width() != self.decoder.width()
+            || decoder.height() != self.decoder.height()
+        {
+            return false;
+        }
+        self.decoder = decoder;
+        self.ordinal_index = Some(OrdinalIndex::default());
+        true
+    }
+
+    pub(super) fn try_seek_observed_frame(
+        &mut self,
+        ordinal: u64,
+    ) -> Result<Option<(FrameEnvelope, u64)>> {
+        if self.seek_invalid {
+            return Err(seek_requires_reopen());
+        }
+        let Some(anchor) = self
+            .ordinal_index
+            .as_ref()
+            .and_then(|index| index.anchor(ordinal))
+        else {
+            return Ok(None);
+        };
+        let Some(microseconds) = absolute_microseconds(anchor.packet.pts, self.time_base) else {
+            return Ok(None);
+        };
+        self.seek_invalid = true;
+        self.input
+            .seek(microseconds, ..microseconds)
+            .map_err(decode_error)?;
+        self.decoder.flush();
+        self.sent_eof = false;
+        self.awaiting_packet_frame = false;
+        self.packet_identity = None;
+        self.next_index = 0;
+
+        let mut packet_budget = MAX_REPLAY_PACKETS;
+        let mut replayed = 0;
+        let mut previous_packet: Option<PacketIdentity> = None;
+        let mut ordinal_is_known = false;
+        while replayed < MAX_REPLAY_PACKETS {
+            let Some((mut frame, Some(packet))) =
+                self.decode_next(true, Some(&mut packet_budget))?
+            else {
+                return Ok(None);
+            };
+            replayed += 1;
+            if previous_packet.is_some_and(|previous| !packet.follows(previous)) {
+                return Ok(None);
+            }
+            previous_packet = Some(packet);
+            if !ordinal_is_known {
+                if packet.pts < anchor.packet.pts && packet.position < anchor.packet.position {
+                    continue;
+                }
+                if !anchor.matches(&frame, packet) {
+                    return Ok(None);
+                }
+                frame.index = anchor.index;
+                self.next_index = anchor
+                    .index
+                    .checked_add(1)
+                    .ok_or_else(|| decode_error("indexed frame ordinal overflow"))?;
+                ordinal_is_known = true;
+            }
+
+            if let Some(checkpoint) = self.ordinal_index.as_ref().and_then(|index| {
+                index
+                    .checkpoints
+                    .iter()
+                    .find(|checkpoint| checkpoint.index == frame.index)
+            }) && !checkpoint.matches(&frame, packet)
+            {
+                return Ok(None);
+            }
+            if frame.index == ordinal {
+                if let Some(index) = &mut self.ordinal_index {
+                    index.last_packet = Some(packet);
+                }
+                self.seek_invalid = false;
+                return Ok(Some((frame, replayed)));
+            }
+        }
+        Ok(None)
+    }
+
+    fn decode_next(
+        &mut self,
+        tracked: bool,
+        mut packet_budget: Option<&mut u64>,
+    ) -> Result<Option<(FrameEnvelope, Option<PacketIdentity>)>> {
+        loop {
+            match self.decoder.receive_frame(&mut self.decoded) {
+                Ok(()) => {
+                    self.awaiting_packet_frame = false;
+                    if self.probed_color.is_none() && self.decoded.is_corrupt() {
+                        return Err(decode_error("PNG frame is marked corrupt"));
+                    }
+                    let packet = self.packet_identity.take().filter(|packet| {
+                        self.decoded.timestamp() == Some(packet.pts)
+                            && !self.decoded.is_corrupt()
+                            && packet.key == self.decoded.is_key()
+                    });
+                    if self.scaler.is_none() {
+                        let source = self.decoded.format();
+                        let width = self.decoded.width();
+                        let height = self.decoded.height();
+                        if source == ffmpeg_next::format::Pixel::None {
+                            return Err(decode_error("decoded frame has no pixel format"));
+                        }
+                        if width == 0 || height == 0 {
+                            return Err(crate::Error::InvalidFrameDimensions { width, height });
+                        }
+                        self.scaler = Some(
+                            ScalingContext::get(
+                                source,
+                                width,
+                                height,
+                                self.target_format,
+                                width,
+                                height,
+                                Flags::BILINEAR,
+                            )
+                            .map_err(decode_error)?,
+                        );
+                    }
+                    let frame = make_frame(
+                        self.scaler
+                            .as_mut()
+                            .expect("decoded frame has configured scaling"),
+                        &self.decoded,
+                        &mut self.rgba,
+                        self.time_base,
+                        self.pixel_format,
+                        self.probed_color
+                            .unwrap_or_else(|| color_metadata(self.decoded.color_space())),
+                        &mut self.next_index,
+                    )?;
+                    return Ok(Some((frame, packet)));
+                }
+                Err(ffmpeg_next::Error::Eof) => return Ok(None),
+                Err(ffmpeg_next::Error::Other { errno }) if errno == EAGAIN => {
+                    if self.sent_eof {
+                        return Err(decode_error(
+                            "decoder requested input after its EOF was sent",
+                        ));
+                    }
+                    let packet = if tracked || self.probed_color.is_none() {
+                        self.read_native_packet(packet_budget.as_deref_mut())?
+                    } else {
+                        self.input.packets().find_map(|(stream, packet)| {
+                            (stream.index() == self.stream_index).then_some(packet)
+                        })
+                    };
+                    if let Some(packet) = packet {
+                        if tracked {
+                            self.packet_identity = if !self.awaiting_packet_frame
+                                && packet.position() >= 0
+                                && !packet.is_corrupt()
+                            {
+                                packet.pts().map(|pts| PacketIdentity {
+                                    pts,
+                                    position: packet.position(),
+                                    key: packet.is_key(),
+                                })
+                            } else {
+                                None
+                            };
+                            self.awaiting_packet_frame = true;
+                        }
+                        self.decoder.send_packet(&packet).map_err(decode_error)?;
+                    } else {
+                        self.decoder.send_eof().map_err(decode_error)?;
+                        self.sent_eof = true;
+                    }
+                }
+                Err(error) => return Err(decode_error(error)),
+            }
+        }
+    }
+
+    fn read_native_packet(&mut self, mut budget: Option<&mut u64>) -> Result<Option<Packet>> {
+        loop {
+            if let Some(remaining) = budget.as_deref_mut() {
+                if *remaining == 0 {
+                    return Err(decode_error(
+                        "indexed frame replay exceeded its native packet budget",
+                    ));
+                }
+                *remaining -= 1;
+            }
+            let mut packet = Packet::empty();
+            match packet.read(&mut self.input) {
+                Ok(()) if packet.stream() == self.stream_index => return Ok(Some(packet)),
+                Ok(()) => {}
+                Err(ffmpeg_next::Error::Eof) => return Ok(None),
+                Err(error) => return Err(decode_error(error)),
+            }
+        }
+    }
+}
+
+fn seek_requires_reopen() -> crate::Error {
+    decode_error("indexed seek did not verify the decoder position; reopen the source to continue")
+}
+
+fn absolute_microseconds(pts: i64, time_base: Rational) -> Option<i64> {
+    let denominator = i128::from(time_base.denominator());
+    let numerator = i128::from(pts) * i128::from(time_base.numerator()) * 1_000_000;
+    if time_base.numerator() <= 0 || denominator <= 0 || numerator % denominator != 0 {
+        return None;
+    }
+    i64::try_from(numerator / denominator).ok()
 }
 
 fn stream_frame_rate(stream: &format::stream::Stream<'_>) -> Option<FrameRate> {
     [stream.avg_frame_rate(), stream.rate()]
         .into_iter()
         .find_map(|rate| FrameRate::new(rate.numerator() as u32, rate.denominator() as u32).ok())
+}
+
+fn source_end_pts_seconds(
+    stream_start_time: Option<i64>,
+    stream_duration: i64,
+    time_base: Rational,
+    format_duration_microseconds: i64,
+    container_has_only_video_stream: bool,
+) -> Option<f64> {
+    let end_pts_seconds = if stream_duration > 0 {
+        stream_start_time.unwrap_or(0) as f64 * f64::from(time_base)
+            + stream_duration as f64 * f64::from(time_base)
+    } else if container_has_only_video_stream && format_duration_microseconds > 0 {
+        format_duration_microseconds as f64 / 1_000_000.0
+    } else {
+        return None;
+    };
+    end_pts_seconds.is_finite().then_some(end_pts_seconds)
+}
+
+fn decoded_pts_seconds(timestamp: Option<i64>, time_base: Rational) -> Result<f64> {
+    let timestamp = timestamp.ok_or(crate::Error::MissingFrameTimestamp)?;
+    let pts_seconds = timestamp as f64 * f64::from(time_base);
+    if !pts_seconds.is_finite() {
+        return Err(crate::Error::InvalidFrameTimestamp);
+    }
+    Ok(pts_seconds)
 }
 
 fn choose_auto_format(source_format: ffmpeg_next::format::Pixel) -> PixelFormat {
@@ -141,58 +661,27 @@ fn choose_auto_format(source_format: ffmpeg_next::format::Pixel) -> PixelFormat 
 
 impl FrameStream for FrameDecoder {
     fn next_envelope(&mut self) -> Result<Option<FrameEnvelope>> {
-        let FrameDecoder {
-            input,
-            decoder,
-            stream_index,
-            time_base,
-            scaler,
-            decoded,
-            rgba,
-            pixel_format,
-            color,
-            frame_rate: _,
-            next_index,
-            sent_eof,
-        } = self;
-
-        loop {
-            match decoder.receive_frame(decoded) {
-                Ok(()) => {
-                    return make_frame(
-                        scaler,
-                        decoded,
-                        rgba,
-                        *time_base,
-                        *pixel_format,
-                        *color,
-                        next_index,
-                    )
-                    .map(Some);
-                }
-                Err(ffmpeg_next::Error::Eof) => return Ok(None),
-                Err(ffmpeg_next::Error::Other { errno }) if errno == EAGAIN => {
-                    if *sent_eof {
-                        continue;
-                    }
-
-                    let packet = input.packets().find_map(|(stream, packet)| {
-                        (stream.index() == *stream_index).then_some(packet)
-                    });
-                    if let Some(packet) = packet {
-                        decoder.send_packet(&packet).map_err(decode_error)?;
-                    } else {
-                        decoder.send_eof().map_err(decode_error)?;
-                        *sent_eof = true;
-                    }
-                }
-                Err(error) => return Err(decode_error(error)),
-            }
+        if self.seek_invalid {
+            return Err(seek_requires_reopen());
         }
+        let tracked = self.ordinal_index.is_some();
+        let Some((frame, packet)) = self.decode_next(tracked, None)? else {
+            return Ok(None);
+        };
+        if let Some(index) = &mut self.ordinal_index
+            && !index.observe(&frame, packet)
+        {
+            self.ordinal_index = None;
+        }
+        Ok(Some(frame))
     }
 
     fn frame_rate(&self) -> Option<FrameRate> {
         self.frame_rate
+    }
+
+    fn source_end_pts_seconds(&self) -> Option<f64> {
+        self.source_end_pts_seconds
     }
 }
 
@@ -237,7 +726,7 @@ fn make_frame(
     }
 
     let index = *next_index;
-    let pts_seconds = decoded.timestamp().unwrap_or(0) as f64 * f64::from(time_base);
+    let pts_seconds = decoded_pts_seconds(decoded.timestamp(), time_base)?;
     let packed = PackedImage {
         width,
         height,
@@ -249,13 +738,18 @@ fn make_frame(
     FrameEnvelope::new(index, pts_seconds, FramePayload::Packed(packed))
 }
 
-fn ffmpeg_pixel_format(pixel_format: PixelFormat) -> ffmpeg_next::format::Pixel {
-    match pixel_format {
+fn ffmpeg_pixel_format(pixel_format: PixelFormat) -> Result<ffmpeg_next::format::Pixel> {
+    Ok(match pixel_format {
         PixelFormat::Rgba8 => ffmpeg_next::format::Pixel::RGBA,
         PixelFormat::Rgba16 => ffmpeg_next::format::Pixel::RGBA64LE,
         PixelFormat::Rgba16Float => ffmpeg_next::format::Pixel::RGBAF16LE,
         PixelFormat::Rgba32Float => ffmpeg_next::format::Pixel::RGBAF32LE,
-    }
+        PixelFormat::R16Float | PixelFormat::R32Float => {
+            return Err(crate::Error::UnsupportedDecoderPixelFormat {
+                actual: pixel_format,
+            });
+        }
+    })
 }
 
 fn scaler_bytes_per_pixel(pixel_format: PixelFormat) -> usize {
@@ -263,6 +757,9 @@ fn scaler_bytes_per_pixel(pixel_format: PixelFormat) -> usize {
         PixelFormat::Rgba8 => 4,
         PixelFormat::Rgba16 | PixelFormat::Rgba16Float => 8,
         PixelFormat::Rgba32Float => 16,
+        PixelFormat::R16Float | PixelFormat::R32Float => {
+            unreachable!("scalar formats are rejected before frame decoding")
+        }
     }
 }
 
@@ -270,6 +767,9 @@ fn convert_pixels(pixels: Vec<u8>, pixel_format: PixelFormat) -> Vec<u8> {
     match pixel_format {
         PixelFormat::Rgba8 | PixelFormat::Rgba16 | PixelFormat::Rgba16Float => pixels,
         PixelFormat::Rgba32Float => pixels,
+        PixelFormat::R16Float | PixelFormat::R32Float => {
+            unreachable!("scalar formats are rejected before frame decoding")
+        }
     }
 }
 
@@ -295,13 +795,59 @@ mod tests {
     #[test]
     fn selects_matching_ffmpeg_storage_formats() {
         assert_eq!(
-            ffmpeg_pixel_format(PixelFormat::Rgba16Float),
+            ffmpeg_pixel_format(PixelFormat::Rgba16Float).unwrap(),
             ffmpeg_next::format::Pixel::RGBAF16LE
         );
         assert_eq!(
-            ffmpeg_pixel_format(PixelFormat::Rgba32Float),
+            ffmpeg_pixel_format(PixelFormat::Rgba32Float).unwrap(),
             ffmpeg_next::format::Pixel::RGBAF32LE
         );
         assert_eq!(scaler_bytes_per_pixel(PixelFormat::Rgba32Float), 16);
+    }
+
+    #[test]
+    fn scalar_graph_formats_are_rejected_by_media_decode() {
+        assert!(matches!(
+            ffmpeg_pixel_format(PixelFormat::R16Float),
+            Err(crate::Error::UnsupportedDecoderPixelFormat {
+                actual: PixelFormat::R16Float
+            })
+        ));
+        assert!(matches!(
+            ffmpeg_pixel_format(PixelFormat::R32Float),
+            Err(crate::Error::UnsupportedDecoderPixelFormat {
+                actual: PixelFormat::R32Float
+            })
+        ));
+    }
+
+    #[test]
+    fn decoded_pts_requires_a_present_finite_timestamp() {
+        assert!(matches!(
+            decoded_pts_seconds(None, Rational::new(1, 25)),
+            Err(crate::Error::MissingFrameTimestamp)
+        ));
+        assert_eq!(
+            decoded_pts_seconds(Some(75), Rational::new(1, 25)).unwrap(),
+            3.0
+        );
+    }
+
+    #[test]
+    fn source_end_prefers_stream_duration_and_falls_back_to_container_duration() {
+        let time_base = Rational::new(1, 1000);
+        assert_eq!(
+            source_end_pts_seconds(Some(250), 1000, time_base, 9_000_000, true),
+            Some(1.25)
+        );
+        assert_eq!(
+            source_end_pts_seconds(Some(250), 0, time_base, 1_250_000, true),
+            Some(1.25)
+        );
+        assert_eq!(
+            source_end_pts_seconds(Some(250), 0, time_base, 1_250_000, false),
+            None
+        );
+        assert_eq!(source_end_pts_seconds(None, 0, time_base, 0, true), None);
     }
 }

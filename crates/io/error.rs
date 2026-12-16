@@ -18,14 +18,22 @@ pub enum Error {
     EncoderUnavailable { codec: String },
     #[error("frame writer supports RGBA8 input; received {actual:?}")]
     UnsupportedWriterPixelFormat { actual: PixelFormat },
+    #[error("media decoding does not produce scalar graph format {actual:?}")]
+    UnsupportedDecoderPixelFormat { actual: PixelFormat },
     #[error("frame dimensions must be non-zero, received {width}x{height}")]
     InvalidFrameDimensions { width: u32, height: u32 },
     #[error("frame timestamp must be finite")]
     InvalidFrameTimestamp,
+    #[error("decoded frame has no presentation timestamp")]
+    MissingFrameTimestamp,
     #[error("frame contains {actual} bytes, expected {expected}")]
     FramePixelDataLength { expected: usize, actual: usize },
     #[error("sequence format {format:?} is not implemented by the FFmpeg writer")]
     UnsupportedSequenceFormat { format: crate::SequenceFormat },
+    #[error("single-image output accepts exactly one frame")]
+    MultipleFramesForImageOutput,
+    #[error("single-image output received no frames")]
+    NoFramesForImageOutput,
     #[error(
         "frame dimensions changed from {expected_width}x{expected_height} to {actual_width}x{actual_height}"
     )]

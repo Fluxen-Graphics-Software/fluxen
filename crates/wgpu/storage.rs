@@ -923,6 +923,7 @@ impl WgpuBackend {
             pass_filter: None,
             step_filter: None,
             retains_runtime_slot: false,
+            parameter_snapshot: None,
         }
     }
 

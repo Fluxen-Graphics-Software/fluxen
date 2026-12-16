@@ -3527,6 +3527,9 @@ fn gpu_object_marker_normalizes_integer_and_float_formats_to_rgba8_labels() {
                 })
                 .collect::<Vec<_>>(),
             PixelFormat::Rgba8 => unreachable!(),
+            PixelFormat::R16Float | PixelFormat::R32Float => {
+                unreachable!("scalar formats are not RGBA object-marker fixtures")
+            }
         };
         let desc = TextureDesc {
             dimension: ResourceDimension::D2,

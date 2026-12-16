@@ -6,14 +6,14 @@ use motionforge_algorithms::{
     GAUSSIAN_VERTICAL_WGSL, SOBEL_WGSL,
 };
 use motionforge_core::{
-    BorderPolicy, Extent, FrameDesc, PixelFormat, ResourceDimension, TemporalFrameAction,
+    BorderPolicy, Extent, FrameDesc, PixelFormat, ResourceDimension, Roi, TemporalFrameAction,
     TemporalRequirements, TemporalScheduleError, TemporalScheduler, TextureDesc, TileWindow,
     TimelineError,
 };
 use motionforge_gpu::{
     Access, AllocationCapabilities, AllocationReport, AllocationSlotId, Backend, BufferId,
-    BufferUsage, HostTensorBridge, HostTensorPayload, MixedComputePass, Pass, PassId, PlanStep,
-    RenderPlan, ReportUnavailable, ReportValue, ShaderId, SubmissionStatus,
+    BufferUsage, GraphParameterSnapshot, HostTensorBridge, HostTensorPayload, MixedComputePass,
+    Pass, PassId, PlanStep, RenderPlan, ReportUnavailable, ReportValue, ShaderId, SubmissionStatus,
     TensorConversionExecution, TensorConversionKind, TensorId, TensorLayout, TextureId,
     TextureResource, TileExecutionPlan, TilePassCompatibility,
 };
@@ -117,16 +117,49 @@ fn wgpu_texture_format(format: PixelFormat) -> wgpu::TextureFormat {
         PixelFormat::Rgba16 => wgpu::TextureFormat::Rgba16Uint,
         PixelFormat::Rgba16Float => wgpu::TextureFormat::Rgba16Float,
         PixelFormat::Rgba32Float => wgpu::TextureFormat::Rgba32Float,
+        PixelFormat::R16Float => wgpu::TextureFormat::R16Float,
+        PixelFormat::R32Float => wgpu::TextureFormat::R32Float,
     }
 }
 
 fn wgpu_sample_type(format: PixelFormat) -> wgpu::TextureSampleType {
     match format {
         PixelFormat::Rgba16 => wgpu::TextureSampleType::Uint,
-        PixelFormat::Rgba8 | PixelFormat::Rgba16Float | PixelFormat::Rgba32Float => {
-            wgpu::TextureSampleType::Float { filterable: false }
-        }
+        PixelFormat::Rgba8
+        | PixelFormat::Rgba16Float
+        | PixelFormat::Rgba32Float
+        | PixelFormat::R16Float
+        | PixelFormat::R32Float => wgpu::TextureSampleType::Float { filterable: false },
     }
+}
+
+fn wgpu_texture_usages(desc: TextureDesc) -> wgpu::TextureUsages {
+    let mut usages = wgpu::TextureUsages::empty();
+    if desc.usage.contains(motionforge_core::TextureUsage::SAMPLED) {
+        usages |= wgpu::TextureUsages::TEXTURE_BINDING;
+    }
+    if desc.usage.contains(motionforge_core::TextureUsage::STORAGE) {
+        usages |= wgpu::TextureUsages::STORAGE_BINDING;
+    }
+    if desc
+        .usage
+        .contains(motionforge_core::TextureUsage::COLOR_ATTACHMENT)
+    {
+        usages |= wgpu::TextureUsages::RENDER_ATTACHMENT;
+    }
+    if desc
+        .usage
+        .contains(motionforge_core::TextureUsage::COPY_DST)
+    {
+        usages |= wgpu::TextureUsages::COPY_DST;
+    }
+    if desc
+        .usage
+        .contains(motionforge_core::TextureUsage::COPY_SRC)
+    {
+        usages |= wgpu::TextureUsages::COPY_SRC;
+    }
+    usages | wgpu::TextureUsages::COPY_SRC
 }
 
 /// Completion token for a submitted wgpu command buffer.
@@ -151,6 +184,7 @@ pub struct WgpuEncoder {
     pub(crate) pass_filter: Option<HashSet<PassId>>,
     pub(crate) step_filter: Option<(usize, usize)>,
     pub(crate) retains_runtime_slot: bool,
+    pub(crate) parameter_snapshot: Option<GraphParameterSnapshot>,
 }
 
 /// A typed readback request appended to one graph command submission.
@@ -165,6 +199,17 @@ pub enum OutputReadbackRequest {
         /// Texture height in texels.
         height: u32,
     },
+    /// Read a top-left-coordinate region of a two-dimensional graph texture.
+    TextureRegion {
+        /// Logical graph texture to copy.
+        texture: TextureId,
+        /// Expected full source texture width in texels.
+        width: u32,
+        /// Expected full source texture height in texels.
+        height: u32,
+        /// Non-empty region within the source texture.
+        region: Roi,
+    },
     /// Read a graph storage buffer range into a host buffer.
     Buffer {
         /// Logical graph buffer to copy.
@@ -178,6 +223,8 @@ pub enum OutputReadbackRequest {
 pub enum OutputReadbackTicket {
     /// Asynchronous texture readback.
     Texture(ReadbackTicket),
+    /// Asynchronous regional texture readback.
+    TextureRegion(ReadbackTicket),
     /// Asynchronous storage-buffer readback.
     Buffer(BufferReadbackTicket),
 }
@@ -186,6 +233,8 @@ pub enum OutputReadbackTicket {
 pub enum OutputReadback {
     /// Tightly packed texture bytes.
     Texture(Vec<u8>),
+    /// Tightly packed bytes for a requested texture region.
+    TextureRegion(Vec<u8>),
     /// Storage-buffer bytes with their source offset.
     Buffer(BufferReadback),
 }
@@ -418,6 +467,7 @@ pub(crate) struct FrameResources {
     texture_descs: HashMap<TextureId, TextureDesc>,
     texture_owners: HashMap<TextureId, TextureId>,
     transient_texture_aliases: HashSet<TextureId>,
+    pinned_readback_textures: HashSet<TextureId>,
     persistent_textures: std::collections::HashSet<TextureId>,
     parameter_buffers: Vec<(usize, wgpu::Buffer)>,
     readback_leases: Arc<AtomicUsize>,
@@ -1316,7 +1366,31 @@ impl WgpuBackend {
         width: u32,
         height: u32,
     ) -> Result<(WgpuSubmission, ReadbackTicket), WgpuBackendError> {
+        self.execute_with_readback_and_parameters(
+            frame,
+            plan,
+            texture,
+            width,
+            height,
+            GraphParameterSnapshot::default(),
+        )
+    }
+
+    /// Executes a plan with immutable frame-scoped parameter values and appends its readback to
+    /// the same command submission.
+    pub fn execute_with_readback_and_parameters(
+        &mut self,
+        frame: &FrameDesc,
+        plan: &RenderPlan,
+        texture: TextureId,
+        width: u32,
+        height: u32,
+        snapshot: GraphParameterSnapshot,
+    ) -> Result<(WgpuSubmission, ReadbackTicket), WgpuBackendError> {
+        plan.validate_parameter_snapshot(&snapshot)
+            .map_err(WgpuBackendError::GraphParameter)?;
         let mut encoder = <Self as Backend>::begin_frame(self, frame)?;
+        encoder.parameter_snapshot = (!snapshot.is_empty()).then_some(snapshot);
         if let Err(error) = <Self as Backend>::execute_plan(self, plan, &mut encoder) {
             <Self as Backend>::abort(self, encoder);
             return Err(error);
@@ -1363,14 +1437,36 @@ impl WgpuBackend {
         plan: &RenderPlan,
         requests: &[OutputReadbackRequest],
     ) -> Result<(WgpuSubmission, Vec<OutputReadbackTicket>), WgpuBackendError> {
+        self.execute_with_output_readbacks_and_parameters(
+            frame,
+            plan,
+            requests,
+            GraphParameterSnapshot::default(),
+        )
+    }
+
+    /// Executes a graph with immutable frame-scoped parameter values and appends all requested
+    /// readbacks before one queue submission.
+    pub fn execute_with_output_readbacks_and_parameters(
+        &mut self,
+        frame: &FrameDesc,
+        plan: &RenderPlan,
+        requests: &[OutputReadbackRequest],
+        snapshot: GraphParameterSnapshot,
+    ) -> Result<(WgpuSubmission, Vec<OutputReadbackTicket>), WgpuBackendError> {
+        plan.validate_parameter_snapshot(&snapshot)
+            .map_err(WgpuBackendError::GraphParameter)?;
         let mut encoder = <Self as Backend>::begin_frame(self, frame)?;
+        encoder.parameter_snapshot = (!snapshot.is_empty()).then_some(snapshot);
         encoder.allow_transient_texture_aliasing = true;
         if !plan.runtime_repeat_regions().is_empty() {
             encoder.skip_runtime_repeat_regions = true;
             encoder.retains_runtime_slot = true;
         }
         for request in requests {
-            if let OutputReadbackRequest::Texture { texture, .. } = request {
+            if let OutputReadbackRequest::Texture { texture, .. }
+            | OutputReadbackRequest::TextureRegion { texture, .. } = request
+            {
                 encoder.pinned_readback_textures.insert(*texture);
             }
         }
@@ -1416,6 +1512,46 @@ impl WgpuBackend {
                     }
                     OutputReadbackTicket::Texture(ticket)
                 }
+                OutputReadbackRequest::TextureRegion {
+                    texture,
+                    width,
+                    height,
+                    region,
+                } => {
+                    let (ticket, layout) = match self.prepare_region_readback_for_slot(
+                        encoder.slot_id,
+                        *texture,
+                        *width,
+                        *height,
+                        *region,
+                    ) {
+                        Ok(prepared) => prepared,
+                        Err(error) => {
+                            <Self as Backend>::abort(self, encoder);
+                            return Err(error);
+                        }
+                    };
+                    if let Err(error) = self.append_readback_copy_at(
+                        &mut encoder,
+                        *texture,
+                        wgpu::Origin3d {
+                            x: region.x,
+                            y: region.y,
+                            z: 0,
+                        },
+                        wgpu::Extent3d {
+                            width: region.width,
+                            height: region.height,
+                            depth_or_array_layers: 1,
+                        },
+                        layout,
+                        &ticket,
+                    ) {
+                        <Self as Backend>::abort(self, encoder);
+                        return Err(error);
+                    }
+                    OutputReadbackTicket::TextureRegion(ticket)
+                }
                 OutputReadbackRequest::Buffer { buffer, range } => {
                     let ticket = match self.append_graph_buffer_readback(
                         &mut encoder,
@@ -1437,7 +1573,8 @@ impl WgpuBackend {
         let submission = <Self as Backend>::submit(self, encoder)?;
         for ticket in &mut tickets {
             match ticket {
-                OutputReadbackTicket::Texture(ticket) => self.arm_readback(ticket),
+                OutputReadbackTicket::Texture(ticket)
+                | OutputReadbackTicket::TextureRegion(ticket) => self.arm_readback(ticket),
                 OutputReadbackTicket::Buffer(ticket) => self.arm_buffer_readback(ticket),
             }
         }
@@ -1494,6 +1631,7 @@ impl WgpuBackend {
         frame: &FrameDesc,
         plan: &RenderPlan,
         region_index: usize,
+        pinned_readback_textures: &[TextureId],
     ) -> Result<(WgpuSubmission, OutputReadbackTicket), WgpuBackendError> {
         let region = plan
             .runtime_repeat_regions()
@@ -1504,6 +1642,14 @@ impl WgpuBackend {
         let end = runtime_region_initial_end(plan, region)? + 1;
         let mut encoder = <Self as Backend>::begin_frame(self, frame)?;
         encoder.allow_transient_texture_aliasing = true;
+        encoder
+            .pinned_readback_textures
+            .extend(pinned_readback_textures.iter().copied());
+        self.frames
+            .get_mut(&encoder.slot_id)
+            .ok_or(WgpuBackendError::NoActiveFrame)?
+            .pinned_readback_textures
+            .extend(pinned_readback_textures.iter().copied());
         encoder.skip_runtime_repeat_regions = true;
         encoder.step_filter = Some((0, end));
         if let Err(error) = <Self as Backend>::execute_plan(self, plan, &mut encoder) {
@@ -1526,7 +1672,9 @@ impl WgpuBackend {
         let mut ticket = OutputReadbackTicket::Buffer(ticket);
         self.arm_buffer_readback(match &mut ticket {
             OutputReadbackTicket::Buffer(ticket) => ticket,
-            OutputReadbackTicket::Texture(_) => unreachable!(),
+            OutputReadbackTicket::Texture(_) | OutputReadbackTicket::TextureRegion(_) => {
+                unreachable!()
+            }
         });
         Ok((submission, ticket))
     }
@@ -1607,7 +1755,9 @@ impl WgpuBackend {
         let submission = self.submit(encoder)?;
         let mut ticket = ticket;
         match &mut ticket {
-            OutputReadbackTicket::Texture(ticket) => self.arm_readback(ticket),
+            OutputReadbackTicket::Texture(ticket) | OutputReadbackTicket::TextureRegion(ticket) => {
+                self.arm_readback(ticket)
+            }
             OutputReadbackTicket::Buffer(ticket) => self.arm_buffer_readback(ticket),
         }
         Ok((submission, ticket))
@@ -1675,13 +1825,22 @@ impl WgpuBackend {
             let mut ticket = OutputReadbackTicket::Buffer(ticket);
             self.arm_buffer_readback(match &mut ticket {
                 OutputReadbackTicket::Buffer(ticket) => ticket,
-                OutputReadbackTicket::Texture(_) => unreachable!(),
+                OutputReadbackTicket::Texture(_) | OutputReadbackTicket::TextureRegion(_) => {
+                    unreachable!()
+                }
             });
             return Ok((submission, vec![ticket]));
         }
         for request in requests {
-            if let OutputReadbackRequest::Texture { texture, .. } = request {
+            if let OutputReadbackRequest::Texture { texture, .. }
+            | OutputReadbackRequest::TextureRegion { texture, .. } = request
+            {
                 encoder.pinned_readback_textures.insert(*texture);
+                self.frames
+                    .get_mut(&encoder.slot_id)
+                    .ok_or(WgpuBackendError::NoActiveFrame)?
+                    .pinned_readback_textures
+                    .insert(*texture);
             }
         }
         self.execute_plan(plan, &mut encoder)?;
@@ -1713,6 +1872,37 @@ impl WgpuBackend {
                     )?;
                     OutputReadbackTicket::Texture(ticket)
                 }
+                OutputReadbackRequest::TextureRegion {
+                    texture,
+                    width,
+                    height,
+                    region,
+                } => {
+                    let (ticket, layout) = self.prepare_region_readback_for_slot(
+                        previous.slot_id,
+                        *texture,
+                        *width,
+                        *height,
+                        *region,
+                    )?;
+                    self.append_readback_copy_at(
+                        &mut encoder,
+                        *texture,
+                        wgpu::Origin3d {
+                            x: region.x,
+                            y: region.y,
+                            z: 0,
+                        },
+                        wgpu::Extent3d {
+                            width: region.width,
+                            height: region.height,
+                            depth_or_array_layers: 1,
+                        },
+                        layout,
+                        &ticket,
+                    )?;
+                    OutputReadbackTicket::TextureRegion(ticket)
+                }
                 OutputReadbackRequest::Buffer { buffer, range } => OutputReadbackTicket::Buffer(
                     self.append_graph_buffer_readback(&mut encoder, *buffer, range.clone())?,
                 ),
@@ -1722,7 +1912,8 @@ impl WgpuBackend {
         let submission = self.submit(encoder)?;
         for ticket in &mut tickets {
             match ticket {
-                OutputReadbackTicket::Texture(ticket) => self.arm_readback(ticket),
+                OutputReadbackTicket::Texture(ticket)
+                | OutputReadbackTicket::TextureRegion(ticket) => self.arm_readback(ticket),
                 OutputReadbackTicket::Buffer(ticket) => self.arm_buffer_readback(ticket),
             }
         }
@@ -1752,13 +1943,14 @@ impl WgpuBackend {
             allocation_logical_slot_reuse: 0,
             allocation_resource_handle_reuse: 0,
             tracks_graph_allocations: true,
-            pinned_readback_textures: HashSet::new(),
+            pinned_readback_textures: resources.pinned_readback_textures.clone(),
             allow_transient_texture_aliasing: true,
             skip_runtime_repeat_regions: false,
             preserve_existing_buffers: true,
             pass_filter: None,
             step_filter: None,
             retains_runtime_slot: false,
+            parameter_snapshot: None,
         })
     }
 
@@ -1771,6 +1963,9 @@ impl WgpuBackend {
             OutputReadbackTicket::Texture(ticket) => self
                 .poll_readback(ticket)
                 .map(|value| value.map(OutputReadback::Texture)),
+            OutputReadbackTicket::TextureRegion(ticket) => self
+                .poll_readback(ticket)
+                .map(|value| value.map(OutputReadback::TextureRegion)),
             OutputReadbackTicket::Buffer(ticket) => self
                 .poll_buffer_readback(ticket)
                 .map(|value| value.map(OutputReadback::Buffer)),
@@ -1977,19 +2172,7 @@ impl WgpuBackend {
         height: u32,
         depth: u32,
     ) -> Result<(ReadbackTicket, wgpu::TexelCopyBufferLayout), WgpuBackendError> {
-        if self
-            .frames
-            .get(&slot_id)
-            .is_some_and(|resources| resources.transient_texture_aliases.contains(&texture))
-        {
-            return Err(WgpuBackendError::TransientTextureAliased { texture });
-        }
-        let desc = self
-            .frames
-            .get(&slot_id)
-            .and_then(|resources| resources.texture_descs.get(&texture))
-            .copied()
-            .ok_or(WgpuBackendError::UnknownTexture { texture })?;
+        let desc = self.readback_texture_descriptor(slot_id, texture)?;
         if (width, height, depth) != (desc.extent.width, desc.extent.height, desc.extent.depth) {
             return Err(WgpuBackendError::ReadbackExtent {
                 texture,
@@ -1997,7 +2180,84 @@ impl WgpuBackend {
                 actual: motionforge_core::Extent::new_3d(width, height, depth),
             });
         }
-        let bytes_per_texel = desc.format.bytes_per_texel();
+        self.allocate_readback_for_slot(slot_id, texture, desc.format, width, height, depth)
+    }
+
+    fn prepare_region_readback_for_slot(
+        &mut self,
+        slot_id: u64,
+        texture: TextureId,
+        source_width: u32,
+        source_height: u32,
+        region: Roi,
+    ) -> Result<(ReadbackTicket, wgpu::TexelCopyBufferLayout), WgpuBackendError> {
+        let desc = self.readback_texture_descriptor(slot_id, texture)?;
+        if (source_width, source_height) != (desc.extent.width, desc.extent.height) {
+            return Err(WgpuBackendError::ReadbackExtent {
+                texture,
+                expected: desc.extent,
+                actual: motionforge_core::Extent::new_2d(source_width, source_height),
+            });
+        }
+        let (end_x, end_y) =
+            region
+                .end()
+                .map_err(|_| WgpuBackendError::ReadbackRegionOutOfBounds {
+                    texture,
+                    region,
+                    source_extent: desc.extent,
+                })?;
+        if region.width == 0
+            || region.height == 0
+            || end_x > source_width
+            || end_y > source_height
+            || desc.extent.depth != 1
+        {
+            return Err(WgpuBackendError::ReadbackRegionOutOfBounds {
+                texture,
+                region,
+                source_extent: desc.extent,
+            });
+        }
+        self.allocate_readback_for_slot(
+            slot_id,
+            texture,
+            desc.format,
+            region.width,
+            region.height,
+            1,
+        )
+    }
+
+    fn readback_texture_descriptor(
+        &self,
+        slot_id: u64,
+        texture: TextureId,
+    ) -> Result<TextureDesc, WgpuBackendError> {
+        if self
+            .frames
+            .get(&slot_id)
+            .is_some_and(|resources| resources.transient_texture_aliases.contains(&texture))
+        {
+            return Err(WgpuBackendError::TransientTextureAliased { texture });
+        }
+        self.frames
+            .get(&slot_id)
+            .and_then(|resources| resources.texture_descs.get(&texture))
+            .copied()
+            .ok_or(WgpuBackendError::UnknownTexture { texture })
+    }
+
+    fn allocate_readback_for_slot(
+        &mut self,
+        slot_id: u64,
+        texture: TextureId,
+        format: PixelFormat,
+        width: u32,
+        height: u32,
+        depth: u32,
+    ) -> Result<(ReadbackTicket, wgpu::TexelCopyBufferLayout), WgpuBackendError> {
+        let bytes_per_texel = format.bytes_per_texel();
         let bytes_per_row = width
             .checked_mul(bytes_per_texel as u32)
             .ok_or(WgpuBackendError::ReadbackTooLarge { texture })?;
@@ -2069,6 +2329,25 @@ impl WgpuBackend {
         layout: wgpu::TexelCopyBufferLayout,
         ticket: &ReadbackTicket,
     ) -> Result<(), WgpuBackendError> {
+        self.append_readback_copy_at(
+            encoder,
+            texture,
+            wgpu::Origin3d::ZERO,
+            extent,
+            layout,
+            ticket,
+        )
+    }
+
+    fn append_readback_copy_at(
+        &self,
+        encoder: &mut WgpuEncoder,
+        texture: TextureId,
+        origin: wgpu::Origin3d,
+        extent: wgpu::Extent3d,
+        layout: wgpu::TexelCopyBufferLayout,
+        ticket: &ReadbackTicket,
+    ) -> Result<(), WgpuBackendError> {
         let resources = self
             .frames
             .get(&encoder.slot_id)
@@ -2089,7 +2368,7 @@ impl WgpuBackend {
             wgpu::TexelCopyTextureInfo {
                 texture: source,
                 mip_level: 0,
-                origin: wgpu::Origin3d::ZERO,
+                origin,
                 aspect: wgpu::TextureAspect::All,
             },
             wgpu::TexelCopyBufferInfo { buffer, layout },
@@ -2357,7 +2636,10 @@ impl WgpuBackend {
         };
         if !self.pipelines.contains_key(&pipeline_key) {
             let source = match output_format {
-                PixelFormat::Rgba8 | PixelFormat::Rgba16 => source.to_owned(),
+                PixelFormat::Rgba8
+                | PixelFormat::Rgba16
+                | PixelFormat::R16Float
+                | PixelFormat::R32Float => source.to_owned(),
                 PixelFormat::Rgba16Float => source.replace("rgba8unorm", "rgba16float"),
                 PixelFormat::Rgba32Float => source.replace("rgba8unorm", "rgba32float"),
             };
@@ -2428,10 +2710,7 @@ impl WgpuBackend {
                         ResourceDimension::D1 => unreachable!("validated unsupported 1D texture"),
                     },
                     format: wgpu_texture_format(desc.format),
-                    usage: wgpu::TextureUsages::TEXTURE_BINDING
-                        | wgpu::TextureUsages::STORAGE_BINDING
-                        | wgpu::TextureUsages::COPY_DST
-                        | wgpu::TextureUsages::COPY_SRC,
+                    usage: wgpu_texture_usages(desc),
                     view_formats: &[],
                 }),
             false,
@@ -2510,6 +2789,7 @@ impl WgpuBackend {
         resources.texture_descs.clear();
         resources.texture_owners.clear();
         resources.transient_texture_aliases.clear();
+        resources.pinned_readback_textures.clear();
         resources.buffer_descs.clear();
         resources.persistent_textures.clear();
         resources.completed = false;
@@ -2603,7 +2883,10 @@ impl WgpuBackend {
                 Pass::MixedCompute(pass) => (&pass.label, pass.workgroups),
                 Pass::BufferCompute(pass) => (&pass.label, pass.workgroups),
                 Pass::IndirectBufferCompute(_) => continue,
-                Pass::Upload { .. } | Pass::BufferUpload { .. } | Pass::ExternalInference(_) => {
+                Pass::Upload { .. }
+                | Pass::CopyTexture { .. }
+                | Pass::BufferUpload { .. }
+                | Pass::ExternalInference(_) => {
                     continue;
                 }
             };
@@ -2660,6 +2943,7 @@ impl WgpuBackend {
                 Pass::BufferCompute(pass) => (&pass.label, pass.bindings.len()),
                 Pass::IndirectBufferCompute(pass) => (&pass.label, pass.bindings.len()),
                 Pass::Compute(_)
+                | Pass::CopyTexture { .. }
                 | Pass::Upload { .. }
                 | Pass::BufferUpload { .. }
                 | Pass::ExternalInference(_) => continue,
@@ -2692,10 +2976,7 @@ impl WgpuBackend {
             .context
             .adapter()
             .get_texture_format_features(wgpu_texture_format(desc.format));
-        let required_usages = wgpu::TextureUsages::TEXTURE_BINDING
-            | wgpu::TextureUsages::STORAGE_BINDING
-            | wgpu::TextureUsages::COPY_DST
-            | wgpu::TextureUsages::COPY_SRC;
+        let required_usages = wgpu_texture_usages(desc);
         if !format_features.allowed_usages.contains(required_usages) {
             return Err(WgpuBackendError::UnsupportedTexture {
                 dimension: desc.dimension,
@@ -2771,6 +3052,8 @@ impl Backend for WgpuBackend {
             PixelFormat::Rgba16,
             PixelFormat::Rgba16Float,
             PixelFormat::Rgba32Float,
+            PixelFormat::R16Float,
+            PixelFormat::R32Float,
         ];
         motionforge_gpu::BackendCapabilities {
             dimensions: DIMENSIONS,
@@ -2814,6 +3097,7 @@ impl Backend for WgpuBackend {
             texture_descs: HashMap::new(),
             texture_owners: HashMap::new(),
             transient_texture_aliases: HashSet::new(),
+            pinned_readback_textures: HashSet::new(),
             persistent_textures: std::collections::HashSet::new(),
             parameter_buffers: Vec::new(),
             readback_leases: Arc::new(AtomicUsize::new(0)),
@@ -2840,6 +3124,7 @@ impl Backend for WgpuBackend {
             pass_filter: None,
             step_filter: None,
             retains_runtime_slot: false,
+            parameter_snapshot: None,
         })
     }
 
@@ -3093,6 +3378,48 @@ impl Backend for WgpuBackend {
                                 );
                             }
                         }
+                        Pass::CopyTexture {
+                            source,
+                            destination,
+                        } => {
+                            let source_id = *source;
+                            let source_texture = self
+                                .frames
+                                .get(&slot_id)
+                                .and_then(|resources| resources.textures.get(source))
+                                .ok_or(WgpuBackendError::UnknownTexture { texture: *source })?;
+                            let destination_texture = self
+                                .frames
+                                .get(&slot_id)
+                                .and_then(|resources| resources.textures.get(destination))
+                                .ok_or(WgpuBackendError::UnknownTexture {
+                                    texture: *destination,
+                                })?;
+                            let desc = plan_texture(plan, source_id)?.desc;
+                            let command = encoder
+                                .command
+                                .as_mut()
+                                .ok_or(WgpuBackendError::NoActiveFrame)?;
+                            command.copy_texture_to_texture(
+                                wgpu::TexelCopyTextureInfo {
+                                    texture: source_texture,
+                                    mip_level: 0,
+                                    origin: wgpu::Origin3d::ZERO,
+                                    aspect: wgpu::TextureAspect::All,
+                                },
+                                wgpu::TexelCopyTextureInfo {
+                                    texture: destination_texture,
+                                    mip_level: 0,
+                                    origin: wgpu::Origin3d::ZERO,
+                                    aspect: wgpu::TextureAspect::All,
+                                },
+                                wgpu::Extent3d {
+                                    width: desc.extent.width,
+                                    height: desc.extent.height,
+                                    depth_or_array_layers: desc.extent.depth,
+                                },
+                            );
+                        }
                         Pass::Compute(compute) => {
                             if compute.reads.is_empty()
                                 || compute.reads.len() > 5
@@ -3131,10 +3458,10 @@ impl Backend for WgpuBackend {
                                 .iter()
                                 .map(|resource| resource.desc.dimension)
                                 .collect::<Vec<_>>();
-                            if extra_descriptors
-                                .iter()
-                                .any(|resource| resource.desc.format != input_desc.format)
-                            {
+                            let input_sample_type = wgpu_sample_type(input_desc.format);
+                            if extra_descriptors.iter().any(|resource| {
+                                wgpu_sample_type(resource.desc.format) != input_sample_type
+                            }) {
                                 return Err(WgpuBackendError::UnsupportedPass {
                                     label: compute.label.clone(),
                                 });
@@ -3178,14 +3505,25 @@ impl Backend for WgpuBackend {
                                     &extra_dimensions,
                                 )?
                                 .clone();
-                            let parameter_size = aligned_uniform_size(compute.parameters.len());
+                            let patched_parameters = encoder
+                                .parameter_snapshot
+                                .as_ref()
+                                .map(|snapshot| {
+                                    plan.resolve_parameter_bytes_for_pass(*pass_id, snapshot)
+                                })
+                                .transpose()
+                                .map_err(WgpuBackendError::GraphParameter)?
+                                .flatten();
+                            let parameter_bytes =
+                                patched_parameters.as_deref().unwrap_or(&compute.parameters);
+                            let parameter_size = aligned_uniform_size(parameter_bytes.len());
                             let parameters = self.take_parameter_buffer(
                                 parameter_size,
                                 "motionforge.plan.parameters",
                             );
                             self.context
                                 .queue()
-                                .write_buffer(&parameters, 0, &compute.parameters);
+                                .write_buffer(&parameters, 0, parameter_bytes);
                             self.frames
                                 .get_mut(&slot_id)
                                 .expect("frame slot validated before parameter allocation")

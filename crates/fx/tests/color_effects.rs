@@ -214,7 +214,8 @@ fn shader_effect_builds_a_3d_dispatch_through_the_public_effect_contract() {
         | motionforge_gpu::Pass::BufferCompute(_)
         | motionforge_gpu::Pass::IndirectBufferCompute(_)
         | motionforge_gpu::Pass::MixedCompute(_)
-        | motionforge_gpu::Pass::ExternalInference(_) => panic!("expected a compute pass"),
+        | motionforge_gpu::Pass::ExternalInference(_)
+        | motionforge_gpu::Pass::CopyTexture { .. } => panic!("expected a compute pass"),
     };
     assert_eq!(workgroups, [3, 3, 3]);
 }

@@ -1,4 +1,4 @@
-use std::{path::PathBuf, time::Instant};
+use std::{path::PathBuf, process::Command, time::Instant};
 
 use motionforge::{
     AlphaMode, ColorMetadata, Extent, FrameDesc, FrameEnvelope, FramePayload, FrameRate,
@@ -162,6 +162,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         }),
     )?)?;
     output.finish()?;
+    run_cli_panorama(&root)?;
 
     println!(
         "panorama: sources={}, output={}x{}, origin={:?}, graph_passes={}, submissions=1, input_upload_bytes={}, status_layout_readback_bytes={}, elapsed_ms={:.3}",
@@ -175,5 +176,45 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         elapsed.as_secs_f64() * 1_000.0
     );
     println!("output={}", root.join("output/frame-001.png").display());
+    Ok(())
+}
+
+fn run_cli_panorama(root: &std::path::Path) -> Result<(), Box<dyn std::error::Error>> {
+    let executable = std::env::var_os("MFORGE_BIN")
+        .ok_or("set MFORGE_BIN to a built mforge executable to run the CLI Panorama example")?;
+    let output_directory = root.join("cli-output");
+    if output_directory.exists() {
+        std::fs::remove_dir_all(&output_directory)?;
+    }
+    let mut arguments = Vec::with_capacity(SOURCE_COUNT * 2 + 5);
+    for (input_index, source_index) in INPUT_ORDER.into_iter().enumerate() {
+        arguments.push("-i".to_owned());
+        arguments.push(format!(
+            "capture{input_index}=still:{}",
+            root.join(format!("input/frame-{:03}.png", source_index + 1))
+                .display()
+        ));
+    }
+    arguments.extend([
+        "-filter-complex".to_owned(),
+        "[capture0][capture1][capture2][capture3][capture4][capture5][capture6][capture7][capture8]panorama=width=896:height=896:origin-x=0:origin-y=0:feather=48[pano];[pano]sobel[edges]".to_owned(),
+        "-map".to_owned(),
+        "[edges]".to_owned(),
+        "-o".to_owned(),
+        root.join("cli-output/frame-%03d.png")
+            .to_string_lossy()
+            .into_owned(),
+    ]);
+    let workspace = root
+        .parent()
+        .and_then(std::path::Path::parent)
+        .expect("Panorama example is inside the workspace");
+    let status = Command::new(executable)
+        .args(arguments)
+        .current_dir(workspace)
+        .status()?;
+    if !status.success() {
+        return Err(format!("mforge Panorama example exited with {status}").into());
+    }
     Ok(())
 }

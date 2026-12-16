@@ -843,6 +843,10 @@ pub enum PixelFormat {
     Rgba16Float = 3,
     /// Four single-precision floating-point channels.
     Rgba32Float = 4,
+    /// One half-precision floating-point channel.
+    R16Float = 5,
+    /// One single-precision floating-point channel.
+    R32Float = 6,
 }
 
 impl PixelFormat {
@@ -852,6 +856,8 @@ impl PixelFormat {
             Self::Rgba8 => 4,
             Self::Rgba16 | Self::Rgba16Float => 8,
             Self::Rgba32Float => 16,
+            Self::R16Float => 2,
+            Self::R32Float => 4,
         }
     }
 
@@ -872,6 +878,8 @@ impl PixelFormat {
             2 => Some(Self::Rgba16),
             3 => Some(Self::Rgba16Float),
             4 => Some(Self::Rgba32Float),
+            5 => Some(Self::R16Float),
+            6 => Some(Self::R32Float),
             _ => None,
         }
     }

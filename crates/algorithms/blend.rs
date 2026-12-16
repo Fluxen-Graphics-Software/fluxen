@@ -1,5 +1,20 @@
 use super::*;
 
+/// Controls how a Blend node maps its alpha matte into the output extent.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+#[repr(u32)]
+pub enum BlendMaskFit {
+    /// Keep one-to-one pixel scale and center the matte.
+    #[default]
+    Native = 0,
+    /// Preserve aspect ratio and fit the entire matte inside the output.
+    Contain = 1,
+    /// Preserve aspect ratio and fill the output, cropping the matte at the edges.
+    Cover = 2,
+    /// Scale each axis independently to fill the output.
+    Stretch = 3,
+}
+
 /// Photoshop-style layer compositing modes supported by the first blend slice.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum BlendMode {
@@ -125,9 +140,20 @@ impl Blend {
 
     /// Serializes the mode and opacity for the portable blend shader.
     pub fn parameters(self) -> Vec<u8> {
+        self.parameters_with_mask(None)
+    }
+
+    /// Serializes Blend settings and an optional GPU-sampled alpha matte transform.
+    pub fn parameters_with_mask(self, mask: Option<(BlendMaskFit, [i32; 2])>) -> Vec<u8> {
+        let (fit, offset) = mask.unwrap_or((BlendMaskFit::Native, [0, 0]));
+        let mask_enabled = u32::from(mask.is_some());
         [
             self.mode.shader_value().to_ne_bytes().as_slice(),
             self.opacity.to_ne_bytes().as_slice(),
+            mask_enabled.to_ne_bytes().as_slice(),
+            (fit as u32).to_ne_bytes().as_slice(),
+            offset[0].to_ne_bytes().as_slice(),
+            offset[1].to_ne_bytes().as_slice(),
             [0_u8; 8].as_slice(),
         ]
         .concat()
@@ -168,7 +194,7 @@ impl Blend {
         graph.add_compute_pass(ComputePass {
             label: "layer blend".into(),
             shader: ShaderId::new("motionforge.blend"),
-            reads: vec![background, foreground],
+            reads: vec![background, foreground, foreground],
             writes: vec![output],
             workgroups: [
                 background_desc.extent.width.div_ceil(16),

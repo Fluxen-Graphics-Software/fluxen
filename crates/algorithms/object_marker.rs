@@ -86,11 +86,17 @@ pub fn add_object_input_mask_to_graph(
             "motionforge.object_marker.threshold_float"
         }
         PixelFormat::Rgba8 => unreachable!("RGBA8 returns above"),
+        PixelFormat::R16Float | PixelFormat::R32Float => {
+            return Err(ObjectThresholdError::UnsupportedInput);
+        }
     };
     let shader_source = match desc.format {
         PixelFormat::Rgba16 => OBJECT_MARKER_THRESHOLD_UINT_WGSL,
         PixelFormat::Rgba16Float | PixelFormat::Rgba32Float => OBJECT_MARKER_THRESHOLD_FLOAT_WGSL,
         PixelFormat::Rgba8 => unreachable!("RGBA8 returns above"),
+        PixelFormat::R16Float | PixelFormat::R32Float => {
+            return Err(ObjectThresholdError::UnsupportedInput);
+        }
     };
     let output = graph.create_texture(TextureDesc::rgba8_2d(
         desc.extent.width,

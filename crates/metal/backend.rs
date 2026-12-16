@@ -8,7 +8,9 @@ use std::{
 #[cfg(target_os = "macos")]
 mod native {
     use super::*;
-    use motionforge_core::{BorderPolicy, FrameDesc, PixelFormat, ResourceDimension, TextureDesc};
+    use motionforge_core::{
+        BorderPolicy, FrameDesc, PixelFormat, ResourceDimension, TextureDesc, TextureUsage,
+    };
     use motionforge_gpu::{
         Backend, BackendCapabilities, Pass, PlanStep, RenderPlan, SubmissionStatus,
         TensorConversionExecution, TensorConversionKind, TextureId, TileExecutionPlan,
@@ -23,7 +25,23 @@ mod native {
         PixelFormat::Rgba16,
         PixelFormat::Rgba16Float,
         PixelFormat::Rgba32Float,
+        PixelFormat::R16Float,
+        PixelFormat::R32Float,
     ];
+
+    fn metal_texture_usage(desc: TextureDesc) -> u32 {
+        let mut usage = 0;
+        if desc.usage.contains(TextureUsage::SAMPLED) {
+            usage |= 1;
+        }
+        if desc.usage.contains(TextureUsage::STORAGE) {
+            usage |= 2;
+        }
+        if desc.usage.contains(TextureUsage::COLOR_ATTACHMENT) {
+            usage |= 4;
+        }
+        usage
+    }
 
     struct Handle(sys::Handle);
     unsafe impl Send for Handle {}
@@ -311,6 +329,7 @@ mod native {
                         2
                     },
                     desc.format as u32,
+                    metal_texture_usage(desc),
                 )
             })
             .ok_or_else(|| MetalError::Bridge("texture creation failed".into()))
@@ -529,6 +548,41 @@ mod native {
                             }
                             encoder.resources.uploads.push(upload);
                         }
+                        Pass::CopyTexture {
+                            source,
+                            destination,
+                        } => {
+                            let desc = encoder
+                                .resources
+                                .descriptors
+                                .get(source)
+                                .ok_or(MetalError::UnknownTexture(*source))?;
+                            let source_texture = encoder
+                                .resources
+                                .textures
+                                .get(source)
+                                .ok_or(MetalError::UnknownTexture(*source))?;
+                            let destination_texture =
+                                encoder
+                                    .resources
+                                    .textures
+                                    .get(destination)
+                                    .ok_or(MetalError::UnknownTexture(*destination))?;
+                            if !unsafe {
+                                sys::mf_blit_copy(
+                                    encoder.command.raw(),
+                                    source_texture.raw(),
+                                    destination_texture.raw(),
+                                    desc.extent.width,
+                                    desc.extent.height,
+                                    desc.extent.depth,
+                                )
+                            } {
+                                return Err(MetalError::Bridge(
+                                    "texture copy encoding failed".into(),
+                                ));
+                            }
+                        }
                         Pass::Compute(compute) => {
                             if compute.reads.is_empty()
                                 || compute.reads.len() > 5
@@ -711,6 +765,12 @@ mod native {
                         encoder.resources.uploads.push(upload);
                     }
                     Pass::Compute(_) => {}
+                    Pass::CopyTexture { .. } => {
+                        return Err(MetalError::UnsupportedPass {
+                            label: "native texture copies are not supported in tiled execution"
+                                .into(),
+                        });
+                    }
                     Pass::BufferUpload { .. }
                     | Pass::BufferCompute(_)
                     | Pass::MixedCompute(_)
@@ -1020,6 +1080,113 @@ fn main(@builtin(global_invocation_id) id: vec3<u32>) {
                 .readback_rgba8(&submission, output, 2, 2)
                 .unwrap(),
             input_data
+        );
+    }
+
+    #[test]
+    fn native_scalar_texture_copy_matches_cpu_bytes_on_tiny_and_non_aligned_extents() {
+        let gpu_required = std::env::var("MOTIONFORGE_REQUIRE_GPU").as_deref() == Ok("1");
+        for format in [PixelFormat::R16Float, PixelFormat::R32Float] {
+            let capability_backend = match MetalBackend::new() {
+                Ok(backend) => backend,
+                Err(error) if gpu_required => {
+                    panic!("MOTIONFORGE_REQUIRE_GPU=1 requires Metal: {error}");
+                }
+                Err(error) => {
+                    eprintln!("skipping native scalar copy: {error}");
+                    return;
+                }
+            };
+            assert!(
+                capability_backend.capabilities().supports_format(format),
+                "native Metal backend must advertise {format:?}"
+            );
+
+            for (width, height) in [(1, 1), (17, 9)] {
+                let expected = match format {
+                    PixelFormat::R16Float => (0..width * height)
+                        .flat_map(|index| {
+                            let values = [0x0000_u16, 0x3c00, 0xc000, 0x4300, 0xbc00];
+                            values[index as usize % values.len()].to_le_bytes()
+                        })
+                        .collect::<Vec<_>>(),
+                    PixelFormat::R32Float => (0..width * height)
+                        .flat_map(|index| {
+                            let values = [0.0_f32, 1.0, -2.0, 3.5, -1.0];
+                            values[index as usize % values.len()].to_le_bytes()
+                        })
+                        .collect::<Vec<_>>(),
+                    _ => unreachable!(),
+                };
+                let descriptor = TextureDesc {
+                    dimension: ResourceDimension::D2,
+                    extent: Extent::new_2d(width, height),
+                    format,
+                    usage: TextureUsage::SAMPLED | TextureUsage::COPY_DST | TextureUsage::COPY_SRC,
+                    mip_levels: 1,
+                    array_layers: 1,
+                };
+                let mut graph = RenderGraph::new();
+                let source = graph.import_texture(descriptor).unwrap();
+                graph.add_upload(source, expected.clone()).unwrap();
+                let copied = graph.create_texture(descriptor).unwrap();
+                graph.add_texture_copy(source, copied).unwrap();
+                let plan = graph.finish().unwrap();
+                let frame = FrameDesc {
+                    image: descriptor,
+                    color: ColorMetadata {
+                        color_space: ColorSpace::Linear,
+                        alpha_mode: AlphaMode::Opaque,
+                    },
+                    timestamp: Timestamp(0.0),
+                    index: 0,
+                };
+
+                let backend = MetalBackend::new().unwrap();
+                let mut executor = Executor::new(backend);
+                let mut submission = executor.execute(&frame, &plan).unwrap();
+                while executor.poll_submission(&mut submission).unwrap()
+                    == SubmissionStatus::Pending
+                {
+                    std::thread::yield_now();
+                }
+                assert_eq!(
+                    executor.backend().readback(&submission, source).unwrap(),
+                    expected,
+                    "native Metal upload changed {format:?} source samples at {width}x{height}"
+                );
+                assert_eq!(
+                    executor.backend().readback(&submission, copied).unwrap(),
+                    expected,
+                    "native Metal copy changed {format:?} samples at {width}x{height}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn native_readback_uses_backend_blit_without_logical_copy_source_usage() {
+        let descriptor =
+            TextureDesc::rgba8_2d(1, 1, TextureUsage::SAMPLED | TextureUsage::COPY_DST);
+        let mut graph = RenderGraph::new();
+        let texture = graph.import_texture(descriptor).unwrap();
+        graph.add_upload(texture, vec![0, 0, 0, 255]).unwrap();
+        let plan = graph.finish().unwrap();
+        let frame = FrameDesc {
+            image: descriptor,
+            color: ColorMetadata {
+                color_space: ColorSpace::Srgb,
+                alpha_mode: AlphaMode::Opaque,
+            },
+            timestamp: Timestamp(0.0),
+            index: 0,
+        };
+        let mut executor = Executor::new(MetalBackend::new().unwrap());
+        let submission = executor.execute(&frame, &plan).unwrap();
+
+        assert_eq!(
+            executor.backend().readback(&submission, texture).unwrap(),
+            [0, 0, 0, 255]
         );
     }
 

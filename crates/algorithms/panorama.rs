@@ -10,12 +10,14 @@ const ACCUMULATE_SHADER: &str = "motionforge.panorama.accumulate";
 const RESOLVE_SHADER: &str = "motionforge.panorama.resolve";
 const UNORDERED_INIT_SHADER: &str = "motionforge.panorama.unordered-init";
 const PAIR_VALIDATE_SHADER: &str = "motionforge.panorama.unordered-pair-validate";
-const PAIR_PACK_SHADER: &str = "motionforge.panorama.unordered-pair-pack";
-const PAIR_CONTROL_PACK_SHADER: &str = "motionforge.panorama.unordered-control-pack";
+const BATCHED_PAIR_VALIDATE_SHADER: &str = "motionforge.panorama.batched-pair-validate";
 const SOURCE_FEATURES_SHADER: &str = "motionforge.panorama.unordered-source-features";
 const DOWNSAMPLE_SHADER: &str = "motionforge.panorama.unordered-downsample";
 const COARSE_NCC_SHADER: &str = "motionforge.panorama.unordered-coarse-ncc";
 const COARSE_REDUCE_SHADER: &str = "motionforge.panorama.unordered-coarse-reduce";
+const BATCHED_LUMA_SHADER: &str = "motionforge.panorama.batched-luma";
+const BATCHED_COARSE_NCC_SHADER: &str = "motionforge.panorama.batched-coarse-ncc";
+const BATCHED_COARSE_REDUCE_SHADER: &str = "motionforge.panorama.batched-coarse-reduce";
 const POSE_SELECT_SHADER: &str = "motionforge.panorama.unordered-pose-select";
 const POSE_RELAX_SHADER: &str = "motionforge.panorama.unordered-pose-relax";
 const GRAPH_VALIDATE_SHADER: &str = "motionforge.panorama.unordered-graph-validate";
@@ -27,6 +29,8 @@ const MINIMUM_CONFIDENCE: f32 = 0.05;
 const MINIMUM_OVERLAP_PERCENT: u64 = 30;
 const MAXIMUM_LOOP_RESIDUAL: i32 = 2;
 const COARSE_SCALE: u32 = 8;
+const MAX_BATCHED_COARSE_PAIRS: u32 = 1024;
+const MAX_BATCHED_COARSE_BUFFER_BYTES: u64 = 16 * 1024 * 1024;
 
 /// Adds GPU phase correlation and compact GPU peak reduction to a render graph.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -281,39 +285,6 @@ impl PanoramaRegistration {
             .flat_map(u32::to_le_bytes)
             .collect(),
         })?;
-        graph.register_wgsl(
-            ShaderId::new(PAIR_VALIDATE_SHADER),
-            include_str!("shaders/panorama_unordered_pair_validate_wgsl.wgsl"),
-        )?;
-        graph.register_wgsl(
-            ShaderId::new(PAIR_PACK_SHADER),
-            include_str!("shaders/panorama_unordered_pair_pack_wgsl.wgsl"),
-        )?;
-        graph.register_wgsl(
-            ShaderId::new(PAIR_CONTROL_PACK_SHADER),
-            include_str!("shaders/panorama_unordered_control_pack_wgsl.wgsl"),
-        )?;
-        graph.register_wgsl(
-            ShaderId::new(SOURCE_FEATURES_SHADER),
-            include_str!("shaders/panorama_unordered_source_features_wgsl.wgsl"),
-        )?;
-        let mut source_features = Vec::with_capacity(sources.len());
-        for (index, source) in sources.iter().copied().enumerate() {
-            let features = graph.create_buffer(BufferDesc::storage(source_feature_bytes))?;
-            graph.add_mixed_compute_pass(MixedComputePass {
-                label: format!("panorama compute source {index} luminance and high-pass features"),
-                shader: ShaderId::new(SOURCE_FEATURES_SHADER),
-                reads: vec![source],
-                writes: vec![],
-                buffer_bindings: vec![BufferBinding::storage(1, features, Access::Write)],
-                buffer_reads: vec![],
-                buffer_writes: vec![features],
-                workgroups: workgroups(self.width, self.height),
-                parameters: dimensions(self.width, self.height, 0, 0),
-            })?;
-            source_features.push(features);
-        }
-        let mut pair_index = 0_u32;
         // Large inputs use one bounded GPU thumbnail per source for pair registration. Keeping
         // the established 64px phase-correlation path unchanged preserves its known behavior.
         let use_coarse_registration = self.width >= 256
@@ -332,14 +303,6 @@ impl PanoramaRegistration {
             graph.register_wgsl(
                 ShaderId::new(DOWNSAMPLE_SHADER),
                 include_str!("shaders/panorama_unordered_downsample_wgsl.wgsl"),
-            )?;
-            graph.register_wgsl(
-                ShaderId::new(COARSE_NCC_SHADER),
-                include_str!("shaders/panorama_unordered_coarse_ncc_wgsl.wgsl"),
-            )?;
-            graph.register_wgsl(
-                ShaderId::new(COARSE_REDUCE_SHADER),
-                include_str!("shaders/panorama_unordered_coarse_reduce_wgsl.wgsl"),
             )?;
             let mut thumbnails = Vec::with_capacity(sources.len());
             for (index, source) in sources.iter().copied().enumerate() {
@@ -361,145 +324,226 @@ impl PanoramaRegistration {
                 })?;
                 thumbnails.push(thumbnail);
             }
+            let batched = add_batched_coarse_controls(
+                graph,
+                &thumbnails,
+                source_count,
+                pair_count_u32,
+                [coarse_width, coarse_height, score_width, score_height],
+            )?;
+            if batched.is_none() {
+                graph.register_wgsl(
+                    ShaderId::new(COARSE_NCC_SHADER),
+                    include_str!("shaders/panorama_unordered_coarse_ncc_wgsl.wgsl"),
+                )?;
+                graph.register_wgsl(
+                    ShaderId::new(COARSE_REDUCE_SHADER),
+                    include_str!("shaders/panorama_unordered_coarse_reduce_wgsl.wgsl"),
+                )?;
+            }
             Some((
                 coarse_width,
                 coarse_height,
                 score_width,
                 score_height,
                 thumbnails,
+                batched,
             ))
         } else {
             None
         };
-        for left in 0..sources.len() {
-            for right in (left + 1)..sources.len() {
-                let (control, control_width, control_height) = if let Some((
-                    coarse_width,
-                    coarse_height,
-                    score_width,
-                    score_height,
-                    thumbnails,
-                )) = registration.as_ref()
-                {
-                    let score_surface = graph.create_texture(TextureDesc::rgba32_float_2d(
-                        *score_width,
-                        *score_height,
-                        TextureUsage::SAMPLED | TextureUsage::STORAGE,
-                    ))?;
-                    graph.add_compute_pass(ComputePass {
-                        label: "panorama score coarse translation candidates".into(),
-                        shader: ShaderId::new(COARSE_NCC_SHADER),
-                        reads: vec![thumbnails[left], thumbnails[right]],
-                        writes: vec![score_surface],
-                        workgroups: [score_width.div_ceil(8), score_height.div_ceil(8), 1],
-                        parameters: [*coarse_width, *coarse_height, *score_width, *score_height]
-                            .into_iter()
-                            .flat_map(u32::to_le_bytes)
-                            .collect(),
-                    })?;
-                    let control = graph.create_texture(TextureDesc::rgba32_float_2d(
-                        1,
-                        1,
-                        TextureUsage::SAMPLED | TextureUsage::STORAGE,
-                    ))?;
-                    graph.add_compute_pass(ComputePass {
-                        label: "panorama select strongest coarse translation".into(),
-                        shader: ShaderId::new(COARSE_REDUCE_SHADER),
-                        reads: vec![score_surface],
-                        writes: vec![control],
+        let feature_atlas_size = source_feature_bytes
+            .checked_mul(source_count_u64)
+            .filter(|bytes| *bytes <= MAX_STORAGE_BUFFER_BINDING_SIZE);
+        let batched_refine = if sources.len() >= 4
+            && let Some(bytes) = feature_atlas_size
+            && let Some((_, _, width, height, _, Some((controls, pairs)))) = registration.as_ref()
+        {
+            let features = graph.create_buffer(BufferDesc::storage(bytes))?;
+            graph.register_wgsl(
+                ShaderId::new(BATCHED_PAIR_VALIDATE_SHADER),
+                concat!(
+                    include_str!("shaders/panorama_batched_pair_validate_wgsl.wgsl"),
+                    include_str!("shaders/panorama_pair_validation_common_wgsl.wgsl")
+                ),
+            )?;
+            Some((*controls, *pairs, *width, *height, features))
+        } else {
+            graph.register_wgsl(
+                ShaderId::new(PAIR_VALIDATE_SHADER),
+                concat!(
+                    include_str!("shaders/panorama_unordered_pair_validate_wgsl.wgsl"),
+                    include_str!("shaders/panorama_pair_validation_common_wgsl.wgsl")
+                ),
+            )?;
+            None
+        };
+        graph.register_wgsl(
+            ShaderId::new(SOURCE_FEATURES_SHADER),
+            include_str!("shaders/panorama_unordered_source_features_wgsl.wgsl"),
+        )?;
+        let mut source_features = Vec::with_capacity(sources.len());
+        for (index, source) in sources.iter().copied().enumerate() {
+            let (features, offset, access, reads) = if let Some((_, _, _, _, atlas)) =
+                batched_refine
+            {
+                let offset = u32::try_from(source_feature_bytes / 4 * index as u64)
+                    .map_err(|_| PanoramaError::CanvasOverflow)?;
+                (atlas, offset, Access::ReadWrite, vec![atlas])
+            } else {
+                let features = graph.create_buffer(BufferDesc::storage(source_feature_bytes))?;
+                source_features.push(features);
+                (features, 0, Access::Write, vec![])
+            };
+            graph.add_mixed_compute_pass(MixedComputePass {
+                label: format!("panorama compute source {index} luminance and high-pass features"),
+                shader: ShaderId::new(SOURCE_FEATURES_SHADER),
+                reads: vec![source],
+                writes: vec![],
+                buffer_bindings: vec![BufferBinding::storage(1, features, access)],
+                buffer_reads: reads,
+                buffer_writes: vec![features],
+                workgroups: workgroups(self.width, self.height),
+                parameters: dimensions(self.width, self.height, offset, 0),
+            })?;
+        }
+        if let Some((controls, pairs, control_width, control_height, features)) = batched_refine {
+            graph.add_mixed_compute_pass(MixedComputePass {
+                label: "panorama validate all unordered image pairs".into(),
+                shader: ShaderId::new(BATCHED_PAIR_VALIDATE_SHADER),
+                reads: vec![controls],
+                writes: vec![],
+                buffer_bindings: vec![
+                    BufferBinding::storage(1, pair_matrix, Access::ReadWrite),
+                    BufferBinding::storage(2, features, Access::Read),
+                    BufferBinding::storage(3, pairs, Access::Read),
+                ],
+                buffer_reads: vec![pair_matrix, features, pairs],
+                buffer_writes: vec![pair_matrix],
+                workgroups: [pair_count_u32, 1, 1],
+                parameters: [
+                    self.width,
+                    self.height,
+                    control_width,
+                    control_height,
+                    source_count,
+                    0,
+                    0,
+                    COARSE_SCALE,
+                    COARSE_SCALE,
+                    0,
+                ]
+                .into_iter()
+                .flat_map(u32::to_le_bytes)
+                .collect(),
+            })?;
+        } else {
+            let mut pair_index = 0_u32;
+            for left in 0..sources.len() {
+                for right in (left + 1)..sources.len() {
+                    let (control, control_width, control_height, control_index) = if let Some((
+                        coarse_width,
+                        coarse_height,
+                        score_width,
+                        score_height,
+                        thumbnails,
+                        batched,
+                    )) =
+                        registration.as_ref()
+                    {
+                        if let Some((control, _)) = batched {
+                            (*control, *score_width, *score_height, pair_index)
+                        } else {
+                            let score_surface =
+                                graph.create_texture(TextureDesc::rgba32_float_2d(
+                                    *score_width,
+                                    *score_height,
+                                    TextureUsage::SAMPLED | TextureUsage::STORAGE,
+                                ))?;
+                            graph.add_compute_pass(ComputePass {
+                                label: "panorama score coarse translation candidates".into(),
+                                shader: ShaderId::new(COARSE_NCC_SHADER),
+                                reads: vec![thumbnails[left], thumbnails[right]],
+                                writes: vec![score_surface],
+                                workgroups: [score_width.div_ceil(8), score_height.div_ceil(8), 1],
+                                parameters: [
+                                    *coarse_width,
+                                    *coarse_height,
+                                    *score_width,
+                                    *score_height,
+                                ]
+                                .into_iter()
+                                .flat_map(u32::to_le_bytes)
+                                .collect(),
+                            })?;
+                            let control = graph.create_texture(TextureDesc::rgba32_float_2d(
+                                1,
+                                1,
+                                TextureUsage::SAMPLED | TextureUsage::STORAGE,
+                            ))?;
+                            graph.add_compute_pass(ComputePass {
+                                label: "panorama select strongest coarse translation".into(),
+                                shader: ShaderId::new(COARSE_REDUCE_SHADER),
+                                reads: vec![score_surface],
+                                writes: vec![control],
+                                workgroups: [1, 1, 1],
+                                parameters: [*score_width, *score_height, 2, 0]
+                                    .into_iter()
+                                    .flat_map(u32::to_le_bytes)
+                                    .collect(),
+                            })?;
+                            (control, *score_width, *score_height, 0)
+                        }
+                    } else {
+                        let control = self.add_to_graph(graph, sources[left], sources[right])?;
+                        (control, self.width, self.height, 0)
+                    };
+                    let (scale, radius) = if use_coarse_registration {
+                        (COARSE_SCALE, COARSE_SCALE)
+                    } else {
+                        (1, 0)
+                    };
+                    graph.add_mixed_compute_pass(MixedComputePass {
+                        label: "panorama validate unordered image pair content".into(),
+                        shader: ShaderId::new(PAIR_VALIDATE_SHADER),
+                        reads: vec![control],
+                        writes: vec![],
+                        buffer_bindings: vec![
+                            BufferBinding::storage(1, pair_matrix, Access::ReadWrite),
+                            BufferBinding::storage(2, source_features[left], Access::Read),
+                            BufferBinding::storage(3, source_features[right], Access::Read),
+                        ],
+                        buffer_reads: vec![
+                            pair_matrix,
+                            source_features[left],
+                            source_features[right],
+                        ],
+                        buffer_writes: vec![pair_matrix],
                         workgroups: [1, 1, 1],
-                        parameters: [*score_width, *score_height, 2, 0]
-                            .into_iter()
-                            .flat_map(u32::to_le_bytes)
-                            .collect(),
-                    })?;
-                    (control, *score_width, *score_height)
-                } else {
-                    let control = self.add_to_graph(graph, sources[left], sources[right])?;
-                    (control, self.width, self.height)
-                };
-                let packed_control = graph.create_texture(TextureDesc::rgba8_2d(
-                    3,
-                    1,
-                    TextureUsage::SAMPLED | TextureUsage::STORAGE,
-                ))?;
-                graph.add_compute_pass(ComputePass {
-                    label: "panorama encode GPU pair control".into(),
-                    shader: ShaderId::new(PAIR_CONTROL_PACK_SHADER),
-                    reads: vec![control],
-                    writes: vec![packed_control],
-                    workgroups: [1, 1, 1],
-                    parameters: [control_width, control_height, 0, 0]
+                        parameters: [
+                            self.width,
+                            self.height,
+                            control_width,
+                            control_height,
+                            source_count,
+                            u32::try_from(left).map_err(|_| PanoramaError::CanvasOverflow)?,
+                            u32::try_from(right).map_err(|_| PanoramaError::CanvasOverflow)?,
+                            scale,
+                            radius,
+                            control_index,
+                        ]
                         .into_iter()
                         .flat_map(u32::to_le_bytes)
                         .collect(),
-                })?;
-                let pair_record = graph.create_texture(TextureDesc::rgba32_float_2d(
-                    1,
-                    1,
-                    TextureUsage::SAMPLED | TextureUsage::STORAGE,
-                ))?;
-                let (search_width, search_height, scale, radius) = if use_coarse_registration {
-                    (self.width, self.height, COARSE_SCALE, COARSE_SCALE)
-                } else {
-                    (self.width, self.height, 1, 0)
-                };
-                graph.add_mixed_compute_pass(MixedComputePass {
-                    label: "panorama validate unordered image pair content".into(),
-                    shader: ShaderId::new(PAIR_VALIDATE_SHADER),
-                    reads: vec![packed_control],
-                    writes: vec![pair_record],
-                    buffer_bindings: vec![
-                        BufferBinding::storage(2, source_features[left], Access::Read),
-                        BufferBinding::storage(3, source_features[right], Access::Read),
-                    ],
-                    buffer_reads: vec![source_features[left], source_features[right]],
-                    buffer_writes: vec![],
-                    workgroups: [1, 1, 1],
-                    parameters: [
-                        search_width,
-                        search_height,
-                        source_count,
-                        u32::try_from(left).map_err(|_| PanoramaError::CanvasOverflow)?,
-                        u32::try_from(right).map_err(|_| PanoramaError::CanvasOverflow)?,
-                        0,
-                        scale,
-                        radius,
-                    ]
-                    .into_iter()
-                    .flat_map(u32::to_le_bytes)
-                    .collect(),
-                })?;
-                graph.add_mixed_compute_pass(MixedComputePass {
-                    label: "panorama store validated unordered pair".into(),
-                    shader: ShaderId::new(PAIR_PACK_SHADER),
-                    reads: vec![pair_record],
-                    writes: vec![],
-                    buffer_bindings: vec![BufferBinding::storage(
-                        1,
-                        pair_matrix,
-                        Access::ReadWrite,
-                    )],
-                    buffer_reads: vec![pair_matrix],
-                    buffer_writes: vec![pair_matrix],
-                    workgroups: [1, 1, 1],
-                    parameters: [
-                        source_count,
-                        u32::try_from(left).map_err(|_| PanoramaError::CanvasOverflow)?,
-                        u32::try_from(right).map_err(|_| PanoramaError::CanvasOverflow)?,
-                        0,
-                    ]
-                    .into_iter()
-                    .flat_map(u32::to_le_bytes)
-                    .collect(),
-                })?;
-                pair_index = pair_index
-                    .checked_add(1)
-                    .ok_or(PanoramaError::CanvasOverflow)?;
+                    })?;
+                    pair_index = pair_index
+                        .checked_add(1)
+                        .ok_or(PanoramaError::CanvasOverflow)?;
+                }
             }
-        }
-        if pair_index != pair_count_u32 {
-            return Err(PanoramaError::CanvasOverflow);
+            if pair_index != pair_count_u32 {
+                return Err(PanoramaError::CanvasOverflow);
+            }
         }
         graph.register_wgsl(
             ShaderId::new(POSE_SELECT_SHADER),
@@ -1919,6 +1963,111 @@ fn copy_pixel(source: &[u8], width: u32, x: i64, y: i64, output: &mut [u8]) {
 fn edge_weight(x: u32, y: u32, width: u32, height: u32, feather_width: u32) -> f32 {
     let distance = (x + 1).min(y + 1).min(width - x).min(height - y);
     (distance as f32 / feather_width as f32).clamp(0.0, 1.0)
+}
+
+fn add_batched_coarse_controls(
+    graph: &mut RenderGraph,
+    thumbnails: &[TextureId],
+    source_count: u32,
+    pair_count: u32,
+    [width, height, score_width, score_height]: [u32; 4],
+) -> Result<Option<(TextureId, BufferId)>, PanoramaError> {
+    if !(1..=MAX_BATCHED_COARSE_PAIRS).contains(&pair_count) {
+        return Ok(None);
+    }
+    let image_planes = |width: u32, height: u32, count: u32| {
+        u64::from(width)
+            .checked_mul(u64::from(height))?
+            .checked_mul(u64::from(count))?
+            .checked_mul(4)
+            .filter(|bytes| *bytes <= MAX_BATCHED_COARSE_BUFFER_BYTES)
+    };
+    let Some((luma_bytes, score_bytes)) = image_planes(width, height, source_count)
+        .zip(image_planes(score_width, score_height, pair_count))
+    else {
+        return Ok(None);
+    };
+    graph.register_wgsl(
+        ShaderId::new(BATCHED_LUMA_SHADER),
+        include_str!("shaders/panorama_batched_luma_wgsl.wgsl"),
+    )?;
+    graph.register_wgsl(
+        ShaderId::new(BATCHED_COARSE_NCC_SHADER),
+        include_str!("shaders/panorama_batched_coarse_ncc_wgsl.wgsl"),
+    )?;
+    graph.register_wgsl(
+        ShaderId::new(BATCHED_COARSE_REDUCE_SHADER),
+        include_str!("shaders/panorama_batched_coarse_reduce_wgsl.wgsl"),
+    )?;
+    let luma = graph.create_buffer(BufferDesc::storage(luma_bytes))?;
+    let scores = graph.create_buffer(BufferDesc::storage(score_bytes))?;
+    let pairs = graph.create_buffer(BufferDesc::new(
+        u64::from(pair_count) * 8,
+        BufferUsage::STORAGE | BufferUsage::COPY_DST,
+    ))?;
+    let order = (0..source_count).flat_map(|left| {
+        (left + 1..source_count)
+            .flat_map(move |right| [left, right].into_iter().flat_map(u32::to_le_bytes))
+    });
+    graph.add_buffer_upload(pairs, order.collect())?;
+
+    for (index, thumbnail) in thumbnails.iter().copied().enumerate() {
+        graph.add_mixed_compute_pass(MixedComputePass {
+            label: format!("panorama cache rounded thumbnail {index} luminance"),
+            shader: ShaderId::new(BATCHED_LUMA_SHADER),
+            reads: vec![thumbnail],
+            writes: vec![],
+            buffer_bindings: vec![BufferBinding::storage(1, luma, Access::ReadWrite)],
+            buffer_reads: vec![luma],
+            buffer_writes: vec![luma],
+            workgroups: [width.div_ceil(8), height.div_ceil(8), 1],
+            parameters: dimensions(width, height, index as u32, 0),
+        })?;
+    }
+    graph.add_mixed_compute_pass(MixedComputePass {
+        label: "panorama score all coarse translation candidates".into(),
+        shader: ShaderId::new(BATCHED_COARSE_NCC_SHADER),
+        reads: vec![],
+        writes: vec![],
+        buffer_bindings: vec![
+            BufferBinding::storage(0, luma, Access::Read),
+            BufferBinding::storage(1, pairs, Access::Read),
+            BufferBinding::storage(2, scores, Access::Write),
+        ],
+        buffer_reads: vec![luma, pairs],
+        buffer_writes: vec![scores],
+        workgroups: [
+            score_width.div_ceil(8),
+            score_height.div_ceil(8),
+            pair_count,
+        ],
+        parameters: [width, height, score_width, score_height, pair_count, 0]
+            .into_iter()
+            .flat_map(u32::to_le_bytes)
+            .collect(),
+    })?;
+    let controls = graph.create_texture(TextureDesc::rgba32_float_2d(
+        pair_count,
+        1,
+        TextureUsage::SAMPLED | TextureUsage::STORAGE,
+    ))?;
+    graph.add_mixed_compute_pass(MixedComputePass {
+        label: "panorama select each strongest coarse translation".into(),
+        shader: ShaderId::new(BATCHED_COARSE_REDUCE_SHADER),
+        reads: vec![],
+        writes: vec![controls],
+        buffer_bindings: vec![BufferBinding::storage(1, scores, Access::Read)],
+        buffer_reads: vec![scores],
+        buffer_writes: vec![],
+        workgroups: [pair_count, 1, 1],
+        parameters: dimensions(
+            score_width,
+            score_height,
+            PEAK_NEIGHBORHOOD_RADIUS,
+            pair_count,
+        ),
+    })?;
+    Ok(Some((controls, pairs)))
 }
 
 fn dimensions(width: u32, height: u32, other_width: u32, other_height: u32) -> Vec<u8> {

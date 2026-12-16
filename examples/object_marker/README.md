@@ -18,7 +18,14 @@ migration; see the public API guide and contour audit.
 
 The autosplit showcase runs through RGBA8 and RGBA32Float inputs and compares every streamed
 watershed label byte-for-byte before writing both visual outputs. The RGBA8 reference labels are
-held in a temporary output-directory file and compared in bounded chunks, then the file is removed.
+held in a temporary output-directory file, then retained as a generated CLI parity fixture.
+
+The same example invokes `mforge` through `MFORGE_BIN` on the 640×360 still capture, requests the
+label and contour outputs together, and writes versioned `labels.mflabel` and `contours.json`
+artifacts under `output/cli-autosplit/`. The verifier checks the little-endian header, status,
+dimensions, exact label data, two object IDs/center labels, and both contour ring records. This
+exercises CLI artifact routing; the separate required-Metal CLI contract uses an analytical empty
+mask CPU oracle for exact labels and no contours. See [CLI usage](../../docs/cli.md#object-marker).
 The float path treats channel values as normalized encoded values in `[0, 1]` and uses the same
 byte-scale threshold.
 

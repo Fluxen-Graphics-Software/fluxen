@@ -7,9 +7,12 @@ use std::{
 };
 
 use motionforge::algorithms::{
-    AffineWarp, ResizeFilter, SimilarityRegistration, SimilarityRegistrationConfig,
-    SimilarityRegistrationError, focus_stack_rgba8, resize_rgba8, warp_rgba8_affine_to_extent,
+    AffineWarp, Exposure, FlareColor, FlareElement, FlareElementId, FlareElementSpec, FlareSource,
+    LensFlare, ResizeFilter, SimilarityRegistration, SimilarityRegistrationConfig,
+    SimilarityRegistrationError, exposure_rgba8, focus_stack_rgba8, lens_flare_rgba8, resize_rgba8,
+    warp_rgba8_affine_to_extent,
 };
+use motionforge::io::ExrSampleType;
 use motionforge::{
     BorderPolicy, FrameInterpolation, FrameRate, FrameSequence, FrameStream, GaussianBlur,
     GrayscaleMorphologyConfig, HistogramAlphaPolicy, HistogramConfig, HistogramDomain,
@@ -159,13 +162,21 @@ fn main() -> Result<(), String> {
     for case in SEQUENCES {
         verify_sequence(&root, *case)?;
     }
+    verify_animated_exposure(&root)?;
+    verify_glow(&root)?;
+    verify_bloom(&root)?;
     verify_multifocus(&root)?;
     verify_panorama(&root)?;
+    verify_shuffle(&root)?;
+    verify_cli_lens_flare(&root)?;
+    verify_cli_animated_lens_flare(&root)?;
     verify_volume(&root)?;
     verify_exr(&root)?;
+    verify_exr_aov(&root)?;
     verify_color_management(&root)?;
     verify_temporal_effects(&root)?;
     verify_descriptors(&root)?;
+    verify_named_planes(&root)?;
     verify_vfr(&root)?;
     verify_runtime(&root)?;
     verify_video_pipeline(&root)?;
@@ -187,8 +198,534 @@ fn main() -> Result<(), String> {
     Ok(())
 }
 
+fn verify_cli_lens_flare(root: &Path) -> Result<(), String> {
+    let input = decode_sequence(
+        &root.join("optical_flare/input/frame-%03d.png"),
+        "optical flare CLI",
+        "input",
+    )?
+    .into_iter()
+    .next()
+    .ok_or("optical flare CLI: input frame missing")?;
+    let output = decode_sequence(
+        &root.join("optical_flare/cli-output/frame-%03d.png"),
+        "optical flare CLI",
+        "output",
+    )?
+    .into_iter()
+    .next()
+    .ok_or("optical flare CLI: output frame missing")?;
+    let flare_output = decode_sequence(
+        &root.join("optical_flare/output/cli-flare/frame-%03d.png"),
+        "optical flare CLI",
+        "Lens Flare output",
+    )?
+    .into_iter()
+    .next()
+    .ok_or("optical flare CLI: Lens Flare output frame missing")?;
+    if (output.width, output.height) != (input.width, input.height) {
+        return Err(format!(
+            "optical flare CLI: expected {}x{} output, got {}x{}",
+            input.width, input.height, output.width, output.height
+        ));
+    }
+    let scene: serde_json::Value = serde_json::from_slice(
+        &fs::read(root.join("optical_flare/scene.json"))
+            .map_err(|error| format!("optical flare CLI: cannot read scene: {error}"))?,
+    )
+    .map_err(|error| format!("optical flare CLI: invalid scene JSON: {error}"))?;
+    let source = scene["sources"][0].clone();
+    let flare = LensFlare::new_with_ids(
+        FlareSource::new(
+            source["x"]
+                .as_f64()
+                .ok_or("optical flare CLI: scene source x missing")? as f32,
+            source["y"]
+                .as_f64()
+                .ok_or("optical flare CLI: scene source y missing")? as f32,
+        )
+        .map_err(|error| format!("optical flare CLI: invalid source: {error}"))?,
+        vec![FlareElementSpec {
+            id: FlareElementId::new(
+                scene["elements"][0]["id"]
+                    .as_u64()
+                    .ok_or("optical flare CLI: scene element id missing")?,
+            ),
+            element: FlareElement::Glow {
+                radius: scene["elements"][0]["radius"]
+                    .as_f64()
+                    .ok_or("optical flare CLI: scene radius missing")?
+                    as f32,
+                intensity: scene["elements"][0]["intensity"]
+                    .as_f64()
+                    .ok_or("optical flare CLI: scene intensity missing")?
+                    as f32,
+                color: FlareColor {
+                    r: scene["elements"][0]["color"]["r"]
+                        .as_f64()
+                        .ok_or("optical flare CLI: scene red missing")?
+                        as f32,
+                    g: scene["elements"][0]["color"]["g"]
+                        .as_f64()
+                        .ok_or("optical flare CLI: scene green missing")?
+                        as f32,
+                    b: scene["elements"][0]["color"]["b"]
+                        .as_f64()
+                        .ok_or("optical flare CLI: scene blue missing")?
+                        as f32,
+                },
+            },
+        }],
+    )
+    .map_err(|error| format!("optical flare CLI: invalid flare scene: {error}"))?;
+    let expected_flare = lens_flare_rgba8(&input.pixels, input.width, input.height, &flare)
+        .map_err(|error| format!("optical flare CLI: CPU flare oracle failed: {error}"))?;
+    if (flare_output.width, flare_output.height) != (input.width, input.height) {
+        return Err(format!(
+            "optical flare CLI: expected Lens Flare extent {}x{}, got {}x{}",
+            input.width, input.height, flare_output.width, flare_output.height
+        ));
+    }
+    let (flare_max_error, flare_bad_pixels, flare_total_error) =
+        compare_to_reference(&expected_flare, &flare_output.pixels);
+    if flare_max_error > 2 || flare_bad_pixels != 0 {
+        return Err(format!(
+            "optical flare CLI: Lens Flare differs from CPU reference (max error {flare_max_error}, bad pixels {flare_bad_pixels}, total error {flare_total_error}, limit 2)"
+        ));
+    }
+    for (index, (before, after)) in input
+        .pixels
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .zip(flare_output.pixels.as_chunks::<4>().0.iter())
+        .enumerate()
+    {
+        if before[3] != after[3] {
+            return Err(format!(
+                "optical flare CLI: Lens Flare changed alpha at pixel {index}"
+            ));
+        }
+    }
+    let expected = sobel_rgba8(&expected_flare, input.width, input.height)
+        .map_err(|error| format!("optical flare CLI: CPU Sobel oracle failed: {error}"))?;
+    if input.pixels.len() != output.pixels.len() {
+        return Err("optical flare CLI: input and output pixel extents differ".into());
+    }
+    for (index, (before, after)) in input
+        .pixels
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .zip(output.pixels.as_chunks::<4>().0.iter())
+        .enumerate()
+    {
+        if before[3] != after[3] {
+            return Err(format!("optical flare CLI: alpha changed at pixel {index}"));
+        }
+    }
+    let (max_error, bad_pixels, total_error) = compare_to_reference(&expected, &output.pixels);
+    if max_error > 2 || bad_pixels != 0 {
+        return Err(format!(
+            "optical flare CLI: LensFlare→Sobel differs from CPU reference (max error {max_error}, bad pixels {bad_pixels}, total error {total_error}, limit 2)"
+        ));
+    }
+    println!("verified CLI Lens Flare against CPU reference (max error {flare_max_error})");
+    println!(
+        "verified CLI LensFlare→Sobel against CPU reference at source (0.625, 0.375) (max error {max_error})"
+    );
+    Ok(())
+}
+
+fn verify_cli_animated_lens_flare(root: &Path) -> Result<(), String> {
+    let inputs = decode_sequence(
+        &root.join("optical_flare/input/frame-%03d.png"),
+        "animated optical flare CLI",
+        "input",
+    )?;
+    let outputs = decode_sequence(
+        &root.join("optical_flare/output/animated-cli/frame-%03d.png"),
+        "animated optical flare CLI",
+        "output",
+    )?;
+    if inputs.len() != 4 || outputs.len() != inputs.len() {
+        return Err(format!(
+            "animated optical flare CLI: expected four input/output frames, got {}/{}",
+            inputs.len(),
+            outputs.len()
+        ));
+    }
+    let scene: serde_json::Value = serde_json::from_slice(
+        &fs::read(root.join("optical_flare/scene.json"))
+            .map_err(|error| format!("animated optical flare CLI: cannot read scene: {error}"))?,
+    )
+    .map_err(|error| format!("animated optical flare CLI: invalid scene JSON: {error}"))?;
+    let element = &scene["elements"][0];
+    let read_f32 = |value: &serde_json::Value, field: &str| -> Result<f32, String> {
+        value
+            .as_f64()
+            .map(|value| value as f32)
+            .ok_or_else(|| format!("animated optical flare CLI: scene field {field} is missing"))
+    };
+    let element_spec = FlareElementSpec {
+        id: FlareElementId::new(
+            element["id"]
+                .as_u64()
+                .ok_or("animated optical flare CLI: scene element ID is missing")?,
+        ),
+        element: FlareElement::Glow {
+            radius: read_f32(&element["radius"], "radius")?,
+            intensity: read_f32(&element["intensity"], "intensity")?,
+            color: FlareColor {
+                r: read_f32(&element["color"]["r"], "color.r")?,
+                g: read_f32(&element["color"]["g"], "color.g")?,
+                b: read_f32(&element["color"]["b"], "color.b")?,
+            },
+        },
+    };
+
+    for (index, (input, output)) in inputs.iter().zip(&outputs).enumerate() {
+        if (output.width, output.height) != (input.width, input.height) {
+            return Err(format!(
+                "animated optical flare CLI: frame {index} extent changed"
+            ));
+        }
+        let progress = index as f32 / (inputs.len() - 1) as f32;
+        let smooth_progress = progress * progress * (3.0 - 2.0 * progress);
+        let x = 0.1 + 0.8 * progress;
+        let y = 0.15 + 0.7 * smooth_progress;
+        let flare = LensFlare::new_with_ids(
+            FlareSource::new(x, y)
+                .map_err(|error| format!("animated optical flare CLI: invalid source: {error}"))?,
+            vec![element_spec],
+        )
+        .map_err(|error| format!("animated optical flare CLI: invalid flare scene: {error}"))?;
+        let expected = lens_flare_rgba8(&input.pixels, input.width, input.height, &flare)
+            .map_err(|error| format!("animated optical flare CLI: CPU oracle failed: {error}"))?;
+        let (max_error, bad_pixels, _) = compare_to_reference(&expected, &output.pixels);
+        if max_error > 2 || bad_pixels != 0 {
+            return Err(format!(
+                "animated optical flare CLI: frame {index} differs from CPU oracle (max error {max_error}, bad pixels {bad_pixels}, limit 2)"
+            ));
+        }
+        for (pixel, (before, after)) in input
+            .pixels
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .zip(output.pixels.as_chunks::<4>().0.iter())
+            .enumerate()
+        {
+            if before[3] != after[3] {
+                return Err(format!(
+                    "animated optical flare CLI: frame {index} changed alpha at pixel {pixel}"
+                ));
+            }
+        }
+    }
+    println!("verified animated CLI Lens Flare against per-frame CPU references");
+    Ok(())
+}
+
+fn verify_glow(root: &Path) -> Result<(), String> {
+    let output = root.join("glow/output");
+    let read_image = |name: &str, variant: &str| -> Result<PackedImage, String> {
+        let mut images = decode_video(&output.join(format!("{name}-{variant}.png")), "Glow")?;
+        if images.len() != 1 || images[0].pixel_format != motionforge::PixelFormat::Rgba8 {
+            return Err(format!(
+                "Glow {name} {variant}: expected one packed RGBA8 image"
+            ));
+        }
+        Ok(images.remove(0))
+    };
+    let pixel = |image: &PackedImage, x, y| {
+        let offset = ((y * image.width + x) * 4) as usize;
+        <[u8; 4]>::try_from(&image.pixels[offset..offset + 4]).expect("packed RGBA8 pixel")
+    };
+    let black = [0, 0, 0, 255];
+
+    for (name, width, height) in [("ordinary", 160, 108), ("edge", 161, 109)] {
+        let source = read_image(name, "input")?;
+        let result = read_image(name, "glow")?;
+        for image in [&source, &result] {
+            if (image.width, image.height) != (width, height)
+                || image.pixels.len() != (width * height * 4) as usize
+            {
+                return Err(format!("Glow {name}: unexpected extent or packed length"));
+            }
+        }
+        for (index, (before, after)) in source
+            .pixels
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .zip(result.pixels.as_chunks::<4>().0)
+            .enumerate()
+        {
+            if before[3] != after[3] || before[3] == 0 && before != after {
+                return Err(format!(
+                    "Glow {name}: changed coverage or hidden RGB at pixel {index}"
+                ));
+            }
+        }
+        if pixel(&source, width - 1, height - 1) != black
+            || pixel(&result, width - 1, height - 1) != black
+        {
+            return Err(format!("Glow {name}: far-field black was changed"));
+        }
+
+        if name == "ordinary" {
+            let inner_halo = pixel(&result, 55, 50)[0];
+            let outer_halo = pixel(&result, 60, 50)[0];
+            if pixel(&source, 55, 50) != black
+                || pixel(&source, 60, 50) != black
+                || inner_halo <= outer_halo
+                || outer_halo == 0
+            {
+                return Err(
+                    "Glow ordinary: expected a visible falling halo outside the bright seed".into(),
+                );
+            }
+            if pixel(&source, 112, 57) == black
+                || pixel(&source, 112, 57) != pixel(&result, 112, 57)
+                || pixel(&source, 119, 57) != black
+                || pixel(&result, 119, 57) != black
+            {
+                return Err("Glow ordinary: the dim source emitted light despite the gate".into());
+            }
+        } else {
+            let border_halo = pixel(&result, 10, 4)[2];
+            if pixel(&source, 10, 4) != black
+                || border_halo == 0
+                || pixel(&result, width - 1, 4) != black
+                || pixel(&result, 4, height - 1) != black
+            {
+                return Err(
+                    "Glow edge: clipped border seed lacks a local halo or wraps at the edge".into(),
+                );
+            }
+            let partial_halo = pixel(&result, 64, 52)[0];
+            let opaque_halo = pixel(&result, 117, 52)[0];
+            if pixel(&source, 64, 52) != black
+                || pixel(&source, 117, 52) != black
+                || partial_halo == 0
+                || partial_halo >= opaque_halo
+            {
+                return Err("Glow edge: expected partial alpha to attenuate the seed halo".into());
+            }
+            if pixel(&source, 7, 9) != [244, 40, 211, 0]
+                || pixel(&source, 144, 89) != [250, 255, 243, 0]
+                || pixel(&source, 151, 90) != black
+                || pixel(&result, 151, 90) != black
+            {
+                return Err(
+                    "Glow edge: hidden RGB fixture was lost or emitted outside its coverage".into(),
+                );
+            }
+        }
+    }
+    println!(
+        "verified Glow: local halo, luminance gate, edge handling, and exact alpha and hidden RGB"
+    );
+    Ok(())
+}
+
+fn verify_bloom(root: &Path) -> Result<(), String> {
+    let output = root.join("bloom/output");
+    let read_image = |name: &str, width, height| -> Result<PackedImage, String> {
+        let mut frames = decode_video(&output.join(format!("{name}.png")), "Bloom")?;
+        if frames.len() != 1 {
+            return Err(format!("Bloom {name}: expected one PNG frame"));
+        }
+        let image = frames.remove(0);
+        if image.pixel_format != motionforge::PixelFormat::Rgba8
+            || (image.width, image.height) != (width, height)
+            || image.pixels.len() != (width * height * 4) as usize
+        {
+            return Err(format!(
+                "Bloom {name}: unexpected frame extent or packed format"
+            ));
+        }
+        Ok(image)
+    };
+    let ordinary = read_image("ordinary-input", 240, 128)?;
+    let narrow = read_image("ordinary-narrow", 240, 128)?;
+    let hard = read_image("ordinary-hard", 240, 128)?;
+    let soft = read_image("ordinary-soft", 240, 128)?;
+    let edge = read_image("edge-input", 177, 113)?;
+    let edge_soft = read_image("edge-soft", 177, 113)?;
+
+    for (name, source, result) in [
+        ("ordinary-narrow", &ordinary, &narrow),
+        ("ordinary-hard", &ordinary, &hard),
+        ("ordinary-soft", &ordinary, &soft),
+        ("edge-soft", &edge, &edge_soft),
+    ] {
+        for (index, (before, after)) in source
+            .pixels
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .zip(result.pixels.as_chunks::<4>().0)
+            .enumerate()
+        {
+            if before[3] != after[3] || before[3] == 0 && before != after {
+                return Err(format!(
+                    "Bloom {name}: changed alpha or hidden RGB at pixel {index}"
+                ));
+            }
+        }
+    }
+
+    let pixel = |image: &PackedImage, x, y| {
+        let offset = ((y * image.width + x) * 4) as usize;
+        <[u8; 4]>::try_from(&image.pixels[offset..offset + 4]).expect("packed RGBA8 pixel")
+    };
+    let black = [0, 0, 0, 255];
+    let near_halo = pixel(&hard, 52, 60)[0];
+    let far_halo = pixel(&hard, 72, 60)[0];
+    if pixel(&ordinary, 52, 60) != black
+        || pixel(&ordinary, 72, 60) != black
+        || pixel(&narrow, 52, 60)[0] == 0
+        || near_halo <= far_halo
+        || far_halo == 0
+        || far_halo <= pixel(&narrow, 72, 60)[0]
+    {
+        return Err(
+            "Bloom ordinary: expected a larger radius to spread the bright halo farther".into(),
+        );
+    }
+    if pixel(&ordinary, 159, 60) != [173, 173, 173, 255]
+        || pixel(&hard, 159, 60) != pixel(&ordinary, 159, 60)
+        || pixel(&ordinary, 170, 60) != black
+        || pixel(&hard, 170, 60) != black
+        || pixel(&soft, 170, 60)[0] == 0
+        || pixel(&ordinary, 239, 127) != black
+        || pixel(&soft, 239, 127) != black
+    {
+        return Err(
+            "Bloom ordinary: hard gate or below-threshold soft-knee halo is incorrect".into(),
+        );
+    }
+
+    if pixel(&edge, 10, 4) != black
+        || pixel(&edge_soft, 10, 4)[2] == 0
+        || pixel(&edge_soft, 176, 4) != black
+        || pixel(&edge_soft, 4, 112) != black
+    {
+        return Err("Bloom edge: missing edge-local halo or wraparound at a distant edge".into());
+    }
+    let partial_halo = pixel(&edge_soft, 57, 51)[0];
+    let opaque_halo = pixel(&edge_soft, 121, 51)[0];
+    if pixel(&edge, 57, 51) != black
+        || pixel(&edge, 121, 51) != black
+        || partial_halo == 0
+        || partial_halo >= opaque_halo
+    {
+        return Err("Bloom edge: partial source alpha did not attenuate the halo".into());
+    }
+    if pixel(&edge, 7, 9) != [244, 40, 211, 0]
+        || pixel(&edge, 149, 88) != [249, 255, 243, 0]
+        || pixel(&edge, 154, 90) != black
+        || pixel(&edge_soft, 154, 90) != black
+    {
+        return Err("Bloom edge: hidden RGB fixture was lost or emitted light".into());
+    }
+
+    println!("verified Bloom: multiscale reach, threshold knee, edge handling, and exact alpha");
+    Ok(())
+}
+
+fn verify_animated_exposure(root: &Path) -> Result<(), String> {
+    const STOPS: [f32; 4] = [-1.0, 0.0, 0.75, 1.5];
+    let inputs = decode_sequence(
+        &root.join("animated_exposure/input/frame-%03d.png"),
+        "animated_exposure",
+        "input",
+    )?;
+    let output_patterns = [
+        (
+            "output",
+            root.join("animated_exposure/output/frame-%03d.png"),
+        ),
+        (
+            "cli-output",
+            root.join("animated_exposure/cli-output/frame-%03d.png"),
+        ),
+    ];
+    for (output_name, output_pattern) in output_patterns {
+        let outputs = decode_sequence(&output_pattern, "animated_exposure", output_name)?;
+        verify_animated_exposure_outputs(&inputs, &outputs, &STOPS, output_name)?;
+    }
+    println!("verified library and CLI animated Exposure against the CPU oracle");
+    Ok(())
+}
+
+fn verify_animated_exposure_outputs(
+    inputs: &[PackedImage],
+    outputs: &[PackedImage],
+    stops: &[f32; 4],
+    output_name: &str,
+) -> Result<(), String> {
+    if inputs.len() != stops.len() || outputs.len() != stops.len() {
+        return Err(format!(
+            "animated_exposure {output_name}: expected four ordered frames, got {} inputs and {} outputs",
+            inputs.len(),
+            outputs.len()
+        ));
+    }
+    for (index, ((input, output), stops)) in inputs.iter().zip(outputs).zip(stops).enumerate() {
+        if (input.width, input.height) != (output.width, output.height) {
+            return Err(format!(
+                "animated_exposure {output_name}: frame {index} changed dimensions"
+            ));
+        }
+        if input.pixels.len() != output.pixels.len() || !input.pixels.len().is_multiple_of(4) {
+            return Err(format!(
+                "animated_exposure {output_name}: frame {index} has incompatible RGBA8 payloads"
+            ));
+        }
+        let expected = exposure_rgba8(
+            &input.pixels,
+            input.width,
+            input.height,
+            Exposure::new(*stops).map_err(|error| error.to_string())?,
+        )
+        .map_err(|error| error.to_string())?;
+        let max_error = expected
+            .iter()
+            .zip(&output.pixels)
+            .map(|(expected, actual)| expected.abs_diff(*actual))
+            .max()
+            .unwrap_or(0);
+        if max_error > 1 {
+            return Err(format!(
+                "animated_exposure {output_name}: frame {index} exceeds the one-byte CPU-oracle tolerance at {stops} stops; max error {max_error}"
+            ));
+        }
+        println!(
+            "animated_exposure {output_name} frame {index} max CPU-oracle error: {max_error} byte(s)"
+        );
+        if input
+            .pixels
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .zip(output.pixels.as_chunks::<4>().0)
+            .any(|(before, after)| before[3] != after[3])
+        {
+            return Err(format!(
+                "animated_exposure {output_name}: frame {index} changed alpha"
+            ));
+        }
+    }
+    Ok(())
+}
+
 fn verify_panorama(root: &Path) -> Result<(), String> {
     const INPUT_ORDER: [usize; 9] = [0, 8, 1, 6, 3, 5, 2, 7, 4];
+    const CANVAS_WIDTH: u32 = 896;
+    const CANVAS_HEIGHT: u32 = 896;
     let inputs = decode_sequence(
         &root.join("panorama/input/frame-%03d.png"),
         "panorama",
@@ -321,8 +858,36 @@ fn verify_panorama(root: &Path) -> Result<(), String> {
             }
         }
     }
+    let cli_outputs = decode_sequence(
+        &root.join("panorama/cli-output/frame-%03d.png"),
+        "panorama CLI",
+        "CLI output",
+    )?;
+    if cli_outputs.len() != 1 {
+        return Err(format!(
+            "panorama CLI: expected one output frame, got {}",
+            cli_outputs.len()
+        ));
+    }
+    let cli_output = &cli_outputs[0];
+    if (cli_output.width, cli_output.height) != (CANVAS_WIDTH, CANVAS_HEIGHT) {
+        return Err(format!(
+            "panorama CLI: expected {CANVAS_WIDTH}x{CANVAS_HEIGHT} composed output, got {}x{}",
+            cli_output.width, cli_output.height
+        ));
+    }
+    let expected_edges = sobel_rgba8(&actual.pixels, actual.width, actual.height)
+        .map_err(|error| format!("panorama CLI: CPU Sobel oracle failed: {error}"))?;
+    let (cli_max_error, cli_bad_pixels, _) =
+        compare_to_reference(&expected_edges, &cli_output.pixels);
+    let cli_pixel_count = cli_output.width as usize * cli_output.height as usize;
+    if cli_max_error > 2 || cli_bad_pixels > cli_pixel_count / 1000 {
+        return Err(format!(
+            "panorama CLI: Panorama→Sobel output differs from CPU Sobel reference (max error {cli_max_error}, bad pixels {cli_bad_pixels}/{cli_pixel_count}, limit 0.1%)"
+        ));
+    }
     println!(
-        "verified nine shuffled panorama captures against independent weighted RGBA pixels, four exclusive markers, and six overlap seams"
+        "verified nine shuffled panorama captures against independent weighted RGBA pixels, four exclusive markers, six overlap seams, and CLI Panorama→Sobel output (max error {cli_max_error}, bad pixels {cli_bad_pixels})"
     );
     Ok(())
 }
@@ -453,6 +1018,45 @@ fn verify_multifocus(root: &Path) -> Result<(), String> {
             "multifocus: GPU output differs from the 15-frame CPU registration/focus oracle by {max_error} levels"
         ));
     }
+    let cli_outputs = decode_sequence(
+        &root.join("multifocus/cli-output/frame-%03d.png"),
+        "multifocus",
+        "CLI output",
+    )?;
+    if cli_outputs.len() != 1 {
+        return Err(format!(
+            "multifocus CLI: expected one output image, got {}",
+            cli_outputs.len()
+        ));
+    }
+    let cli_actual = &cli_outputs[0];
+    if (cli_actual.width, cli_actual.height) != (output_width, output_height) {
+        return Err(format!(
+            "multifocus CLI: expected manifest crop {output_width}x{output_height}, got {}x{}",
+            cli_actual.width, cli_actual.height
+        ));
+    }
+    if cli_actual
+        .pixels
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .any(|pixel| pixel[3] != 255)
+    {
+        return Err("multifocus CLI: covered output pixels must retain fully opaque alpha".into());
+    }
+    let cli_max_error = cli_actual
+        .pixels
+        .iter()
+        .zip(&expected)
+        .map(|(actual, expected)| actual.abs_diff(*expected))
+        .max()
+        .unwrap_or(0);
+    if cli_max_error > 6 {
+        return Err(format!(
+            "multifocus CLI: GPU output differs from the 15-frame CPU registration/focus oracle by {cli_max_error} levels"
+        ));
+    }
     let input_energy = registered
         .iter()
         .map(|pixels| laplacian_energy(pixels, output_width as usize, output_height as usize))
@@ -485,6 +1089,9 @@ fn verify_multifocus(root: &Path) -> Result<(), String> {
     );
     println!(
         "verified 15-frame multifocus against CPU oracle; max pixel error {max_error}; detail energy {input_energy} -> {output_energy}"
+    );
+    println!(
+        "verified CLI Multifocus output against the same CPU registration/focus oracle; max pixel error {cli_max_error}"
     );
     println!(
         "local adjacent edge-support screen: {adjacent_edge_support_ratio:.3} (minimum 0.90); frame-001 long-range diagnostic: {reference_edge_support_ratio:.3}; edge support does not prove ghost-free output"
@@ -1069,6 +1676,152 @@ fn verify_object_marker(root: &Path) -> Result<(), String> {
             "per-label contour contract mismatch: {autosplit_contours}"
         ));
     }
+    let cli_label_path = root.join("object_marker/output/cli-autosplit/labels.mflabel");
+    let cli_label_artifact = fs::read(&cli_label_path)
+        .map_err(|error| format!("Object Marker CLI label artifact: {error}"))?;
+    let cli_header_size = 24usize;
+    let cli_pixel_count = (autosplit_output.width as usize)
+        .checked_mul(autosplit_output.height as usize)
+        .ok_or_else(|| "Object Marker CLI pixel count overflow".to_owned())?;
+    let expected_artifact_size = cli_header_size
+        .checked_add(
+            cli_pixel_count
+                .checked_mul(4)
+                .ok_or_else(|| "Object Marker CLI label size overflow".to_owned())?,
+        )
+        .ok_or_else(|| "Object Marker CLI artifact size overflow".to_owned())?;
+    if cli_label_artifact.len() != expected_artifact_size
+        || &cli_label_artifact[..8] != b"MFLABEL\0"
+        || u32::from_le_bytes(cli_label_artifact[8..12].try_into().unwrap()) != 1
+        || u32::from_le_bytes(cli_label_artifact[12..16].try_into().unwrap())
+            != autosplit_output.width
+        || u32::from_le_bytes(cli_label_artifact[16..20].try_into().unwrap())
+            != autosplit_output.height
+        || u32::from_le_bytes(cli_label_artifact[20..24].try_into().unwrap()) != 0
+    {
+        return Err(format!(
+            "Object Marker CLI label artifact has an invalid header/status/length: {} bytes",
+            cli_label_artifact.len()
+        ));
+    }
+    let library_label_reference =
+        fs::read(root.join("object_marker/output/autosplit-library-labels.raw"))
+            .map_err(|error| format!("Object Marker library label reference: {error}"))?;
+    let label_bytes = &cli_label_artifact[cli_header_size..];
+    let (reference_words, reference_remainder) = library_label_reference.as_chunks::<4>();
+    let (actual_words, actual_remainder) = label_bytes.as_chunks::<4>();
+    if library_label_reference.len() != label_bytes.len()
+        || !reference_remainder.is_empty()
+        || !actual_remainder.is_empty()
+        || reference_words
+            .iter()
+            .zip(actual_words)
+            .any(|(reference, actual)| {
+                u32::from_ne_bytes(*reference) != u32::from_le_bytes(*actual)
+            })
+    {
+        return Err("Object Marker CLI labels differ from the streamed library result".into());
+    }
+    let mut cli_label_ids = std::collections::BTreeSet::new();
+    for (index, label_bytes) in actual_words.iter().enumerate() {
+        let label = u32::from_le_bytes(*label_bytes);
+        if label > 1 && label != u32::MAX {
+            cli_label_ids.insert(i64::from(label));
+        }
+        let center = match index {
+            value if value == (180 * autosplit_output.width + 280) as usize => Some(0),
+            value if value == (180 * autosplit_output.width + 360) as usize => Some(1),
+            _ => None,
+        };
+        if let Some(center) = center
+            && (label <= 1 || label == u32::MAX)
+        {
+            return Err(format!(
+                "Object Marker CLI label output left autosplit center {center} unlabeled"
+            ));
+        }
+    }
+    if cli_label_ids != labels {
+        return Err(format!(
+            "Object Marker CLI output labels {cli_label_ids:?} differ from contour labels {labels:?}"
+        ));
+    }
+    let cli_contour_path = root.join("object_marker/output/cli-autosplit/contours.json");
+    let cli_contour_bytes = fs::read(&cli_contour_path)
+        .map_err(|error| format!("Object Marker CLI contour artifact: {error}"))?;
+    let cli_contours: serde_json::Value = serde_json::from_slice(&cli_contour_bytes)
+        .map_err(|error| format!("Object Marker CLI contour JSON is invalid: {error}"))?;
+    if cli_contours
+        .get("schema_version")
+        .and_then(serde_json::Value::as_u64)
+        != Some(1)
+        || cli_contours
+            .get("width")
+            .and_then(serde_json::Value::as_u64)
+            != Some(u64::from(autosplit_output.width))
+        || cli_contours
+            .get("height")
+            .and_then(serde_json::Value::as_u64)
+            != Some(u64::from(autosplit_output.height))
+    {
+        return Err("Object Marker CLI contour artifact header does not match the fixture".into());
+    }
+    let cli_rings = cli_contours
+        .get("rings")
+        .and_then(serde_json::Value::as_array)
+        .ok_or_else(|| "Object Marker CLI contour artifact has no ring array".to_owned())?;
+    if cli_rings.len() != contour_records.len() {
+        return Err(format!(
+            "Object Marker CLI emitted {} contour rings, expected {}",
+            cli_rings.len(),
+            contour_records.len()
+        ));
+    }
+    let mut cli_cycle_ids = std::collections::BTreeSet::new();
+    let mut cli_ring_labels = std::collections::BTreeSet::new();
+    for ring in cli_rings {
+        let cycle_id = ring
+            .get("cycle_id")
+            .and_then(serde_json::Value::as_u64)
+            .ok_or_else(|| "Object Marker CLI contour ring has no cycle_id".to_owned())?;
+        let label = ring
+            .get("label")
+            .and_then(serde_json::Value::as_u64)
+            .ok_or_else(|| "Object Marker CLI contour ring has no label".to_owned())?;
+        let signed_area2 = ring
+            .get("signed_area2")
+            .and_then(serde_json::Value::as_i64)
+            .ok_or_else(|| "Object Marker CLI contour ring has no signed_area2".to_owned())?;
+        let vertices = ring
+            .get("vertices")
+            .and_then(serde_json::Value::as_array)
+            .ok_or_else(|| "Object Marker CLI contour ring has no vertices".to_owned())?;
+        if !cli_cycle_ids.insert(cycle_id)
+            || !cli_ring_labels.insert(label as i64)
+            || !contour_records.contains(&(label as i64, signed_area2, vertices.len() as i64))
+            || vertices.iter().any(|point| {
+                point
+                    .get("x")
+                    .and_then(serde_json::Value::as_u64)
+                    .is_none_or(|x| x > u64::from(autosplit_output.width))
+                    || point
+                        .get("y")
+                        .and_then(serde_json::Value::as_u64)
+                        .is_none_or(|y| y > u64::from(autosplit_output.height))
+            })
+        {
+            return Err("Object Marker CLI contour ring differs from the reference summary".into());
+        }
+    }
+    if cli_ring_labels != labels {
+        return Err(format!(
+            "Object Marker CLI contour labels {cli_ring_labels:?} differ from label map {labels:?}"
+        ));
+    }
+    println!(
+        "verified Object Marker CLI labels and {} versioned contour rings",
+        cli_rings.len()
+    );
     let contour_overlay = decode_one(root, "object_marker/output/autosplit-contours-%03d.png")?;
     if contour_overlay.width != autosplit_output.width
         || contour_overlay.height != autosplit_output.height
@@ -2029,6 +2782,58 @@ fn verify_temporal_effects(root: &Path) -> Result<(), String> {
     Ok(())
 }
 
+fn verify_shuffle(root: &Path) -> Result<(), String> {
+    let primary = decode_sequence(
+        &root.join("shuffle/input/primary-%03d.png"),
+        "shuffle",
+        "primary input",
+    )?;
+    let secondary = decode_sequence(
+        &root.join("shuffle/input/secondary-%03d.png"),
+        "shuffle",
+        "secondary input",
+    )?;
+    let output = decode_sequence(
+        &root.join("shuffle/output/frame-%03d.png"),
+        "shuffle",
+        "output",
+    )?;
+    if primary.len() != 1 || secondary.len() != 1 || output.len() != 1 {
+        return Err(format!(
+            "shuffle: expected one primary input, one secondary input, and one output; got {}, {}, and {}",
+            primary.len(),
+            secondary.len(),
+            output.len()
+        ));
+    }
+    let primary = &primary[0];
+    let secondary = &secondary[0];
+    let actual = &output[0];
+    if (primary.width, primary.height) != (secondary.width, secondary.height)
+        || (primary.width, primary.height) != (actual.width, actual.height)
+    {
+        return Err("shuffle: both inputs and output must use the same extent".into());
+    }
+
+    let mut expected = Vec::with_capacity(primary.pixels.len());
+    let (primary_pixels, primary_remainder) = primary.pixels.as_chunks::<4>();
+    let (secondary_pixels, secondary_remainder) = secondary.pixels.as_chunks::<4>();
+    if !primary_remainder.is_empty() || !secondary_remainder.is_empty() {
+        return Err("shuffle: decoded RGBA input has an incomplete pixel".into());
+    }
+    for (primary_pixel, secondary_pixel) in primary_pixels.iter().zip(secondary_pixels.iter()) {
+        expected.extend_from_slice(&[secondary_pixel[2], primary_pixel[3], 0, primary_pixel[3]]);
+    }
+    if actual.pixels != expected {
+        let (max_error, bad_pixels, _) = compare_to_reference(&expected, &actual.pixels);
+        return Err(format!(
+            "shuffle: output differs from independent channel-map reference (max error {max_error}, bad pixels {bad_pixels})"
+        ));
+    }
+    println!("verified shuffle (two-input RGBA channel map)");
+    Ok(())
+}
+
 fn temporal_gradient(offset: u8) -> Vec<u8> {
     let mut pixels = Vec::with_capacity(96 * 64 * 4);
     for y in 0..64_u32 {
@@ -2053,6 +2858,26 @@ fn verify_descriptors(root: &Path) -> Result<(), String> {
         }
     }
     println!("verified descriptors");
+    Ok(())
+}
+
+fn verify_named_planes(root: &Path) -> Result<(), String> {
+    let report = fs::read_to_string(root.join("named_planes/output/manifest.txt"))
+        .map_err(|error| format!("named_planes: cannot read manifest: {error}"))?;
+    for expected in [
+        "extent=17x9",
+        "plane=0 name=Depth texture=0 format=R32Float",
+        "plane=1 name=Confidence texture=1 format=R16Float",
+        "selected=Confidence texture=1",
+        "output=0 name=Depth texture=0",
+        "output=1 name=Confidence texture=1",
+        "copy=source:1 destination:2 passes:1",
+    ] {
+        if !report.lines().any(|line| line == expected) {
+            return Err(format!("named_planes: manifest is missing {expected:?}"));
+        }
+    }
+    println!("verified named plane order, selection, outputs, and graph copy metadata");
     Ok(())
 }
 
@@ -2150,6 +2975,51 @@ fn verify_exr(root: &Path) -> Result<(), String> {
     if multipart_input != multipart_output || !has_deep || multipart_input.parts.len() != 4 {
         return Err("exr: multipart/deep topology was not preserved".into());
     }
+    Ok(())
+}
+
+fn verify_exr_aov(root: &Path) -> Result<(), String> {
+    let input = ImageDocument::read(root.join("aov_exr/output/mixed-aov-input.exr"))
+        .map_err(|error| format!("aov-exr input: {error}"))?;
+    let output = ImageDocument::read(root.join("aov_exr/output/mixed-aov-output.exr"))
+        .map_err(|error| format!("aov-exr output: {error}"))?;
+    if input != output || input.width != 2 || input.height != 2 {
+        return Err("aov-exr: graph copy changed the input document or extent".into());
+    }
+    let layer = input
+        .layers
+        .iter()
+        .find(|layer| layer.name == "beauty")
+        .ok_or_else(|| "aov-exr: missing beauty layer".to_owned())?;
+    let channel_names = layer
+        .channels
+        .iter()
+        .map(|channel| channel.name.as_str())
+        .collect::<Vec<_>>();
+    if channel_names != ["Z", "confidence", "untouched"] {
+        return Err(format!(
+            "aov-exr: unexpected canonical channel order {channel_names:?}"
+        ));
+    }
+    let expected = [
+        ("Z", ExrSampleType::Half, [1.25, -2.0, 3.5, 0.5]),
+        ("confidence", ExrSampleType::Float, [0.125, 0.25, 0.5, 1.0]),
+        ("untouched", ExrSampleType::Half, [8.0, 4.0, 2.0, 1.0]),
+    ];
+    for (name, sample_type, samples) in expected {
+        let channel = layer
+            .channels
+            .iter()
+            .find(|channel| channel.name == name)
+            .ok_or_else(|| format!("aov-exr: missing {name} channel"))?;
+        if channel.sample_type != sample_type || channel.samples != samples {
+            return Err(format!(
+                "aov-exr: {name} channel type or decoded samples differ: {:?}",
+                channel
+            ));
+        }
+    }
+    println!("verified mixed Half/Float EXR scalar AOV graph round trip");
     Ok(())
 }
 

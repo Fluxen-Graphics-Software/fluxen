@@ -8,10 +8,6 @@ fn rotate(point: vec2<f32>, angle: f32) -> vec2<f32> {
     return vec2<f32>(dot(point, direction), dot(point, vec2<f32>(-direction.y, direction.x)));
 }
 
-fn element_color(color: vec3<f32>, tint: vec4<f32>, amount: f32) -> vec3<f32> {
-    return color + tint.rgb * amount * tint.a;
-}
-
 @compute @workgroup_size(16, 16, 1)
 fn main(@builtin(global_invocation_id) id: vec3<u32>) {
     let size = textureDimensions(input_texture);
@@ -39,8 +35,7 @@ fn main(@builtin(global_invocation_id) id: vec3<u32>) {
         var amount = 0.0;
 
         if (kind == 0.0) {
-            let safe_radius = max(metadata.z, 0.00001);
-            amount = exp(-dot(delta, delta) / (safe_radius * safe_radius)) * values.w;
+            amount = glow_amount(delta, metadata.z, values.w);
         } else if (kind == 1.0) {
             let width = max(values.y - values.x, 0.00001);
             let distance = min(abs(radius - values.x) / width, 1.0);
@@ -54,8 +49,7 @@ fn main(@builtin(global_invocation_id) id: vec3<u32>) {
             let across = min(abs(local.y) / max(values.y, 0.00001), 1.0);
             amount = pow(1.0 - along, 2.0) * pow(1.0 - across, 2.0) * values.w;
         } else if (kind == 4.0) {
-            let safe_radius = max(metadata.z, 0.00001);
-            amount = exp(-dot(delta, delta) / (safe_radius * safe_radius)) * values.w;
+            amount = glow_amount(delta, metadata.z, values.w);
         } else if (kind == 5.0) {
             let blades = max(values.z, 3.0);
             let blade_radius = (abs(cos(atan2(delta.y, delta.x) * blades / 6.2831853)) * 0.5 + 0.5) * metadata.z;
