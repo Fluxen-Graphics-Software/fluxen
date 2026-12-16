@@ -4,6 +4,12 @@ Own only the wgpu backend crate and its focused tests/benchmarks. Implement the 
 contract with wgpu-associated resource types. Own command encoding, pooling, shader and
 pipeline caches, asynchronous readback, and adapter/device setup.
 
+For shader or executor changes that affect values, read and maintain the relevant
+`docs/numerical-validation.md` entry. Record the actual GPU vendor/model and driver/runtime for
+each executed differential test when available; unknown or unavailable devices remain explicitly
+unverified. Verify readback against the independent oracle and declared metric. Shader compilation,
+visual output, and skipped adapter tests are not numerical correctness evidence.
+
 Effects must not call queue submission directly. Prefer one encoder and one submission per
 frame where the graph allows it. Every cache key must cover all descriptor state that changes
 the compiled pipeline. Validate behavior with a small deterministic image and report adapter

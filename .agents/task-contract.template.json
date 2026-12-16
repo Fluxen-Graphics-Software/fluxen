@@ -1,0 +1,39 @@
+{
+  "schema_version": 1,
+  "task_id": "replace-with-date-and-slug",
+  "risk_tier": "T0",
+  "classification": ["documentation"],
+  "goal": "Replace with one observable task goal.",
+  "non_goals": [],
+  "files_scope": ["path/to/expected/file"],
+  "acceptance_criteria": ["Replace with a verifiable completion criterion."],
+  "risk_flags": [],
+  "integration_boundary": {
+    "kind": "none",
+    "rationale": "No application behavior or public boundary changes."
+  },
+  "decision": "in_progress",
+  "blocker": "",
+  "gates": [
+    {
+      "id": "scope_review",
+      "batch_id": "analysis",
+      "timeout_seconds": 120,
+      "status": "planned",
+      "command": "",
+      "result": "",
+      "evidence": [],
+      "reason": ""
+    },
+    {
+      "id": "relevant_checks",
+      "batch_id": "final",
+      "timeout_seconds": 1200,
+      "status": "planned",
+      "command": "",
+      "result": "",
+      "evidence": [],
+      "reason": ""
+    }
+  ]
+}

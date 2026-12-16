@@ -4,12 +4,12 @@ This repository is a Rust workspace for backend-agnostic temporal GPU image proc
 
 Before changing code, read:
 
-1. `session/status.md`, when present, for the active slice and blockers;
+1. `.planning/status.md`, when present, for the active slice and blockers;
 2. `docs/architecture.md` for crate boundaries and performance invariants;
 3. `.agents/agent-workflow.md` for the shared repository workflow;
 4. the relevant role file in `.agents/`.
 
-Because the `session/` status file is local-only, it may not exist in a fresh checkout. In that case, use the
+Because the `.planning/` status file is local-only, it may not exist in a fresh checkout. In that case, use the
 roadmap and repository state for current work, and follow the delivery rules in this file and the
 relevant `.agents/` role.
 
@@ -17,14 +17,45 @@ Use targeted search with `rg` and file discovery with `fd`; inspect structure wi
 Keep changes small and aligned with the active slice. Neutral crates must not depend on a
 concrete GPU backend. Effects must not submit GPU work independently of the executor.
 
+## Select a GSD pipeline
+
+Choose by the requested outcome before research. Read the selected route, its coordinator
+instructions, and the [common GSD stages](.agents/pipelines/README.md). Complete research,
+planning, and plan check before implementation.
+
+| Outcome | Route |
+| --- | --- |
+| Restore expected behavior, including a performance regression | [Bug fix](.agents/pipelines/bugfix/workflow.md) |
+| Improve speed, memory use, or throughput while preserving behavior | [Optimization](.agents/pipelines/optimization/workflow.md) |
+| Add or intentionally change behavior | [Feature](.agents/pipelines/feature/workflow.md) |
+| Investigate, document, maintain, or refactor while preserving behavior | [General](.agents/pipelines/general/workflow.md) |
+
+For mixed work, split independently testable outcomes and run their routes in dependency
+order. Use bug fix for changes needed to restore the existing contract. Recheck the route
+when evidence changes the scope. Keep each route's records in the original checkout under
+`.planning/<task-key>/<pipeline>/`.
+
+## Repository skills
+
+| Skill | Read it |
+| --- | --- |
+| [Agent handoffs](.agents/skills/agent-handoffs/SKILL.md) | Before assigning, returning, accepting, or resuming delegated work |
+| [Agent models](.agents/skills/agent-models/SKILL.md) | Before choosing dispatch settings or resuming with different agent capabilities |
+| [Worktree](.agents/skills/worktree/SKILL.md) | When the task uses an isolated checkout |
+| [Sapling operations](.agents/skills/sapling-operations/SKILL.md) | Before authorized history, bookmark, or checkout mutations |
+| [MotionForge checks](.agents/skills/motionforge-checks/SKILL.md) | When selecting or running project gates |
+| [Implementation review](.agents/skills/implementation-review/SKILL.md) | For independent post-change review |
+| [Issue evidence](.agents/skills/issue-evidence/SKILL.md) | When reproducing a defect from an issue, QA report, or CI output |
+| [Interactive validation](.agents/skills/interactive-validation/SKILL.md) | When verifying or diagnosing CLI, TUI, or preview interactions |
+
 ## Documentation ownership
 
 - Keep reusable agent workflow and role instructions in `.agents/`; these files are versioned and shared with the repository.
 - Keep stable project documentation in `docs/`: user-facing API and usage contracts, architecture,
   supported behavior, developer guidance, and a current roadmap.
-- Keep AI/agent working material in ignored `session/`: briefs, temporary plans, status logs, audit
+- Keep AI/agent working material in ignored `.planning/`: briefs, temporary plans, status logs, audit
   trails, research notes, raw benchmark output, and handoff reports. Never add temporary reports to
-  `docs/` or link stable documentation to a file under `session/`.
+  `docs/` or link stable documentation to a file under `.planning/`.
 - Before and after a change, review the relevant stable docs. Update them when the implementation
   changes a documented contract or makes a claim stale; only document behavior supported by code
   and verification evidence. Agents should actively identify and correct documentation drift.
@@ -52,7 +83,18 @@ Every behavior change follows test-first development:
    production implementation.
 2. Run that test and record the failure when the environment allows it.
 3. Implement the smallest change that makes the test pass.
-4. Run the focused test, formatting, and the relevant workspace test set before handoff.
+4. Run the focused test batch once after the coherent implementation batch, then each applicable
+   broad integration/workspace gate once after integration. Do not rerun whole suites after each
+   edit. After a gate fails, make a relevant correction and rerun only that failed gate and directly
+   affected checks; record every attempt and outcome.
+
+Every test, build, lint, example, benchmark, and verifier command must have a finite wall-clock
+timeout. Use `scripts/run_with_timeout.py --timeout-seconds <seconds> -- <command>` or a Make target
+that invokes it. A timeout is a failed gate (exit 124), never a pass or environmental skip. Stop the
+timed-out process group and preserve the exact command, timeout, elapsed time, and outcome in task
+evidence. Run Cargo/GPU gates sequentially to avoid lock and device contention; the `ci` Make target
+enforces this ordering. Gate entries in task contracts declare a whitespace-free `batch_id` and a
+positive finite `timeout_seconds` budget.
 
 Do not present an implementation-only change as complete when a test can express its contract.
 For media or GPU work, include an executable fixture or integration test covering the actual
@@ -73,6 +115,15 @@ The dedicated test role is `.agents/test-implementer.md`. Its quality gate also 
 If `MOTIONFORGE_REQUIRE_GPU=1` is set, GPU availability is a mandatory quality gate. A normal
 developer run may remain hardware-tolerant, but a green required-resource run must not hide a GPU
 skip.
+
+## Numerical correctness register
+
+`docs/numerical-validation.md` is the canonical register for numerical behavior and evidence. Every
+agent changing numerical code, shaders, scientific operators, formats, reductions, thresholds, or
+boundary rules must update the affected row; untested devices remain unverified. Discrete outputs
+are exact by default, and floating-point tolerances are operation-specific, justified, and never a
+global epsilon. `.agents/agent-workflow.md` defines the per-role review sequence; the verifier blocks
+stale evidence or claims broader than tested configurations.
 
 The repository is pre-1.0 and has no published MotionForge release yet. Public API compatibility
 is not a constraint: breaking changes are allowed when they materially simplify the architecture
@@ -184,6 +235,39 @@ API design rules:
   example when the behavior is visual, media-related, or user-facing. Breaking pre-1.0 cleanup
   is allowed only with a migration note and audit evidence.
 
+### Public capability integration gate
+
+For every new or materially changed application-facing behavior, the brief and architecture
+decision must name its primary integration boundary and cite the existing API it extends or explain
+why a new boundary is needed. Classify the behavior, not every supporting type:
+
+- `RenderGraph`: composable processing, represented by graph operations/nodes and the resources
+  they consume or produce;
+- `GraphSession`: execution and lifecycle over a graph, such as upload, streaming, batching,
+  readback, cancellation, or temporal state;
+- domain/facade support: builders, descriptors, configuration, results, errors, or utilities that
+  support a graph or session capability;
+- host/advanced adapter: external IO, provider, decoder, transport, or custom-runtime integration
+  whose contract is outside graph composition.
+
+If a capability performs processing that users are expected to compose with other operations, it
+must declare its inputs, outputs, and dependencies through `RenderGraph` so the behavior appears in
+the compiled plan. A `GraphSession` convenience may manage execution or bounded streaming of that
+graph, but must not hide an independent composition model. For behavior intentionally outside graph
+composition, record why graph composition is not part of its contract, place it in the appropriate
+semantic facade namespace, and define ownership, copy, synchronization, lifetime, error, and
+fallback behavior where applicable. This exception does not by itself justify placing ordinary
+domain APIs under `advanced`.
+
+The verifier rejects a public capability without this boundary decision. For graph-composable
+behavior, require a facade-level contract that wires the capability with at least one other graph
+operation and asserts resource identity/types, dependencies, parameters, and observable output or
+metadata as applicable. For a session behavior that wraps graph work, verify it manages a
+`RenderGraph` without creating another composition API. If a specialized session owns non-graph
+processing, verify the concrete rationale and its bounded contract. For host/advanced adapters,
+verify the documented boundary and its ownership/error/fallback contract; do not demand a fake
+graph node for a descriptor, error, decoder, or other non-composable support type.
+
 All repository content is English-only. Chat communication may use the user's language.
 
 ## Example behavior quality gate
@@ -216,11 +300,37 @@ case when the effect has borders, history, HDR, masks, or multiple sources.
 Record the visual oracle result in the handoff or review report. A visual review is evidence of
 what was observed, not a replacement for CPU references, GPU tests, or the example quality gate.
 
+## Task contract and risk tier
+
+The coordinator creates a machine-readable contract at
+`.planning/<task-key>/<pipeline>/task.json` from `.agents/task-contract.template.json` before
+delegating work. The coordinator owns this file; delegated agents return evidence in scoped handoffs,
+and the coordinator integrates it to avoid concurrent edits. The contract is the index for goal,
+non-goals, scope, acceptance criteria, risk flags, required gates, and evidence. It does not replace
+detailed plans, research reports, benchmark logs, visual reports, or role handoffs.
+
+Before assigning, returning, accepting, or resuming delegated work, follow the
+[agent handoff protocol](.agents/skills/agent-handoffs/SKILL.md). Pair each role report with
+`handoff.json`; the coordinator reviews the evidence and records accepted handoffs in
+the task audit's `INDEX.json` before dependent work starts.
+
+Use the risk tiers defined in `.agents/agent-workflow.md`; choose the highest applicable tier and
+escalate when scope expands. Tiers scale coordination effort, never correctness: they do not waive
+test-first development or any applicable facade, numerical, GPU, example, IO, visual, or performance
+gate. Run `make workflow-contract-check CONTRACT=.planning/<task-key>/<pipeline>/task.json` to check
+contract structure, required gates, status/reason fields, local evidence paths, and numerical
+register source links. The validator
+cannot prove a command ran or judge oracle independence, visual quality, or performance fairness;
+the verifier must review those claims. Fresh checkouts without local `.planning/` records are valid;
+create a task contract when work starts.
+
 ## Strict delivery pipeline
 
-Every non-trivial MotionForge task uses the pipeline below. A task is not complete because the
-code compiles or because one implementer reports success. The coordinator owns the handoffs and
-must keep the evidence trail in `session/audits/YYYY-MM-DD/<task>/` when the task changes behavior,
+Apply the following MotionForge delivery requirements within the selected GSD route. Every
+non-trivial task follows them at the depth selected by its risk
+tier. A task is not complete because the code compiles or because one implementer reports success.
+The coordinator owns the handoffs and
+must keep the evidence trail in the route directory when the task changes behavior,
 architecture, shaders, media IO, or public API.
 
 ```text
@@ -242,17 +352,27 @@ brief
 
 Before proposing code changes, the coordinator must:
 
-- read `session/status.md` when present and `.agents/agent-workflow.md`, plus
+- read `.planning/status.md` when present and `.agents/agent-workflow.md`, plus
   `docs/architecture.md`, the relevant role files, and the current roadmap slice;
 - inspect the repository with `tree`, `fd`, and targeted `rg` searches;
 - write a concise brief containing the goal, non-goals, affected public contracts, risks, and
   acceptance criteria;
+- create/update the task contract from `.agents/task-contract.template.json`, classify its risk tier,
+  and run the contract validator before delegating; the contract is the canonical brief/index, not a
+  replacement for specialized evidence reports;
+- for each new or materially changed application-facing behavior, add its primary integration
+  boundary (`RenderGraph`, `GraphSession`, domain/facade support, or host/advanced adapter), the
+  composition scenario if applicable, and the concrete reason for any non-graph behavior;
 - classify the task as API, architecture, algorithm/shader, effect, IO/CLI, performance, test,
   documentation, or maintenance work.
 
 The analysis pass may use an economical model. It should produce evidence, code references,
 dependency impact, candidate tests, and questions rather than making irreversible architectural
 decisions. Cheap parallel analysis is encouraged when file scopes do not overlap.
+
+For T0/T1 tasks, omit only pipeline stages that the classification makes inapplicable and record
+that decision in the contract. T2/T3 tasks use the full pipeline and every applicable quality gate.
+If the classification or risk flags change, update and revalidate the contract before continuing.
 
 For non-trivial work, the coordinator should delegate at least one useful independent role pass
 when agent capacity is available, then integrate and verify the result. Prefer parallel read-only
@@ -291,6 +411,38 @@ ordering, the architect selects from it, implementers stay within the selected c
 verifier checks full-path evidence and dispositions of larger candidates. Do not infer a bottleneck
 without measurement or claim a qualitative performance jump without balanced local evidence.
 
+### External performance parity gate
+
+For every public effect or processing capability, maintain a direct performance comparison against
+exactly one selected external library implementation: OpenCV or Halide. Choose the comparator whose
+available API or implementation can most closely match the capability's semantics and workload;
+record the selection and rationale in the benchmark documentation. Do not require both libraries
+for one capability. If neither has a matching operation, implement the same algorithm and contract
+within one selected library when practical, or record the closest valid comparator and its semantic
+limits. Do not present a non-equivalent operation as parity.
+
+The benchmark is a quality gate, not optional supporting evidence. New or materially changed public
+capabilities need a reproducible comparator benchmark before acceptance. Expand coverage for existing
+capabilities as benchmark work proceeds, and do not claim library-wide competitiveness until that
+coverage exists. Use speed-oriented, production-realistic configurations for MotionForge and the
+selected comparator: optimized release builds, the best supported execution backend for the target
+machine, and documented performance options. A conservative/default comparator configuration is
+not a fair baseline. Preserve semantic/output parity and report setup/compilation separately from
+steady-state execution; include transfers and session/runtime costs that belong to the user-facing
+path. MotionForge's documented production defaults and presets should target execution speed while
+preserving the declared output-quality contract; slower quality-oriented choices must be explicit
+and their trade-offs documented.
+
+First meet performance parity: under matched conditions, MotionForge must not be materially slower
+than the selected implementation, using a predeclared noise/materiality threshold and balanced
+end-to-end measurements. A rejection pilot cannot close this gate. If MotionForge is slower, the
+performance gate remains open and the opportunity
+slate must prioritize the gap. Once parity is met, investigate credible candidates for significant
+acceleration in ranked order; do not stop at a small kernel win while a larger end-to-end opportunity
+remains plausible. Report exact output/quality parity, hardware, versions, build and backend options,
+workload, samples, latency distribution, and relevant copies/resources. Never infer performance
+parity from literature results or unrelated benchmark suites.
+
 ### 2. Challenge and test design
 
 Before implementation, run the relevant roles from `.agents/`:
@@ -315,7 +467,10 @@ material-gain threshold before running it.
 The `architect` reconciles the brief, analysis, challenge, and test plan into an implementation
 plan. The plan must identify crate ownership, public API changes, resource/lifetime rules,
 performance invariants, migration risks, files or modules to touch, and the exact verification
-commands. Architecture decisions belong in an ADR or the relevant architecture document.
+commands. For every public behavior, the plan must record its integration boundary and, when it is
+composable, how applications attach and combine it in `RenderGraph`. A non-graph boundary needs a
+specific rationale and typed ownership/error/fallback contract where applicable. Architecture
+decisions belong in an ADR or the relevant architecture document.
 
 In normal mode, show the user a concise summary of the findings, chosen design, alternatives
 rejected, implementation phases, and quality gates before production implementation begins.
@@ -393,7 +548,7 @@ is never sufficient evidence of visual correctness.
 The final report must include the goal, implementation summary, architectural changes, files
 changed, tests and commands with results, environmental skips, visual-oracle evidence, performance
 notes, remaining risks, and the next roadmap update. Update stable documentation in `docs/` when
-behavior, API contracts, architecture, examples, or performance claims change. Keep the local working status in `session/status.md`; update
+behavior, API contracts, architecture, examples, or performance claims change. Keep the local working status in `.planning/status.md`; update
 `docs/roadmap.md` or an ADR when the active slice or an architectural invariant changes.
 
 Do not commit or push unless the user explicitly asks. A clean handoff means the verifier and

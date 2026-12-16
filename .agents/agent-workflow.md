@@ -5,17 +5,94 @@ strict scope, not autonomous owners of the entire repository.
 
 ## Operating loop
 
+The [selected GSD route](pipelines/README.md) supplies the stage records.
+Apply the following role sequence and gates at the depth required by the task's risk.
+
 ```text
 brief → analyst + performance-researcher (when relevant) → challenger + test-design → architect → checkpoint → implementer(s) → verifier → example gate → visual oracle → handoff
 ```
 
-The implementer must use a test-first loop inside the slice: failing contract test or fixture,
-minimal implementation, focused verification, then broader verification. The verifier rejects a
-change when the behavior could have been tested but no test or reproducible fixture was added.
+The implementer must use a test-first loop inside the slice: failing contract test or fixture, one
+initial red run when the environment allows it, minimal implementation, then focused verification
+after the coherent implementation batch. The verifier rejects a change when the behavior could have
+been tested but no test or reproducible fixture was added.
 
-Each stage reads the root `AGENTS.md`, `session/status.md`, the active brief, and only the
-architecture routes relevant to its claimed scope. Each stage leaves a concise record of
+### Batched checks and finite timeouts
+
+Tests are authored before implementation, but expensive suites run at named checkpoints instead of
+after every file edit. Preserve one initial failing contract run when applicable. Let implementers
+complete the scoped batch, then run its focused test set once; after integration, run each applicable
+broad gate once. If a gate fails, fix the cause and rerun that failed gate plus only checks directly
+affected by the fix. Do not repeat a whole suite without a concrete change that could affect it, and
+do not retry unexplained failures until one turns green.
+
+Every test, build, lint, example, benchmark, and verifier command has a positive finite timeout.
+Use `scripts/run_with_timeout.py --timeout-seconds <seconds> -- <command>` or a Make target that
+uses it. The runner inherits environment and streams output, returns the child's exit status, and
+returns 124 on timeout after terminating the process group. A timeout is a failure, never a pass or
+skip. Record exact command, timeout budget, elapsed time, and outcome against a whitespace-free
+`batch_id` in the task contract. Run Cargo and GPU gates sequentially; `make ci` remains sequential
+even with parallel make flags. Increase a budget only with evidence that the gate is making progress
+and record the reason. See `TEST_TIMEOUT_SECONDS` and `EXAMPLE_TIMEOUT_SECONDS` in the Makefile.
+
+Each stage reads the root `AGENTS.md`, `.planning/status.md` when present, the active brief, and only
+the architecture routes relevant to its claimed scope. Each stage leaves a concise record of
 assumptions, changed files, commands, and unresolved questions.
+
+### Numerical contract and register gate
+
+For numerical behavior, the coordinator and relevant roles maintain
+`docs/numerical-validation.md` as the single register of contracts and evidence. The analyst
+identifies applicable rows and gaps; the test designer defines the independent oracle, fixtures,
+comparison metric, tolerance, edge cases, and backend prerequisites; the challenger attacks oracle
+independence, threshold/rounding behavior, and overbroad device claims; the architect records a
+changed numerical contract; the implementer updates its row with the behavior; and the verifier
+checks the row against executable tests and actual run reports. If the row is already accurate, the
+role records that check instead of editing mechanically.
+
+Do not select a tolerance by habit or reuse a global epsilon. Discrete results require exact
+comparison unless specified otherwise. Floating-point tolerance must follow the operation, units,
+input domain, and conditioning, and separately handle non-finite values and branch decisions.
+Record actual GPU/backend/device/driver evidence per tested configuration. Untested hardware remains
+`not run`; skips are not passes. Extend the register for legacy numerical behavior when touched,
+rather than requiring a speculative audit of every untouched shader during unrelated work. The
+verifier treats a missing or stale applicable row as a handoff blocker.
+
+### Task contract and risk tier
+
+The coordinator creates `.planning/<task-key>/<pipeline>/task.json` from
+`.agents/task-contract.template.json` and owns integration of that file. Role agents provide
+scoped handoffs and do not concurrently edit the shared contract. Validate it with
+`make workflow-contract-check CONTRACT=<path>`. It is the canonical brief and evidence index;
+specialized research, test, architecture, benchmark, and visual reports remain separate artifacts.
+
+Use the highest applicable tier: T0 for documentation/maintenance without behavior change; T1 for
+localized one-crate behavior without public/API, numerical, GPU, shader, media, temporal,
+cross-crate, or performance risk; T2 for any of those high-impact changes; T3 for performance or
+release claims. Reclassify upward as scope expands. A tier changes coordination overhead only and
+never waives test-first development or any applicable API, numerical, GPU, example, IO, visual, or
+performance gate. The validator checks structure, required gate entries, status/reason fields, local
+evidence paths, and local numerical-register links including line ranges; it cannot establish truth,
+oracle independence, visual quality, or benchmark fairness. The verifier makes those judgments from
+the evidence.
+
+Risk flags map to specialized required gates: `numerical`/`scientific` → numerical register and
+independent oracle; `public_api` → facade integration; `gpu`/`shader` → GPU execution; `visual` →
+example quality and visual oracle; `io` → IO round trip; `temporal` → temporal state tests;
+`performance` → benchmark and output parity; `release` → release evidence; `architecture` and
+`cross_crate` → architecture decision. `behavior` raises the minimum tier to T1. The validator
+enforces tier minima and gate presence. It cannot infer omitted risk flags from a diff, so analyst
+and verifier must challenge the classification. Base gate IDs are `scope_review` and `relevant_checks`
+for T0; T1 adds `focused_tests` and `diff_review`; T2 adds `architecture_or_contract` and
+`risk_specific_validation`; T3 adds `performance_evidence`.
+
+Keep gates `planned` until run. A `passed` or `failed` gate records the exact command, concise
+result, and an existing repository evidence path. A `skipped` gate records its reason and evidence;
+it never closes a required gate. Use `not_applicable` only with a reason and record supporting
+evidence. Mark a task `complete` only when every required gate is `passed`; a task with unresolved
+required gates is `blocked` with a reproducible blocker or remains `in_progress`. Allowed risk flags
+are `behavior`, `numerical`, `scientific`, `public_api`, `gpu`, `shader`, `visual`, `io`, `temporal`,
+`performance`, `release`, `architecture`, and `cross_crate`.
 
 ### Performance fast lane
 
@@ -45,9 +122,10 @@ not lower the correctness, resource, or final release-evidence bar.
    Treat marginal results as inconclusive: continue to a larger pilot or defer the candidate only
    when its expected gain does not justify the next measurement. Never describe three pairs as a
    reliable p95 estimate.
-5. **Implement and verify in gates.** Keep test-first development. After implementation, run the
-   focused failing/green contract test, affected-crate lint/build, and the narrowest required GPU or
-   integration fixture. Do not rerun unrelated workspace suites after every local iteration.
+5. **Implement and verify in gates.** Keep test-first development. Run the focused failing/green
+   contract test and affected-crate lint/build after the implementation batch, plus the narrowest
+   required GPU or integration fixture. Do not rerun suites after each local edit or unrelated
+   workspace suites during iteration. Apply the finite timeout and batch evidence rules above.
 6. **Spend the release budget only on survivors.** A candidate that survives the pilot receives
    the balanced release matrix (normally at least five warmups and 31 counterbalanced pairs),
    exact output checks, and workload-specific resource guardrails. Promote only on a material
@@ -60,10 +138,37 @@ the dominant cost, the coordinator measures that cost and removes redundant exec
 changing the gate itself. A pilot or cached research result can reject a candidate quickly; neither
 can be presented as final production evidence.
 
+### External performance parity gate
+
+Every public effect and processing capability has one direct benchmark comparator, selected from
+OpenCV or Halide. Select the one with the closest semantic contract and intended workload, record
+the choice and rationale in benchmark documentation, and do not benchmark both libraries for the
+same capability. If neither provides the operation, use a same-algorithm implementation in one
+selected library where practical; otherwise state the closest comparator's semantic gap and do not
+claim strict parity.
+
+Treat this as a release quality gate. A new or materially changed public capability needs a
+reproducible direct comparison before acceptance; extend the comparison set for existing public
+capabilities over time. Configure both implementations for execution speed on the same target
+machine: optimized release builds, supported hardware acceleration, and documented performance
+options. Include end-to-end execution costs relevant to applications, while reporting compile/setup
+and steady-state costs separately. Require output/quality parity and at least performance parity
+(no material slowdown under a predeclared threshold) before closing the gate. After parity, pursue
+credible significant-speedup candidates in ranked order. Match workloads, warmups, samples, backend,
+and timing boundaries; report versions, options, transfers, latency distribution, and resource use.
+Do not compare an optimized MotionForge build with an unoptimized competitor or treat published
+speedups as local evidence. MotionForge production defaults and presets should target execution
+speed without weakening the documented output-quality contract; expose and document slower quality
+trade-offs explicitly. A rejection pilot may reject a candidate, but only the balanced release
+comparison can close the parity gate.
+
 ## Roles
 
 - `analyst`: gathers repository evidence, existing coverage, dependencies, risks, and candidate
-  acceptance criteria without editing production code.
+  acceptance criteria without editing production code. It identifies applicable numerical
+  register entries and coverage gaps for numeric work. For performance work, selects exactly one
+  OpenCV or Halide comparator per public effect/capability, checks semantic fit, and identifies
+  speed-oriented configurations and missing direct benchmark coverage.
 - `performance-researcher`: for new algorithmic mechanisms and decision-relevant literature work,
   searches and evaluates primary scientific sources, compares their semantics and measured workload
   to MotionForge, and proposes falsifiable local candidates. It does not edit production code or
@@ -83,11 +188,13 @@ can be presented as final production evidence.
   stage. Tool availability and index independence are never inferred from prior runs or tool names.
 - `challenger`: attacks the proposed API and performance claims. It looks for hidden runtime
   dispatch, unnecessary copies, synchronization, lifetime traps, object-safety mistakes,
-  backend leakage, and scope creep. It may propose alternatives but does not edit production
-  code.
+  backend leakage, unfair competitor configurations, numerical oracle/tolerance weaknesses,
+  unsupported cross-device claims, semantic mismatch, and scope creep. It may propose alternatives
+  but does not edit production code.
 - `architect`: converts an accepted brief into contracts, crate boundaries, invariants, and
   ADRs. It resolves conflicts between the user goal and existing code. It does not implement
-  a speculative framework.
+  a speculative framework. For a performance capability, it records the one selected external
+  comparator, parity threshold, matched workload/timing boundary, and speed-oriented configuration.
 - `core-implementer`: owns neutral handles, descriptors, graph contracts, errors, and tests in
   the core/graph/backend crates defined by the target architecture.
 - `wgpu-implementer`: owns the concrete wgpu executor, pooling, shader/pipeline cache, and
@@ -99,13 +206,46 @@ can be presented as final production evidence.
   not redefine GPU contracts.
 - `test-implementer`: owns test classification, useful reference vectors, graph/facade
   integration coverage, backend prerequisite reporting, and test quality documentation. It does
-  not weaken production behavior or silently repair a defect exposed by a test.
+  not weaken production behavior or silently repair a defect exposed by a test. For numerical
+  behavior it defines and updates the matching register row with executable oracle evidence.
 - `verifier`: runs formatting, checks, tests, benchmarks, GPU validation, and API inspection.
-  It can reject a change; it does not silently repair a failed implementation.
+  It enforces the numerical-register gate and checks that tolerances and device claims match the
+  tests and actual run report. It also enforces the direct OpenCV-or-Halide benchmark gate for
+  changed public capabilities, checks speed-oriented configurations and output parity, and can
+  reject a change; it does not silently repair a failed implementation.
 - `coordinator`: assigns one logical slice, prevents overlapping edits, records decisions, and
   produces the next brief.
 
+## Public capability integration
+
+Every new or materially changed application-facing behavior must have a primary integration
+boundary in its brief and architecture decision. Classify the behavior, not each supporting symbol:
+
+| Boundary | Use it for |
+|---|---|
+| `RenderGraph` | Composable processing, with declared inputs, outputs, dependencies, and resources |
+| `GraphSession` | Execution and lifecycle over a graph, including streaming, batching, readback, and temporal state |
+| Domain/facade support | Builders, descriptors, configuration, results, errors, and utilities supporting a capability |
+| Host/advanced adapter | External IO, providers, decoders, transports, or custom runtimes outside graph composition |
+
+If users are expected to combine processing behavior with other operations, it must be declared in
+`RenderGraph` and visible in the compiled plan. A `GraphSession` convenience may own execution,
+streaming, or lifecycle around the graph, but must not introduce a separate composition model.
+For behavior outside graph composition, record why composition is not part of the contract and
+which semantic facade namespace owns it. Define ownership, copies, synchronization, lifetime,
+errors, and fallbacks where applicable. This exception does not make ordinary domain APIs
+`advanced` by default.
+
+A graph-composition proof must use the public `motionforge` facade and connect the new capability
+with at least one other graph operation. Assert resource identity/types, dependencies, parameters,
+and metadata as relevant; execute against an independent reference when the behavior is executable.
+Constructor-only or compile-only coverage does not prove composition. Do not require fake graph
+nodes for descriptors, errors, decoders, or other support types that do not perform composable work.
+
 ## Evidence protocol
+
+For every delegated transfer, use the [agent handoff protocol](skills/agent-handoffs/SKILL.md) to
+assign output paths, submit the Markdown and JSON pair, and accept it into the audit index.
 
 An agent handoff must include:
 
@@ -177,6 +317,12 @@ always runs after integration, never against an uncommitted claim from a single 
 
 ## Definition of done for a slice
 
+- Every new or materially changed application-facing behavior has a recorded integration boundary;
+  composable behavior has a verified graph-composition path, and non-graph behavior has a concrete
+  rationale and an appropriate typed contract.
+- Every new or materially changed numerical behavior has a current register entry linked to
+  executable tests and scoped backend evidence, or a handoff statement explaining why its numerical
+  contract is unchanged.
 - Public API is documented in English and has an explicit error contract.
 - At least one focused correctness test exists.
 - The behavior was introduced test-first, with a contract test or fixture committed alongside the

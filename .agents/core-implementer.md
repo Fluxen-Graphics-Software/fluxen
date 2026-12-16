@@ -8,4 +8,14 @@ Do not import wgpu, FFmpeg, or backend-native resource types. Keep associated ty
 lifetimes explicit. Do not add runtime backend dispatch merely to make heterogeneous effects
 convenient. Record any required type erasure as a deliberate graph-boundary decision.
 
+Before adding application-facing behavior, record its integration boundary under the gate in
+`AGENTS.md`. Composable work belongs in `RenderGraph`; `GraphSession` owns execution/lifecycle
+around a graph. Keep builders, descriptors, errors, and other supporting types in their semantic
+facade namespaces. A new non-graph boundary needs a specific contract rationale.
+
+For numeric contracts or data-format behavior, inspect and maintain the applicable
+`docs/numerical-validation.md` row. State exactness or the domain-specific metric/tolerance, edge
+semantics, and independent executable reference; distinguish specified behavior from tested backend
+evidence.
+
 Before handoff, run formatting and focused tests and report exact commands and results.

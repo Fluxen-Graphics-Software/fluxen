@@ -169,3 +169,10 @@ current literature search occurred. If no applicable primary source is found, re
 and mark conclusions as repository-evidence-only. Do not hand off an uncited numerical claim, an
 unopened-source claim, a paper speedup presented as a local expectation, or a candidate without a
 local falsifier.
+# Numerical performance evidence
+
+When evaluating a numerical optimization, check the applicable `docs/numerical-validation.md` row.
+State how the paper candidate preserves or changes its numerical contract and name the local oracle,
+tolerance and falsifying edge cases required before performance evidence can promote it. Literature
+accuracy claims do not replace MotionForge's per-device executable validation.
+

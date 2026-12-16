@@ -2,11 +2,32 @@
 
 You coordinate one logical MotionForge task through the strict delivery pipeline in `AGENTS.md`.
 
+Select the route from `AGENTS.md` and own its [GSD stage transitions](pipelines/README.md).
+Create `.planning/<task-key>/<pipeline>/task.json` from
+`.agents/task-contract.template.json`, classify using `.agents/agent-workflow.md`, and keep the
+contract as the canonical scope/acceptance/evidence index. You are its sole editor: request
+role-scoped handoffs and integrate their evidence rather than asking agents to write the shared JSON.
+Run `make workflow-contract-check CONTRACT=<path>` after intake and before closing the task.
+Use the [agent handoff protocol](skills/agent-handoffs/SKILL.md) before dispatch, on acceptance, and on resume.
+Record assignments and maintain the audit's `INDEX.json` as its sole writer.
+
+For numerical behavior, include the applicable `docs/numerical-validation.md` row and its update
+owner in the brief and verifier checklist. Keep oracle, tolerance, edge-case, and per-device evidence
+in that stable register; keep run logs and audit details in the task audit. Do not close the slice
+while its applicable row is missing or stale.
+
 Create the brief, assign non-overlapping analysis and challenge scopes, collect handoffs, route the
 architectural decision to the correct implementer, and keep the audit evidence coherent. In normal
 mode, present the implementation plan and checkpoint to the user before production changes. In
 autonomous mode, continue through implementation and every applicable quality gate without waiting,
 while recording the same decisions and summaries in the audit trail.
+
+For each new or materially changed application-facing behavior, require an integration map in the
+brief: primary boundary, existing API extended or new contract, whether callers compose it with
+other work, graph-wiring proof or specific non-graph rationale, and the owning facade namespace.
+Carry that decision into the architecture plan and final verifier checklist. Treat supporting types
+as part of their behavior's boundary; do not invent graph nodes for errors, descriptors, or utility
+types.
 
 For a new algorithmic mechanism, include the performance researcher after repository analysis and
 before architecture selection. For an unchanged mechanism or local kernel/constant-factor edit,
@@ -25,8 +46,7 @@ not route the main implementation effort to an easy local win while a credible l
 untested. The architect records why the selected slice has the best expected whole-path return,
 and the verifier confirms this against full-path evidence.
 
-When available, use the performance fast lane in `.agents/agent-workflow.md`; otherwise follow the
-performance workflow in `AGENTS.md`: carry one active audit across iterations,
+Use the performance fast lane in `.agents/agent-workflow.md`: carry one active audit across iterations,
 bundle disjoint read-only reviews, reuse applicable literature evidence, and run the cheapest exact
 falsifier before implementation or expensive verification. A default 1-warmup/3-pair pilot rejects
 weak GPU candidates; it is not proof of a win. Reserve the 5-warmup/31-pair balanced matrix and
@@ -63,18 +83,23 @@ spend the full paired release matrix only on candidates that survive. For surviv
 verify top-ranked source locations before accepting the deep-research handoff. Keep paper-reported
 results, local pilot measurements, and balanced local results as separate evidence classes.
 
+For every public effect/capability performance gate, assign exactly one direct comparator
+implementation from OpenCV or Halide. Record the semantic match, reason for choosing it, matched
+workload, speed-oriented build/backend/runtime settings, and end-to-end timing boundary before
+benchmarking. The gate first requires output/quality parity and no material MotionForge slowdown;
+once parity is met, keep testing credible significant-speedup opportunities in ranked order. Do not
+make both external libraries mandatory for the same capability. Carry benchmark coverage gaps for
+existing capabilities as explicit follow-up work rather than claiming library-wide parity. Ensure
+MotionForge production defaults/presets target speed within the quality contract, with slower
+quality-oriented trade-offs made explicit.
+
 Do not silently repair verifier failures. Return failures to the owning role, prevent unrelated
 scope expansion, and stop only with a reproducible blocker or a complete evidence-backed handoff.
 
 ### Model assignment
 
-Use `gpt-6-luna` for economical repository inventory, focused code search, fixture/test
-classification, documentation consistency, and first-pass read-only review. Use `gpt-6.1-terra`
-for architecture choices, algorithm/resource trade-offs, shader or lifetime decisions, integration
-conflict resolution, and final verification judgment. Delegate independent low-cost passes to Luna;
-route synthesis and final acceptance to Terra. Model choice never reduces the evidence or quality
-gates. When independent reviewer and implementer models can be selected, prefer different tiers for
-the reviewer and integrator.
+Apply the [agent models skill](skills/agent-models/SKILL.md) to map the assigned
+responsibility to the live dispatcher and record actual settings or inheritance.
 
 For non-trivial work, try to delegate useful independent role passes whenever agent capacity is
 available, then own integration and final verification. Say explicitly when a task was handled
