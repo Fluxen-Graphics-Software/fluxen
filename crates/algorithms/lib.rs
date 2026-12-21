@@ -1,7 +1,8 @@
-//! Reusable image algorithms and shader assets for MotionForge.
+//! Reusable image algorithms and shader assets for Fluxen.
 //!
-//! Algorithms in this crate describe work in terms of neutral MotionForge resources. They do
-//! not own a wgpu device and can provide a deterministic host reference for validation.
+//! Algorithms describe work using backend-neutral Fluxen resources. They do not own a GPU
+//! device or submit commands. Many also provide a deterministic host reference for validation.
+//! Application code normally accesses these APIs through `fluxen::algorithms`.
 
 use fluxen_core::{
     AlphaMode, BorderPolicy, BufferDesc, BufferUsage, ColorMetadata, ColorSpace, Extent, ImageDesc,
@@ -145,7 +146,10 @@ pub enum MotionSequenceError {
     /// The confidence threshold must be finite and lie in `[0, 1]`.
     InvalidConfidenceThreshold,
     /// A field contains no samples meeting the confidence threshold.
-    NoReliableMotion { index: usize },
+    NoReliableMotion {
+        /// Zero-based index of the field with no reliable samples.
+        index: usize,
+    },
 }
 
 impl std::fmt::Display for MotionSequenceError {
@@ -270,7 +274,12 @@ pub enum FftError {
     /// The radix-2 reference requires power-of-two dimensions.
     NonPowerOfTwo,
     /// The input length does not match the declared dimensions.
-    InputLength { expected: usize, actual: usize },
+    InputLength {
+        /// Required input length in values.
+        expected: usize,
+        /// Actual input length in values.
+        actual: usize,
+    },
 }
 
 impl std::fmt::Display for FftError {
@@ -873,7 +882,12 @@ pub enum MotionError {
     /// Image dimensions exceeded host allocation limits.
     ImageTooLarge,
     /// An input slice does not match the declared RGBA8 dimensions.
-    InputLength { expected: usize, actual: usize },
+    InputLength {
+        /// Required input length in bytes.
+        expected: usize,
+        /// Actual input length in bytes.
+        actual: usize,
+    },
     /// The search window cannot be represented by the declared image dimensions.
     InvalidSearchWindow,
     /// A projective transform contains non-finite coefficients or a singular denominator.
@@ -881,7 +895,12 @@ pub enum MotionError {
     /// Phase correlation requires non-zero power-of-two dimensions.
     InvalidFftExtent,
     /// A correlation surface does not contain one RGBA32Float texel per pixel.
-    CorrelationSurfaceLength { expected: usize, actual: usize },
+    CorrelationSurfaceLength {
+        /// Required input length in bytes.
+        expected: usize,
+        /// Actual input length in bytes.
+        actual: usize,
+    },
     /// The optical-flow window must have a positive radius and fit inside the image.
     InvalidFlowWindow,
 }
@@ -1013,7 +1032,12 @@ pub enum TemporalError {
     /// Image dimensions exceed host allocation limits.
     ImageTooLarge,
     /// The current and history buffers do not match the declared RGBA8 dimensions.
-    InputLength { expected: usize, actual: usize },
+    InputLength {
+        /// Required input length in bytes.
+        expected: usize,
+        /// Actual input length in bytes.
+        actual: usize,
+    },
     /// The current and history buffers have different lengths.
     MismatchedInputs,
     /// Denoise history weight or threshold is invalid.
@@ -1267,7 +1291,12 @@ pub enum SobelError {
     /// The image dimensions exceed host allocation limits.
     ImageTooLarge,
     /// The input slice does not match the declared RGBA8 image dimensions.
-    InputLength { expected: usize, actual: usize },
+    InputLength {
+        /// Required input length in bytes.
+        expected: usize,
+        /// Actual input length in bytes.
+        actual: usize,
+    },
 }
 
 impl std::fmt::Display for SobelError {
@@ -1294,17 +1323,32 @@ pub enum BlurError {
     /// A zero-radius kernel is not useful as a blur.
     ZeroRadius,
     /// The initial fixed-size shader parameter array supports radii up to 31.
-    RadiusTooLarge { maximum: u32, actual: u32 },
+    RadiusTooLarge {
+        /// Maximum supported radius in pixels.
+        maximum: u32,
+        /// Requested radius in pixels.
+        actual: u32,
+    },
     /// Sigma must be finite and positive.
     InvalidSigma,
     /// The image dimensions overflowed a host allocation size.
     ImageTooLarge,
     /// The input slice does not match the declared RGBA8 image dimensions.
-    InputLength { expected: usize, actual: usize },
+    InputLength {
+        /// Required input length in bytes.
+        expected: usize,
+        /// Actual input length in bytes.
+        actual: usize,
+    },
     /// The requested tile grid cannot process the image.
     InvalidTileGrid(TileGridError),
     /// The tile halo is smaller than the blur kernel radius.
-    InsufficientHalo { required: u32, actual: u32 },
+    InsufficientHalo {
+        /// Minimum halo required in pixels.
+        required: u32,
+        /// Halo supplied in pixels.
+        actual: u32,
+    },
 }
 
 impl std::fmt::Display for BlurError {

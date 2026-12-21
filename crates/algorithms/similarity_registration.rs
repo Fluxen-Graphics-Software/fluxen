@@ -1204,17 +1204,35 @@ pub enum SimilarityRegistrationError {
     /// Search bounds are non-finite, unordered, or outside their supported ranges.
     InvalidConfig,
     /// Image extent is too small for a stable registration search.
-    InvalidExtent { width: u32, height: u32 },
+    InvalidExtent {
+        /// Image width in pixels.
+        width: u32,
+        /// Image height in pixels.
+        height: u32,
+    },
     /// Image byte count overflowed addressable memory.
     ImageTooLarge,
     /// An input does not contain exactly four bytes per declared pixel.
-    InputLength { expected: usize, actual: usize },
+    InputLength {
+        /// Required input length in bytes.
+        expected: usize,
+        /// Actual input length in bytes.
+        actual: usize,
+    },
     /// One or both images lack enough luminance variation for a stable estimate.
     InsufficientTexture,
     /// The selected transform leaves too little of the reference image inside the moving image.
-    InsufficientOverlap { actual: f32, minimum: f32 },
+    InsufficientOverlap {
+        /// Fraction of the reference image covered by the selected transform.
+        actual: f32,
+        /// Minimum required overlap fraction.
+        minimum: f32,
+    },
     /// The best normalized correlation was too weak to support a transform.
-    NoReliableMatch { score: f32 },
+    NoReliableMatch {
+        /// Best normalized correlation score observed.
+        score: f32,
+    },
     /// Another transform produced nearly the same correlation as the selected transform.
     AmbiguousMatch {
         /// Correlation of the selected transform.

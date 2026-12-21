@@ -239,9 +239,15 @@ impl GraphNode for PanoramaNode {
 #[derive(Debug)]
 pub enum ObjectMarkerError {
     /// A config field is outside the supported domain.
-    InvalidSetting { setting: &'static str },
+    InvalidSetting {
+        /// Name of the invalid configuration setting.
+        setting: &'static str,
+    },
     /// Complete contour streaming requires CCL convergence to be covered by runtime status checks.
-    UnsupportedComponentSolver { solver: ObjectMarkerComponentSolver },
+    UnsupportedComponentSolver {
+        /// Solver that cannot satisfy the streaming contract.
+        solver: ObjectMarkerComponentSolver,
+    },
     /// Input must use a supported two-dimensional RGBA texture format.
     UnsupportedInput,
     /// A low-level graph-native algorithm rejected its input or graph construction.
@@ -504,40 +510,90 @@ pub struct MultifocusOutput {
 #[derive(Debug)]
 pub enum MultifocusError {
     /// At least two source images are required.
-    InputCount { minimum: usize, actual: usize },
+    InputCount {
+        /// Minimum number of images required.
+        minimum: usize,
+        /// Number of images supplied.
+        actual: usize,
+    },
     /// Supplied graph textures do not correspond one-to-one with the CPU registration images.
-    InputTextureCount { expected: usize, actual: usize },
+    InputTextureCount {
+        /// Number of textures required for the registration images.
+        expected: usize,
+        /// Number of textures supplied.
+        actual: usize,
+    },
     /// A supplied graph texture is not a unique sampled, single-layer RGBA8 image of the expected extent.
-    InvalidInputTexture { index: usize },
+    InvalidInputTexture {
+        /// Zero-based input index.
+        index: usize,
+    },
     /// Two Multifocus inputs refer to the same graph texture.
-    DuplicateInputTexture { index: usize },
+    DuplicateInputTexture {
+        /// Zero-based index of the duplicate input.
+        index: usize,
+    },
     /// An input image's public fields do not satisfy its packed-buffer contract.
-    InvalidImage { index: usize, source: BufferError },
+    InvalidImage {
+        /// Zero-based input index.
+        index: usize,
+        /// Underlying packed-buffer validation error.
+        source: BufferError,
+    },
     /// The node currently supports packed RGBA8 input frames only.
-    UnsupportedPixelFormat { index: usize, format: PixelFormat },
+    UnsupportedPixelFormat {
+        /// Zero-based input index.
+        index: usize,
+        /// Unsupported input format.
+        format: PixelFormat,
+    },
     /// All input images must use the same pixel extent.
-    MismatchedExtent { index: usize },
+    MismatchedExtent {
+        /// Zero-based index of the mismatched input.
+        index: usize,
+    },
     /// All input images must use the same color interpretation.
-    MismatchedColor { index: usize },
+    MismatchedColor {
+        /// Zero-based index of the mismatched input.
+        index: usize,
+    },
     /// Similarity registration requires source images at least 8x8.
-    RegistrationExtent { width: u32, height: u32 },
+    RegistrationExtent {
+        /// Source image width in pixels.
+        width: u32,
+        /// Source image height in pixels.
+        height: u32,
+    },
     /// A fluent setting is outside its documented range.
-    InvalidSetting { setting: &'static str },
+    InvalidSetting {
+        /// Name of the invalid configuration setting.
+        setting: &'static str,
+    },
     /// Similarity-registration bounds or refinement budget are invalid.
     RegistrationConfig(SimilarityRegistrationError),
     /// Similarity registration failed for a specific input frame.
     Registration {
+        /// Zero-based index of the input frame.
         frame: usize,
+        /// Underlying registration error.
         source: SimilarityRegistrationError,
     },
     /// A valid similarity estimate did not meet this node's confidence threshold.
     LowConfidence {
+        /// Zero-based index of the input frame.
         frame: usize,
+        /// Confidence of the computed registration.
         actual: f32,
+        /// Minimum required confidence.
         minimum: f32,
     },
     /// Control-proxy generation failed for a specific input frame.
-    Resize { frame: usize, source: ClassicError },
+    Resize {
+        /// Zero-based index of the input frame.
+        frame: usize,
+        /// Underlying proxy resize error.
+        source: ClassicError,
+    },
     /// Registered inputs have no shared valid crop at the requested inset.
     NoCommonCrop,
     /// Render-graph resource or pass construction failed.

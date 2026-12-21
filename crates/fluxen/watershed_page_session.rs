@@ -1542,19 +1542,23 @@ pub(crate) struct ObjectWatershedFrontierPagedSession {
     fail_next_page_readback_for_test: bool,
 }
 
-/// Failure while creating or running an [`ObjectWatershedPagedSession`].
+/// Failure while creating or running paged Object Marker watershed processing.
 #[derive(Debug)]
 pub enum ObjectWatershedPagedSessionError {
     /// The extent, state length, or checked page/storage arithmetic is invalid.
     InvalidInput,
     /// The caller's host payload cap is below the checked state/page estimate.
     HostPayloadBudgetExceeded {
+        /// Maximum known host payload permitted by the caller, in bytes.
         limit_bytes: u64,
+        /// Checked host payload estimate required for the operation, in bytes.
         required_bytes: u64,
     },
     /// The caller's scratch quota is below the two checked generation files.
     ScratchBudgetExceeded {
+        /// Maximum scratch payload permitted by the caller, in bytes.
         limit_bytes: u64,
+        /// Checked scratch payload required for the generation files, in bytes.
         required_bytes: u64,
     },
     /// The scratch payload size overflowed.
@@ -1565,12 +1569,16 @@ pub enum ObjectWatershedPagedSessionError {
     ScratchClosed,
     /// A scratch operation failed.
     ScratchIo {
+        /// Name of the scratch operation that failed.
         operation: &'static str,
+        /// Underlying I/O error from the scratch operation.
         source: io::Error,
     },
     /// Scratch cleanup failed after another terminal error.
     ScratchCleanup {
+        /// Original terminal error that preceded the cleanup failure.
         operation: Box<Self>,
+        /// I/O error encountered while cleaning up scratch files.
         source: io::Error,
     },
     /// Host payload arithmetic overflowed.
@@ -1582,15 +1590,24 @@ pub enum ObjectWatershedPagedSessionError {
     /// The backend-neutral page graph could not be declared.
     Algorithm(fluxen_algorithms::ObjectThresholdError),
     /// A nonzero upstream CCL or marker status prevents watershed publication.
-    UpstreamStatus { status: u32 },
+    UpstreamStatus {
+        /// Nonzero upstream convergence status that prevented publication.
+        status: u32,
+    },
     /// Cancellation was observed between page submissions; no partial generation is returned.
     Cancelled,
     /// The generation limit was reached before an unchanged generation was observed.
-    GenerationExhausted { limit: u32 },
+    GenerationExhausted {
+        /// Maximum number of generations allowed for the recurrence.
+        limit: u32,
+    },
     /// The page readback did not contain aligned `u32` labels.
     InvalidPageReadback,
     /// The converged recurrence has an unreached foreground pixel or no marker for foreground.
-    RuntimeStatus { status: u32 },
+    RuntimeStatus {
+        /// Status word reported for the converged recurrence.
+        status: u32,
+    },
 }
 
 impl fmt::Display for ObjectWatershedPagedSessionError {

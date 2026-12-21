@@ -57,11 +57,17 @@ impl From<FrameRate> for FrameRateSpec {
 #[derive(Debug, Clone)]
 pub enum Input {
     /// A media file containing a video stream.
-    Video { path: PathBuf },
+    Video {
+        /// Path to the media file.
+        path: PathBuf,
+    },
     /// A numbered image sequence, such as `frame_%05d.png`.
     Sequence {
+        /// Numbered image path pattern, such as `frame_%05d.png`.
         pattern: PathBuf,
+        /// Explicit rate or demuxer-selected rate for the sequence.
         frame_rate: FrameRateSpec,
+        /// First sequence frame number.
         start_number: u32,
     },
 }

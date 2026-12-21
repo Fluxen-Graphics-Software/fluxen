@@ -19,7 +19,7 @@
 
 </div>
 
-> **Status: experimental 0.1.0 development; no release has been published.** Fluxen is
+> **Status: experimental; version 0.1.0 is published.** Fluxen is
 > usable for experiments, demos, research and early integrations. The public API may change before
 > the first stable release.
 
@@ -47,11 +47,10 @@ feature matches, remains on the CPU where it is more appropriate.
 
 ## Quick start
 
-Fluxen 0.1.0 is under experimental development and has not been published to crates.io. Use
-the repository dependency until a release is available:
+Install the published crate from crates.io:
 
 ```sh
-cargo add fluxen --git https://codeberg.org/sacrilegewastaken/fluxen
+cargo add fluxen
 ```
 
 The default features enable the wgpu backend and FFmpeg transport. To keep the dependency surface
@@ -59,7 +58,7 @@ minimal, disable defaults and opt into only what the application needs:
 
 ```toml
 [dependencies]
-fluxen = { git = "https://codeberg.org/sacrilegewastaken/fluxen", default-features = false, features = ["wgpu"] }
+fluxen = { version = "0.1", default-features = false, features = ["wgpu"] }
 ```
 
 FFmpeg/OpenEXR support requires native development libraries. The repository provides a
@@ -86,30 +85,26 @@ crates are implementation details.
 Build a `RenderGraph`, attach the effects and compositing nodes you need, then execute it through
 `GraphSession`. Use the same graph for a single frame, a sequence, or a temporal pipeline.
 
-```rust,no_run
-use fluxen::algorithms::GaussianBlur;
-use fluxen::graph::{BlurNode, RenderGraph};
-use fluxen::GraphSession;
+```rust
+use fluxen::graph::{RenderGraph, SobelNode};
+use fluxen::prelude::{TextureDesc, TextureUsage};
 
-let mut graph = RenderGraph::new();
-let input = graph.import_texture(frame.descriptor().image)?;
-graph.add_upload(input, frame.image.pixels.clone())?;
-let output = graph.attach(BlurNode::new(
-    input,
-    GaussianBlur::new(3, 1.2)?,
-))?;
-let mut session = GraphSession::new(graph, input, output, 3)?;
-
-let output = session.process_frame(frame)?;
-# Ok::<(), fluxen::GraphError>(())
+fn main() -> Result<(), Box<dyn std::error::Error>> {
+    let mut graph = RenderGraph::new();
+    let input = graph.import_texture(TextureDesc::rgba8_2d(
+        640,
+        480,
+        TextureUsage::SAMPLED | TextureUsage::COPY_DST,
+    ))?;
+    let output = graph.attach(SobelNode::new(input))?;
+    let plan = graph.finish()?;
+    let _ = (output, plan);
+    Ok(())
+}
 ```
 
-For a sequence, reuse the same session and call `process_frames`:
-
-```rust,no_run
-let outputs = session.process_frames(input_frames)?;
-# Ok::<(), fluxen::ProcessingSessionError>(())
-```
+This example constructs a plan; it does not submit GPU work. For complete frame execution, see
+the [runnable examples](examples/README.md) and [public API guide](docs/public-api.md).
 
 `process_frame` is the latency-oriented convenience operation. `process_frames` and
 `process_stream` retain input order while using bounded GPU overlap. Temporal graphs use the same
@@ -126,22 +121,8 @@ integrating an application-owned backend or when direct control of plan executio
 Graph construction, custom multi-pass effects, external resources, and plan inspection remain
 available through `fluxen::graph`.
 
-```rust,no_run
-use fluxen::graph::RenderGraph;
-use fluxen::{Executor, WgpuBackend};
-let mut graph = RenderGraph::new();
-let input = graph
-    .import_texture(frame_descriptor.image)
-    .expect("frame descriptor is valid");
-graph
-    .add_upload(input, rgba8_pixels)
-    .expect("upload matches the imported texture");
-let plan = graph.finish().expect("graph is valid");
-
-let mut executor = Executor::new(WgpuBackend::new().expect("wgpu backend is available"));
-executor.execute(&frame_descriptor, &plan)?;
-# Ok::<(), fluxen::WgpuBackendError>(())
-```
+See the [low-level graph example](examples/low_level_graph/main.rs) for an executor-based
+pipeline.
 
 `RenderGraph` is the single composition API and `GraphSession` is the standard execution/session
 API. Advanced integrations can execute the immutable `RenderPlan` directly through `Executor<B>`.
@@ -175,23 +156,8 @@ warping and fusion. See the [panorama example](examples/panorama/README.md) and
 
 Custom effects can be declared through the public `ShaderEffect` API:
 
-```rust,no_run
-use fluxen::effects::ShaderEffect;
-use fluxen::graph::{GraphNode, RenderGraph, ShaderNode};
-
-let mut graph = RenderGraph::new();
-let input_texture = graph.import_texture(frame.descriptor().image)?;
-graph.add_upload(input_texture, frame.image.pixels.clone())?;
-let output = graph.attach(ShaderNode::new(
-    input_texture,
-    ShaderEffect::new("my.invert", MY_WGSL)
-        .with_parameters(vec![0; 16])
-        .with_workgroup_size([16, 16, 1]),
-))?;
-let mut session = fluxen::GraphSession::new(graph, input_texture, output, 2)?;
-let output_frame = session.process_frame(frame)?;
-# Ok::<(), fluxen::GraphError>(())
-```
+The [custom shader example](examples/custom_shader/main.rs) demonstrates resource declarations,
+parameters, execution and readback.
 
 Custom nodes may also implement the public `EffectNode` trait when they need more control over
 resources, output formats, graph metadata or temporal requirements.

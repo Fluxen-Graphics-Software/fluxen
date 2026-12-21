@@ -1,4 +1,4 @@
-//! Backend-neutral render graph and execution contracts for MotionForge.
+//! Backend-neutral render graph and execution contracts for Fluxen.
 //!
 //! This crate contains no concrete GPU API. Backend implementations own physical resources and
 //! interpret the immutable plans produced here.
@@ -12,6 +12,7 @@ use std::{
 };
 
 mod interop;
+/// Deterministic execution tracing for graph and backend tests.
 pub mod trace;
 
 pub use interop::*;
@@ -22,7 +23,7 @@ static NEXT_GRAPH_ID: AtomicU64 = AtomicU64::new(1);
 
 /// A configured operation that can validate and attach itself to a render graph.
 ///
-/// This protocol is intentionally separate from the stateful unary [`EffectNode`] contract. It
+/// This protocol is intentionally separate from the stateful unary `EffectNode` contract. It
 /// is suitable for graph operations with named inputs and multiple outputs, including external
 /// inference. A failed attachment must leave the graph observably unchanged.
 pub trait GraphNode {
@@ -204,9 +205,17 @@ pub enum HostTensorPayloadError {
     /// The descriptor is not supported by the current graph lowering.
     InvalidDescriptor(TensorDescriptorError),
     /// The payload requested a provider-owned or shared allocation.
-    UnsupportedMemory { memory: TensorMemory },
+    UnsupportedMemory {
+        /// Requested tensor memory domain.
+        memory: TensorMemory,
+    },
     /// The byte payload does not match the descriptor.
-    ByteLengthMismatch { expected: usize, actual: usize },
+    ByteLengthMismatch {
+        /// Required payload byte length.
+        expected: usize,
+        /// Provided payload byte length.
+        actual: usize,
+    },
 }
 
 impl fmt::Display for HostTensorPayloadError {
@@ -379,9 +388,15 @@ pub enum TensorDescriptorError {
     /// A G0 tensor dimension must be non-zero.
     ZeroDimension,
     /// G0 supports only `F32` tensors.
-    UnsupportedScalar { scalar: ScalarType },
+    UnsupportedScalar {
+        /// Requested tensor scalar type.
+        scalar: ScalarType,
+    },
     /// G0 does not lower the selected layout.
-    UnsupportedLayout { layout: TensorLayout },
+    UnsupportedLayout {
+        /// Declared tensor layout.
+        layout: TensorLayout,
+    },
     /// The semantic layout and number of dimensions disagree.
     LayoutRankMismatch {
         /// Layout declared by the tensor.
@@ -394,9 +409,15 @@ pub enum TensorDescriptorError {
     /// The descriptor has no supported static shape yet.
     SymbolicShapeUnsupported,
     /// The declared first-element alignment is invalid.
-    InvalidAlignment { alignment: usize },
+    InvalidAlignment {
+        /// Declared first-element alignment in bytes.
+        alignment: usize,
+    },
     /// The requested memory domain has no G0 lowering.
-    UnsupportedMemory { memory: TensorMemory },
+    UnsupportedMemory {
+        /// Requested tensor memory domain.
+        memory: TensorMemory,
+    },
     /// Tensor strides are not packed and contiguous.
     NonContiguousStrides {
         /// Required packed byte strides.
@@ -655,59 +676,110 @@ pub enum GraphParameterError {
     /// A semantic parameter name is empty.
     EmptyName,
     /// A snapshot contains the same graph-local parameter more than once.
-    DuplicateUpdate { id: GraphParameterId },
+    DuplicateUpdate {
+        /// Graph-local parameter identifier.
+        id: GraphParameterId,
+    },
     /// The selected parameter belongs to a different graph generation.
-    ForeignGraph { id: GraphParameterId },
+    ForeignGraph {
+        /// Graph-local parameter identifier.
+        id: GraphParameterId,
+    },
     /// The selected pass belongs to another graph.
-    ForeignGraphParameterPass { pass: PassId },
+    ForeignGraphParameterPass {
+        /// Identifier of the affected pass.
+        pass: PassId,
+    },
     /// No matching parameter declaration exists in the plan.
-    UnknownParameter { id: GraphParameterId },
+    UnknownParameter {
+        /// Graph-local parameter identifier.
+        id: GraphParameterId,
+    },
     /// The update's value shape differs from the declaration.
     WrongValueType {
+        /// Graph-local parameter identifier.
         id: GraphParameterId,
+        /// Required parameter value type.
         expected: GraphParameterType,
+        /// Provided parameter value type.
         actual: GraphParameterType,
     },
     /// A declared shape is not yet supported by the runtime encoding.
     UnsupportedValueShape {
+        /// Graph-local parameter identifier.
         id: GraphParameterId,
+        /// Declared parameter value shape.
         value_type: GraphParameterType,
     },
     /// An updated numeric component is not finite.
-    NonFiniteValue { id: GraphParameterId },
+    NonFiniteValue {
+        /// Graph-local parameter identifier.
+        id: GraphParameterId,
+    },
     /// An updated scalar is outside its inclusive declared range.
     OutOfRange {
+        /// Graph-local parameter identifier.
         id: GraphParameterId,
+        /// Parameter value being validated.
         value: f32,
+        /// Lower endpoint of the declared range.
         minimum: f32,
+        /// Upper endpoint of the declared range.
         maximum: f32,
     },
     /// A parameter range declaration has invalid endpoints.
-    InvalidRange { minimum: f32, maximum: f32 },
+    InvalidRange {
+        /// Lower endpoint of the declared range.
+        minimum: f32,
+        /// Upper endpoint of the declared range.
+        maximum: f32,
+    },
     /// The pass's initial value is not finite.
-    NonFiniteDefault { pass: PassId, byte_offset: usize },
+    NonFiniteDefault {
+        /// Identifier of the affected pass.
+        pass: PassId,
+        /// Byte offset of the parameter slot.
+        byte_offset: usize,
+    },
     /// The pass's initial value falls outside the declared range.
     DefaultOutOfRange {
+        /// Identifier of the affected pass.
         pass: PassId,
+        /// Byte offset of the parameter slot.
         byte_offset: usize,
+        /// Parameter value being validated.
         value: f32,
+        /// Lower endpoint of the declared range.
         minimum: f32,
+        /// Upper endpoint of the declared range.
         maximum: f32,
     },
     /// A slot does not point at a compute pass in this graph.
-    InvalidPass { pass: PassId },
+    InvalidPass {
+        /// Identifier of the affected pass.
+        pass: PassId,
+    },
     /// A dynamic slot must be aligned to a four-byte F32 boundary.
-    MisalignedSlot { byte_offset: usize },
+    MisalignedSlot {
+        /// Byte offset of the parameter slot.
+        byte_offset: usize,
+    },
     /// The slot extends beyond its pass's parameter payload.
     SlotOutOfBounds {
+        /// Identifier of the affected pass.
         pass: PassId,
+        /// Byte offset of the parameter slot.
         byte_offset: usize,
+        /// Length of the pass parameter payload in bytes.
         parameter_bytes: usize,
     },
     /// Two declared slots overlap in the same pass payload.
     OverlappingSlots {
+        /// Identifier of the affected pass.
         pass: PassId,
+        /// First parameter identifier in the comparison.
         first: GraphParameterId,
+        /// Second parameter identifier in the comparison.
         second: GraphParameterId,
     },
 }
@@ -968,7 +1040,10 @@ pub enum GraphBindingError {
     /// A binding name is empty.
     EmptyName,
     /// Two bindings use the same name.
-    DuplicateName { name: String },
+    DuplicateName {
+        /// Name associated with the binding or plane.
+        name: String,
+    },
     /// A byte range was attached to a non-buffer output.
     BufferRangeRequiresBuffer,
 }
@@ -1223,19 +1298,44 @@ pub enum PlaneSetError {
     /// A plane name is empty.
     EmptyName,
     /// A plane name occurs more than once.
-    DuplicateName { name: String },
+    DuplicateName {
+        /// Name associated with the binding or plane.
+        name: String,
+    },
     /// The requested exact plane name is not present.
-    MissingName { name: String },
+    MissingName {
+        /// Name associated with the binding or plane.
+        name: String,
+    },
     /// A texture does not belong to the graph used to construct the set.
-    UnknownTexture { texture: TextureId },
+    UnknownTexture {
+        /// Identifier of the affected texture.
+        texture: TextureId,
+    },
     /// A texture format is not a scalar floating-point plane format.
-    UnsupportedFormat { format: PixelFormat },
+    UnsupportedFormat {
+        /// Pixel format declared by the texture.
+        format: PixelFormat,
+    },
     /// A texture is not two-dimensional.
-    UnsupportedDimension { actual: ResourceDimension },
+    UnsupportedDimension {
+        /// Declared resource dimensionality.
+        actual: ResourceDimension,
+    },
     /// A scalar plane must contain exactly one mip and one array layer.
-    UnsupportedTopology { mip_levels: u32, array_layers: u32 },
+    UnsupportedTopology {
+        /// Number of declared texture mip levels.
+        mip_levels: u32,
+        /// Number of declared texture array layers.
+        array_layers: u32,
+    },
     /// Plane extents do not match.
-    ExtentMismatch { expected: Extent, actual: Extent },
+    ExtentMismatch {
+        /// Required extent.
+        expected: Extent,
+        /// Provided extent.
+        actual: Extent,
+    },
     /// Sets from different graphs cannot be merged.
     DifferentGraphs,
     /// Existing graph output validation rejected the generated bindings.
@@ -1321,25 +1421,52 @@ pub enum OutputBindingError {
     /// A result name is empty.
     EmptyName,
     /// Two result bindings use the same name.
-    DuplicateName { name: String },
+    DuplicateName {
+        /// Name associated with the binding or plane.
+        name: String,
+    },
     /// The selected texture does not belong to the plan's graph.
-    UnknownTexture { texture: TextureId },
+    UnknownTexture {
+        /// Identifier of the affected texture.
+        texture: TextureId,
+    },
     /// The selected buffer does not belong to the plan's graph.
-    UnknownBuffer { buffer: BufferId },
+    UnknownBuffer {
+        /// Identifier of the affected buffer.
+        buffer: BufferId,
+    },
     /// The selected tensor does not belong to the plan's graph.
-    UnknownTensor { tensor: TensorId },
+    UnknownTensor {
+        /// Identifier of the affected tensor.
+        tensor: TensorId,
+    },
     /// The selected texture has no producer and is not external.
-    TextureNotProduced { texture: TextureId },
+    TextureNotProduced {
+        /// Identifier of the affected texture.
+        texture: TextureId,
+    },
     /// The selected buffer has no producer and is not external.
-    BufferNotProduced { buffer: BufferId },
+    BufferNotProduced {
+        /// Identifier of the affected buffer.
+        buffer: BufferId,
+    },
     /// The selected tensor has no producer and is not external.
-    TensorNotProduced { tensor: TensorId },
+    TensorNotProduced {
+        /// Identifier of the affected tensor.
+        tensor: TensorId,
+    },
     /// The selected external pass does not belong to the plan's graph.
-    UnknownExternalPass { pass: PassId },
+    UnknownExternalPass {
+        /// Identifier of the affected pass.
+        pass: PassId,
+    },
     /// The selected external output name and tensor do not match the pass.
     ExternalOutputNotFound {
+        /// Identifier of the affected pass.
         pass: PassId,
+        /// Name associated with the binding or plane.
         name: String,
+        /// Identifier of the affected tensor.
         tensor: TensorId,
     },
 }
@@ -1574,9 +1701,17 @@ impl PointwiseSemantics {
 #[derive(Clone, Debug, PartialEq)]
 pub enum PointwiseEvaluationError {
     /// The operation parameter block is shorter than its semantic ABI requires.
-    ParameterLength { expected: usize, actual: usize },
+    ParameterLength {
+        /// Required parameter payload byte length.
+        expected: usize,
+        /// Provided parameter payload byte length.
+        actual: usize,
+    },
     /// A parameter contains a non-finite value or an invalid divisor.
-    InvalidParameter { operation: PointwiseOperation },
+    InvalidParameter {
+        /// Pointwise operation whose parameters were evaluated.
+        operation: PointwiseOperation,
+    },
 }
 
 impl fmt::Display for PointwiseEvaluationError {
@@ -2024,7 +2159,9 @@ pub enum ProviderPolicy {
     Required(ProviderKind),
     /// Require one provider and one explicit synchronization mechanism.
     RequiredWithSync {
+        /// Provider required by the policy.
         provider: ProviderKind,
+        /// Synchronization mechanism required by the policy.
         sync: SyncMechanism,
     },
     /// Try providers in order and report any fallback at execution time.
@@ -2147,35 +2284,60 @@ pub struct TensorConversionExecution {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum TensorConversionExecutionError {
     /// The conversion references a resource that is not declared by the plan.
-    UnknownTexture { texture: TextureId },
+    UnknownTexture {
+        /// Identifier of the affected texture.
+        texture: TextureId,
+    },
     /// The conversion references a tensor that is not declared by the plan.
-    UnknownTensor { tensor: TensorId },
+    UnknownTensor {
+        /// Identifier of the affected tensor.
+        tensor: TensorId,
+    },
     /// Only two-dimensional packed images are supported by this conversion slice.
     UnsupportedTextureDimension {
+        /// Identifier of the affected texture.
         texture: TextureId,
+        /// Declared resource dimensionality.
         actual: ResourceDimension,
     },
     /// The image format is outside the packed RGBA conversion contract.
     UnsupportedTextureFormat {
+        /// Identifier of the affected texture.
         texture: TextureId,
+        /// Pixel format declared by the texture.
         format: PixelFormat,
     },
     /// The tensor descriptor is outside the static contiguous F32 contract.
     InvalidTensorDescriptor(TensorDescriptorError),
     /// The tensor layout does not expose a four-channel image extent.
-    UnsupportedTensorLayout { layout: TensorLayout },
+    UnsupportedTensorLayout {
+        /// Declared tensor layout.
+        layout: TensorLayout,
+    },
     /// The tensor shape does not describe four image channels.
-    UnsupportedChannelCount { channels: usize },
+    UnsupportedChannelCount {
+        /// Number of channels described by the tensor shape.
+        channels: usize,
+    },
     /// The image extent and tensor extent disagree.
-    ExtentMismatch { image: Extent, tensor: Extent },
+    ExtentMismatch {
+        /// Extent of the image resource.
+        image: Extent,
+        /// Extent represented by the tensor shape.
+        tensor: Extent,
+    },
     /// The texture usage does not support the declared conversion direction.
     MissingTextureUsage {
+        /// Identifier of the affected texture.
         texture: TextureId,
+        /// Resource usage required by the operation.
         required: TextureUsage,
     },
     /// The copy counts do not match the declared direction.
     InvalidPlacement {
+        /// Conversion direction.
         kind: TensorConversionKind,
+        /// Placement declared for the tensor conversion.
         placement: TensorConversionPlacement,
     },
 }
@@ -2357,28 +2519,49 @@ pub struct AllocationAliasDecision {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum AllocationAliasError {
     /// A resource does not belong to the allocation plan.
-    UnknownResource { resource: AllocationResource },
+    UnknownResource {
+        /// Logical allocation resource involved in the decision.
+        resource: AllocationResource,
+    },
     /// A resource cannot alias itself.
-    SameResource { resource: AllocationResource },
+    SameResource {
+        /// Logical allocation resource involved in the decision.
+        resource: AllocationResource,
+    },
     /// External resources are owned by the caller and cannot be transiently reused.
-    ExternalResource { resource: AllocationResource },
+    ExternalResource {
+        /// Logical allocation resource involved in the decision.
+        resource: AllocationResource,
+    },
     /// Persistent history resources cannot alias transient resources.
-    HistoryResource { resource: AllocationResource },
+    HistoryResource {
+        /// Logical allocation resource involved in the decision.
+        resource: AllocationResource,
+    },
     /// A declared resource is never used by an executable step.
-    UnusedResource { resource: AllocationResource },
+    UnusedResource {
+        /// Logical allocation resource involved in the decision.
+        resource: AllocationResource,
+    },
     /// Resource lifetimes overlap in the canonical execution order.
     OverlappingLifetimes {
+        /// First logical allocation resource in the comparison.
         first: AllocationResource,
+        /// Second logical allocation resource in the comparison.
         second: AllocationResource,
     },
     /// Descriptors or resource kinds are not physically compatible.
     IncompatibleDescriptors {
+        /// First logical allocation resource in the comparison.
         first: AllocationResource,
+        /// Second logical allocation resource in the comparison.
         second: AllocationResource,
     },
     /// The planner did not assign both resources to the same logical slot.
     DifferentSlots {
+        /// First logical allocation resource in the comparison.
         first: AllocationResource,
+        /// Second logical allocation resource in the comparison.
         second: AllocationResource,
     },
 }
@@ -2510,9 +2693,15 @@ pub enum KnownPayloadEstimateError {
     /// One texture descriptor's packed texel payload exceeds the `u64` domain.
     TextureSizeOverflow,
     /// A pinned output texture does not belong to this render plan.
-    UnknownPinnedTexture { texture: TextureId },
+    UnknownPinnedTexture {
+        /// Identifier of the affected texture.
+        texture: TextureId,
+    },
     /// A runtime-repeat pass does not belong to this render plan.
-    UnknownRuntimeRepeatPass { pass: PassId },
+    UnknownRuntimeRepeatPass {
+        /// Identifier of the affected pass.
+        pass: PassId,
+    },
     /// Aligned uniform parameter payload exceeds the `u64` domain.
     UniformSizeOverflow,
     /// The sum of otherwise representable descriptor payloads exceeds the `u64` domain.
@@ -5072,55 +5261,115 @@ impl FusionExplanation {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum PointwiseFusionError {
     /// A requested pass identity is not present in this plan.
-    UnknownPass { pass: PassId },
+    UnknownPass {
+        /// Identifier of the affected pass.
+        pass: PassId,
+    },
     /// The pass identities are not adjacent in execution order.
-    NonAdjacent { first: PassId, second: PassId },
+    NonAdjacent {
+        /// First pass identifier in the comparison.
+        first: PassId,
+        /// Second pass identifier in the comparison.
+        second: PassId,
+    },
     /// The pass is not a single-input/single-output compute pass.
-    NotPointwise { pass: PassId },
+    NotPointwise {
+        /// Identifier of the affected pass.
+        pass: PassId,
+    },
     /// The shader has no registered semantic contract.
-    MissingSemantics { pass: PassId, shader: ShaderId },
+    MissingSemantics {
+        /// Identifier of the affected pass.
+        pass: PassId,
+        /// Logical shader identifier.
+        shader: ShaderId,
+    },
     /// The registered semantic contract contains a barrier or side effect.
-    Barrier { pass: PassId, shader: ShaderId },
+    Barrier {
+        /// Identifier of the affected pass.
+        pass: PassId,
+        /// Logical shader identifier.
+        shader: ShaderId,
+    },
     /// The operation reads auxiliary resources that the fused ABI cannot preserve.
-    AuxiliaryResources { pass: PassId, shader: ShaderId },
+    AuxiliaryResources {
+        /// Identifier of the affected pass.
+        pass: PassId,
+        /// Logical shader identifier.
+        shader: ShaderId,
+    },
     /// The operation declares an invalid channel mask.
-    InvalidChannels { pass: PassId, shader: ShaderId },
+    InvalidChannels {
+        /// Identifier of the affected pass.
+        pass: PassId,
+        /// Logical shader identifier.
+        shader: ShaderId,
+    },
     /// Adjacent operations disagree about the alpha contract.
     AlphaBehaviorMismatch {
+        /// First pass identifier in the comparison.
         first: PassId,
+        /// Second pass identifier in the comparison.
         second: PassId,
+        /// Alpha behavior declared by the first pass.
         first_behavior: PointwiseAlphaBehavior,
+        /// Alpha behavior declared by the second pass.
         second_behavior: PointwiseAlphaBehavior,
     },
     /// The operation chain changes numeric domain.
     NumericDomainMismatch {
+        /// First pass identifier in the comparison.
         first: PassId,
+        /// Second pass identifier in the comparison.
         second: PassId,
+        /// Numeric domain declared by the first pass.
         first_domain: PointwiseNumericDomain,
+        /// Numeric domain declared by the second pass.
         second_domain: PointwiseNumericDomain,
     },
     /// The operation chain changes arithmetic precision.
     PrecisionMismatch {
+        /// First pass identifier in the comparison.
         first: PassId,
+        /// Second pass identifier in the comparison.
         second: PassId,
+        /// Arithmetic precision declared by the first pass.
         first_precision: PointwisePrecision,
+        /// Arithmetic precision declared by the second pass.
         second_precision: PointwisePrecision,
     },
     /// The connected resources use different pixel formats.
     FormatMismatch {
+        /// First pass identifier in the comparison.
         first: PassId,
+        /// Second pass identifier in the comparison.
         second: PassId,
+        /// Pixel format associated with the first pass.
         first_format: PixelFormat,
+        /// Pixel format associated with the second pass.
         second_format: PixelFormat,
     },
     /// The first pass output is not the second pass input.
-    ResourceMismatch { first: PassId, second: PassId },
+    ResourceMismatch {
+        /// First pass identifier in the comparison.
+        first: PassId,
+        /// Second pass identifier in the comparison.
+        second: PassId,
+    },
     /// The adjacent passes dispatch different workgroup shapes.
-    WorkgroupMismatch { first: PassId, second: PassId },
+    WorkgroupMismatch {
+        /// First pass identifier in the comparison.
+        first: PassId,
+        /// Second pass identifier in the comparison.
+        second: PassId,
+    },
     /// The declared parameter ABI does not match the supplied payload.
     ParameterLength {
+        /// Identifier of the affected pass.
         pass: PassId,
+        /// Required parameter payload byte length.
         expected: usize,
+        /// Provided parameter payload byte length.
         actual: usize,
     },
 }
@@ -5475,9 +5724,15 @@ pub enum ExecutionSelection {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum ExecutionSelectionError {
     /// The selected output is not part of the render plan.
-    UnknownTexture { texture: TextureId },
+    UnknownTexture {
+        /// Identifier of the affected texture.
+        texture: TextureId,
+    },
     /// The descriptor cannot provide a checked packed-size estimate.
-    UnknownTextureSize { texture: TextureId },
+    UnknownTextureSize {
+        /// Identifier of the affected texture.
+        texture: TextureId,
+    },
     /// The plan cannot be lowered into the requested tile ABI.
     TileLowering(TileLoweringError),
 }
@@ -5526,7 +5781,10 @@ pub struct TileExecutionPlan {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum TilePassCompatibility {
     /// A pass reads and writes one pixel independently of neighboring pixels.
-    Pointwise { workgroup_size: [u32; 3] },
+    Pointwise {
+        /// Number of threads per workgroup along each axis.
+        workgroup_size: [u32; 3],
+    },
     /// A pass reads a bounded neighborhood around each output pixel.
     HaloAware {
         /// Threads per tile workgroup.
@@ -5624,25 +5882,65 @@ pub enum TilePassRejection {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum TilePlanError {
     /// The schedule refers to an output that is not part of the render plan.
-    UnknownOutput { texture: TextureId },
+    UnknownOutput {
+        /// Identifier of the affected texture.
+        texture: TextureId,
+    },
     /// The schedule was built for a different number of plan passes.
-    PassCountMismatch { expected: usize, actual: usize },
+    PassCountMismatch {
+        /// Required number of plan passes.
+        expected: usize,
+        /// Provided number of plan passes.
+        actual: usize,
+    },
     /// A tile pass refers to a pass outside the render plan.
-    UnknownPass { pass_index: usize },
+    UnknownPass {
+        /// Zero-based index of the pass in the render plan.
+        pass_index: usize,
+    },
     /// A tile pass points at a pass that cannot be dispatched independently.
-    NonTileablePass { pass_index: usize },
+    NonTileablePass {
+        /// Zero-based index of the pass in the render plan.
+        pass_index: usize,
+    },
     /// The schedule contains an unexpected number of explicit dispatches.
-    DispatchCountMismatch { expected: usize, actual: usize },
+    DispatchCountMismatch {
+        /// Required number of dispatches.
+        expected: usize,
+        /// Provided number of dispatches.
+        actual: usize,
+    },
     /// A dispatch refers to a window outside the selected window list.
-    TileIndexOutOfRange { dispatch: usize, tile_index: usize },
+    TileIndexOutOfRange {
+        /// Zero-based index of the dispatch in the tile schedule.
+        dispatch: usize,
+        /// Index of the tile window in the selected window list.
+        tile_index: usize,
+    },
     /// A window does not match the grid's canonical core, source, or padding.
-    WindowMismatch { dispatch: usize, tile_index: usize },
+    WindowMismatch {
+        /// Zero-based index of the dispatch in the tile schedule.
+        dispatch: usize,
+        /// Index of the tile window in the selected window list.
+        tile_index: usize,
+    },
     /// A dispatch does not use the pass compatibility class declared by lowering.
-    CompatibilityMismatch { dispatch: usize, pass_index: usize },
+    CompatibilityMismatch {
+        /// Zero-based index of the dispatch in the tile schedule.
+        dispatch: usize,
+        /// Zero-based index of the pass in the render plan.
+        pass_index: usize,
+    },
     /// A dispatch does not use the schedule's explicit border policy.
-    BorderPolicyMismatch { dispatch: usize },
+    BorderPolicyMismatch {
+        /// Zero-based index of the dispatch in the tile schedule.
+        dispatch: usize,
+    },
     /// A dispatch does not use the ABI workgroup dimensions derived from its core.
-    WorkgroupsMismatch { dispatch: usize },
+    WorkgroupsMismatch {
+        /// Zero-based index of the dispatch in the tile schedule.
+        dispatch: usize,
+    },
     /// A halo-aware pass was lowered with insufficient source overlap.
     InsufficientHalo {
         /// Zero-based pass index in the render plan.
@@ -5653,7 +5951,10 @@ pub enum TilePlanError {
         actual: u32,
     },
     /// Dispatches are not ordered pass-major and row-major.
-    NonDeterministicOrder { dispatch: usize },
+    NonDeterministicOrder {
+        /// Zero-based index of the dispatch in the tile schedule.
+        dispatch: usize,
+    },
 }
 
 impl fmt::Display for TilePlanError {
@@ -5960,9 +6261,17 @@ impl TileExecutionPlan {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum TileLoweringError {
     /// The requested output does not belong to the plan.
-    UnknownTexture { texture: TextureId },
+    UnknownTexture {
+        /// Identifier of the affected texture.
+        texture: TextureId,
+    },
     /// The tile grid and logical resource describe different extents.
-    ExtentMismatch { expected: Extent, actual: Extent },
+    ExtentMismatch {
+        /// Required extent.
+        expected: Extent,
+        /// Provided extent.
+        actual: Extent,
+    },
     /// The tile grid rejected the requested ROI.
     Grid(TileGridError),
     /// A pass in the plan has no safe tile lowering.
@@ -7920,91 +8229,191 @@ pub enum GraphError {
     /// The graph cannot prove a physical external-memory contract without a provider adapter.
     ZeroCopy(ZeroCopyError),
     /// A pass references a resource that is not declared in this graph.
-    UnknownTexture { texture: TextureId },
+    UnknownTexture {
+        /// Identifier of the affected texture.
+        texture: TextureId,
+    },
     /// A pass references a buffer that is not declared in this graph.
-    UnknownBuffer { buffer: BufferId },
+    UnknownBuffer {
+        /// Identifier of the affected buffer.
+        buffer: BufferId,
+    },
     /// A pass references a tensor that is not declared in this graph.
-    UnknownTensor { tensor: TensorId },
+    UnknownTensor {
+        /// Identifier of the affected tensor.
+        tensor: TensorId,
+    },
     /// A tensor resource needs a non-empty diagnostic label.
     EmptyTensorLabel,
     /// A conversion pass needs a non-empty diagnostic label.
     EmptyTensorConversionLabel,
     /// A conversion pass must use the copy direction declared by its kind.
-    InvalidTensorConversionPlacement { label: String },
+    InvalidTensorConversionPlacement {
+        /// Label associated with the affected operation or pass.
+        label: String,
+    },
     /// A conversion pass does not satisfy the executable image/tensor contract.
     InvalidTensorConversion(TensorConversionExecutionError),
     /// An external inference pass needs a non-empty diagnostic label.
     EmptyExternalPassLabel,
     /// An external inference pass has no stable operation or runtime ABI identity.
-    InvalidExternalOperation { label: String },
+    InvalidExternalOperation {
+        /// Label associated with the affected operation or pass.
+        label: String,
+    },
     /// An external inference pass must bind at least one input tensor.
-    MissingExternalInputs { label: String },
+    MissingExternalInputs {
+        /// Label associated with the affected operation or pass.
+        label: String,
+    },
     /// An external inference pass must bind at least one output tensor.
-    MissingExternalOutputs { label: String },
+    MissingExternalOutputs {
+        /// Label associated with the affected operation or pass.
+        label: String,
+    },
     /// A preferred provider policy has no candidates.
-    EmptyPreferredProviders { label: String },
+    EmptyPreferredProviders {
+        /// Label associated with the affected operation or pass.
+        label: String,
+    },
     /// An external inference binding name is empty.
-    EmptyExternalBindingName { label: String },
+    EmptyExternalBindingName {
+        /// Label associated with the affected operation or pass.
+        label: String,
+    },
     /// Two external input/output bindings use the same name.
-    DuplicateExternalBindingName { label: String, name: String },
+    DuplicateExternalBindingName {
+        /// Label associated with the affected operation or pass.
+        label: String,
+        /// Name associated with the binding or plane.
+        name: String,
+    },
     /// An external operation binding does not match its graph tensor descriptor.
-    ExternalTensorDescriptorMismatch { label: String, tensor: TensorId },
+    ExternalTensorDescriptorMismatch {
+        /// Label associated with the affected operation or pass.
+        label: String,
+        /// Identifier of the affected tensor.
+        tensor: TensorId,
+    },
     /// A tensor is bound more than once by an external pass.
-    ExternalTensorAlias { label: String, tensor: TensorId },
+    ExternalTensorAlias {
+        /// Label associated with the affected operation or pass.
+        label: String,
+        /// Identifier of the affected tensor.
+        tensor: TensorId,
+    },
     /// A compute pass has a zero workgroup dimension.
-    ZeroDispatch { label: String },
+    ZeroDispatch {
+        /// Label associated with the affected operation or pass.
+        label: String,
+    },
     /// The byte offset of an indirect dispatch record is not four-byte aligned.
-    MisalignedIndirectDispatch { label: String, offset: u64 },
+    MisalignedIndirectDispatch {
+        /// Label associated with the affected operation or pass.
+        label: String,
+        /// Byte offset of the indirect dispatch record.
+        offset: u64,
+    },
     /// The 12-byte indirect dispatch record is outside its buffer declaration.
     IndirectDispatchOutOfRange {
+        /// Label associated with the affected operation or pass.
         label: String,
+        /// Identifier of the affected buffer.
         buffer: BufferId,
+        /// Byte offset of the indirect dispatch record.
         offset: u64,
+        /// Size of the declared indirect-dispatch buffer in bytes.
         size: u64,
     },
     /// A mixed pass supports at most one input and one output texture.
-    MixedTextureArity { label: String },
+    MixedTextureArity {
+        /// Label associated with the affected operation or pass.
+        label: String,
+    },
     /// Mixed storage bindings must start at slot 2 and remain contiguous.
-    NonSequentialBindingSlot { label: String },
+    NonSequentialBindingSlot {
+        /// Label associated with the affected operation or pass.
+        label: String,
+    },
     /// A pass declares a resource as both read and write.
-    ReadWriteAlias { label: String },
+    ReadWriteAlias {
+        /// Label associated with the affected operation or pass.
+        label: String,
+    },
     /// A pass reads a resource before any pass writes it.
-    ReadBeforeWrite { texture: TextureId },
+    ReadBeforeWrite {
+        /// Identifier of the affected texture.
+        texture: TextureId,
+    },
     /// A pass reads a buffer before any pass writes it.
-    ReadBeforeWriteBuffer { buffer: BufferId },
+    ReadBeforeWriteBuffer {
+        /// Identifier of the affected buffer.
+        buffer: BufferId,
+    },
     /// An external operation reads a tensor before any operation writes it.
-    ReadBeforeWriteTensor { tensor: TensorId },
+    ReadBeforeWriteTensor {
+        /// Identifier of the affected tensor.
+        tensor: TensorId,
+    },
     /// A buffer pass declares the same buffer as read and write.
-    ReadWriteBufferAlias { label: String },
+    ReadWriteBufferAlias {
+        /// Label associated with the affected operation or pass.
+        label: String,
+    },
     /// A storage buffer does not declare the required usage.
     MissingBufferUsage {
+        /// Identifier of the affected buffer.
         buffer: BufferId,
+        /// Resource usage required by the operation.
         required: BufferUsage,
     },
     /// A buffer binding range is outside its declaration.
     InvalidBufferRange(BufferRangeError),
     /// Two buffer bindings use the same shader slot.
-    DuplicateBindingSlot { label: String, slot: u32 },
+    DuplicateBindingSlot {
+        /// Label associated with the affected operation or pass.
+        label: String,
+        /// Shader binding slot.
+        slot: u32,
+    },
     /// A binding access mode is not represented in the pass read/write sets.
     BindingAccessMismatch {
+        /// Label associated with the affected operation or pass.
         label: String,
+        /// Identifier of the affected buffer.
         buffer: BufferId,
+        /// Declared access mode for the buffer binding.
         access: Access,
     },
     /// A buffer upload exceeds the host address space.
-    BufferUploadTooLarge { buffer: BufferId },
+    BufferUploadTooLarge {
+        /// Identifier of the affected buffer.
+        buffer: BufferId,
+    },
     /// A buffer upload has a different length than its declaration.
     BufferUploadLength {
+        /// Identifier of the affected buffer.
         buffer: BufferId,
+        /// Required buffer upload byte length.
         expected: usize,
+        /// Provided buffer upload byte length.
         actual: usize,
     },
     /// A persistent history resource is read-only inside a graph.
-    HistoryWrite { texture: TextureId },
+    HistoryWrite {
+        /// Identifier of the affected texture.
+        texture: TextureId,
+    },
     /// A graph operation requires a texture format that the resource does not provide.
-    UnsupportedTextureFormat { texture: TextureId },
+    UnsupportedTextureFormat {
+        /// Identifier of the affected texture.
+        texture: TextureId,
+    },
     /// An upload size cannot be represented by the host allocation type.
-    UploadTooLarge { texture: TextureId },
+    UploadTooLarge {
+        /// Identifier of the affected texture.
+        texture: TextureId,
+    },
     /// An upload does not match the declared resource size.
     UploadLength {
         /// Destination texture.
@@ -8031,27 +8440,51 @@ pub enum GraphError {
     /// A runtime repeat region has invalid pass identities, bounds, or status range.
     InvalidRuntimeRepeatRegion,
     /// A logical shader ID was registered with two different sources.
-    ShaderSourceConflict { shader: ShaderId },
+    ShaderSourceConflict {
+        /// Logical shader identifier.
+        shader: ShaderId,
+    },
     /// A logical shader ID was registered with conflicting pointwise semantics.
-    PointwiseSemanticsConflict { shader: ShaderId },
+    PointwiseSemanticsConflict {
+        /// Logical shader identifier.
+        shader: ShaderId,
+    },
     /// A validated plan does not contain an upload for the requested texture.
-    MissingUpload { texture: TextureId },
+    MissingUpload {
+        /// Identifier of the affected texture.
+        texture: TextureId,
+    },
     /// No logical output was supplied to the multi-output optimizer.
     EmptyOutputSelection,
     /// A transient buffer output has no upload or compute pass producing its contents.
-    BufferOutputNotProduced { buffer: BufferId },
+    BufferOutputNotProduced {
+        /// Identifier of the affected buffer.
+        buffer: BufferId,
+    },
     /// An external output refers to a pass outside this plan.
-    UnknownExternalPass { pass: PassId },
+    UnknownExternalPass {
+        /// Identifier of the affected pass.
+        pass: PassId,
+    },
     /// An external output name/tensor pair is not declared by its pass.
     ExternalOutputNotFound {
+        /// Identifier of the affected pass.
         pass: PassId,
+        /// Name associated with the binding or plane.
         name: String,
+        /// Identifier of the affected tensor.
         tensor: TensorId,
     },
     /// A transient output has no upload or compute pass producing its contents.
-    OutputNotProduced { texture: TextureId },
+    OutputNotProduced {
+        /// Identifier of the affected texture.
+        texture: TextureId,
+    },
     /// A transient tensor output has no external operation producing its contents.
-    TensorOutputNotProduced { tensor: TensorId },
+    TensorOutputNotProduced {
+        /// Identifier of the affected tensor.
+        tensor: TensorId,
+    },
     /// Pass dependencies form a cycle and cannot be scheduled.
     DependencyCycle,
 }
@@ -8489,19 +8922,44 @@ pub enum ExternalExecutionState {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum SegmentedEvent {
     /// A contiguous GPU segment completed submission.
-    GpuSubmitted { segment: usize },
+    GpuSubmitted {
+        /// Index of the submitted GPU segment.
+        segment: usize,
+    },
     /// A boundary readback became available.
-    StagingReadback { label: String },
+    StagingReadback {
+        /// Label associated with the affected operation or pass.
+        label: String,
+    },
     /// The external executor was invoked.
-    ExternalInvoked { label: String },
+    ExternalInvoked {
+        /// Label associated with the affected operation or pass.
+        label: String,
+    },
     /// External outputs were made available to the next GPU segment.
-    StagingUpload { label: String },
+    StagingUpload {
+        /// Label associated with the affected operation or pass.
+        label: String,
+    },
     /// All resources retained for an external pass were released.
-    ResourcesRetired { label: String },
+    ResourcesRetired {
+        /// Label associated with the affected operation or pass.
+        label: String,
+    },
     /// A tensor was copied from a completed GPU segment into host memory.
-    TensorReadback { tensor: TensorId, bytes: usize },
+    TensorReadback {
+        /// Identifier of the affected tensor.
+        tensor: TensorId,
+        /// Number of transferred tensor bytes.
+        bytes: usize,
+    },
     /// A host tensor was made available to a following GPU segment.
-    TensorUpload { tensor: TensorId, bytes: usize },
+    TensorUpload {
+        /// Identifier of the affected tensor.
+        tensor: TensorId,
+        /// Number of transferred tensor bytes.
+        bytes: usize,
+    },
 }
 
 /// Report returned by a completed or failed segmented execution.

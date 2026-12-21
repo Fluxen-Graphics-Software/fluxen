@@ -79,6 +79,10 @@ fn saturating_add(counter: &AtomicU64, value: u64, overflowed: &AtomicBool) {
     }
 }
 
+/// Wraps a scratch stream and counts bytes successfully read and written through it.
+///
+/// Counters are shared with the supplied [`ScratchIoByteCounts`]; a failed transfer does not
+/// increment the corresponding total. Counter overflow saturates and is reported separately.
 pub struct CountedScratchIo<T> {
     inner: T,
     counts: ScratchIoByteCounts,

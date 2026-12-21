@@ -15,12 +15,18 @@ pub enum TrackingError {
     InvalidMaximumCentroidDistance(f64),
     /// Label grids cannot be associated pixel-for-pixel.
     ExtentMismatch {
+        /// Width and height of the first frame, required for all frames.
         expected: [u32; 2],
+        /// Width and height of the supplied frame.
         actual: [u32; 2],
+        /// Zero-based index of the frame that failed validation.
         frame_index: usize,
     },
     /// A supplied region table does not describe exactly the labels in its frame.
-    RegionTableMismatch { frame_index: usize },
+    RegionTableMismatch {
+        /// Zero-based index of the frame with mismatched regions.
+        frame_index: usize,
+    },
     /// More tracks than a non-zero `u32` identifier can represent were requested.
     TrackIdOverflow,
 }

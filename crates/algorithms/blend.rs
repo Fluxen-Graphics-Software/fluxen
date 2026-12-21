@@ -215,7 +215,12 @@ pub enum BlendError {
     /// Image dimensions overflowed the host allocation calculation.
     ImageTooLarge,
     /// An input does not match the declared RGBA8 dimensions.
-    InputLength { expected: usize, actual: usize },
+    InputLength {
+        /// Required input length in bytes.
+        expected: usize,
+        /// Actual input length in bytes.
+        actual: usize,
+    },
 }
 
 impl std::fmt::Display for BlendError {

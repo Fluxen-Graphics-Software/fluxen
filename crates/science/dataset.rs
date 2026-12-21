@@ -5,17 +5,42 @@ use fluxen_core::scientific::{AxisSet, AxisType, PhysicalCalibration, ScalarType
 /// Errors returned by the logical scientific dataset contracts.
 #[derive(Clone, Debug, PartialEq)]
 pub enum DatasetError {
+    /// The dataset is missing an X or Y axis.
     MissingSpatialAxis,
+    /// Axes do not follow canonical `T,C,Z,Y,X` order.
     InvalidAxisOrder,
+    /// Calibration contains an invalid origin or spacing.
     InvalidCalibration,
+    /// At least one chunk dimension is zero.
     EmptyChunkShape,
-    InvalidChunkCoordinate { coord: ChunkCoord },
+    /// A chunk coordinate lies outside the dataset.
+    InvalidChunkCoordinate {
+        /// Chunk coordinate rejected by the dataset.
+        coord: ChunkCoord,
+    },
+    /// Dataset geometry or storage arithmetic overflowed.
     ArithmeticOverflow,
-    ChunkByteLength { expected: usize, actual: usize },
+    /// Chunk bytes do not match the declared chunk geometry.
+    ChunkByteLength {
+        /// Required chunk size in bytes.
+        expected: usize,
+        /// Number of bytes supplied.
+        actual: usize,
+    },
+    /// A chunk request does not match its coordinate.
     ChunkCoordinateMismatch,
+    /// Spatial bounds are empty.
     EmptySpatialBounds,
-    LabelLengthMismatch { expected: usize, actual: usize },
+    /// Label count does not match the tile geometry.
+    LabelLengthMismatch {
+        /// Required number of labels.
+        expected: usize,
+        /// Number of labels supplied.
+        actual: usize,
+    },
+    /// A label uses the reserved maximum value.
     InvalidLabel,
+    /// The scheduler resident-chunk capacity is zero.
     InvalidSchedulerConfig,
 }
 
@@ -305,7 +330,9 @@ impl Iterator for ChunkIter {
 /// Scheduler configuration for bounded chunk residency and look-ahead.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct SchedulerConfig {
+    /// Maximum number of chunk coordinates retained as resident.
     pub max_resident_chunks: usize,
+    /// Number of future requests considered for prefetch.
     pub prefetch_distance: usize,
 }
 
@@ -322,11 +349,17 @@ impl SchedulerConfig {
 /// Observable scheduler counters for host or backend telemetry.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct SchedulerMetrics {
+    /// Number of direct chunk requests admitted, excluding prefetch admissions.
     pub requested: u64,
+    /// Number of prefetch admissions.
     pub prefetched: u64,
+    /// Number of admissions already present in the resident set.
     pub cache_hits: u64,
+    /// Number of admissions absent from the resident set.
     pub cache_misses: u64,
+    /// Number of resident coordinates evicted.
     pub evicted: u64,
+    /// Largest number of simultaneously resident chunk coordinates.
     pub peak_resident: usize,
 }
 
@@ -522,9 +555,13 @@ impl ChunkWriter for InMemoryDataset {
 /// Half-open 2D bounds used by spatial tiles and label stitching.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub struct SpatialBounds {
+    /// Left edge of the bounds in global pixel coordinates.
     pub x: u32,
+    /// Top edge of the bounds in global pixel coordinates.
     pub y: u32,
+    /// Width of the bounds in pixels.
     pub width: u32,
+    /// Height of the bounds in pixels.
     pub height: u32,
 }
 
@@ -622,9 +659,13 @@ impl LabelTile {
 /// Metrics from deterministic cross-tile label reconciliation.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct LabelStitchMetrics {
+    /// Number of input tiles.
     pub input_tiles: usize,
+    /// Number of canonical output components.
     pub output_components: usize,
+    /// Number of successful label-pair union operations.
     pub merged_label_pairs: usize,
+    /// Number of foreground pixel contributions to already occupied global positions.
     pub overlap_pixels: usize,
 }
 

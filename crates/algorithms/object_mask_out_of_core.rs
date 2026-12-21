@@ -67,7 +67,12 @@ pub enum ObjectMarkerOutOfCoreMaskError {
     /// Pixel count exceeds the nonzero u32 Object Marker label domain.
     ExtentOverflow,
     /// Cleanup radius exceeds the supported morphology radius.
-    InvalidCleanupRadius { radius: u32, maximum: u32 },
+    InvalidCleanupRadius {
+        /// Requested radius in pixels.
+        radius: u32,
+        /// Largest supported value.
+        maximum: u32,
+    },
     /// Checked payload arithmetic overflowed.
     SizeOverflow,
     /// Caller quota is smaller than the planned peak payload.
@@ -84,7 +89,12 @@ pub enum ObjectMarkerOutOfCoreMaskError {
     /// Temporary-file creation, access, or cleanup failed.
     ScratchIo(io::Error),
     /// A source page failed to load.
-    SourceIo { page_index: u64, source: io::Error },
+    SourceIo {
+        /// Index of the source page that failed to load.
+        page_index: u64,
+        /// Underlying I/O error.
+        source: io::Error,
+    },
     /// A source reported fewer or more initialized bytes than requested.
     IncompletePage {
         /// Source page index.
@@ -116,6 +126,7 @@ pub enum ObjectMarkerOutOfCoreMaskError {
     },
     /// Cancellation was observed during the named phase.
     Cancelled {
+        /// Processing phase in which the operation failed or was cancelled.
         phase: ObjectMarkerOutOfCoreMaskPhase,
     },
     /// A page buffer could not be allocated.

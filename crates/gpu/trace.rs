@@ -26,9 +26,17 @@ const TRACE_FORMATS: &[PixelFormat] = &[
 #[derive(Clone, Debug, PartialEq)]
 pub enum TraceEvent {
     /// A frame encoder was created.
-    BeginFrame { index: u64 },
+    BeginFrame {
+        /// Frame index.
+        index: u64,
+    },
     /// A plan pass was encoded.
-    EncodePass { kind: &'static str, label: String },
+    EncodePass {
+        /// Kind of encoded pass.
+        kind: &'static str,
+        /// Label associated with the affected operation or pass.
+        label: String,
+    },
     /// A compute dispatch reads its workgroup counts from a validated logical buffer range.
     EncodeIndirectDispatch {
         /// Pass label associated with the indirect dispatch.
@@ -76,7 +84,10 @@ pub enum TraceEvent {
         workgroups: [u32; 3],
     },
     /// A frame encoder was submitted.
-    Submit { index: u64 },
+    Submit {
+        /// Frame index.
+        index: u64,
+    },
 }
 
 /// A deterministic backend used to validate generic executor contracts without a GPU.

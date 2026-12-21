@@ -8,21 +8,35 @@ pub enum RegistrationError {
     /// A scalar image has an empty extent.
     EmptyExtent,
     /// Image storage length does not match its declared extent.
-    LengthMismatch { expected: usize, actual: usize },
+    LengthMismatch {
+        /// Required number of scalar samples.
+        expected: usize,
+        /// Number of scalar samples supplied.
+        actual: usize,
+    },
     /// A scalar sample is non-finite.
     NonFiniteSample,
     /// Images have different extents.
     ExtentMismatch {
+        /// Width and height of the reference image.
         reference: [u32; 2],
+        /// Width and height of the moving image.
         moving: [u32; 2],
     },
     /// A physical space contains invalid spacing or origin values.
     InvalidSpace,
     /// Registration needs matching physical units.
-    UnitMismatch { reference: Unit, moving: Unit },
+    UnitMismatch {
+        /// Physical unit of the reference image.
+        reference: Unit,
+        /// Physical unit of the moving image.
+        moving: Unit,
+    },
     /// This integer-grid reference requires equal pixel spacing.
     SpacingMismatch {
+        /// Reference image spacing in `[x, y]` order.
         reference: [f64; 2],
+        /// Moving image spacing in `[x, y]` order.
         moving: [f64; 2],
     },
     /// Normalized correlation needs at least two overlapping samples.

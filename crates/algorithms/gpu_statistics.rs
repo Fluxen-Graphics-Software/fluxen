@@ -136,11 +136,19 @@ impl AutoLevelsGpuConfig {
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum StatisticsGpuError {
     /// The first GPU statistics implementation is exact for RGBA8 only.
-    UnsupportedFormat { format: PixelFormat },
+    UnsupportedFormat {
+        /// Pixel format of the input texture.
+        format: PixelFormat,
+    },
     /// The image extent is zero or cannot be represented by the dispatch contract.
     InvalidExtent,
     /// Percentiles are not finite, ordered, or inside `[0, 1]`.
-    InvalidPercentiles { low: f32, high: f32 },
+    InvalidPercentiles {
+        /// Lower percentile supplied to the operation.
+        low: f32,
+        /// Upper percentile supplied to the operation.
+        high: f32,
+    },
 }
 
 impl std::fmt::Display for StatisticsGpuError {
@@ -170,14 +178,24 @@ pub enum StatisticsGraphError {
     /// The graph operation failed validation or could not be recorded.
     Graph(GraphError),
     /// The graph input is not a 2D texture.
-    UnsupportedInputDimension { actual: ResourceDimension },
+    UnsupportedInputDimension {
+        /// Resource dimension of the supplied input.
+        actual: ResourceDimension,
+    },
     /// The graph input descriptor cannot produce a GPU statistics plan.
     Plan(StatisticsGpuError),
     /// The graph input does not match the validated operation extent.
-    InputExtentMismatch { expected: Extent, actual: Extent },
+    InputExtentMismatch {
+        /// Extent required by the validated plan.
+        expected: Extent,
+        /// Extent of the supplied input.
+        actual: Extent,
+    },
     /// The graph input does not match the validated operation format.
     InputFormatMismatch {
+        /// Pixel format required by the validated plan.
         expected: PixelFormat,
+        /// Pixel format of the supplied input.
         actual: PixelFormat,
     },
 }
@@ -716,15 +734,21 @@ impl GpuStatisticsGraphBuilder {
     }
 }
 
+/// WGSL stage that initializes partial histogram storage before accumulation.
 pub const GPU_STATISTICS_CLEAR_HISTOGRAM_WGSL: &str =
     include_str!("shaders/gpu_statistics_clear_histogram.wgsl");
+/// WGSL stage that accumulates partial histogram bins from image samples.
 pub const GPU_STATISTICS_BUILD_HISTOGRAM_WGSL: &str =
     include_str!("shaders/gpu_statistics_build_histogram.wgsl");
+/// WGSL stage that reduces partial histogram bins into the final histogram.
 pub const GPU_STATISTICS_REDUCE_HISTOGRAM_WGSL: &str =
     include_str!("shaders/gpu_statistics_reduce_histogram.wgsl");
+/// WGSL stage that builds an auto-levels lookup table from a histogram.
 pub const GPU_STATISTICS_BUILD_LUT_WGSL: &str =
     include_str!("shaders/gpu_statistics_build_lut.wgsl");
+/// WGSL stage that applies the generated lookup table to an image.
 pub const GPU_STATISTICS_APPLY_LUT_WGSL: &str =
     include_str!("shaders/gpu_statistics_apply_lut.wgsl");
+/// WGSL stage that derives an equalization lookup table from a histogram.
 pub const GPU_STATISTICS_BUILD_EQUALIZATION_LUT_WGSL: &str =
     include_str!("shaders/gpu_statistics_build_equalization_lut.wgsl");

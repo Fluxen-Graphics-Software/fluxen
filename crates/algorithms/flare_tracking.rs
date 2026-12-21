@@ -321,13 +321,23 @@ pub fn detect_luminance_sources_rgba8(
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum TrackingError {
     /// A normalized configuration value was invalid.
-    InvalidValue { name: &'static str, value: f32 },
+    InvalidValue {
+        /// Name of the invalid parameter.
+        name: &'static str,
+        /// Invalid value supplied for the named parameter.
+        value: f32,
+    },
     /// The scan step must be non-zero.
     ZeroDownsampleScale,
     /// At least one source must be requested.
     ZeroSourceLimit,
     /// The frame byte length did not match its extent.
-    InvalidInputLength { expected: usize, actual: usize },
+    InvalidInputLength {
+        /// Required input length in bytes.
+        expected: usize,
+        /// Actual input length in bytes.
+        actual: usize,
+    },
     /// The normalized source could not be represented.
     Source(FlareError),
 }

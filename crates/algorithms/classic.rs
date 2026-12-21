@@ -115,21 +115,40 @@ impl AdaptiveThreshold {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ClassicError {
     /// Width and height must both be non-zero.
-    InvalidDimensions { width: u32, height: u32 },
+    InvalidDimensions {
+        /// Image width in pixels.
+        width: u32,
+        /// Image height in pixels.
+        height: u32,
+    },
     /// Image dimensions overflow host allocation limits.
     ImageTooLarge,
     /// Input bytes do not match the declared RGBA8 extent.
-    InputLength { expected: usize, actual: usize },
+    InputLength {
+        /// Required input length in bytes.
+        expected: usize,
+        /// Actual input length in bytes.
+        actual: usize,
+    },
     /// The adaptive neighborhood radius is zero or exceeds the reference limit.
-    InvalidAdaptiveRadius { radius: u32 },
+    InvalidAdaptiveRadius {
+        /// Radius supplied to the operation, in pixels.
+        radius: u32,
+    },
     /// A constant border component is non-finite or outside the normalized range.
     InvalidBorderConstant,
     /// A crop has a zero extent.
-    EmptyCrop { rect: CropRect },
+    EmptyCrop {
+        /// Crop rectangle supplied to the operation.
+        rect: CropRect,
+    },
     /// A crop extends beyond its source image.
     CropOutOfBounds {
+        /// Source image width in pixels.
         image_width: u32,
+        /// Source image height in pixels.
         image_height: u32,
+        /// Crop rectangle supplied to the operation.
         rect: CropRect,
     },
 }

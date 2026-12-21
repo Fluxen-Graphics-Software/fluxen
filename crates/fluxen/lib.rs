@@ -1,4 +1,33 @@
-//! Public MotionForge API.
+//! Graph-based image and video processing for Rust.
+//!
+//! Build processing operations with [`graph::RenderGraph`] and run frames with
+//! `GraphSession` (with the `wgpu` feature). The default features provide the wgpu backend and FFmpeg media
+//! integration; disable default features when those dependencies are not needed.
+//!
+//! See the [project documentation](https://codeberg.org/sacrilegewastaken/fluxen) for
+//! examples and feature-specific platform requirements.
+//!
+//! # Build a graph
+//!
+//! ```
+//! # fn main() -> Result<(), Box<dyn std::error::Error>> {
+//! use fluxen::graph::{RenderGraph, SobelNode};
+//! use fluxen::prelude::{TextureDesc, TextureUsage};
+//!
+//! let mut graph = RenderGraph::new();
+//! let input = graph.import_texture(TextureDesc::rgba8_2d(
+//!     640,
+//!     480,
+//!     TextureUsage::SAMPLED | TextureUsage::COPY_DST,
+//! ))?;
+//! let output = graph.attach(SobelNode::new(input))?;
+//! let plan = graph.finish()?;
+//! # let _ = (output, plan);
+//! # Ok(())
+//! # }
+//! ```
+//!
+//! This example constructs a plan without submitting GPU work.
 //!
 //! This is the only crate application code should depend on. The workspace crates that power
 //! this facade are implementation details and may be reorganized without changing the public
@@ -432,7 +461,7 @@ pub mod graph {
 
 /// Advanced extension contracts used to implement custom graph runtimes and backend integrations.
 ///
-/// Most applications should use [`graph`] and [`GraphSession`]. These types remain public so
+/// Most applications should use [`graph`] and `GraphSession` (with the `wgpu` feature). These types remain public so
 /// custom runtimes can integrate without depending on workspace implementation crates.
 pub mod advanced {
     pub use crate::Executor;

@@ -1,4 +1,9 @@
-//! GPU execution backend for MotionForge using wgpu.
+//! GPU execution backend for Fluxen using wgpu.
+//!
+//! This backend manages GPU resources, graph submission and readback. GPU execution
+//! requires a compatible wgpu adapter. Applications normally enable the `wgpu` feature
+//! of `fluxen` and use `GraphSession`; the `fluxen::wgpu` namespace exposes backend
+//! integration for advanced callers.
 
 mod backend;
 mod error;

@@ -1,6 +1,12 @@
-//! Streaming media input and raw-frame caches for MotionForge.
+//! Media, image-document and scientific dataset transport for Fluxen.
 //!
-//! This crate exposes MotionForge types only. FFmpeg is an implementation detail.
+//! Frame streams and sinks connect media inputs and outputs to Fluxen-owned data.
+//! FFmpeg is an implementation detail; building this crate requires native FFmpeg
+//! and OpenEXR development libraries. The `ome-tiff` and `ome-zarr` features enable
+//! the corresponding scientific dataset formats.
+//!
+//! Applications should use the `fluxen::io` facade instead of depending on this
+//! implementation crate directly.
 
 mod audio_copy;
 mod audio_mix;

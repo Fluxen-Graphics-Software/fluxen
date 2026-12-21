@@ -1,3 +1,8 @@
+//! Native Metal executor for Fluxen render plans on macOS.
+//!
+//! This backend owns Metal resources, encodes declared graph work, and reports unsupported
+//! operations through typed errors. It is exposed by the `fluxen::metal` facade feature.
+
 use std::{
     collections::HashMap,
     error::Error,
@@ -131,20 +136,30 @@ mod native {
         DeviceUnavailable,
         /// A resource is outside Metal's advertised capabilities.
         UnsupportedTexture {
+            /// Requested logical texture dimension.
             dimension: ResourceDimension,
+            /// Requested texture pixel format.
             format: PixelFormat,
         },
         /// A graph pass cannot be represented by the backend.
-        UnsupportedPass { label: String },
+        UnsupportedPass {
+            /// Label identifying the unsupported graph pass.
+            label: String,
+        },
         /// A host-staged tensor conversion is deferred to the provider bridge.
         UnsupportedTensorConversion {
+            /// Label identifying the conversion pass.
             label: String,
+            /// Tensor conversion requested by the graph.
             kind: TensorConversionKind,
         },
         /// A tile-coordinate shader ABI cannot be executed by this native bridge.
         UnsupportedTileExecution {
+            /// Index of the pass in the compiled plan.
             pass_index: usize,
+            /// Label identifying the pass.
             label: String,
+            /// Explanation of the unsupported tile contract.
             reason: &'static str,
         },
         /// No dedicated MSL source was registered for a tile shader.
@@ -156,7 +171,12 @@ mod native {
         /// A graph texture is unknown.
         UnknownTexture(TextureId),
         /// Upload bytes do not match the texture descriptor.
-        UploadLength { expected: usize, actual: usize },
+        UploadLength {
+            /// Required upload length in bytes.
+            expected: usize,
+            /// Supplied upload length in bytes.
+            actual: usize,
+        },
         /// The native bridge rejected an operation.
         Bridge(String),
     }

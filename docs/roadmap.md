@@ -11,9 +11,9 @@ half/float channels and portable metadata.
 The 0.1 readiness/performance pass converted scientific Euclidean distance to exact O(P) CPU work,
 reduced nine-source unordered Panorama registration about 15.8x through per-source GPU feature
 reuse, and reduced default-budget full-HD Object Marker latency about 6x with tile-local component
-propagation and parallel status checks. `make ci` and strict-GPU workspace tests pass, but
-crates.io packaging currently requires unpublished sibling crates and no hosted CI workflow is
-configured. This is not a published-release readiness claim; packaging and hosted CI remain open gates.
+propagation and parallel status checks. `make ci` and strict-GPU workspace tests passed in this validation.
+Version 0.1.0 and its sibling crates are published on crates.io. No hosted CI workflow is
+configured; hosted CI remains an open gate.
 
 This roadmap describes the implementation path from the current GPU video library to a
 reusable engine for professional ImageJ/Nuke-like applications. Fluxen remains an engine

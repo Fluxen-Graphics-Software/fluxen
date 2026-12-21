@@ -1,4 +1,4 @@
-//! Backend-neutral semantic data types for MotionForge.
+//! Backend-neutral semantic data types for Fluxen.
 //!
 //! This crate deliberately knows nothing about GPU APIs, media decoders, or host platform
 //! details. It describes the spatial data that an execution backend may process.
@@ -13,7 +13,7 @@ use std::{
     },
 };
 
-/// Backend-neutral CPU-owned image buffers accepted by MotionForge pipelines.
+/// Backend-neutral CPU-owned image buffers accepted by Fluxen pipelines.
 pub mod frame {
     use super::{
         ColorMetadata, Extent, FrameDesc, PixelFormat, TextureDesc, TextureUsage, Timestamp,
@@ -23,9 +23,19 @@ pub mod frame {
     #[derive(Clone, Copy, Debug, PartialEq, Eq)]
     pub enum BufferError {
         /// Width or height is zero.
-        InvalidDimensions { width: u32, height: u32 },
+        InvalidDimensions {
+            /// Rejected image width in pixels.
+            width: u32,
+            /// Rejected image height in pixels.
+            height: u32,
+        },
         /// The byte length does not match the declared dimensions and format.
-        InvalidLength { expected: usize, actual: usize },
+        InvalidLength {
+            /// Byte length required by the dimensions and pixel format.
+            expected: usize,
+            /// Byte length supplied by the caller.
+            actual: usize,
+        },
         /// The dimensions overflowed the host addressable byte count.
         SizeOverflow,
     }
@@ -335,7 +345,12 @@ impl BufferRange {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum BufferRangeError {
     /// The range end overflowed the integer representation.
-    Overflow { offset: u64, size: u64 },
+    Overflow {
+        /// Range start in bytes.
+        offset: u64,
+        /// Range length in bytes.
+        size: u64,
+    },
     /// The range extends beyond the declared buffer.
     OutOfBounds {
         /// Range offset.
@@ -1624,7 +1639,10 @@ pub enum TileGridError {
     /// The grid extent is not a non-empty 2D extent.
     InvalidExtent,
     /// The tile coordinate is outside the grid.
-    OutOfBounds { coord: TileCoord },
+    OutOfBounds {
+        /// Tile coordinate outside the grid.
+        coord: TileCoord,
+    },
     /// A tile coordinate calculation overflowed.
     Overflow,
 }
@@ -1697,7 +1715,14 @@ pub enum TileError {
     /// A tile dimension or halo calculation overflowed.
     Overflow,
     /// A halo is larger than the tile's largest dimension.
-    HaloTooLarge { halo: u32, width: u32, height: u32 },
+    HaloTooLarge {
+        /// Rejected halo size in pixels.
+        halo: u32,
+        /// Requested tile width in pixels.
+        width: u32,
+        /// Requested tile height in pixels.
+        height: u32,
+    },
 }
 
 impl std::fmt::Display for TileError {
@@ -1723,7 +1748,12 @@ impl std::error::Error for TileError {}
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum AllocationError {
     /// A request exceeds the host-provided budget.
-    BudgetExceeded { requested: usize, budget: usize },
+    BudgetExceeded {
+        /// Requested allocation size in bytes.
+        requested: usize,
+        /// Maximum allocation size in bytes.
+        budget: usize,
+    },
 }
 
 impl std::fmt::Display for AllocationError {
@@ -1762,7 +1792,10 @@ pub enum DescriptorError {
     /// A frame timestamp must be finite.
     InvalidTimestamp,
     /// A semantic image must declare between one and four packed channels.
-    InvalidChannelCount { actual: usize },
+    InvalidChannelCount {
+        /// Number of packed channels supplied by the caller.
+        actual: usize,
+    },
     /// The descriptor size overflowed the host representation.
     SizeOverflow,
     /// The descriptor exceeds the caller-provided memory budget.
@@ -1772,7 +1805,12 @@ pub enum DescriptorError {
     /// A structured buffer requested a zero element stride.
     ZeroBufferStride,
     /// A structured stride cannot fit inside the declared buffer.
-    BufferStrideTooLarge { stride: u32, size: u64 },
+    BufferStrideTooLarge {
+        /// Requested structured element stride in bytes.
+        stride: u32,
+        /// Declared buffer size in bytes.
+        size: u64,
+    },
 }
 
 impl std::fmt::Display for DescriptorError {

@@ -246,7 +246,12 @@ pub enum StatisticsError {
     /// The declared image size cannot be represented by the host.
     ImageTooLarge,
     /// The input length does not match the declared image dimensions.
-    InputLength { expected: usize, actual: usize },
+    InputLength {
+        /// Required input length in elements of the affected slice.
+        expected: usize,
+        /// Actual input length in elements of the affected slice.
+        actual: usize,
+    },
     /// A histogram must have at least one bin.
     ZeroBins,
     /// A histogram range must contain two ordered finite endpoints.
@@ -258,13 +263,19 @@ pub enum StatisticsError {
     /// Brightness cannot be aligned because the measured source is black or empty.
     NoMeasurableBrightness,
     /// A brightness operation received a non-finite RGB channel.
-    NonFinitePixel { index: usize },
+    NonFinitePixel {
+        /// Row-major index of the pixel containing a non-finite RGB component.
+        index: usize,
+    },
     /// Watershed iteration limits must be positive.
     InvalidIterationLimit,
     /// A watershed marker uses the reserved maximum label.
     ReservedMarkerLabel,
     /// A non-zero marker lies outside the binary foreground.
-    MarkerOnBackground { index: usize },
+    MarkerOnBackground {
+        /// Row-major pixel index of the marker outside the foreground.
+        index: usize,
+    },
     /// At least one non-zero marker is required.
     NoMarkers,
 }

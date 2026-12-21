@@ -11,7 +11,9 @@ const BOUNDARY_RANGE_INDEX_MIN_COMPARISONS: u128 = 4_096;
 pub enum MetricError {
     /// Inputs do not describe the same pixel grid.
     ExtentMismatch {
+        /// Width and height of the reference mask.
         reference: [u32; 2],
+        /// Width and height of the prediction mask.
         prediction: [u32; 2],
     },
     /// Spacing is not finite and strictly positive.

@@ -243,35 +243,63 @@ impl OmeZarrDataset {
 /// Typed failures for scientific file adapter validation and transport.
 #[derive(Debug, thiserror::Error)]
 pub enum ScientificFormatError {
+    /// A filesystem operation failed.
     #[error("filesystem error: {0}")]
     Io(#[from] std::io::Error),
+    /// The dataset violates its storage or scheduling contract.
     #[error("dataset contract error: {0}")]
     Dataset(#[from] fluxen_science::DatasetError),
+    /// The scientific dataset descriptor is invalid.
     #[error("scientific descriptor error: {0}")]
     Descriptor(#[from] fluxen_core::scientific::ScientificDescriptorError),
+    /// The adapter cannot encode or decode the requested scalar type.
     #[error("unsupported scientific scalar type {actual:?}; only U16 is supported")]
-    UnsupportedScalar { actual: fluxen_core::ScalarType },
-    #[error("scientific payload contains {actual} bytes, expected {expected}")]
-    PayloadLength { expected: usize, actual: usize },
-    #[error("scientific metadata is missing or invalid: {0}")]
-    InvalidMetadata(String),
-    #[error("scientific format feature {format} is not enabled")]
-    FeatureDisabled { format: &'static str },
-    #[error("scientific format feature {format} does not support {detail}")]
-    Unsupported {
-        format: &'static str,
-        detail: &'static str,
+    UnsupportedScalar {
+        /// Scalar type supplied to the adapter.
+        actual: fluxen_core::ScalarType,
     },
-    #[error("TIFF transport error: {0}")]
-    Tiff(String),
-    #[error("OME-Zarr chunk {coord:?} contains {actual} bytes, expected {expected}")]
-    ChunkPayload {
-        coord: fluxen_science::ChunkCoord,
+    /// The dataset payload length does not match its descriptor.
+    #[error("scientific payload contains {actual} bytes, expected {expected}")]
+    PayloadLength {
+        /// Required payload length in bytes.
         expected: usize,
+        /// Supplied payload length in bytes.
         actual: usize,
     },
+    /// Required scientific metadata is absent or invalid.
+    #[error("scientific metadata is missing or invalid: {0}")]
+    InvalidMetadata(String),
+    /// The requested format was not enabled at build time.
+    #[error("scientific format feature {format} is not enabled")]
+    FeatureDisabled {
+        /// Feature name for the requested format.
+        format: &'static str,
+    },
+    /// The format adapter does not support the requested operation or data.
+    #[error("scientific format feature {format} does not support {detail}")]
+    Unsupported {
+        /// Format whose adapter reported the limitation.
+        format: &'static str,
+        /// Description of the unsupported capability.
+        detail: &'static str,
+    },
+    /// The TIFF codec reported an error.
+    #[error("TIFF transport error: {0}")]
+    Tiff(String),
+    /// A Zarr chunk has a byte length inconsistent with its descriptor.
+    #[error("OME-Zarr chunk {coord:?} contains {actual} bytes, expected {expected}")]
+    ChunkPayload {
+        /// Coordinate of the malformed chunk.
+        coord: fluxen_science::ChunkCoord,
+        /// Required chunk length in bytes.
+        expected: usize,
+        /// Supplied chunk length in bytes.
+        actual: usize,
+    },
+    /// The execution configuration specifies a zero chunk residency limit.
     #[error("OME-Zarr execution requires a non-zero residency limit")]
     InvalidExecutionConfig,
+    /// Input and output datasets have different descriptors or chunk shapes.
     #[error("OME-Zarr input and output descriptors must match")]
     DatasetMismatch,
 }

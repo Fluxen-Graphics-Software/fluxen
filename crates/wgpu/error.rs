@@ -19,12 +19,21 @@ pub enum WgpuBackendError {
     /// A graph buffer descriptor is invalid.
     InvalidBufferDescriptor(fluxen_core::DescriptorError),
     /// A graph resource is not available to the backend.
-    UnknownTexture { texture: TextureId },
+    UnknownTexture {
+        /// Identifier of the unavailable texture.
+        texture: TextureId,
+    },
     /// A transient texture shared its allocation slot with another logical texture and cannot
     /// be read back after submission because its contents may have been overwritten.
-    TransientTextureAliased { texture: TextureId },
+    TransientTextureAliased {
+        /// Identifier of the aliased transient texture.
+        texture: TextureId,
+    },
     /// A graph buffer is not available to the backend.
-    UnknownBuffer { buffer: BufferId },
+    UnknownBuffer {
+        /// Identifier of the unavailable buffer.
+        buffer: BufferId,
+    },
     /// A readback request does not match the declared texture extent.
     ReadbackExtent {
         /// Texture being copied.
@@ -44,18 +53,27 @@ pub enum WgpuBackendError {
         source_extent: Extent,
     },
     /// A readback size overflowed the host representation.
-    ReadbackTooLarge { texture: TextureId },
+    ReadbackTooLarge {
+        /// Identifier of the texture being read back.
+        texture: TextureId,
+    },
     /// A frame slot or encoder is no longer available.
     NoActiveFrame,
     /// A test-only hook rejected the next queue submission before it reached wgpu.
     #[cfg(feature = "internal-candidate-tests")]
     InjectedSubmitFailure,
     /// The backend reached its configured frame-slot limit.
-    TooManyInFlightFrames { limit: usize },
+    TooManyInFlightFrames {
+        /// Configured maximum number of in-flight frames.
+        limit: usize,
+    },
     /// The backend was configured with an invalid frame-slot limit.
     InvalidMaxInFlight,
     /// A graph pass requires an operation not supported by this initial backend slice.
-    UnsupportedPass { label: String },
+    UnsupportedPass {
+        /// Label of the unsupported pass.
+        label: String,
+    },
     /// A runtime repeat region remained active after its proven execution bound.
     RuntimeRepeatLimitExceeded,
     /// A tensor conversion requires an explicit host boundary not owned by this backend slice.
@@ -85,16 +103,26 @@ pub enum WgpuBackendError {
     /// A host tensor payload failed descriptor or byte-length validation.
     HostTensorPayload(HostTensorPayloadError),
     /// A host tensor payload has a byte length different from the target image.
-    HostTensorByteLength { expected: usize, actual: usize },
+    HostTensorByteLength {
+        /// Required payload size in bytes.
+        expected: usize,
+        /// Supplied payload size in bytes.
+        actual: usize,
+    },
     /// The host bridge supports only the contiguous NHWC image layout in this slice.
-    UnsupportedHostTensorLayout { layout: TensorLayout },
+    UnsupportedHostTensorLayout {
+        /// Layout requested for the host tensor.
+        layout: TensorLayout,
+    },
     /// A readback was requested while another bridge ticket was still active.
     HostTensorBridgeAlreadyPending,
     /// A readback was polled without first preparing a ticket.
     HostTensorBridgeNotPrepared,
     /// A bridge ticket was polled for a different logical tensor.
     HostTensorBridgeTensorMismatch {
+        /// Tensor associated with the prepared ticket.
         expected: TensorId,
+        /// Tensor requested by the poll.
         actual: TensorId,
     },
     /// A graph texture is outside the supported format or dimension slice.
@@ -137,7 +165,10 @@ pub enum WgpuBackendError {
     /// A history copy was requested before any frame had been written.
     HistoryEmpty,
     /// A graph references a history texture without a backend binding.
-    UnboundHistory { texture: TextureId },
+    UnboundHistory {
+        /// Identifier of the history texture without a binding.
+        texture: TextureId,
+    },
     /// A history copy source and destination do not have matching descriptors.
     HistoryDescriptorMismatch {
         /// Descriptor requested when the history was allocated.
@@ -148,7 +179,12 @@ pub enum WgpuBackendError {
     /// A storage-buffer allocation requested zero bytes.
     InvalidStorageBufferSize,
     /// A storage-buffer allocation exceeds the created device's binding limit.
-    StorageBufferTooLarge { size: u64, maximum: u64 },
+    StorageBufferTooLarge {
+        /// Requested buffer size in bytes.
+        size: u64,
+        /// Device binding limit in bytes.
+        maximum: u64,
+    },
     /// A compute pass declares more storage buffers than the created device permits.
     StorageBindingsTooLarge {
         /// Human-readable pass label.
@@ -159,7 +195,10 @@ pub enum WgpuBackendError {
         maximum: u32,
     },
     /// A required storage-buffer usage flag was not declared.
-    StorageBufferUsage { required: &'static str },
+    StorageBufferUsage {
+        /// Name of the required buffer usage.
+        required: &'static str,
+    },
     /// A storage-buffer range is outside the allocation.
     StorageBufferRange,
     /// A buffer copy range is not aligned to the wgpu copy requirement.
@@ -172,7 +211,9 @@ pub enum WgpuBackendError {
     InvalidStorageIterations,
     /// A completed buffer cannot be decoded as the requested typed value.
     ReadbackType {
+        /// Name of the requested decoded type.
         type_name: &'static str,
+        /// Length of the readback in bytes.
         byte_length: usize,
     },
 }

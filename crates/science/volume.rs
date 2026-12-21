@@ -9,7 +9,12 @@ pub enum VolumeError {
     /// At least one volume extent is zero or the checked product cannot fit host memory.
     InvalidExtent,
     /// Storage length differs from the declared dimensions.
-    LengthMismatch { expected: usize, actual: usize },
+    LengthMismatch {
+        /// Required number of voxels.
+        expected: usize,
+        /// Number of voxels supplied.
+        actual: usize,
+    },
     /// The reserved sentinel label was supplied or generated.
     InvalidLabel,
 }

@@ -1,6 +1,9 @@
 use super::*;
 
 /// Configuration for a separable Gaussian blur.
+///
+/// Use [`GaussianBlur::new`] to validate a radius in `1..=31` and a finite, positive sigma.
+/// The fields are public, so struct literals must satisfy the same requirements.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct GaussianBlur {
     /// Radius of the kernel in pixels on either side of the center.
@@ -41,7 +44,10 @@ impl GaussianBlur {
         weights
     }
 
-    /// Returns the number of workgroups needed for a 2D image.
+    /// Returns the number of workgroups needed to cover a 2D image.
+    ///
+    /// Both `workgroup_size` dimensions must be nonzero. The rounded-up dispatch may include
+    /// invocations outside the image extent, so the shader must guard those invocations.
     pub fn workgroups(self, extent: Extent, workgroup_size: [u32; 2]) -> [u32; 3] {
         [
             extent.width.div_ceil(workgroup_size[0]),
@@ -50,7 +56,10 @@ impl GaussianBlur {
         ]
     }
 
-    /// Encodes the two-pass blur into a neutral render graph.
+    /// Declares horizontal and vertical blur passes in a neutral render graph.
+    ///
+    /// The input must be a 2D RGBA8, RGBA16Float, or RGBA32Float texture in `graph`.
+    /// Returns the graph-local output texture; execution and readback remain the caller's job.
     pub fn add_to_graph(
         self,
         graph: &mut RenderGraph,
@@ -115,7 +124,10 @@ impl GaussianBlur {
     }
 }
 
-/// Applies a separable Gaussian blur to a packed RGBA8 image on the host.
+/// Applies a separable Gaussian blur to a tightly packed RGBA8 image on the host.
+///
+/// The input length must equal `width * height * 4`. Edges clamp to the nearest pixel, and
+/// each channel, including alpha, is rounded and clamped to a byte after each separable pass.
 pub fn blur_rgba8(
     input: &[u8],
     width: u32,

@@ -63,7 +63,12 @@ pub enum ObjectMarkerOutOfCorePeaksError {
     /// Pixel count exceeds the supported nonzero u32 domain.
     ExtentOverflow,
     /// Peak radius must lie in `1..=250`.
-    InvalidPeakRadius { radius: u32, maximum: u32 },
+    InvalidPeakRadius {
+        /// Requested radius in pixels.
+        radius: u32,
+        /// Largest supported value.
+        maximum: u32,
+    },
     /// Checked size arithmetic overflowed.
     SizeOverflow,
     /// Caller quota is smaller than the planned resource payload.
@@ -80,7 +85,12 @@ pub enum ObjectMarkerOutOfCorePeaksError {
     /// Scratch creation, read, write, or cleanup failed.
     ScratchIo(io::Error),
     /// Reading a source page failed.
-    SourceIo { page_index: u64, source: io::Error },
+    SourceIo {
+        /// Index of the source page that failed to load.
+        page_index: u64,
+        /// Underlying I/O error.
+        source: io::Error,
+    },
     /// Source reported a page with an incomplete initialized sample count.
     IncompletePage {
         /// Page index.

@@ -1525,7 +1525,12 @@ pub enum ColorEffectError {
     /// The image dimensions exceed host allocation limits.
     ImageTooLarge,
     /// The input slice does not match the declared RGBA8 dimensions.
-    InputLength { expected: usize, actual: usize },
+    InputLength {
+        /// Required input length in bytes.
+        expected: usize,
+        /// Actual input length in bytes.
+        actual: usize,
+    },
     /// Levels parameters are outside normalized ranges or have an invalid ordering.
     InvalidLevels,
     /// Exposure is not finite or exceeds the supported stop range.

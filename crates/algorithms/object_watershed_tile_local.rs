@@ -29,7 +29,10 @@ pub enum ObjectWatershedTileCertificateError {
     /// A foreground component has no seed marker.
     UnseededForegroundComponent,
     /// A 4-neighbor foreground edge crosses a 16x16 tile seam.
-    TileBoundaryCrossing { position: [u32; 2] },
+    TileBoundaryCrossing {
+        /// Pixel coordinate of the detected seam crossing.
+        position: [u32; 2],
+    },
 }
 
 impl fmt::Display for ObjectWatershedTileCertificateError {

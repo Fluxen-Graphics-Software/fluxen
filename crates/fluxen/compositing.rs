@@ -250,18 +250,34 @@ pub enum TensorConversionError {
     /// The tensor is outside the static contiguous F32 conversion contract.
     InvalidTensorDescriptor(TensorDescriptorError),
     /// The texture dimension is not a 2D image supported by this conversion slice.
-    UnsupportedTextureDimension { actual: ResourceDimension },
+    UnsupportedTextureDimension {
+        /// Dimension of the supplied texture.
+        actual: ResourceDimension,
+    },
     /// The tensor shape does not describe the image extent.
-    ExtentMismatch { expected: Extent, actual: Extent },
+    ExtentMismatch {
+        /// Image extent required by the tensor shape.
+        expected: Extent,
+        /// Supplied texture extent.
+        actual: Extent,
+    },
     /// The conversion requires an explicit texture usage flag.
     MissingTextureUsage {
+        /// Texture missing a required usage.
         texture: TextureId,
+        /// Usage flags required by the conversion.
         required: fluxen_core::TextureUsage,
     },
     /// The generated output texture is missing an explicit staging usage flag.
-    MissingOutputTextureUsage { required: fluxen_core::TextureUsage },
+    MissingOutputTextureUsage {
+        /// Required usage flags for the output texture.
+        required: fluxen_core::TextureUsage,
+    },
     /// The current image contract requires four channels.
-    UnsupportedChannelCount { actual: usize },
+    UnsupportedChannelCount {
+        /// Supplied tensor channel count.
+        actual: usize,
+    },
 }
 
 impl std::fmt::Display for TensorConversionError {

@@ -1,4 +1,4 @@
-//! MotionForge-owned document model and OpenEXR transport.
+//! Fluxen-owned document model and OpenEXR transport.
 
 use std::ffi::CString;
 use std::path::Path;
@@ -27,7 +27,12 @@ pub enum ExrBlock {
     #[default]
     Scanlines,
     /// One-level rectangular tiles.
-    Tiles { width: u32, height: u32 },
+    Tiles {
+        /// Tile width in pixels.
+        width: u32,
+        /// Tile height in pixels.
+        height: u32,
+    },
 }
 
 /// Part-level storage policy used by native multipart EXR transport.

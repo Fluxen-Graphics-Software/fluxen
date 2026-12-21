@@ -349,15 +349,21 @@ pub enum FocusStackError {
     /// The pyramid must contain at least one level.
     ZeroLevels,
     /// Focus stacking requires at least two inputs.
-    InputCount { actual: usize },
+    InputCount {
+        /// Number of inputs supplied.
+        actual: usize,
+    },
     /// Image dimensions must both be positive.
     InvalidExtent,
     /// The image allocation size overflowed.
     ImageTooLarge,
     /// An image byte length differs from the declared extent.
     InputLength {
+        /// Zero-based index of the input with an invalid length.
         index: usize,
+        /// Required input length in bytes.
         expected: usize,
+        /// Actual input length in bytes.
         actual: usize,
     },
 }
@@ -375,11 +381,22 @@ pub enum FocusStackGraphError {
     /// Graph resource validation failure.
     Graph(GraphError),
     /// Fewer than the required source images were supplied.
-    InputCount { minimum: usize, actual: usize },
+    InputCount {
+        /// Minimum number of inputs required.
+        minimum: usize,
+        /// Number of inputs supplied.
+        actual: usize,
+    },
     /// An input is not a two-dimensional RGBA8 texture.
-    UnsupportedInput { index: usize },
+    UnsupportedInput {
+        /// Zero-based index of the affected input or sample.
+        index: usize,
+    },
     /// Input descriptors do not have matching extents and formats.
-    MismatchedInput { index: usize },
+    MismatchedInput {
+        /// Zero-based index of the affected input or sample.
+        index: usize,
+    },
 }
 
 impl From<GraphError> for FocusStackGraphError {

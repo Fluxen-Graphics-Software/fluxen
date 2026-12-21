@@ -148,9 +148,19 @@ pub enum ObjectThresholdError {
     /// Ranges must be finite and within their domains; saturation and lightness must be ordered.
     InvalidRange,
     /// Iteration count must be positive and within the graph budget limit.
-    InvalidIterationBudget { iterations: u32, maximum: u32 },
+    InvalidIterationBudget {
+        /// Requested iteration count.
+        iterations: u32,
+        /// Largest supported value.
+        maximum: u32,
+    },
     /// Contour edge slots exceed the sentinel-safe full-width GPU index representation.
-    ContourIndexLimit { pixels: u32, maximum_pixels: u32 },
+    ContourIndexLimit {
+        /// Input image pixel count.
+        pixels: u32,
+        /// Largest image pixel count supported by contour indexing.
+        maximum_pixels: u32,
+    },
     /// Input must be a supported two-dimensional texture.
     UnsupportedInput,
     /// Graph validation failed.
@@ -2181,19 +2191,40 @@ pub struct GpuContourRing {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum GpuContourDecodeError {
     /// Readback byte count did not match the graph-declared dimensions.
-    WordCount { expected: usize, actual: usize },
+    WordCount {
+        /// Number of words required by the graph-declared readback capacity.
+        expected: usize,
+        /// Number of words received in the readback.
+        actual: usize,
+    },
     /// GPU marked a pipeline stage as non-converged or invalid.
-    InvalidEdgeState { slot: usize, state: u32 },
+    InvalidEdgeState {
+        /// Index of the affected record in the readback buffer.
+        slot: usize,
+        /// State word reported by the GPU for the affected edge.
+        state: u32,
+    },
     /// A ring record had inconsistent area or repeated ordering rank.
-    InvalidRing { cycle_id: u32 },
+    InvalidRing {
+        /// Cycle ID of the malformed ring.
+        cycle_id: u32,
+    },
     /// Per-label decoding requires the label buffer to be included in the same readback batch.
     MissingLabels,
     /// A label buffer was supplied to a binary-mask result.
     UnexpectedLabels,
     /// Label readback size did not match image dimensions plus the status word.
-    LabelWordCount { expected: usize, actual: usize },
+    LabelWordCount {
+        /// Number of label words required, including the status word.
+        expected: usize,
+        /// Number of label words received in the readback.
+        actual: usize,
+    },
     /// Watershed label status was nonzero.
-    InvalidLabelStatus { status: u32 },
+    InvalidLabelStatus {
+        /// Status word returned by the upstream GPU operation.
+        status: u32,
+    },
 }
 
 impl std::fmt::Display for GpuContourDecodeError {

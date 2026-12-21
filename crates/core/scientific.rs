@@ -5,11 +5,17 @@ use std::fmt;
 /// Scalar storage type for scientific tensors.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum ScalarType {
+    /// Unsigned 8-bit integer.
     U8,
+    /// Unsigned 16-bit integer.
     U16,
+    /// Signed 32-bit integer.
     I32,
+    /// Unsigned 32-bit integer.
     U32,
+    /// 16-bit floating-point value.
     F16,
+    /// 32-bit floating-point value.
     F32,
 }
 
@@ -27,17 +33,24 @@ impl ScalarType {
 /// Named scientific tensor axes.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum AxisType {
+    /// Time or frame index.
     T,
+    /// Channel index.
     C,
+    /// Depth or plane index.
     Z,
+    /// Vertical spatial index.
     Y,
+    /// Horizontal spatial index.
     X,
 }
 
 /// One named axis and its extent.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct Axis {
+    /// Semantic role of the axis.
     pub kind: AxisType,
+    /// Number of positions along the axis; constructors reject zero.
     pub length: u64,
 }
 
@@ -96,25 +109,39 @@ impl AxisSet {
 /// Tensor memory layout. Explicit strides are measured in bytes.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub enum TensorLayout {
+    /// Channel-only layout.
     C,
+    /// Channel, height, width ordering.
     CHW,
+    /// Height, width, channel ordering.
     HWC,
+    /// Batch, channel, height, width ordering.
     NCHW,
+    /// Batch, height, width, channel ordering.
     NHWC,
+    /// Explicit byte stride for each axis in descriptor order.
     Strided(Vec<u64>),
 }
 
 /// Validated logical tensor descriptor.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub struct TensorDesc {
+    /// Scalar representation of one element.
     pub scalar: ScalarType,
+    /// Named dimensions in storage order.
     pub axes: AxisSet,
+    /// Declared layout or explicit byte strides.
     pub layout: TensorLayout,
+    /// Byte strides corresponding to the axes.
     pub strides: Vec<u64>,
 }
 
 impl TensorDesc {
-    /// Creates a descriptor with checked shape/layout and contiguous byte strides.
+    /// Creates a descriptor with explicit or contiguous byte strides.
+    ///
+    /// Explicit strides must be nonzero and match the axis count. Named layouts derive
+    /// contiguous strides in axis order; this constructor does not validate axis names against
+    /// the chosen layout.
     pub fn new(
         scalar: ScalarType,
         axes: AxisSet,
@@ -137,7 +164,9 @@ impl TensorDesc {
             strides,
         })
     }
-    /// Returns the checked number of packed bytes.
+    /// Returns the checked packed element size in bytes, regardless of explicit strides.
+    ///
+    /// A strided allocation may require more storage than this packed size.
     pub fn byte_len(&self) -> Result<u64, ScientificDescriptorError> {
         let elements = self
             .axes
@@ -164,19 +193,28 @@ fn contiguous_strides(axes: &AxisSet, element_size: usize) -> Vec<u64> {
 /// Units used by physical pixel and voxel spacing.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum Unit {
+    /// No physical unit is specified.
     Unitless,
+    /// Nanometers.
     Nanometer,
+    /// Micrometers.
     Micrometer,
+    /// Millimeters.
     Millimeter,
+    /// Centimeters.
     Centimeter,
+    /// Meters.
     Meter,
 }
 
 /// Physical calibration for image coordinates.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct PhysicalCalibration {
+    /// Positive spacing along the three coordinate dimensions, in `unit`.
     pub spacing: [f64; 3],
+    /// Coordinate origin in `unit`.
     pub origin: [f64; 3],
+    /// Unit shared by spacing and origin.
     pub unit: Unit,
 }
 
@@ -213,13 +251,16 @@ impl PhysicalCalibration {
 /// Coordinate transform attached to a scientific image.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum CoordinateTransform {
+    /// Coordinates are unchanged.
     Identity,
+    /// Coordinates use an explicitly supplied affine matrix.
     Affine(AffineTransform),
 }
 
 /// A row-major 3x3 affine transform in homogeneous coordinates.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct AffineTransform {
+    /// Row-major matrix coefficients in homogeneous coordinates.
     pub matrix: [f64; 9],
 }
 
@@ -237,8 +278,11 @@ impl AffineTransform {
 /// Semantic scientific image metadata without owning pixels or backend resources.
 #[derive(Clone, Debug, PartialEq)]
 pub struct ScientificImageDesc {
+    /// Logical tensor dimensions, scalar type, and memory layout.
     pub tensor: TensorDesc,
+    /// Physical coordinate spacing and origin.
     pub calibration: PhysicalCalibration,
+    /// Coordinate transform associated with the image.
     pub transform: CoordinateTransform,
 }
 
@@ -260,12 +304,25 @@ impl ScientificImageDesc {
 /// Errors returned by scientific descriptors.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ScientificDescriptorError {
+    /// An axis set must contain at least one axis.
     EmptyAxes,
-    ZeroAxis { axis: AxisType },
-    DuplicateAxis { axis: AxisType },
+    /// A dimension has zero length.
+    ZeroAxis {
+        /// Semantic kind of the empty dimension.
+        axis: AxisType,
+    },
+    /// An axis kind occurs more than once.
+    DuplicateAxis {
+        /// Semantic kind that was repeated.
+        axis: AxisType,
+    },
+    /// Explicit strides have the wrong rank or contain zero.
     InvalidStrides,
+    /// The packed element count or byte length exceeds `u64`.
     SizeOverflow,
+    /// Spacing is nonpositive or calibration contains non-finite values.
     InvalidCalibration,
+    /// A transform coefficient is non-finite.
     InvalidTransform,
 }
 

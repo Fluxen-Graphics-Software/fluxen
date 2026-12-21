@@ -743,23 +743,48 @@ impl LensFlare {
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum FlareError {
     /// Source coordinates are not finite normalized values.
-    InvalidSource { x: f32, y: f32 },
+    InvalidSource {
+        /// Horizontal component supplied to the operation.
+        x: f32,
+        /// Vertical component supplied to the operation.
+        y: f32,
+    },
     /// No procedural element was supplied.
     EmptyElements,
     /// No source point was supplied.
     EmptySources,
     /// The one-pass renderer cannot encode more than the supported source count.
-    TooManySources { actual: usize, maximum: usize },
+    TooManySources {
+        /// Number of sources supplied.
+        actual: usize,
+        /// Maximum number of sources supported.
+        maximum: usize,
+    },
     /// Two elements used the same stable identity.
     DuplicateElementId(FlareElementId),
     /// A radius or intensity is invalid.
-    InvalidRadius { name: &'static str, value: f32 },
+    InvalidRadius {
+        /// Name of the invalid parameter.
+        name: &'static str,
+        /// Invalid value supplied for the named parameter.
+        value: f32,
+    },
     /// A non-negative value is invalid.
-    InvalidValue { name: &'static str, value: f32 },
+    InvalidValue {
+        /// Name of the invalid parameter.
+        name: &'static str,
+        /// Invalid value supplied for the named parameter.
+        value: f32,
+    },
     /// A color component is invalid.
     InvalidColor(FlareColor),
     /// The input byte length does not match the requested extent.
-    InvalidInputLength { expected: usize, actual: usize },
+    InvalidInputLength {
+        /// Required input length in bytes.
+        expected: usize,
+        /// Actual input length in bytes.
+        actual: usize,
+    },
 }
 
 impl fmt::Display for FlareError {

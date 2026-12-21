@@ -255,19 +255,34 @@ impl OutputReadbackRegion {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum OutputReadbackRegionError {
     /// The same output was configured more than once.
-    DuplicateOutput { output: String },
+    DuplicateOutput {
+        /// Name appearing in more than one region request.
+        output: String,
+    },
     /// No output with this name is selected by the session.
-    UnknownOutput { output: String },
+    UnknownOutput {
+        /// Requested output name absent from the current selection.
+        output: String,
+    },
     /// The selected output is not a graph texture.
-    NonTextureOutput { output: String },
+    NonTextureOutput {
+        /// Name of the selected output that is not a texture.
+        output: String,
+    },
     /// The requested source-pixel region exceeds the complete texture extent.
     OutOfBounds {
+        /// Name of the selected texture output.
         output: String,
+        /// Requested region in source texture pixel coordinates.
         region: Roi,
+        /// Complete extent of the selected texture.
         extent: fluxen_core::Extent,
     },
     /// The requested region has overflowing end coordinates.
-    InvalidRegion { output: String },
+    InvalidRegion {
+        /// Name of the output whose region has overflowing coordinates.
+        output: String,
+    },
 }
 
 impl fmt::Display for OutputReadbackRegionError {
@@ -334,16 +349,31 @@ pub struct GraphPreviewRequest {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum GraphPreviewGeometryError {
     /// The original image extent is empty or has a depth other than one.
-    InvalidOriginalExtent { extent: Extent },
+    InvalidOriginalExtent {
+        /// Original image extent supplied in the preview request.
+        extent: Extent,
+    },
     /// A declared rectangle is empty, overflows its coordinates, or exceeds the original extent.
     InvalidRegion {
+        /// Invalid rectangle in original image coordinates.
         region: Roi,
+        /// Full original image extent against which the rectangle was checked.
         original_extent: Extent,
     },
     /// The requested rectangle does not fit within the rectangle prepared by the graph.
-    SourceOutsideRendered { source_roi: Roi, rendered_roi: Roi },
+    SourceOutsideRendered {
+        /// Requested readback rectangle in original image pixels.
+        source_roi: Roi,
+        /// Rectangle represented by the selected texture in original image pixels.
+        rendered_roi: Roi,
+    },
     /// The selected texture extent does not match the declared preview geometry.
-    TextureExtentMismatch { expected: Extent, actual: Extent },
+    TextureExtentMismatch {
+        /// Texture extent required by the declared preview geometry.
+        expected: Extent,
+        /// Extent of the selected graph texture.
+        actual: Extent,
+    },
 }
 
 impl fmt::Display for GraphPreviewGeometryError {
@@ -680,11 +710,19 @@ pub enum ProcessingSessionError {
     /// An effect could not build its graph pass.
     Effect(fluxen_fx::EffectError),
     /// The input byte length did not match the frame descriptor.
-    InputLength { expected: usize, actual: usize },
+    InputLength {
+        /// Byte length required by the input descriptor, or `usize::MAX` on size overflow.
+        expected: usize,
+        /// Number of input bytes supplied by the caller.
+        actual: usize,
+    },
     /// Named dynamic input payloads do not match the declared binding count or order.
     NamedInputMismatch {
+        /// Zero-based position of the first mismatched or missing binding.
         index: usize,
+        /// Declared input name at this position, if one exists.
         expected: Option<String>,
+        /// Supplied input name at this position, if one exists.
         actual: Option<String>,
     },
     /// The plan's known packed payload exceeds an explicit pre-allocation budget.
@@ -711,11 +749,20 @@ pub enum ProcessingSessionError {
         capacity: usize,
     },
     /// The bounded queue is full and must be polled before another submission.
-    QueueFull { capacity: usize },
+    QueueFull {
+        /// Maximum number of in-flight submissions configured for the session.
+        capacity: usize,
+    },
     /// Output selection cannot change while submitted work still occupies the session.
-    SessionBusy { pending: usize },
+    SessionBusy {
+        /// Number of submissions still pending in the session.
+        pending: usize,
+    },
     /// A runtime algorithm returned a terminal status outside its success/continue contract.
-    RuntimeAlgorithmStatus { status: u32 },
+    RuntimeAlgorithmStatus {
+        /// Terminal status word returned by the runtime algorithm.
+        status: u32,
+    },
     /// The session currently accepts only two-dimensional image frames.
     UnsupportedDimension,
     /// A submitted frame does not match the graph input descriptor.
@@ -731,17 +778,30 @@ pub enum ProcessingSessionError {
         capability: SessionCapability,
     },
     /// The graph or scheduler is outside the bounded temporal contract.
-    TemporalConfiguration { reason: TemporalConfigurationError },
+    TemporalConfiguration {
+        /// Specific incompatibility with the temporal session contract.
+        reason: TemporalConfigurationError,
+    },
     /// Temporal GPU orchestration failed.
     Temporal(fluxen_wgpu::TemporalSessionError),
     /// Processed frame metadata or output bytes were invalid.
     Frame(FrameError),
     /// The backend returned bytes that do not match the selected output descriptor.
-    OutputLength { expected: usize, actual: usize },
+    OutputLength {
+        /// Byte length required by the output descriptor, or `usize::MAX` on size overflow.
+        expected: usize,
+        /// Number of bytes returned by the backend.
+        actual: usize,
+    },
     /// A selected buffer range is invalid for its logical descriptor.
     BufferRange(BufferRangeError),
     /// A buffer readback range is not aligned to the backend's four-byte copy granularity.
-    BufferReadbackAlignment { offset: u64, size: u64 },
+    BufferReadbackAlignment {
+        /// Requested byte offset within the logical buffer.
+        offset: u64,
+        /// Requested byte length of the readback range.
+        size: u64,
+    },
     /// A configured known-payload category exceeds its caller-provided limit.
     KnownPayloadBudgetExceeded {
         /// Category whose reservation exceeds its limit.

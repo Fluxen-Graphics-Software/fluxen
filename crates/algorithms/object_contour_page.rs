@@ -17,37 +17,68 @@ pub enum ObjectContourPageError {
     /// Input is not an RGBA8 2D label page with a one-pixel halo.
     UnsupportedInput,
     /// Readback size differs from the page graph's declared capacity.
-    WordCount { expected: usize, actual: usize },
+    WordCount {
+        /// Number of words required by the graph-declared readback capacity.
+        expected: usize,
+        /// Number of words received in the readback.
+        actual: usize,
+    },
     /// GPU record is malformed or contains a reserved label.
-    InvalidRecord { slot: usize, label: u32 },
+    InvalidRecord {
+        /// Index of the affected record in the readback buffer.
+        slot: usize,
+        /// Invalid or reserved label found in the GPU record.
+        label: u32,
+    },
     /// Label input length does not match the declared image extent.
-    LabelCount { expected: usize, actual: usize },
+    LabelCount {
+        /// Number of labels required by the image extent.
+        expected: usize,
+        /// Number of labels supplied by the source.
+        actual: usize,
+    },
     /// Reusable input/output/staging allocations exceed the caller's per-page GPU residency limit.
     GpuBudgetExceeded {
+        /// Bytes required for the planned allocation or payload.
         required_bytes: u64,
+        /// Maximum bytes allowed by the caller's budget.
         maximum_bytes: u64,
     },
     /// A checked contour-page host payload exceeds the caller's byte budget.
     HostPageBudgetExceeded {
+        /// Bytes required for the planned allocation or payload.
         required_bytes: u64,
+        /// Maximum bytes allowed by the caller's budget.
         maximum_bytes: u64,
     },
     /// A streamed label range does not begin at the next expected byte offset.
     NonContiguousRange {
+        /// Next required byte offset in the input stream.
         expected_offset: u64,
+        /// Byte offset supplied for this range.
         actual_offset: u64,
     },
     /// A streamed label range does not contain an integral number of rows.
-    MisalignedRange { byte_len: u64, row_bytes: u64 },
+    MisalignedRange {
+        /// Number of bytes supplied in the range.
+        byte_len: u64,
+        /// Number of bytes in one complete input row.
+        row_bytes: u64,
+    },
     /// A streamed label range exceeds the declared image or per-input-page extent.
     RangeOutOfBounds {
+        /// Exclusive byte offset at the end of the supplied range.
         end_offset: u64,
+        /// Total number of bytes in the declared image.
         total_bytes: u64,
+        /// Maximum number of bytes accepted in one input page.
         maximum_page_bytes: u64,
     },
     /// The stream ended before every declared label byte was received.
     IncompleteInput {
+        /// Number of input bytes required to complete the stream.
         expected_bytes: u64,
+        /// Number of input bytes received before the stream ended.
         actual_bytes: u64,
     },
     /// A ready output page must be taken before more input can be consumed.

@@ -339,7 +339,9 @@ pub enum ObjectMarkerOutOfCoreEvent {
     },
     /// The transaction has been committed.
     Complete {
+        /// Number of label pages committed to the sink.
         label_pages: u64,
+        /// Number of contour rings committed to the sink.
         contour_rings: u64,
     },
 }
@@ -372,15 +374,26 @@ pub enum ObjectMarkerOutOfCoreSessionError {
     /// Checked payload arithmetic overflowed.
     ArithmeticOverflow,
     /// A checked host allocation could not be reserved.
-    AllocationFailure { requested_bytes: u64 },
+    AllocationFailure {
+        /// Number of host bytes requested by the failed allocation.
+        requested_bytes: u64,
+    },
     /// The scratch path is not an existing writable directory.
     ScratchDirectoryUnavailable,
     /// Reading a source page failed.
-    SourceIo { page_index: u64, source: io::Error },
+    SourceIo {
+        /// Index of the source page whose read failed.
+        page_index: u64,
+        /// Underlying source I/O error.
+        source: io::Error,
+    },
     /// A source page returned fewer or more bytes than required.
     IncompleteSourcePage {
+        /// Index of the source page with an unexpected byte count.
         page_index: u64,
+        /// Number of bytes required by the page descriptor.
         expected_bytes: usize,
+        /// Number of bytes returned by the source.
         actual_bytes: usize,
     },
     /// Source, GPU backend, or sink execution failed.
@@ -389,18 +402,25 @@ pub enum ObjectMarkerOutOfCoreSessionError {
     Watershed(Box<ObjectWatershedPagedSessionError>),
     /// A transactional sink operation failed.
     SinkIo {
+        /// Worker phase in which the sink operation failed.
         phase: ObjectMarkerOutOfCorePhase,
+        /// Underlying sink I/O error.
         source: io::Error,
     },
     /// Aborting a failed transaction also failed.
     SinkAbortFailed {
+        /// Original failure that caused the transaction to abort.
         primary: Box<Self>,
+        /// I/O error returned while aborting the transaction.
         abort: io::Error,
     },
     /// Cancellation was observed before output publication.
     Cancelled,
     /// A worker callback panicked in unwind mode.
-    WorkerPanicked { phase: ObjectMarkerOutOfCorePhase },
+    WorkerPanicked {
+        /// Worker phase active when the callback panicked.
+        phase: ObjectMarkerOutOfCorePhase,
+    },
     /// The worker stopped without sending its terminal result.
     WorkerDisconnected,
     /// A normal graph-session operation is unavailable in this OOC mode.

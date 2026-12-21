@@ -11,31 +11,50 @@ enum Axis {
     W,
 }
 
-/// Errors from constructing or converting a MotionForge tensor.
+/// Errors from constructing or converting a Fluxen tensor.
 #[derive(Clone, Debug, Error, PartialEq, Eq)]
 pub enum TensorError {
     /// The shape rank does not match the declared layout.
     #[error("tensor layout {layout:?} requires rank {expected}, received {actual}")]
     RankMismatch {
+        /// Declared tensor layout.
         layout: TensorLayout,
+        /// Rank required by the layout.
         expected: usize,
+        /// Rank supplied in the tensor shape.
         actual: usize,
     },
     /// The packed element count does not match the shape.
     #[error("tensor contains {actual} elements, expected {expected}")]
-    ElementCountMismatch { expected: usize, actual: usize },
+    ElementCountMismatch {
+        /// Element count implied by the tensor shape.
+        expected: usize,
+        /// Number of supplied scalar values.
+        actual: usize,
+    },
     /// A conversion is not supported for the tensor scalar type.
     #[error("tensor scalar type {scalar:?} cannot be converted by this path")]
-    UnsupportedScalarType { scalar: ScalarType },
+    UnsupportedScalarType {
+        /// Scalar representation rejected by the conversion.
+        scalar: ScalarType,
+    },
     /// A layout without named channel and spatial axes cannot be transposed by this path.
     #[error("tensor layout {layout:?} cannot be transposed by this path")]
-    UnsupportedLayout { layout: TensorLayout },
+    UnsupportedLayout {
+        /// Layout rejected by the transpose operation.
+        layout: TensorLayout,
+    },
     /// The byte payload cannot be interpreted as the declared scalar type.
     #[error("tensor byte payload has length {actual}, expected {expected}")]
-    ByteLengthMismatch { expected: usize, actual: usize },
+    ByteLengthMismatch {
+        /// Packed byte length required by the shape and scalar type.
+        expected: usize,
+        /// Number of bytes supplied by the caller.
+        actual: usize,
+    },
 }
 
-/// An owned MotionForge tensor independent of ONNX Runtime storage.
+/// An owned Fluxen tensor independent of ONNX Runtime storage.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Tensor {
     scalar_type: ScalarType,

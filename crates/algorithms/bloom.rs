@@ -30,7 +30,10 @@ pub struct Bloom {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum BloomError {
     /// The source-space scale reach must be between 2 and 32 pixels.
-    InvalidRadius { radius: u32 },
+    InvalidRadius {
+        /// Radius supplied to the operation, in pixels.
+        radius: u32,
+    },
     /// Bloom intensity must be finite and between 0 and 16.
     InvalidIntensity,
     /// The linear luminance threshold must be finite and between 0 and 1.
@@ -38,7 +41,10 @@ pub enum BloomError {
     /// The soft-knee half-width must be finite and between 0 and 1.
     InvalidKnee,
     /// Semantic input metadata is incompatible with sRGB color and straight or opaque alpha.
-    IncompatibleImageMetadata { texture: TextureId },
+    IncompatibleImageMetadata {
+        /// Graph-local texture involved in the error.
+        texture: TextureId,
+    },
     /// The graph cannot declare a required resource or pass.
     Graph(GraphError),
 }

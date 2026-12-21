@@ -987,17 +987,35 @@ pub enum PanoramaDiagnostics {
     /// All source pairs, solved poses, loop checks, and canvas bounds are valid.
     Ready,
     /// A candidate image pair had an ambiguous registration peak.
-    AmbiguousRegistration { edge: u32 },
+    AmbiguousRegistration {
+        /// Index of the registration edge associated with the status.
+        edge: u32,
+    },
     /// A candidate image pair leaves less than the supported 30% common image area.
-    InsufficientOverlap { edge: u32 },
+    InsufficientOverlap {
+        /// Index of the registration edge associated with the status.
+        edge: u32,
+    },
     /// The redundant 2x2 paths disagree by more than one pixel.
-    InconsistentGridCycle { residual: (i32, i32) },
+    InconsistentGridCycle {
+        /// Disagreement between registration paths, in pixels.
+        residual: (i32, i32),
+    },
     /// The validated source layout does not fit completely inside the caller's canvas.
-    CanvasOutOfBounds { source: u32 },
+    CanvasOutOfBounds {
+        /// Caller-order index of the affected source.
+        source: u32,
+    },
     /// The registration record contains invalid numeric values.
-    InvalidRegistration { edge: u32 },
+    InvalidRegistration {
+        /// Index of the registration edge associated with the status.
+        edge: u32,
+    },
     /// No valid overlap path connects this caller-order input to the anchor image at index 0.
-    DisconnectedSource { source: u32 },
+    DisconnectedSource {
+        /// Caller-order index of the affected source.
+        source: u32,
+    },
     /// A redundant pair registration disagrees with the solved placement difference.
     InconsistentPair {
         /// Caller-order indices of the inconsistent source pair.
@@ -1706,7 +1724,10 @@ pub enum PanoramaError {
     /// At least one source image is required.
     EmptyInputs,
     /// A graph-local source texture is listed at more than one input position.
-    DuplicateSource { source: usize },
+    DuplicateSource {
+        /// Caller-order index of the affected source.
+        source: usize,
+    },
     /// The registration dimensions are not valid radix-2 FFT dimensions.
     RegistrationExtent(FftError),
     /// Source texture dimensions must be non-zero.
@@ -1714,30 +1735,49 @@ pub enum PanoramaError {
     /// The caller-selected fixed canvas is not a representable non-empty 2D region.
     InvalidCanvas,
     /// A source's fixed or registered position cannot fit inside the chosen canvas.
-    SourceOutsideCanvas { source: usize },
+    SourceOutsideCanvas {
+        /// Caller-order index of the affected source.
+        source: usize,
+    },
     /// A storage resource exceeds WebGPU's guaranteed storage-buffer binding size.
-    StorageBufferTooLarge { buffer_size: u64, maximum: u64 },
+    StorageBufferTooLarge {
+        /// Requested storage buffer size in bytes.
+        buffer_size: u64,
+        /// Maximum supported storage buffer size in bytes.
+        maximum: u64,
+    },
     /// The registered panorama node was attached without caller-selected output bounds.
     MissingCanvas,
     /// The registration readback must contain exactly one RGBA32Float texel.
-    InvalidPeakRecord { actual_bytes: usize },
+    InvalidPeakRecord {
+        /// Number of bytes received in the readback record.
+        actual_bytes: usize,
+    },
     /// Each registration dimension must be at least eight pixels for a distinct runner-up peak.
     InsufficientRegistrationExtent {
+        /// Image width in pixels.
         width: u32,
+        /// Image height in pixels.
         height: u32,
+        /// Minimum supported dimension in pixels.
         minimum: u32,
     },
     /// The primary correlation peak is too weak or not sufficiently isolated.
     AmbiguousPeak {
+        /// Primary registration correlation peak.
         peak: f32,
+        /// Second registration correlation peak.
         runner_up: f32,
+        /// Confidence computed for the selected peak.
         confidence: f32,
     },
     /// A registration control must be a graph-local 1x1 RGBA32Float texture.
     InvalidControlTexture,
     /// The accepted translation leaves too little image area in common.
     InsufficientOverlap {
+        /// Number of overlapping pixels observed.
         actual_pixels: u64,
+        /// Minimum number of overlapping pixels required.
         required_pixels: u64,
     },
     /// The feather width must be positive.
@@ -1749,11 +1789,22 @@ pub enum PanoramaError {
     /// The validated registration must match the stitch input extent.
     AlignmentExtentMismatch,
     /// The four pairwise translations do not close a 2×2 grid cycle within one pixel.
-    InconsistentGridCycle { residual: (i64, i64) },
+    InconsistentGridCycle {
+        /// Disagreement between registration paths, in pixels.
+        residual: (i64, i64),
+    },
     /// An input byte slice does not match its declared RGBA8 dimensions.
-    InputLength { expected: usize, actual: usize },
+    InputLength {
+        /// Required input length in bytes.
+        expected: usize,
+        /// Actual input length in bytes.
+        actual: usize,
+    },
     /// The placement/status sidecar has an invalid byte length or unknown status code.
-    InvalidDiagnosticsRecord { actual_bytes: usize },
+    InvalidDiagnosticsRecord {
+        /// Number of bytes received in the readback record.
+        actual_bytes: usize,
+    },
     /// The union canvas or its owned pixel allocation exceeds representable limits.
     CanvasOverflow,
     /// Render graph resource validation failed.

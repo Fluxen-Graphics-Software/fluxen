@@ -1,4 +1,4 @@
-//! Optional ONNX inference for MotionForge-owned tensors.
+//! Optional ONNX inference for Fluxen-owned tensors.
 //!
 //! The crate deliberately keeps `ort` private. Applications should use the re-exported
 //! MotionForge types through the `fluxen::inference` facade module.

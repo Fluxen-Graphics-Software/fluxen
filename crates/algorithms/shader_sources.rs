@@ -69,16 +69,16 @@ pub const COLOR_GRADE_LUT_WGSL: &str = include_str!("shaders/color_grade_lut_wgs
 /// WGSL source for applying a sampled 3D LUT to a 2D RGBA8 image.
 pub const LUT3D_WGSL: &str = include_str!("shaders/lut3d_wgsl.wgsl");
 
-/// WGSL implementation of [`AffineWarp`].
+/// WGSL implementation of [`AffineWarp`](crate::AffineWarp).
 pub const WARP_AFFINE_WGSL: &str = include_str!("shaders/warp_affine_wgsl.wgsl");
 
-/// WGSL implementation of [`ProjectiveWarp`].
+/// WGSL implementation of [`ProjectiveWarp`](crate::ProjectiveWarp).
 pub const WARP_PROJECTIVE_WGSL: &str = include_str!("shaders/warp_projective_wgsl.wgsl");
 
-/// WGSL implementation of [`TranslationWarp`].
+/// WGSL implementation of [`TranslationWarp`](crate::TranslationWarp).
 pub const WARP_TRANSLATION_WGSL: &str = include_str!("shaders/warp_translation_wgsl.wgsl");
 
-/// WGSL implementation of [`RollingShutterCorrection`].
+/// WGSL implementation of [`RollingShutterCorrection`](crate::RollingShutterCorrection).
 pub const ROLLING_SHUTTER_WGSL: &str = include_str!("shaders/rolling_shutter_wgsl.wgsl");
 
 /// Shader source for the Sobel gradient pass.
@@ -146,7 +146,7 @@ pub const OBJECT_MARKER_THRESHOLD_UINT_WGSL: &str =
 pub const OBJECT_CONTOUR_PAGE_EDGES_WGSL: &str =
     include_str!("shaders/object_contour_page_edges.wgsl");
 
-/// WGSL implementation of [`BilinearTranslationWarp`].
+/// WGSL implementation of [`BilinearTranslationWarp`](crate::BilinearTranslationWarp).
 pub const WARP_BILINEAR_TRANSLATION_WGSL: &str =
     include_str!("shaders/warp_bilinear_translation_wgsl.wgsl");
 

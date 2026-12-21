@@ -82,43 +82,75 @@ pub enum ContourStitchError {
     /// Image width or height is zero.
     InvalidExtent,
     /// Edge identity lies outside the image extent or has a direction outside `0..=3`.
-    InvalidEdge { edge: ContourEdgeIdentity },
+    InvalidEdge {
+        /// Identity of the affected directed edge.
+        edge: ContourEdgeIdentity,
+    },
     /// Watershed contour labels must be greater than one and cannot use the reserved sentinel.
-    InvalidLabel { label: u32 },
+    InvalidLabel {
+        /// Label rejected because it is reserved or outside the valid domain.
+        label: u32,
+    },
     /// The same global edge was supplied more than once in the collected page records.
-    DuplicateEdge { edge: ContourEdgeIdentity },
+    DuplicateEdge {
+        /// Identity of the affected directed edge.
+        edge: ContourEdgeIdentity,
+    },
     /// A page origin or valid extent does not match the configured aligned grid.
     InvalidPage {
+        /// Page origin in image coordinates.
         origin: [u32; 2],
+        /// Width and height of the valid page region.
         valid_extent: [u32; 2],
     },
     /// A page for this grid origin has already been submitted.
-    DuplicatePage { origin: [u32; 2] },
+    DuplicatePage {
+        /// Page origin in image coordinates.
+        origin: [u32; 2],
+    },
     /// One or more pages were not submitted before stitching was finalized.
     MissingPages {
+        /// Number of pages required by the configured grid.
         expected_pages: usize,
+        /// Number of distinct pages received before finalization.
         received_pages: usize,
     },
     /// A directed chain ended without a matching successor.
-    OpenCycle { edge: ContourEdgeIdentity },
+    OpenCycle {
+        /// Identity of the affected directed edge.
+        edge: ContourEdgeIdentity,
+    },
     /// Successor links entered another already visited cycle instead of closing their own cycle.
-    InvalidCycle { edge: ContourEdgeIdentity },
+    InvalidCycle {
+        /// Identity of the affected directed edge.
+        edge: ContourEdgeIdentity,
+    },
     /// A closed edge cycle did not produce a non-degenerate polygon.
-    DegenerateRing { cycle_id: ContourEdgeIdentity },
+    DegenerateRing {
+        /// Identity of the cycle whose ring failed validation.
+        cycle_id: ContourEdgeIdentity,
+    },
     /// Retained edge records and traversal state exceed the configured scratch budget.
     ScratchBudgetExceeded {
+        /// Bytes required for the planned allocation or payload.
         required_bytes: u64,
+        /// Maximum bytes allowed by the caller's budget.
         maximum_bytes: u64,
     },
     /// Stitched ring headers and vertices exceed the configured result budget.
     ResultBudgetExceeded {
+        /// Bytes required for the planned allocation or payload.
         required_bytes: u64,
+        /// Maximum bytes allowed by the caller's budget.
         maximum_bytes: u64,
     },
     /// Budget or record-size arithmetic exceeded `u64`.
     BudgetArithmeticOverflow,
     /// Checked arithmetic overflowed while computing a ring's exact area.
-    AreaOverflow { cycle_id: ContourEdgeIdentity },
+    AreaOverflow {
+        /// Identity of the cycle whose ring failed validation.
+        cycle_id: ContourEdgeIdentity,
+    },
     /// A bounded vector reservation could not be satisfied.
     AllocationFailure,
 }

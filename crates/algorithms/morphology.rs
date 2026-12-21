@@ -169,9 +169,15 @@ pub enum MorphologyGraphError {
     /// The graph rejected a resource or pass declaration.
     Graph(GraphError),
     /// The current GPU lowering only accepts packed normalized RGBA8 textures.
-    UnsupportedFormat { format: PixelFormat },
+    UnsupportedFormat {
+        /// Pixel format of the input texture.
+        format: PixelFormat,
+    },
     /// The current GPU lowering only accepts two-dimensional textures.
-    UnsupportedDimension { dimension: ResourceDimension },
+    UnsupportedDimension {
+        /// Resource dimension of the input texture.
+        dimension: ResourceDimension,
+    },
 }
 
 impl std::fmt::Display for MorphologyGraphError {
@@ -612,13 +618,30 @@ fn write_f32(bytes: &mut [u8], offset: usize, value: f32) {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum MorphologyError {
     /// Width and height must both be non-zero.
-    InvalidDimensions { width: u32, height: u32 },
+    InvalidDimensions {
+        /// Image width in pixels.
+        width: u32,
+        /// Image height in pixels.
+        height: u32,
+    },
     /// The packed input length does not match the image extent.
-    InputLength { expected: usize, actual: usize },
+    InputLength {
+        /// Required input length in bytes.
+        expected: usize,
+        /// Actual input length in bytes.
+        actual: usize,
+    },
     /// Computing the packed image size overflowed `usize`.
     ImageTooLarge,
     /// A structuring radius exceeded the deterministic implementation limit.
-    RadiusTooLarge { maximum: u32, x: u32, y: u32 },
+    RadiusTooLarge {
+        /// Maximum supported radius in pixels.
+        maximum: u32,
+        /// Requested horizontal radius in pixels.
+        x: u32,
+        /// Requested vertical radius in pixels.
+        y: u32,
+    },
 }
 
 impl std::fmt::Display for MorphologyError {

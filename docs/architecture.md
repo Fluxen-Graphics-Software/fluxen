@@ -12,7 +12,7 @@ stack. It owns temporal processing semantics and a backend-neutral execution gra
 
 The `fluxen` package is the sole application-facing crate. The other workspace packages are
 private implementation layers behind its re-exports; CLI code, examples, and downstream users do
-not depend on those package names directly. The project is pre-1.0 with no published release, so
+not depend on those package names directly. The project is pre-1.0, so
 the application-facing API may take breaking steps when they remove a compatibility layer or
 produce a materially cleaner contract. Such changes require an audit, updated facade tests, and
 an explicit migration note.
@@ -630,8 +630,7 @@ private behind `fluxen` re-exports, and the enum branch occurs at the IO/GPU bou
 specialized processing paths.
 
 The first implementation slice ships `ImageDocument` through `FrameEnvelope` with
-`FramePayload::{Packed, Document}`. Because Fluxen has no published release, the envelope is
-the only stream and sink transport. The obsolete packed `Frame` compatibility adapter was removed
+`FramePayload::{Packed, Document}`. The envelope is the only stream and sink transport. The obsolete packed `Frame` compatibility adapter was removed
 before stabilization. Packed caches and FFmpeg writers explicitly reject document payloads until
 dedicated document sinks exist.
 

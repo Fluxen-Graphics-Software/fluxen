@@ -1,4 +1,13 @@
 //! Backend-neutral scientific imaging primitives.
+//!
+//! This crate provides image containers and segmentation operations alongside dataset,
+//! contour, measurement, registration, tracking and volume APIs. Host-side operations
+//! consume host data; they do not implicitly download GPU resources.
+//!
+//! Applications should enable the `scientific` feature of `fluxen` and use its
+//! `scientific` and `dataset` namespaces. Consult the
+//! [numerical validation register](https://codeberg.org/sacrilegewastaken/fluxen/src/branch/main/docs/numerical-validation.md)
+//! for operation-specific evidence and limitations.
 
 use fluxen_core::{PhysicalCalibration, Unit};
 use std::collections::HashMap;
@@ -21,17 +30,28 @@ pub use dataset::{
 /// Errors returned by scientific image containers and operators.
 #[derive(Clone, Debug, PartialEq)]
 pub enum ScienceError {
+    /// Image extent is empty or cannot be represented.
     EmptyExtent,
+    /// Storage length differs from the declared image extent.
     LengthMismatch {
+        /// Required number of values.
         expected: usize,
+        /// Number of values supplied.
         actual: usize,
     },
+    /// A probability is not finite.
     InvalidProbability(f32),
+    /// A probability lies outside the inclusive range `[0, 1]`.
     ProbabilityOutOfRange(f32),
+    /// A spacing component is not finite and strictly positive.
     InvalidSpacing,
+    /// A threshold is not finite.
     InvalidThreshold(f32),
+    /// The selected connectivity is unsupported for the dimensionality.
     InvalidConnectivity,
+    /// A non-background label is invalid.
     InvalidLabel,
+    /// CSV serialization failed.
     InvalidCsv,
     /// Contour traversal did not close within its bounded step budget.
     ContourTraceLimit,
@@ -64,7 +84,9 @@ impl std::error::Error for ScienceError {}
 /// Pixel connectivity for 2D segmentation.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum Connectivity {
+    /// Connect pixels sharing an edge.
     Four,
+    /// Connect pixels sharing an edge or corner.
     Eight,
 }
 
@@ -82,6 +104,7 @@ pub enum MaskStorage {
 /// Configuration for connected-component labeling.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct ComponentConfig {
+    /// Neighbourhood rule used to connect foreground pixels.
     pub connectivity: Connectivity,
 }
 
@@ -95,13 +118,16 @@ impl ComponentConfig {
 /// Distance metric supported by the CPU reference transform.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum DistanceMetric {
+    /// Euclidean distance with the configured spacing.
     Euclidean,
 }
 
 /// Configuration for a spacing-aware distance transform.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct DistanceTransformConfig {
+    /// Pixel spacing in `[x, y]` order; both values must be finite and positive.
     pub spacing: [f64; 2],
+    /// Distance metric applied by the transform.
     pub metric: DistanceMetric,
     /// Unit label for `spacing` and output values; no numeric conversion is performed.
     pub unit: Unit,
@@ -802,28 +828,46 @@ fn checked_len(width: u32, height: u32) -> Result<usize, ScienceError> {
 /// A measurement row for one canonical object.
 #[derive(Clone, Debug, PartialEq)]
 pub struct RegionRecord {
+    /// Canonical nonzero region label.
     pub id: u32,
+    /// Number of pixels belonging to the region.
     pub pixel_area: u64,
+    /// Area in squared calibration units, when calibration is supplied.
     pub physical_area: Option<f64>,
+    /// Mean pixel coordinates in `[x, y]` order.
     pub centroid: [f64; 2],
+    /// Half-open bounding box `[min_x, min_y, max_x, max_y]` in pixel coordinates.
     pub bounds: [u32; 4],
+    /// Number of exposed four-neighbour pixel edges.
     pub perimeter: f64,
+    /// Pixel-space circularity `4π × area / perimeter²`, when the perimeter is nonzero.
     pub circularity: Option<f64>,
 }
 
 /// Supported S1 region-table columns in deterministic CSV order.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum RegionColumn {
+    /// Canonical region identifier.
     RegionId,
+    /// Region area in pixels.
     PixelArea,
+    /// Calibrated region area, when available.
     PhysicalArea,
+    /// Horizontal pixel coordinate of the centroid.
     CentroidX,
+    /// Vertical pixel coordinate of the centroid.
     CentroidY,
+    /// Inclusive left edge of the pixel bounds.
     MinX,
+    /// Inclusive top edge of the pixel bounds.
     MinY,
+    /// Exclusive right edge of the pixel bounds.
     MaxX,
+    /// Exclusive bottom edge of the pixel bounds.
     MaxY,
+    /// Perimeter measured in exposed pixel edges.
     Perimeter,
+    /// Dimensionless pixel-space circularity, when defined.
     Circularity,
 }
 
@@ -861,16 +905,22 @@ impl RegionTableSchema {
 /// A typed scalar measurement value.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum MeasurementValue {
+    /// An unsigned integer measurement.
     Integer(u64),
+    /// A floating-point measurement.
     Real(f64),
+    /// A measurement with no available value.
     Missing,
 }
 
 /// Unit attached to a measurement.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum MeasurementUnit {
+    /// A measurement expressed in pixels.
     Pixels,
+    /// A measurement labeled with a physical unit.
     Physical(Unit),
+    /// A dimensionless measurement.
     Unitless,
 }
 

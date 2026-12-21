@@ -45,14 +45,24 @@ pub enum ShuffleError {
     /// The selected component needs a secondary image which was not provided.
     MissingSecondaryInput,
     /// The source and destination image extents differ.
-    ExtentMismatch { primary: Extent, secondary: Extent },
+    ExtentMismatch {
+        /// Extent of the primary input.
+        primary: Extent,
+        /// Extent of the secondary input.
+        secondary: Extent,
+    },
     /// Only two-dimensional RGBA8 textures are supported.
     UnsupportedFormat {
+        /// Graph-local texture involved in the error.
         texture: TextureId,
+        /// Pixel format of the input texture.
         format: PixelFormat,
     },
     /// The selected texture is not two-dimensional.
-    UnsupportedDimension { texture: TextureId },
+    UnsupportedDimension {
+        /// Graph-local texture involved in the error.
+        texture: TextureId,
+    },
 }
 
 impl std::fmt::Display for ShuffleError {

@@ -1,6 +1,8 @@
-//! Backend-neutral temporal effects and heterogeneous effect-chain composition.
+//! Backend-neutral image and temporal effects for Fluxen graphs.
 //!
-//! Effects build graph operations. They do not own a GPU device and never submit commands.
+//! Effects declare graph operations; they do not own a GPU device or submit commands.
+//! Application code normally accesses these APIs through `fluxen::effects` and attaches unary
+//! effects to `fluxen::graph::RenderGraph`.
 
 use fluxen_algorithms::{
     AffineWarp, BLEND_WGSL, BRIGHTNESS_CONTRAST_WGSL, BilinearTranslationWarp, Blend, BlendMaskFit,
@@ -443,7 +445,10 @@ pub enum EffectError {
     /// A compute effect used a zero workgroup dimension.
     ZeroWorkgroupSize,
     /// A compute effect did not provide a uniform parameter payload.
-    MissingParameters { shader: String },
+    MissingParameters {
+        /// Identifier of the shader that requires parameter data.
+        shader: String,
+    },
     /// An effect configuration failed validation.
     InvalidParameters(String),
     /// Morphology configuration could not be lowered into the graph.
@@ -623,7 +628,10 @@ impl DispatchShape {
         self.workgroup_size
     }
 
-    /// Calculates dispatch counts that cover an extent without out-of-bounds assumptions.
+    /// Calculates dispatch counts by rounding each extent dimension up to whole workgroups.
+    ///
+    /// A partial workgroup can contain invocations outside `extent`; the shader is responsible
+    /// for guarding its accesses.
     pub const fn workgroups(self, extent: fluxen_core::Extent) -> [u32; 3] {
         [
             extent.width.div_ceil(self.workgroup_size[0]),
@@ -634,6 +642,9 @@ impl DispatchShape {
 }
 
 /// Restricted graph-building context for portable effects.
+///
+/// Texture IDs passed to this context belong to its graph. Adding a shader declares resources
+/// and work in the graph; it does not execute the pass or read its output back to the host.
 pub struct EffectContext<'a> {
     graph: &'a mut RenderGraph,
     history: Option<TextureId>,
@@ -903,7 +914,11 @@ impl<'a> EffectContext<'a> {
     }
 }
 
-/// An object-safe effect that transforms one logical texture into another graph resource.
+/// An object-safe effect that declares a transformation from one logical texture to another.
+///
+/// Implementations add work to the supplied [`EffectContext`] and return a texture in the same
+/// graph. They must not submit GPU work independently. Temporal effects should report their
+/// scheduling requirements and clear stream-specific state in [`EffectNode::reset`].
 pub trait EffectNode {
     /// Resets temporal state before a new independent stream is processed.
     fn reset(&mut self);

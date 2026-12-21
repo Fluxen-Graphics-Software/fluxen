@@ -91,8 +91,11 @@ impl GpuWatershedConfig {
 /// Errors returned while creating a GPU watershed contract.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum GpuWatershedError {
+    /// The image width or height is zero.
     InvalidExtent,
+    /// The image extent exceeds host indexing limits.
     ExtentTooLarge,
+    /// The iteration limit must be positive.
     ZeroIterationLimit,
 }
 impl std::fmt::Display for GpuWatershedError {

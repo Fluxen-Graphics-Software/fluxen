@@ -50,7 +50,9 @@ pub enum ObjectMarkerOutOfCoreError {
     ScratchSizeOverflow,
     /// The required persistent scratch exceeds the caller's quota.
     ScratchQuotaExceeded {
+        /// Bytes required for the planned allocation or payload.
         required_bytes: u64,
+        /// Maximum bytes allowed by the caller's budget.
         maximum_bytes: u64,
     },
 }
@@ -209,21 +211,35 @@ pub enum ObjectMarkerOutOfCoreFailure {
     /// Scratch creation, access, or cleanup failed.
     ScratchIo(io::Error),
     /// A source page read failed.
-    SourceIo { page_index: u64, source: io::Error },
+    SourceIo {
+        /// Index of the source page that failed to load.
+        page_index: u64,
+        /// Underlying I/O error.
+        source: io::Error,
+    },
     /// A sink operation failed.
     SinkIo {
+        /// Processing phase in which the operation failed or was cancelled.
         phase: ObjectMarkerOutOfCorePhase,
+        /// Output page index, or `None` for an operation not specific to a page.
         page_index: Option<u64>,
+        /// Underlying I/O error.
         source: io::Error,
     },
     /// The source left a byte unwritten or supplied a value other than zero or one.
     InvalidMaskValue {
+        /// Index of the source page containing the invalid mask byte.
         page_index: u64,
+        /// Zero-based pixel offset within the source page.
         pixel_index: usize,
+        /// Invalid value supplied by the source page.
         value: u8,
     },
     /// Cancellation was observed during the reported phase.
-    Cancelled { phase: ObjectMarkerOutOfCorePhase },
+    Cancelled {
+        /// Processing phase in which the operation failed or was cancelled.
+        phase: ObjectMarkerOutOfCorePhase,
+    },
     /// The number of recorded seam edges exceeded the checked plan bound.
     SeamCapacityExceeded,
     /// Scratch state contained an invalid ID, pointer, or parent cycle.
@@ -232,20 +248,29 @@ pub enum ObjectMarkerOutOfCoreFailure {
     AllocationFailure,
     /// A source label is outside the nonzero canonical ID range.
     InvalidCanonicalLabel {
+        /// Index of the source page containing the invalid label.
         page_index: u64,
+        /// Zero-based pixel offset within the source page.
         pixel_index: usize,
+        /// Source label outside the canonical nonzero ID range.
         label: u32,
     },
     /// An explicit-peak byte is not zero or one.
     InvalidPeakValue {
+        /// Index of the source page containing the invalid peak byte.
         page_index: u64,
+        /// Zero-based pixel offset within the source page.
         pixel_index: usize,
+        /// Invalid value supplied by the source page.
         value: u8,
     },
     /// A foreground pixel has a NaN or negative-infinity distance value.
     NonFiniteDistance {
+        /// Index of the source page containing the non-finite distance.
         page_index: u64,
+        /// Zero-based pixel offset within the source page.
         pixel_index: usize,
+        /// Invalid value supplied by the source page.
         value: f32,
     },
 }
@@ -255,8 +280,11 @@ pub enum ObjectMarkerOutOfCoreFailure {
 pub enum ObjectMarkerOutOfCoreRunError {
     /// A plan or memory budget was rejected before reading a page or beginning a sink transaction.
     BudgetExceeded {
+        /// Payload category whose budget was exceeded.
         kind: ObjectMarkerOutOfCoreBudgetKind,
+        /// Bytes required for the planned allocation or payload.
         required_bytes: u64,
+        /// Maximum bytes allowed by the caller's budget.
         maximum_bytes: u64,
     },
     /// The scratch directory does not exist or is not a directory.
@@ -267,7 +295,9 @@ pub enum ObjectMarkerOutOfCoreRunError {
     Failed(ObjectMarkerOutOfCoreFailure),
     /// Execution failed and sink abort also failed; both typed I/O causes are preserved.
     AbortFailed {
+        /// Original failure preserved alongside the subsequent error.
         failure: ObjectMarkerOutOfCoreFailure,
+        /// I/O error returned while aborting the sink transaction.
         abort: io::Error,
     },
 }
@@ -733,8 +763,11 @@ pub struct ObjectMarkerOutOfCoreFallbackReport {
 pub enum ObjectMarkerOutOfCoreFallbackError {
     /// A scratch or page-working payload budget was exceeded before source access or sink begin.
     BudgetExceeded {
+        /// Payload category whose budget was exceeded.
         kind: ObjectMarkerOutOfCoreBudgetKind,
+        /// Bytes required for the planned allocation or payload.
         required_bytes: u64,
+        /// Maximum bytes allowed by the caller's budget.
         maximum_bytes: u64,
     },
     /// Scratch path does not refer to an existing directory.
@@ -742,12 +775,17 @@ pub enum ObjectMarkerOutOfCoreFallbackError {
     /// Sink begin failed without creating a transaction.
     Begin(io::Error),
     /// Upstream component labeling did not converge; fallback output is suppressed.
-    UpstreamCclStatus { status: u32 },
+    UpstreamCclStatus {
+        /// Nonzero status returned by the upstream component-labeling stage.
+        status: u32,
+    },
     /// Reduction failed and the sink was successfully aborted.
     Failed(ObjectMarkerOutOfCoreFailure),
     /// Reduction failed and sink abort also failed; both failures are preserved.
     AbortFailed {
+        /// Original failure preserved alongside the subsequent error.
         failure: ObjectMarkerOutOfCoreFailure,
+        /// I/O error returned while aborting the sink transaction.
         abort: io::Error,
     },
 }
@@ -2264,17 +2302,25 @@ pub enum ObjectMarkerOutOfCoreCclFallbackFailure {
     ScratchIo(io::Error),
     /// The outer transactional sink rejected a page or commit operation.
     SinkIo {
+        /// Processing phase in which the operation failed or was cancelled.
         phase: ObjectMarkerOutOfCorePhase,
+        /// Output page index, or `None` for an operation not specific to a page.
         page_index: Option<u64>,
+        /// Underlying I/O error.
         source: io::Error,
     },
     /// Cancellation was observed during the reported phase.
-    Cancelled { phase: ObjectMarkerOutOfCorePhase },
+    Cancelled {
+        /// Processing phase in which the operation failed or was cancelled.
+        phase: ObjectMarkerOutOfCorePhase,
+    },
     /// Page input buffers could not be reserved before the sink transaction began.
     AllocationFailure,
     /// Cleanup failed while another failure was already being preserved.
     Cleanup {
+        /// Original failure preserved alongside the subsequent error.
         failure: Box<ObjectMarkerOutOfCoreCclFallbackFailure>,
+        /// I/O error returned while cleaning up workspace resources.
         source: io::Error,
     },
 }
@@ -2326,8 +2372,11 @@ pub enum ObjectMarkerOutOfCoreCclFallbackError {
     Plan(ObjectMarkerOutOfCoreError),
     /// Aggregate scratch or page working set exceeded its caller-supplied budget.
     BudgetExceeded {
+        /// Payload category whose budget was exceeded.
         kind: ObjectMarkerOutOfCoreBudgetKind,
+        /// Bytes required for the planned allocation or payload.
         required_bytes: u64,
+        /// Maximum bytes allowed by the caller's budget.
         maximum_bytes: u64,
     },
     /// The scratch path does not refer to an existing directory.
@@ -2336,14 +2385,18 @@ pub enum ObjectMarkerOutOfCoreCclFallbackError {
     Begin(io::Error),
     /// Sink begin and workspace cleanup both failed.
     BeginCleanupFailed {
+        /// I/O error returned when the sink transaction began.
         begin: io::Error,
+        /// I/O error produced while cleaning up scratch resources.
         cleanup: io::Error,
     },
     /// Execution failed; the outer sink was successfully aborted.
     Failed(ObjectMarkerOutOfCoreCclFallbackFailure),
     /// Execution failed and outer sink abort also failed; both causes are preserved.
     AbortFailed {
+        /// Original failure preserved alongside the subsequent error.
         failure: ObjectMarkerOutOfCoreCclFallbackFailure,
+        /// I/O error returned while aborting the sink transaction.
         abort: io::Error,
     },
 }

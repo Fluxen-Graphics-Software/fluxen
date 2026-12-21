@@ -73,32 +73,47 @@ pub enum ObjectMarkerOutOfCoreDistanceError {
     /// Scratch file creation, access, or cleanup failed.
     ScratchIo(io::Error),
     /// A source page failed to load.
-    SourceIo { page_index: u64, source: io::Error },
+    SourceIo {
+        /// Index of the source page that failed to load.
+        page_index: u64,
+        /// Underlying I/O error.
+        source: io::Error,
+    },
     /// A sink operation failed.
     SinkIo {
+        /// Output page index, or `None` for an operation not specific to a page.
         page_index: Option<u64>,
+        /// Underlying I/O error.
         source: io::Error,
     },
     /// A source left an invalid sentinel or non-binary value in the page.
     InvalidMaskValue {
+        /// Index of the source page containing the invalid mask byte.
         page_index: u64,
+        /// Zero-based pixel offset within the source page.
         pixel_index: usize,
+        /// Invalid value supplied by the source page.
         value: u8,
     },
     /// Cancellation was observed during the named stage.
     Cancelled {
+        /// Processing phase in which the operation failed or was cancelled.
         phase: ObjectMarkerOutOfCoreDistancePhase,
     },
     /// A host page buffer could not be allocated.
     AllocationFailure,
     /// A primary failure and subsequent cleanup failure both occurred.
     CleanupFailed {
+        /// Original failure preserved alongside the subsequent error.
         failure: Box<Self>,
+        /// I/O error produced while cleaning up scratch resources.
         cleanup: io::Error,
     },
     /// The sink abort also failed after the primary operation failed.
     AbortFailed {
+        /// Original failure preserved alongside the subsequent error.
         failure: Box<Self>,
+        /// I/O error returned while aborting the sink transaction.
         abort: io::Error,
     },
 }

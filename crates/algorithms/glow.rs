@@ -33,13 +33,19 @@ pub struct Glow {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum GlowError {
     /// The Gaussian support radius must be between 1 and 31 pixels.
-    InvalidRadius { radius: u32 },
+    InvalidRadius {
+        /// Radius supplied to the operation, in pixels.
+        radius: u32,
+    },
     /// Glow intensity must be finite and between 0 and 16.
     InvalidIntensity,
     /// An optional luminance gate must be finite and between 0 and 1.
     InvalidLuminanceGate,
     /// Semantic input metadata is incompatible with sRGB color and straight or opaque alpha.
-    IncompatibleImageMetadata { texture: TextureId },
+    IncompatibleImageMetadata {
+        /// Graph-local texture involved in the error.
+        texture: TextureId,
+    },
     /// The graph cannot declare a required resource or pass.
     Graph(GraphError),
 }

@@ -111,28 +111,49 @@ pub enum CudaZeroCopyError {
     FeatureDisabled,
     /// The CUDA-capable ONNX Runtime or its provider could not be discovered.
     #[error("CUDA zero-copy runtime is unavailable: {message}")]
-    RuntimeUnavailable { message: String },
+    RuntimeUnavailable {
+        /// Discovery failure reported by the runtime or provider.
+        message: String,
+    },
     /// The supplied allocation/device family is not CUDA.
     #[error("CUDA zero-copy requires the CUDA backend, got {actual:?}")]
-    BackendApiMismatch { actual: BackendApi },
+    BackendApiMismatch {
+        /// Backend API reported for the supplied device.
+        actual: BackendApi,
+    },
     /// The provider capability report is for a different provider.
     #[error("CUDA zero-copy requires the CUDA provider, got {actual:?}")]
-    ProviderMismatch { actual: ProviderKind },
+    ProviderMismatch {
+        /// Provider identified by the capability report.
+        actual: ProviderKind,
+    },
     /// The provider or backend capability report is incomplete for this proof.
     #[error("CUDA zero-copy capability is missing: {reason}")]
-    CapabilityMissing { reason: String },
+    CapabilityMissing {
+        /// Explanation of the missing capability.
+        reason: String,
+    },
     /// An interop binding failed neutral allocation, lease, or descriptor validation.
     #[error("CUDA zero-copy interop validation failed: {0}")]
     Interop(#[from] ZeroCopyError),
     /// The provider must retain shared ownership of every certified allocation.
     #[error("CUDA zero-copy requires shared ownership for allocation {allocation:?}")]
-    SharedOwnershipRequired { allocation: ExternalAllocationId },
+    SharedOwnershipRequired {
+        /// Allocation without the required shared ownership.
+        allocation: ExternalAllocationId,
+    },
     /// The provider did not publish a completion token for an allocation.
     #[error("CUDA provider completion is missing for allocation {allocation:?}")]
-    ProviderCompletionMissing { allocation: ExternalAllocationId },
+    ProviderCompletionMissing {
+        /// Allocation for which the provider supplied no completion token.
+        allocation: ExternalAllocationId,
+    },
     /// The provider completion token does not match the certified CUDA device/event contract.
     #[error("CUDA provider synchronization does not match allocation {allocation:?}")]
-    ProviderSynchronizationMismatch { allocation: ExternalAllocationId },
+    ProviderSynchronizationMismatch {
+        /// Allocation associated with the incompatible completion token.
+        allocation: ExternalAllocationId,
+    },
     /// Any host payload copy invalidates the device-interoperability certificate.
     #[error("CUDA zero-copy proof observed a host payload copy")]
     HostCopyObserved,
@@ -2130,7 +2151,10 @@ pub enum InferenceBuildError {
     MissingOutputs,
     /// A binding or output name is empty or repeated.
     #[error("inference output binding {name:?} is empty or duplicated")]
-    EmptyOrDuplicateOutput { name: String },
+    EmptyOrDuplicateOutput {
+        /// Output name that was empty or repeated.
+        name: String,
+    },
     /// An input or output binding name is empty.
     #[error("inference input binding name cannot be empty")]
     EmptyBindingName,
@@ -2139,45 +2163,92 @@ pub enum InferenceBuildError {
 /// Typed failures from model loading, policy negotiation, conversion, and inference.
 #[derive(Clone, Debug, Error, PartialEq, Eq)]
 pub enum InferenceError {
+    /// A required execution provider was not available.
     #[error("required provider {provider:?} is unavailable")]
-    RequiredProviderUnavailable { provider: ProviderKind },
+    RequiredProviderUnavailable {
+        /// Provider required by the selection policy.
+        provider: ProviderKind,
+    },
+    /// A loaded session does not match the operation's required provider.
     #[error("model session was loaded with {loaded:?}, but the operation requires {requested:?}")]
     LoadedProviderMismatch {
+        /// Provider required by the operation.
         requested: ProviderKind,
+        /// Provider used to load the session.
         loaded: ProviderKind,
     },
+    /// None of the preferred providers was available.
     #[error("no preferred provider is available")]
     NoPreferredProviderAvailable,
+    /// Provider selection could not find any available provider.
     #[error("no execution provider is available")]
     NoProviderAvailable,
+    /// The requested execution placement is unsupported by this path.
     #[error("inference placement {placement:?} is not supported")]
-    UnsupportedPlacement { placement: InferencePlacement },
+    UnsupportedPlacement {
+        /// Placement rejected by the runtime.
+        placement: InferencePlacement,
+    },
+    /// The plan's tensor shape is empty or has a zero dimension.
     #[error("inference shape {shape:?} is empty or contains a zero dimension")]
-    InvalidPlanShape { shape: Vec<usize> },
+    InvalidPlanShape {
+        /// Rejected shape in dimension order.
+        shape: Vec<usize>,
+    },
+    /// The plan's checked size exceeds the host address space.
     #[error("inference plan size overflows the host address space")]
     PlanSizeOverflow,
+    /// The tensor scalar type is unsupported by this ONNX path.
     #[error("tensor scalar type {scalar:?} is not supported by the first ONNX path")]
-    UnsupportedScalarType { scalar: ScalarType },
+    UnsupportedScalarType {
+        /// Rejected scalar type.
+        scalar: ScalarType,
+    },
+    /// A binding has an empty name.
     #[error("binding name cannot be empty")]
     EmptyBindingName,
+    /// A requested output name was not returned by the model.
     #[error("model output {name} was not found")]
-    OutputNotFound { name: String },
+    OutputNotFound {
+        /// Requested output name.
+        name: String,
+    },
+    /// The model returned no outputs.
     #[error("model returned no outputs")]
     NoOutputs,
+    /// The graph adapter received a number of inputs other than one.
     #[error("the current ONNX graph adapter requires exactly one input, got {actual}")]
-    UnsupportedGraphInputCount { actual: usize },
+    UnsupportedGraphInputCount {
+        /// Number of inputs supplied to the adapter.
+        actual: usize,
+    },
+    /// A model output's shape differs from its declared graph binding.
     #[error("model output {name:?} has shape {actual:?}, expected {expected:?}")]
     OutputShapeMismatch {
+        /// Name of the mismatched output.
         name: String,
+        /// Shape required by the binding.
         expected: Vec<usize>,
+        /// Shape returned by the model.
         actual: Vec<usize>,
     },
+    /// The ONNX Runtime session mutex was poisoned.
     #[error("ONNX Runtime session mutex is poisoned")]
     SessionPoisoned,
+    /// The model file could not be read.
     #[error("could not read ONNX model {path}: {message}")]
-    ModelRead { path: String, message: String },
+    ModelRead {
+        /// Model path that could not be read.
+        path: String,
+        /// Description of the read failure.
+        message: String,
+    },
+    /// ONNX Runtime could not be discovered or loaded.
     #[error("ONNX Runtime is unavailable: {message}")]
-    RuntimeUnavailable { message: String },
+    RuntimeUnavailable {
+        /// Description of the runtime discovery or loading failure.
+        message: String,
+    },
     /// An explicit library path disagrees with the runtime already loaded in this process.
     #[error("ONNX Runtime library {requested:?} conflicts with the process library {loaded:?}")]
     RuntimeLibraryConflict {
@@ -2186,46 +2257,92 @@ pub enum InferenceError {
         /// Canonical path of the process library, when it could be resolved at discovery.
         loaded: Option<PathBuf>,
     },
+    /// An ONNX Runtime operation failed.
     #[error("ONNX Runtime failed: {message}")]
-    Runtime { message: String },
+    Runtime {
+        /// Runtime-provided error description.
+        message: String,
+    },
+    /// The CoreML adapter was requested without its Cargo feature.
     #[error("CoreML support is disabled; enable the `coreml` feature")]
     CoreMlFeatureDisabled,
+    /// The CoreML execution provider is unavailable.
     #[error("CoreML execution provider is unavailable: {message}")]
-    CoreMlUnavailable { message: String },
+    CoreMlUnavailable {
+        /// Description of why CoreML is unavailable.
+        message: String,
+    },
+    /// The CoreML provider availability query failed.
     #[error("CoreML execution provider availability check failed: {message}")]
-    CoreMlAvailability { message: String },
+    CoreMlAvailability {
+        /// Description of the availability query failure.
+        message: String,
+    },
+    /// A provider was requested without its Cargo feature.
     #[error("execution provider {provider:?} support is disabled; enable its Cargo feature")]
-    ProviderFeatureDisabled { provider: ProviderKind },
+    ProviderFeatureDisabled {
+        /// Provider whose feature is disabled.
+        provider: ProviderKind,
+    },
+    /// An execution provider failed to register with ONNX Runtime.
     #[error("execution provider {provider:?} registration failed: {message}")]
     ProviderRegistration {
+        /// Provider whose registration failed.
         provider: ProviderKind,
+        /// Description of the registration failure.
         message: String,
     },
+    /// CoreML failed to register with ONNX Runtime.
     #[error("CoreML execution provider registration failed: {message}")]
-    CoreMlRegistration { message: String },
+    CoreMlRegistration {
+        /// Description of the registration failure.
+        message: String,
+    },
+    /// A runtime configuration environment variable has an invalid value.
     #[error("environment variable {variable} is invalid: {message}")]
     Environment {
+        /// Name of the environment variable.
         variable: &'static str,
+        /// Description of the invalid value.
         message: String,
     },
+    /// An external operation does not identify the loaded model or node signature.
     #[error("external operation identity does not match the loaded model or node signature")]
     OperationIdentityMismatch,
+    /// A required named input is absent from an external pass.
     #[error("external pass does not bind input {name:?}")]
-    InputNotFound { name: String },
+    InputNotFound {
+        /// Name of the missing input.
+        name: String,
+    },
+    /// The host payload for a graph tensor was not supplied.
     #[error("host payload for tensor {tensor} was not supplied")]
-    HostInputMissing { tensor: u32 },
+    HostInputMissing {
+        /// Graph-local tensor index whose payload is missing.
+        tensor: u32,
+    },
+    /// A host input payload descriptor does not match its graph binding.
     #[error("host payload descriptor does not match the graph binding")]
     HostInputDescriptorMismatch,
+    /// The external executor was invoked without required host inputs.
     #[error("host inputs are required for the ONNX external executor")]
     HostInputsRequired,
+    /// The CPU graph adapter does not support the selected provider policy.
     #[error("graph provider policy is not supported by the CPU adapter: {provider}")]
-    UnsupportedGraphProvider { provider: String },
+    UnsupportedGraphProvider {
+        /// Description of the rejected provider policy.
+        provider: String,
+    },
+    /// Symbolic tensor dimensions are not supported by the CPU adapter.
     #[error("symbolic tensor shapes are not supported by the CPU adapter")]
     SymbolicShapeUnsupported,
+    /// Host tensor payload validation failed.
     #[error("host tensor payload is invalid: {0}")]
     HostPayload(HostTensorPayloadError),
+    /// Device interoperability negotiation failed.
     #[error("external provider negotiation failed: {0}")]
     Interop(#[from] ZeroCopyError),
+    /// Tensor construction or conversion failed.
     #[error(transparent)]
     Tensor(#[from] TensorError),
 }

@@ -53,15 +53,25 @@ impl TimeBase {
 pub enum VideoCodec {
     /// Select a codec from the output container at writer-open time.
     Auto,
+    /// H.264 / AVC video.
     H264,
+    /// H.265 / HEVC video.
     H265,
+    /// AV1 video.
     Av1,
+    /// VP8 video.
     Vp8,
+    /// VP9 video.
     Vp9,
+    /// Apple ProRes video.
     ProRes,
+    /// Avid DNxHD video.
     DnxHd,
+    /// FFV1 lossless video.
     Ffv1,
+    /// MPEG-4 Part 2 video.
     Mpeg4,
+    /// Theora video.
     Theora,
 }
 
@@ -124,14 +134,23 @@ impl std::fmt::Display for VideoCodec {
 /// Raster sequence formats commonly used by VFX and CGI pipelines.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SequenceFormat {
+    /// OpenEXR image sequence.
     Exr,
+    /// DPX image sequence.
     Dpx,
+    /// Cineon image sequence.
     Cineon,
+    /// TIFF image sequence.
     Tiff,
+    /// PNG image sequence.
     Png,
+    /// JPEG image sequence.
     Jpeg,
+    /// TGA image sequence.
     Tga,
+    /// WebP image sequence.
     Webp,
+    /// Radiance HDR image sequence.
     Hdr,
 }
 
@@ -154,22 +173,38 @@ impl StillImageFormat {
 /// A destination for processed frames.
 #[derive(Debug, Clone)]
 pub enum Output {
+    /// A constant-frame-rate video destination.
     Video {
+        /// Destination video file path.
         path: PathBuf,
+        /// Constant output frame rate.
         frame_rate: FrameRate,
+        /// Video encoder selection.
         codec: VideoCodec,
     },
     /// A timestamp-preserving video output for irregular presentation timestamps.
-    VideoVfr { path: PathBuf, codec: VideoCodec },
+    VideoVfr {
+        /// Destination video file path.
+        path: PathBuf,
+        /// Video encoder selection.
+        codec: VideoCodec,
+    },
     /// A single still image. The writer accepts exactly one frame.
     Image {
+        /// Destination still-image file path.
         path: PathBuf,
+        /// Still-image format to write.
         format: StillImageFormat,
     },
+    /// A numbered image-sequence destination.
     Sequence {
+        /// Numbered image path pattern, such as `frame_%05d.png`.
         pattern: PathBuf,
+        /// Image format requested for each frame.
         format: SequenceFormat,
+        /// Constant frame rate associated with the output sequence.
         frame_rate: FrameRate,
+        /// First sequence frame number.
         start_number: u32,
     },
 }
