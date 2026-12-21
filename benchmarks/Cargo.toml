@@ -23,7 +23,7 @@ opencv-bloom-bench = ["dep:opencv"]
 
 [dependencies]
 libc = "0.2.189"
-fluxen = { path = "../crates/fluxen", version = "0.1.0", default-features = false, features = ["wgpu", "onnx", "scientific"] }
+fluxen = { path = "../crates/fluxen", version = "0.1.1", default-features = false, features = ["wgpu", "onnx", "scientific"] }
 opencv = { version = "0.101.1", default-features = false, features = ["clang-runtime", "imgproc"], optional = true }
 
 [[bin]]
