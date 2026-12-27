@@ -309,15 +309,15 @@ pub fn track_frames(
             config,
         );
         let mut matched_previous = BTreeSet::new();
-        let mut matched_current = BTreeSet::new();
         let mut next_active = BTreeMap::new();
         for candidate in candidates {
-            if !matched_previous.insert(candidate.previous_region)
-                || !matched_current.insert(candidate.current_region)
+            if matched_previous.contains(&candidate.previous_region)
+                || next_active.contains_key(&candidate.current_region)
             {
                 continue;
             }
             let track_id = active[&candidate.previous_region];
+            matched_previous.insert(candidate.previous_region);
             next_active.insert(candidate.current_region, track_id);
             result.links.push(TrackLink {
                 track_id,
@@ -328,13 +328,6 @@ pub fn track_frames(
                 iou: candidate.iou,
                 centroid_distance: candidate.centroid_distance,
             });
-            push_observation(
-                &mut result,
-                track_id,
-                frame_index,
-                candidate.current_region,
-                per_frame[frame_index][&candidate.current_region],
-            );
         }
         for (&region_id, &track_id) in &active {
             if !matched_previous.contains(&region_id) {
@@ -346,7 +339,9 @@ pub fn track_frames(
             }
         }
         for (&region_id, record) in &per_frame[frame_index] {
-            if !matched_current.contains(&region_id) {
+            if let Some(&track_id) = next_active.get(&region_id) {
+                push_observation(&mut result, track_id, frame_index, region_id, record);
+            } else {
                 let track_id = allocate_track_id(&mut next_track)?;
                 next_active.insert(region_id, track_id);
                 push_birth_observation(&mut result, track_id, frame_index, region_id, record);
