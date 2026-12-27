@@ -1989,6 +1989,52 @@ fn main(@builtin(global_invocation_id) id: vec3<u32>) {
 }
 
 #[test]
+fn tiny_sigma_blur_preserves_rgba_on_partial_workgroups() {
+    let Some(mut backend) = test_backend() else {
+        return;
+    };
+    let (width, height) = (17, 13);
+    let pixels = (0..width * height * 4)
+        .map(|index| (index * 37) as u8)
+        .collect::<Vec<_>>();
+    let frame = FrameDesc {
+        image: TextureDesc::rgba8_2d(
+            width,
+            height,
+            TextureUsage::SAMPLED | TextureUsage::COPY_DST,
+        ),
+        color: ColorMetadata {
+            color_space: ColorSpace::Srgb,
+            alpha_mode: AlphaMode::Straight,
+        },
+        timestamp: Timestamp(0.0),
+        index: 0,
+    };
+    let mut graph = RenderGraph::new();
+    let input = graph.import_texture(frame.image).unwrap();
+    graph.add_upload(input, pixels.clone()).unwrap();
+    let output = GaussianBlur::new(31, 1.0e-20)
+        .unwrap()
+        .add_to_graph(&mut graph, input)
+        .unwrap();
+    let plan = graph.finish().unwrap();
+    let (_submission, mut ticket) = backend
+        .execute_with_readback(&frame, &plan, output, width, height)
+        .unwrap();
+    let mut actual = Vec::new();
+    while !backend
+        .poll_readback_into(&mut ticket, &mut actual)
+        .unwrap()
+    {
+        std::thread::yield_now();
+    }
+    assert_eq!(actual.len(), pixels.len());
+    for (offset, (got, expected)) in actual.iter().zip(&pixels).enumerate() {
+        assert_eq!(got, expected, "tiny-sigma RGBA8 identity at byte {offset}");
+    }
+}
+
+#[test]
 fn executes_a_graph_plan_and_reads_back_the_result() {
     let Some(backend) = test_backend() else {
         return;

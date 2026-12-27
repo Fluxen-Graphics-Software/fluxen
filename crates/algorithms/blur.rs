@@ -35,7 +35,14 @@ impl GaussianBlur {
         let radius = self.radius as i32;
         let scale = 1.0 / (2.0 * self.sigma * self.sigma);
         let mut weights = (-radius..=radius)
-            .map(|offset| (-(offset * offset) as f32 * scale).exp())
+            .map(|offset| {
+                // The center is exact even when a tiny sigma makes the reciprocal infinite.
+                if offset == 0 {
+                    1.0
+                } else {
+                    (-(offset * offset) as f32 * scale).exp()
+                }
+            })
             .collect::<Vec<_>>();
         let sum = weights.iter().sum::<f32>();
         for weight in &mut weights {

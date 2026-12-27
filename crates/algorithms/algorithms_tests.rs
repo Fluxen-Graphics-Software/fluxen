@@ -3527,6 +3527,28 @@ fn color_conversion_graph_preserves_image_semantics() {
 }
 
 #[test]
+fn tiny_sigma_blur_preserves_constant_pixels_and_serializes_a_unit_impulse() {
+    let pixel = [80, 120, 200, 255];
+    for radius in [1, 31] {
+        for sigma in [1.0e-20, f32::MIN_POSITIVE, f32::from_bits(1)] {
+            let blur = GaussianBlur::new(radius, sigma).unwrap();
+            let actual = blur_rgba8(&pixel, 1, 1, blur).unwrap();
+            assert_eq!(actual, pixel, "constant pixel, {blur:?}");
+
+            let mut impulse = vec![0.0; 2 * radius as usize + 1];
+            impulse[radius as usize] = 1.0;
+            assert_eq!(blur.weights(), impulse, "limiting Gaussian, {blur:?}");
+            let bytes = blur.parameters(Extent::new_2d(1, 1));
+            let uniform = bytes[16..16 + 4 * impulse.len()]
+                .chunks_exact(4)
+                .map(|word| f32::from_ne_bytes(word.try_into().unwrap()))
+                .collect::<Vec<_>>();
+            assert_eq!(uniform, impulse, "serialized weights, {blur:?}");
+        }
+    }
+}
+
+#[test]
 fn blur_preserves_constant_image() {
     let input = vec![128_u8; 4 * 4 * 4];
     let config = GaussianBlur::new(2, 1.0).unwrap();
