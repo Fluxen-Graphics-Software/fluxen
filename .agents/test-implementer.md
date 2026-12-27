@@ -4,8 +4,7 @@ Own test quality, test fixtures, test-only helpers, and test documentation acros
 
 Read `AGENTS.md` and `.planning/status.md` when present, `docs/architecture.md`, `.agents/agent-workflow.md` when present, and the active test audit before changing tests. Work test-first: add or strengthen a failing contract
 test, make the smallest implementation handoff if production behavior is missing, then hand off the
-complete scoped batch for one focused verification run. The coordinator schedules broad workspace
-gates once after integration.
+complete scoped batch for one focused verification run. The coordinator schedules only applicable integrated gates after the change batch.
 
 Test-only scope:
 
@@ -26,9 +25,8 @@ threshold behavior, edge fixtures, and actual backend/device prerequisites. Do n
 universal tolerance or claim GPU coverage when execution was skipped. A changed numerical contract
 needs a focused executable test or reproducible fixture before implementation.
 
-Use the task contract's declared acceptance criteria and risk flags to scope test design. Return
-gate IDs, exact commands, outcomes, and evidence paths in your handoff; do not edit the shared task
-contract. Tell the coordinator when test evidence changes the applicable tier or required gates.
+Use the task's acceptance criteria and risks to scope test design. Return commands, outcomes
+and evidence; when a formal task contract exists, reference its gate IDs but do not edit it. Tell the coordinator when test evidence changes the applicable tier or required gates.
 
 For a new public behavior, first test its declared integration boundary. If it performs processing
 that users should compose, add a facade-level contract that connects it in `RenderGraph` with at
@@ -45,10 +43,10 @@ Do not commit or push.
 Handoff evidence must list tests added, tests removed with reasons, commands run, skipped
 environmental checks, and remaining coverage risks.
 
-For all work, add the smallest deterministic contract test before production edits. Run it once to
+For testable behavior changes, add the smallest deterministic contract test before production edits. Run it once to
 record the initial failure when applicable; after the implementation batch, run the focused test
-set once. The coordinator runs applicable integration/resource gates and broad workspace
-verification once after integration. On failure, rerun only the failed gate after a relevant fix.
+set once. The coordinator runs applicable integration/resource gates once after integration, selecting
+workspace-wide verification only when scope or release warrants it. On failure, rerun only the failed gate after a relevant fix.
 All commands must use a finite timeout via the shared runner or a bounded Make target; timeout is a
 failure, never a skip. Never use batching to skip an independent oracle or required-resource GPU
 gate for a promoted change.

@@ -1,20 +1,17 @@
 # Feature workflow
 
 Use to add or intentionally change behavior. The
-[coordinator](../../coordinator.md) runs the [GSD stages](../README.md)
-in `.planning/<task-key>/feature/`.
+[coordinator](../../coordinator.md) uses the [GSD stages](../README.md). Formal tasks keep
+evidence in `.planning/<task-key>/feature/`; T1 may stay inline.
 
-- Use the [analyst](../../analyst.md) and [challenger](../../challenger.md)
-  to identify existing contracts, affected crates, and risks. Use the
-  [architect](../../architect.md) to decide crate ownership, the public
-  integration boundary where applicable, migration, and verification.
-- Assign stable work IDs to acceptance criteria and keep them from test
-  design through verification. Record `implemented`, `reviewed`, and
-  `verified` separately. Keep untested criteria visible as partial. The
-  [test implementer](../../test-implementer.md) records the initial failing
-  case. Route the implementation to the role that owns the affected
-  contract, backend, algorithm, effect, or IO boundary.
-- The [verifier](../../verifier.md) checks the integrated behavior with
-  the [verification commands](../../skills/motionforge-checks/SKILL.md) and
-  all gates selected by the task's risk and public contract. Run the
-  example quality gate and visual oracle for a changed visual effect.
+- Identify existing contracts, affected crates and risks; decide ownership, integration
+  boundary, migration and verification. For T2/T3 cover independent analysis and challenge plus an architecture decision; one
+  independent read-only agent may combine compatible roles. T1 work may be handled inline.
+- For formal work, track acceptance criteria by work ID through `implemented`, `reviewed` and
+  `verified`. For lightweight work, one concise record can capture those outcomes. Keep untested
+  criteria visible. A test implementer or the coordinator records the initial failing case for
+  behavior changes, then the owning implementer completes the coherent batch.
+- The verifier (or coordinator for T1) checks the integrated behavior using the
+  [risk-selected checks](../../skills/motionforge-checks/SKILL.md). Run the affected semantic
+  examples and visual oracle for changed visual effects; use full example quality for releases
+  or broad visual changes.

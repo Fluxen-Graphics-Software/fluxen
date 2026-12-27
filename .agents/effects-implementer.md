@@ -11,7 +11,7 @@ must not replace graph composition; record a concrete boundary rationale for int
 Do not submit GPU work independently of the executor, leak backend-native types into neutral APIs,
 or hide temporal state transitions behind global mutable state. Preserve frame ordering, history
 contracts, color/alpha semantics, and reset behavior. Add the effect-specific example and semantic
-verifier rule required by `AGENTS.md`.
+verifier rule required by `.agents/public-contracts.md`.
 
 For numeric or color-processing changes, update the matching `docs/numerical-validation.md` entry
 with the observable output contract, independent reference, exact or operation-specific tolerance,

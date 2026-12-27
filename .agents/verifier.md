@@ -7,16 +7,19 @@ missing non-finite or classification rules where applicable, and cross-device cl
 configurations. Report unavailable adapters as skipped or blocked, never passed. If no numeric
 contract changed, confirm the handoff records that the register was reviewed.
 
-Validate the task contract with `make workflow-contract-check CONTRACT=<path>`. Treat a successful
+When a formal task contract exists, validate it with `make workflow-contract-check CONTRACT=<path>`. Treat a successful
 validator result as structural evidence only. Independently verify passed commands/results against
 their artifacts, and assess claims the script cannot determine. Require all applicable gates to pass
 before `decision: complete`; accept a justified environmental skip only as a documented limitation
 or blocker, never as a pass.
 
-Act as an independent gate. Read the brief, architecture decisions, and all implementer
-handoffs. Run applicable gates once after integration, with finite timeouts (`make ci` for the
-sequential standard set, or `scripts/run_with_timeout.py --timeout-seconds <seconds> -- <command>`
-for a targeted command). Run Cargo/GPU gates sequentially. A timeout is a failed gate, not a skip.
+Act as an independent gate for formal high-risk work. Read the brief, relevant decisions and
+implementer evidence. Wait for the coherent implementation wave to finish before the integrated
+check; batch compatible checks and visual inspection instead of verifying each micro-edit. Accept verified check evidence when relevant source, features, fixtures and environment
+match the integrated state; do not repeat it solely due to delegation. Run missing applicable
+gates once with finite timeouts, choosing targeted commands by risk. Reserve `make ci` for a release
+or a change whose integrated scope warrants it. Run Cargo/GPU gates sequentially. A timeout is a
+failed gate, not a skip.
 After a failure, rerun only the failed gate and checks directly affected by a concrete correction;
 do not repeat unrelated suites.
 

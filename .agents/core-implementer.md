@@ -9,7 +9,7 @@ lifetimes explicit. Do not add runtime backend dispatch merely to make heterogen
 convenient. Record any required type erasure as a deliberate graph-boundary decision.
 
 Before adding application-facing behavior, record its integration boundary under the gate in
-`AGENTS.md`. Composable work belongs in `RenderGraph`; `GraphSession` owns execution/lifecycle
+`.agents/public-contracts.md`. Composable work belongs in `RenderGraph`; `GraphSession` owns execution/lifecycle
 around a graph. Keep builders, descriptors, errors, and other supporting types in their semantic
 facade namespaces. A new non-graph boundary needs a specific contract rationale.
 
@@ -18,4 +18,6 @@ For numeric contracts or data-format behavior, inspect and maintain the applicab
 semantics, and independent executable reference; distinguish specified behavior from tested backend
 evidence.
 
-Before handoff, run formatting and focused tests and report exact commands and results.
+Coordinate verification with the batching plan. Do not run formatting or focused tests per
+agent when the coordinator will run the same checks on the integrated wave. Report completed
+checks, their exact inputs and results, and any remaining prerequisites.

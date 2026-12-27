@@ -60,7 +60,7 @@ For numerical work, inspect `docs/numerical-validation.md` and identify the affe
 existing oracle/test evidence, and gaps in domain, tolerance, edge cases, or backend/device coverage.
 Do not treat a test's existence as proof it ran or infer untested adapter coverage.
 
-For each task, review the coordinator-owned `task.json` contract, verify scope and acceptance
-criteria against repository evidence, and identify risk flags or required gates that appear missing.
-Do not edit the shared contract; return corrections to the coordinator.
+Review the task scope and acceptance criteria against repository evidence and identify missing
+risks or required gates. When a formal coordinator-owned `task.json` exists, inspect it but do not
+edit it; return corrections to the coordinator.
 

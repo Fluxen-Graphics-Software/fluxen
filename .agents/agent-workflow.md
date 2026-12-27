@@ -19,7 +19,15 @@ been tested but no test or reproducible fixture was added.
 
 ### Batched checks and finite timeouts
 
-Tests are authored before implementation, but expensive suites run at named checkpoints instead of
+Group related changes into a coherent wave; workers finish their assigned disjoint scopes before
+verification. Run one integrated focused batch and each selected broad gate once on the final
+relevant inputs. Batch compatible package, documentation and example checks in one invocation.
+Do not run tests, formatters, screenshots or visual review after each small edit. For several
+changed visual effects, inspect every affected effect and required edge/temporal cases in one
+review session after the semantic batch. Exclude unaffected effects and unrelated work.
+
+For behavior changes, author focused tests before implementation and batch the initial failing
+cases into one red run where possible. Expensive suites run at named checkpoints instead of
 after every file edit. Preserve one initial failing contract run when applicable. Let implementers
 complete the scoped batch, then run its focused test set once; after integration, run each applicable
 broad gate once. If a gate fails, fix the cause and rerun that failed gate plus only checks directly
@@ -31,7 +39,7 @@ Use `scripts/run_with_timeout.py --timeout-seconds <seconds> -- <command>` or a 
 uses it. The runner inherits environment and streams output, returns the child's exit status, and
 returns 124 on timeout after terminating the process group. A timeout is a failure, never a pass or
 skip. Record exact command, timeout budget, elapsed time, and outcome against a whitespace-free
-`batch_id` in the task contract. Run Cargo and GPU gates sequentially; `make ci` remains sequential
+`batch_id` when a formal task contract exists. Run Cargo and GPU gates sequentially; `make ci` remains sequential
 even with parallel make flags. Increase a budget only with evidence that the gate is making progress
 and record the reason. See `TEST_TIMEOUT_SECONDS` and `EXAMPLE_TIMEOUT_SECONDS` in the Makefile.
 
@@ -60,11 +68,11 @@ verifier treats a missing or stale applicable row as a handoff blocker.
 
 ### Task contract and risk tier
 
-The coordinator creates `.planning/<task-key>/<pipeline>/task.json` from
-`.agents/task-contract.template.json` and owns integration of that file. Role agents provide
-scoped handoffs and do not concurrently edit the shared contract. Validate it with
-`make workflow-contract-check CONTRACT=<path>`. It is the canonical brief and evidence index;
-specialized research, test, architecture, benchmark, and visual reports remain separate artifacts.
+For T2/T3, isolated worktrees, resumable multi-stage work or explicit request, the coordinator
+creates `.planning/<task-key>/<pipeline>/task.json` from `.agents/task-contract.template.json`,
+owns its integration, and validates it with `make workflow-contract-check CONTRACT=<path>`.
+T0/T1 shared-checkout work may use one concise inline or local record instead. Delegated agents
+do not edit a shared formal contract. Specialized evidence remains separate when needed.
 
 Use the highest applicable tier: T0 for documentation/maintenance without behavior change; T1 for
 localized one-crate behavior without public/API, numerical, GPU, shader, media, temporal,
@@ -130,8 +138,8 @@ not lower the correctness, resource, or final release-evidence bar.
    the balanced release matrix (normally at least five warmups and 31 counterbalanced pairs),
    exact output checks, and workload-specific resource guardrails. Promote only on a material
    end-to-end gain with no unacceptable tail, memory, scratch, cancellation, or fallback regression.
-   Run workspace-wide verification and applicable example/oracle gates once after integrating the
-   selected slice, not once per rejected candidate.
+   Select workspace-wide verification only when the integrated scope or release warrants it. Run
+   applicable affected example/oracle gates once after integration, not once per rejected candidate.
 
 Every stage records elapsed wall time and the command's purpose in the active audit. If a gate is
 the dominant cost, the coordinator measures that cost and removes redundant executions before
@@ -140,8 +148,9 @@ can be presented as final production evidence.
 
 ### External performance parity gate
 
-Every public effect and processing capability has one direct benchmark comparator, selected from
-OpenCV or Halide. Select the one with the closest semantic contract and intended workload, record
+Each new or materially changed public processing capability has one direct benchmark comparator,
+selected from OpenCV or Halide. Documentation, packaging and behavior-preserving refactors alone
+do not trigger a comparator run. Select the one with the closest semantic contract and intended workload, record
 the choice and rationale in benchmark documentation, and do not benchmark both libraries for the
 same capability. If neither provides the operation, use a same-algorithm implementation in one
 selected library where practical; otherwise state the closest comparator's semantic gap and do not
@@ -244,8 +253,9 @@ nodes for descriptors, errors, decoders, or other support types that do not perf
 
 ## Evidence protocol
 
-For every delegated transfer, use the [agent handoff protocol](skills/agent-handoffs/SKILL.md) to
-assign output paths, submit the Markdown and JSON pair, and accept it into the audit index.
+For delegated work use the [agent handoff protocol](skills/agent-handoffs/SKILL.md). T0/T1
+shared-checkout handoffs may be concise messages or one task record; formal work uses a Markdown
+report, JSON manifest and index. Keep ownership and evidence explicit in both cases.
 
 An agent handoff must include:
 
@@ -332,7 +342,9 @@ always runs after integration, never against an uncommitted claim from a single 
   is strict when its environment policy is enabled.
 - No effect submits independently of the scheduler.
 - No new dependency on a concrete backend leaks into neutral crates.
-- `cargo fmt --check` and `cargo test --workspace` pass, or the failure is recorded.
+- Formatting and checks are selected by the changed files and risk. Run workspace tests once only
+  for a release or when the integrated change warrants workspace-wide coverage; report failures
+  and unavailable required resources without calling them passes.
 - A benchmark or profiling note exists for any claimed performance improvement.
 
 ## Autonomous completion contract
@@ -349,5 +361,8 @@ aliasing, or a fixed iteration budget as convergence. A task that cannot be comp
 must be reduced to a smaller complete slice or returned as explicitly blocked with a reproducible
 failure; it must never be handed off as “mostly done”.
 
-The coordinator integrates parallel changes only after checking disjoint scopes, reviewing the
-diff, rerunning focused tests, and repeating the workspace, examples, and visual-oracle gates.
+The coordinator integrates parallel changes after checking disjoint scopes and reviewing the diff.
+Accept a verified agent-run check when relevant source, features, fixtures and environment still
+match the integrated inputs. Run only applicable missing checks; repeat a check only after relevant
+changes or a concrete correction. Workspace, all examples and visual oracle are not triggered by
+delegation alone.

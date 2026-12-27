@@ -5,9 +5,14 @@ description: Record, accept, and resume delegated MotionForge work through role 
 
 # Agent handoffs
 
-Use this protocol whenever a role transfers delegated work, including read-only reviews,
-skill assignments, retries, and resumed work. Inline work follows the task contract and
-applicable gates.
+For T0/T1 work in a shared checkout, a concise message or single task record is enough:
+state ownership, findings or changes, source state, checks and unresolved risks. The coordinator
+reviews it; no per-role JSON, index, model record or planning directory is required. Batch
+independent read-only findings when useful. This applies unless the user requests formal records.
+
+Use the formal protocol below for T2/T3, isolated worktrees, resumable multi-stage work or an
+explicit request. It covers role transfers, retries and resumed work. Applicable quality gates
+remain based on the actual change.
 
 ## Assign
 

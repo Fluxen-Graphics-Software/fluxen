@@ -1,13 +1,12 @@
 # General workflow
 
 Use for investigation, documentation, maintenance, and refactoring that
-preserves behavior. The [coordinator](../../coordinator.md) runs the
-[GSD stages](../README.md) in `.planning/<task-key>/general/`.
+preserves behavior. For T0/T1, the coordinator can use a concise inline or single-file record; for formal work,
+run the [GSD stages](../README.md) in `.planning/<task-key>/general/`.
 
 Use the [analyst](../../analyst.md) for independent source inspection when
-needed. Assign work IDs to questions as well as changes. Record
-`answered` or `no-findings` with evidence, and keep uncertainty as
-`partial` until resolved. Plan the expected report or change, its verification, and a check
+needed. For formal tasks assign work IDs and record `answered` or `no-findings` with evidence; for
+lightweight tasks record findings and unresolved uncertainty concisely. Plan the expected report or change, its verification, and a check
 for behavior preservation when editing code. For investigation, keep
 product sources read-only and link findings to the question and evidence.
 Use the [verifier](../../verifier.md) for independent final checks when

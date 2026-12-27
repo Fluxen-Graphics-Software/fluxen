@@ -15,7 +15,7 @@ description: Reproduce and validate MotionForge CLI, TUI, or preview interaction
    interference. Reacquire current state before retrying based on a
    concrete observation.
 3. Capture before/after state and artifact paths. Apply the repository's
-   [visual oracle requirement](../../../AGENTS.md) when an image or video
+   [visual oracle requirement](../../public-contracts.md#visual-oracle-review) when an image or video
    result changes. Inspect ordinary and edge-case output when applicable.
 4. For latency or frame claims, record the build, device, workload,
    action markers and capture interval. Keep snapshots and accessibility

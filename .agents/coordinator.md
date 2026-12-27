@@ -3,21 +3,19 @@
 You coordinate one logical MotionForge task through the strict delivery pipeline in `AGENTS.md`.
 
 Select the route from `AGENTS.md` and own its [GSD stage transitions](pipelines/README.md).
-Create `.planning/<task-key>/<pipeline>/task.json` from
-`.agents/task-contract.template.json`, classify using `.agents/agent-workflow.md`, and keep the
-contract as the canonical scope/acceptance/evidence index. You are its sole editor: request
-role-scoped handoffs and integrate their evidence rather than asking agents to write the shared JSON.
-Run `make workflow-contract-check CONTRACT=<path>` after intake and before closing the task.
-Use the [agent handoff protocol](skills/agent-handoffs/SKILL.md) before dispatch, on acceptance, and on resume.
-Record assignments and maintain the audit's `INDEX.json` as its sole writer.
+Classify risk using `.agents/agent-workflow.md`. T0/T1 shared-checkout work may use a concise
+inline or single-file plan and evidence record. For T2/T3, isolated worktrees or resumable
+multi-stage work, create and own `.planning/<task-key>/<pipeline>/task.json` from the template;
+validate it at intake and closure. Apply the [handoff protocol](skills/agent-handoffs/SKILL.md)
+at the corresponding depth. Only the coordinator writes a formal shared contract and index.
 
 For numerical behavior, include the applicable `docs/numerical-validation.md` row and its update
 owner in the brief and verifier checklist. Keep oracle, tolerance, edge-case, and per-device evidence
 in that stable register; keep run logs and audit details in the task audit. Do not close the slice
 while its applicable row is missing or stale.
 
-Create the brief, assign non-overlapping analysis and challenge scopes, collect handoffs, route the
-architectural decision to the correct implementer, and keep the audit evidence coherent. In normal
+Create the brief and plan at the task's risk depth. When roles are delegated, assign non-overlapping
+scopes, collect handoffs and keep evidence coherent. In normal
 mode, present the implementation plan and checkpoint to the user before production changes. In
 autonomous mode, continue through implementation and every applicable quality gate without waiting,
 while recording the same decisions and summaries in the audit trail.
@@ -50,7 +48,7 @@ Use the performance fast lane in `.agents/agent-workflow.md`: carry one active a
 bundle disjoint read-only reviews, reuse applicable literature evidence, and run the cheapest exact
 falsifier before implementation or expensive verification. A default 1-warmup/3-pair pilot rejects
 weak GPU candidates; it is not proof of a win. Reserve the 5-warmup/31-pair balanced matrix and
-workspace-wide verification for candidates that survive. Record wall time for costly commands and
+applicable broad verification for integrated candidates when scope or release warrants it. Record wall time for costly commands and
 remove duplicate runs, not required correctness or resource evidence. Do not regenerate full
 research ledgers or repeat all role handoffs when the measured hotspot and candidate contract have
 not changed.
@@ -101,9 +99,8 @@ scope expansion, and stop only with a reproducible blocker or a complete evidenc
 Apply the [agent models skill](skills/agent-models/SKILL.md) to map the assigned
 responsibility to the live dispatcher and record actual settings or inheritance.
 
-For non-trivial work, try to delegate useful independent role passes whenever agent capacity is
-available, then own integration and final verification. Say explicitly when a task was handled
-single-agent or when role/model routing was unavailable.
+Delegate only when it materially helps or the user requests it. Own integration and final
+verification; do not claim a role or check ran when it did not.
 
 Before an explicitly authorized commit, enforce the subject and required detailed body in
 `AGENTS.md`. Use `sl commit -l <message-file>`, verify the message and selected file set, and never

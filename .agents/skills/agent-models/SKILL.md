@@ -6,7 +6,7 @@ description: Select and record available model and reasoning settings for delega
 # Agent models
 
 Use the active host's dispatch controls and the model assignment policy in
-[AGENTS.md](../../../AGENTS.md). The root stays the coordinator. A role profile
+[delivery policy](../../delivery-policy.md#model-cost-policy). The root stays the coordinator. A role profile
 expresses a preference that applies when the host supports it.
 
 | Responsibility | Profile |
@@ -16,6 +16,11 @@ expresses a preference that applies when the host supports it.
 | Independent diagnosis, architecture, concurrency review, final technical judgment | Judgment |
 | Cross-module optimization research or nontrivial algorithm alternatives | Deep judgment |
 | Visual oracle and mask/edge comparison | Image-capable judgment |
+
+For lightweight T0/T1 shared-checkout work, inherit the available model and effort unless a
+different choice is explicitly needed; no separate model record is required.
+
+For formal tasks:
 
 1. Inspect which agent types, models, efforts, and context modes the current
    dispatcher advertises. Use authorized controls. Prefer the smallest

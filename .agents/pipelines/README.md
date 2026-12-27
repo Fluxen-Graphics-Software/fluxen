@@ -1,9 +1,14 @@
 # GSD stages
 
-Select a route from [AGENTS.md](../../AGENTS.md). The root adopts the
-[coordinator role](../coordinator.md) and reads the route before research.
-Use the current checkout by default and record its source state. When an
-isolated checkout is selected, follow [Worktree](../skills/worktree/SKILL.md).
+Select a route from [AGENTS.md](../../AGENTS.md). Use the current checkout by default.
+For T0/T1 shared-checkout work, a concise inline or single-file record may cover outcome,
+scope, findings, plan, ownership and checks. Do not require a formal contract, separate
+stage files, independent reviewer, or indexed handoffs solely because work was delegated.
+The coordinator reviews results and keeps source state and check evidence clear.
+
+For T2/T3, isolated worktrees, resumable multi-stage work, or an explicit request, use
+the formal stages below. Read the [coordinator role](../coordinator.md) and selected route;
+when using an isolated checkout, follow [Worktree](../skills/worktree/SKILL.md).
 
 Use `.planning/<task-key>/<pipeline>/` in the original checkout. Use the
 ticket ID or a stable kebab-case label for the task key. The coordinator owns
@@ -26,8 +31,7 @@ each route when one task key contains multiple routes.
    visual, IO, temporal, and performance gates as applicable.
 4. **Plan check — PLAN-CHECK.md.** Check goal coverage, ordering,
    prerequisites, ownership, and whether each assignment can run from the
-   cited files in fresh context. Use an independent reviewer for delegated
-   or non-trivial work. Resolve blockers before implementation and show
+   cited files in fresh context. Use an independent reviewer for T2/T3 or other risk-sensitive work, or when requested. Resolve blockers before implementation and show
    the user the planned change and gates when required by the root policy.
 5. **Execution.** Follow the checked plan. Record exact commands and
    results, capture the initial failing test for a behavior change, and
@@ -39,9 +43,8 @@ each route when one task key contains multiple routes.
    artifacts, and completion state. Verify the handoff index when present
    and validate the task contract before closure.
 
-A small inline General task may put the six headings in one `WORK.md`.
-On resume, read the selected route, the latest accepted evidence, and the
-task contract. Check required current work states in the handoff index,
-confirm the source state, and resume from the first incomplete
-stage. Revisit route and plan check when the scope changes. Apply the
+A lightweight task may put its record in one `WORK.md` or keep it inline. On formal
+resume, read the selected route, latest accepted evidence and task contract. Check required
+current work states in the handoff index, confirm the source state, and resume from the first
+incomplete stage. Revisit route and plan check when the scope changes. Apply the
 [shared MotionForge gates](../agent-workflow.md) throughout.

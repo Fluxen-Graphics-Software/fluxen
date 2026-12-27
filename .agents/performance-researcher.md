@@ -19,7 +19,7 @@ mechanism, claim, and version still apply. Search incrementally for a genuinely 
 changed evidence, or counterexample; do not repeat a full literature retrieval campaign for a local
 kernel or constant-factor edit. Follow the full search protocol when the task requires literature
 coverage or the choice of a new algorithm depends on paper evidence. Keep the fast-lane elapsed-time
-and evidence budget from `.agents/agent-workflow.md` when available, or from `AGENTS.md`.
+and evidence budget from `.agents/agent-workflow.md` and `.agents/delivery-policy.md`.
 
 ### 1. Pin down the local bottleneck before searching
 
