@@ -28,6 +28,9 @@ for tolerances and device evidence.
 
 ## Batch and reuse
 
+For shared work, use the [check queue](QUEUE.md) to submit requests without waiting for
+Cargo or GPU resources. The coordinator batches compatible checks and distributes results.
+
 Wait until the coherent change wave is integrated, then select one minimal test batch for each
 distinct risk. Do not run formatting, examples, screenshots or visual checks after each small edit.
 For multiple changed effects, batch semantic verification and visually inspect each affected effect
