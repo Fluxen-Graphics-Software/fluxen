@@ -12,7 +12,8 @@ use crate::{
 use fluxen_core::{AlphaMode, ColorMetadata, ColorSpace};
 
 const CACHE_MAGIC: [u8; 8] = *b"MFCACHE\0";
-const CACHE_VERSION: u32 = 4;
+const CACHE_VERSION_SHARED_COLOR: u32 = 4;
+const CACHE_VERSION: u32 = 5;
 const CACHE_HEADER_LEN: u64 = 56;
 static CACHE_TEMP_COUNTER: AtomicU64 = AtomicU64::new(0);
 
@@ -45,17 +46,22 @@ pub struct CacheReader {
     width: u32,
     height: u32,
     pixel_format: PixelFormat,
-    color: ColorMetadata,
     frame_rate: Option<crate::FrameRate>,
     cursor: usize,
 }
 
 impl CacheReader {
-    /// Opens an existing raw-frame cache.
+    /// Opens a raw-frame cache with per-frame color (v5) or one shared color (v4).
     pub fn open(paths: &CachePaths) -> Result<Self> {
         let mut data = File::open(&paths.data)?;
-        let (width, height, pixel_format, color, frame_rate, frame_count) =
-            read_cache_header(&mut data, &paths.data)?;
+        let CacheHeader {
+            width,
+            height,
+            pixel_format,
+            legacy_color,
+            frame_rate,
+            frame_count,
+        } = read_cache_header(&mut data, &paths.data)?;
         let mut index = File::open(&paths.index)?;
         let expected_frame_len = u64::from(width)
             .checked_mul(u64::from(height))
@@ -88,8 +94,14 @@ impl CacheReader {
                 pts_seconds: read_f64(&mut index)?,
                 offset: read_u64(&mut index)?,
                 len: read_u64(&mut index)?,
+                color: match legacy_color {
+                    Some(color) => {
+                        let _reserved = read_u64(&mut index)?;
+                        color
+                    }
+                    None => read_cache_color(&mut index, &paths.index)?,
+                },
             };
-            let _reserved = read_u64(&mut index)?;
             if entry.len != expected_frame_len
                 || entry.offset < CACHE_HEADER_LEN
                 || entry
@@ -110,7 +122,6 @@ impl CacheReader {
             width,
             height,
             pixel_format,
-            color,
             frame_rate,
             cursor: 0,
         })
@@ -139,7 +150,7 @@ impl FrameStream for CacheReader {
                 width: self.width,
                 height: self.height,
                 pixel_format: self.pixel_format,
-                color: self.color,
+                color: entry.color,
                 pixels: rgba,
             }),
         )?))
@@ -155,6 +166,9 @@ impl FrameStream for CacheReader {
 }
 
 /// A stream decorator that writes every frame it yields to a raw-frame cache.
+///
+/// The cache preserves each frame's color space and alpha mode. An empty stream
+/// leaves the destination unchanged.
 pub struct CachingFrameStream<S> {
     source: S,
     writer: Option<CacheWriter>,
@@ -405,13 +419,16 @@ impl CacheWriter {
         write_f64(&mut self.index, envelope.pts_seconds)?;
         write_u64(&mut self.index, self.offset)?;
         write_u64(&mut self.index, frame.pixels.len() as u64)?;
-        write_u64(&mut self.index, 0)?;
+        write_cache_color(&mut self.index, frame.color)?;
         self.offset += frame.pixels.len() as u64;
         self.frame_count += 1;
         Ok(())
     }
 
     fn finish(mut self) -> Result<()> {
+        if self.frame_count == 0 {
+            return Ok(());
+        }
         if let (Some(width), Some(height), Some(pixel_format), Some(color)) =
             (self.width, self.height, self.pixel_format, self.color)
         {
@@ -449,6 +466,7 @@ struct CacheIndexEntry {
     pts_seconds: f64,
     offset: u64,
     len: u64,
+    color: ColorMetadata,
 }
 
 fn write_cache_header(
@@ -471,28 +489,27 @@ fn write_cache_header(
     write_u32(file, height)?;
     write_u32(file, bytes_per_pixel)?;
     write_u32(file, row_bytes)?;
-    write_u32(file, color_space_code(color.color_space))?;
-    write_u32(file, alpha_mode_code(color.alpha_mode))?;
+    write_cache_color(file, color)?;
     write_u32(file, frame_rate.map_or(0, crate::FrameRate::numerator))?;
     write_u32(file, frame_rate.map_or(0, crate::FrameRate::denominator))?;
     write_u64(file, frame_count)?;
     Ok(())
 }
 
-fn read_cache_header(
-    file: &mut File,
-    path: &Path,
-) -> Result<(
-    u32,
-    u32,
-    PixelFormat,
-    ColorMetadata,
-    Option<crate::FrameRate>,
-    u64,
-)> {
+struct CacheHeader {
+    width: u32,
+    height: u32,
+    pixel_format: PixelFormat,
+    legacy_color: Option<ColorMetadata>,
+    frame_rate: Option<crate::FrameRate>,
+    frame_count: u64,
+}
+
+fn read_cache_header(file: &mut File, path: &Path) -> Result<CacheHeader> {
     let mut magic = [0; 8];
     file.read_exact(&mut magic)?;
-    if magic != CACHE_MAGIC || read_u32(file)? != CACHE_VERSION {
+    let version = read_u32(file)?;
+    if magic != CACHE_MAGIC || !matches!(version, CACHE_VERSION_SHARED_COLOR | CACHE_VERSION) {
         return Err(Error::InvalidCacheHeader {
             path: path.to_owned(),
         });
@@ -520,32 +537,36 @@ fn read_cache_header(
             path: path.to_owned(),
         });
     }
-    let color = ColorMetadata {
-        color_space: color_space_from_code(read_u32(file)?).ok_or_else(|| {
-            Error::UnsupportedCacheFormat {
-                path: path.to_owned(),
-            }
-        })?,
-        alpha_mode: alpha_mode_from_code(read_u32(file)?).ok_or_else(|| {
-            Error::UnsupportedCacheFormat {
-                path: path.to_owned(),
-            }
-        })?,
-    };
+    let color = read_cache_color(file, path)?;
     let numerator = read_u32(file)?;
     let denominator = read_u32(file)?;
     let frame_rate = match (numerator, denominator) {
         (0, 0) => None,
         (numerator, denominator) => Some(crate::FrameRate::new(numerator, denominator)?),
     };
-    Ok((
+    Ok(CacheHeader {
         width,
         height,
         pixel_format,
-        color,
+        legacy_color: (version == CACHE_VERSION_SHARED_COLOR).then_some(color),
         frame_rate,
-        read_u64(file)?,
-    ))
+        frame_count: read_u64(file)?,
+    })
+}
+
+fn write_cache_color(file: &mut File, color: ColorMetadata) -> Result<()> {
+    write_u32(file, color_space_code(color.color_space))?;
+    write_u32(file, alpha_mode_code(color.alpha_mode))
+}
+
+fn read_cache_color(file: &mut File, path: &Path) -> Result<ColorMetadata> {
+    let unsupported = || Error::UnsupportedCacheFormat {
+        path: path.to_owned(),
+    };
+    Ok(ColorMetadata {
+        color_space: color_space_from_code(read_u32(file)?).ok_or_else(unsupported)?,
+        alpha_mode: alpha_mode_from_code(read_u32(file)?).ok_or_else(unsupported)?,
+    })
 }
 
 fn color_space_code(color_space: ColorSpace) -> u32 {

@@ -9,7 +9,7 @@ use std::{
 use ffmpeg_next::{
     Dictionary, Packet, Rational, codec, format, frame, media,
     software::scaling::{context::Context as ScalingContext, flag::Flags},
-    util::error::EAGAIN,
+    util::{color, error::EAGAIN},
 };
 use fluxen_core::{AlphaMode, CancellationToken, ColorMetadata, ColorSpace};
 
@@ -236,12 +236,18 @@ fn open_png_without_stream_info(path: &CStr) -> Option<FrameDecoder> {
     FrameDecoder::from_input(input, Some(PixelFormat::Rgba8), None, false, false).ok()
 }
 
-fn color_metadata(space: ffmpeg_next::util::color::Space) -> ColorMetadata {
-    use ffmpeg_next::util::color::Space;
+fn color_metadata(
+    space: color::Space,
+    primaries: color::Primaries,
+    transfer: color::TransferCharacteristic,
+) -> ColorMetadata {
+    let tagged_rec2020 = primaries == color::Primaries::BT2020
+        && transfer == color::TransferCharacteristic::BT2020_10;
     ColorMetadata {
         color_space: match space {
-            Space::BT2020NCL | Space::BT2020CL => ColorSpace::Rec2020,
-            Space::BT709 => ColorSpace::Rec709,
+            color::Space::BT2020NCL | color::Space::BT2020CL => ColorSpace::Rec2020,
+            color::Space::RGB if tagged_rec2020 => ColorSpace::Rec2020,
+            color::Space::BT709 => ColorSpace::Rec709,
             _ => ColorSpace::Srgb,
         },
         alpha_mode: AlphaMode::Straight,
@@ -335,7 +341,13 @@ impl FrameDecoder {
                 .name()
                 .split(',')
                 .any(|name| name == "matroska");
-        let probed_color = has_stream_info.then(|| color_metadata(decoder.color_space()));
+        let probed_color = has_stream_info.then(|| {
+            color_metadata(
+                decoder.color_space(),
+                decoder.color_primaries(),
+                decoder.color_transfer_characteristic(),
+            )
+        });
         let target_format = ffmpeg_pixel_format(pixel_format)?;
 
         Ok(Self {
@@ -527,8 +539,13 @@ impl FrameDecoder {
                         &mut self.rgba,
                         self.time_base,
                         self.pixel_format,
-                        self.probed_color
-                            .unwrap_or_else(|| color_metadata(self.decoded.color_space())),
+                        self.probed_color.unwrap_or_else(|| {
+                            color_metadata(
+                                self.decoded.color_space(),
+                                self.decoded.color_primaries(),
+                                self.decoded.color_transfer_characteristic(),
+                            )
+                        }),
                         &mut self.next_index,
                     )?;
                     return Ok(Some((frame, packet)));
