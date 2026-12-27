@@ -317,6 +317,26 @@ impl ImageChannel {
             samples,
         }
     }
+
+    fn validate_samples(&self, samples: &[f32], expected: usize) -> Result<()> {
+        if samples.len() != expected {
+            return Err(Error::InvalidArgument(format!(
+                "EXR channel {} contains {} samples, expected {expected}",
+                self.name,
+                samples.len()
+            )));
+        }
+        if samples.iter().any(|&value| match self.sample_type {
+            ExrSampleType::Half => !exr::prelude::f16::from_f32(value).is_finite(),
+            ExrSampleType::Float => !value.is_finite(),
+        }) {
+            return Err(Error::InvalidArgument(format!(
+                "EXR channel {} contains a non-finite sample at {:?} precision",
+                self.name, self.sample_type
+            )));
+        }
+        Ok(())
+    }
 }
 
 /// A named, flat image layer with planar channels.
@@ -394,6 +414,9 @@ impl ImageDocument {
     }
 
     /// Creates and validates a document model.
+    ///
+    /// Samples must be finite at their declared storage precision. A finite `f32`
+    /// that overflows a Half channel returns [`Error::InvalidArgument`].
     pub fn new(width: u32, height: u32, mut layers: Vec<ImageLayer>) -> Result<Self> {
         for layer in &mut layers {
             layer
@@ -798,6 +821,9 @@ impl ImageDocument {
     }
 
     /// Replaces only the selected channels with samples from a processed plane.
+    ///
+    /// If any destination is missing or any sample is invalid at its destination
+    /// precision, the entire document stays unchanged.
     pub fn replace_plane(&mut self, selection: &PlaneSelection, plane: &ImagePlane) -> Result<()> {
         if plane.width != self.width || plane.height != self.height {
             return Err(Error::InvalidArgument(
@@ -809,6 +835,7 @@ impl ImageDocument {
                 "replacement plane channels do not match the selection".into(),
             ));
         }
+        self.validate()?;
         let layer = self
             .layers
             .iter_mut()
@@ -816,15 +843,21 @@ impl ImageDocument {
             .ok_or_else(|| {
                 Error::InvalidArgument(format!("EXR layer not found: {}", selection.layer))
             })?;
+        let mut destinations = Vec::with_capacity(plane.channel_names.len());
         for (name, samples) in plane.channel_names.iter().zip(&plane.samples) {
-            let channel = layer
+            let index = layer
                 .channels
-                .iter_mut()
-                .find(|channel| channel.name == *name)
+                .iter()
+                .position(|channel| channel.name == *name)
                 .ok_or_else(|| Error::InvalidArgument(format!("EXR channel not found: {name}")))?;
-            channel.samples.clone_from(samples);
+            let channel = &layer.channels[index];
+            channel.validate_samples(samples, channel.samples.len())?;
+            destinations.push(index);
         }
-        self.validate()
+        for (index, samples) in destinations.into_iter().zip(&plane.samples) {
+            layer.channels[index].samples.clone_from(samples);
+        }
+        Ok(())
     }
 
     /// Validates dimensions, names, and sample storage without touching the filesystem.
@@ -886,19 +919,7 @@ impl ImageDocument {
                         "EXR channel names must not be empty".into(),
                     ));
                 }
-                if channel.samples.len() != expected_samples {
-                    return Err(Error::InvalidArgument(format!(
-                        "EXR channel {} contains {} samples, expected {expected_samples}",
-                        channel.name,
-                        channel.samples.len()
-                    )));
-                }
-                if channel.samples.iter().any(|value| !value.is_finite()) {
-                    return Err(Error::InvalidArgument(format!(
-                        "EXR channel {} contains a non-finite sample",
-                        channel.name
-                    )));
-                }
+                channel.validate_samples(&channel.samples, expected_samples)?;
             }
         }
         Ok(())
@@ -1538,6 +1559,66 @@ mod tests {
             Err(Error::UnsupportedExrFeature(_))
         ));
         let _ = std::fs::remove_file(path);
+    }
+
+    #[test]
+    fn half_channel_validation_checks_binary16_before_export() {
+        let depth = |kind, samples: Vec<f32>| {
+            let width = samples.len() as u32;
+            let channel = ImageChannel::new("Z", kind, samples);
+            ImageDocument::new(
+                width,
+                1,
+                vec![ImageLayer::new("depth", width, 1, vec![channel])],
+            )
+        };
+        let select = || PlaneSelection::new("depth", ["Z"]);
+        let mut valid = depth(ExrSampleType::Half, vec![65_504.0, -65_504.0, 0.1]).unwrap();
+        let planes = valid.select_scalar_planes(select()).unwrap();
+        assert_eq!(planes[0].pixels, [0xff, 0x7b, 0xff, 0xfb, 0x66, 0x2e]);
+        valid.replace_scalar_plane("depth", &planes[0]).unwrap();
+        assert_eq!(
+            valid.layers[0].channels[0].samples,
+            [65_504.0, -65_504.0, 0.099_975_586]
+        );
+
+        for value in [100_000.0_f32, -100_000.0] {
+            assert!(matches!(
+                depth(ExrSampleType::Half, vec![value]),
+                Err(Error::InvalidArgument(_))
+            ));
+            let mut float = depth(ExrSampleType::Float, vec![value]).unwrap();
+            let planes = float.select_scalar_planes(select()).unwrap();
+            assert_eq!(planes[0].pixels, value.to_le_bytes());
+            float.layers[0].channels[0].sample_type = ExrSampleType::Half;
+            assert!(matches!(
+                float.select_scalar_planes(select()),
+                Err(Error::InvalidArgument(_))
+            ));
+        }
+    }
+
+    #[test]
+    fn failed_plane_replacement_leaves_every_channel_intact() {
+        let mut image = document();
+        for channel in &mut image.layers[0].channels {
+            channel.sample_type = ExrSampleType::Half;
+        }
+        let original = image.clone();
+        for (second, value) in [("missing", 8.0_f32), ("G", 100_000.0)] {
+            let names = ["R", second];
+            let bytes = [7.0_f32, value, 0.0, 1.0]
+                .into_iter()
+                .flat_map(f32::to_ne_bytes)
+                .collect::<Vec<_>>()
+                .repeat(2);
+            let plane = ImagePlane::from_rgba32_float_bytes(2, 1, names, &bytes).unwrap();
+            assert!(matches!(
+                image.replace_plane(&PlaneSelection::new("beauty", names), &plane),
+                Err(Error::InvalidArgument(_))
+            ));
+            assert_eq!(image, original, "partial edit after rejecting {second}");
+        }
     }
 
     #[test]
