@@ -24,6 +24,22 @@ fn graph_contracts_share_identity_with_the_existing_facade_exports() {
         TypeId::of::<fluxen::BufferId>()
     );
     assert_eq!(
+        TypeId::of::<fluxen::graph::StepId>(),
+        TypeId::of::<fluxen::StepId>()
+    );
+    assert_eq!(
+        TypeId::of::<fluxen::graph::StepId>(),
+        TypeId::of::<fluxen::gpu::StepId>()
+    );
+    assert_eq!(
+        TypeId::of::<PlanStep<'static>>(),
+        TypeId::of::<fluxen::PlanStep<'static>>()
+    );
+    assert_eq!(
+        TypeId::of::<PlanStep<'static>>(),
+        TypeId::of::<fluxen::gpu::PlanStep<'static>>()
+    );
+    assert_eq!(
         TypeId::of::<fluxen::graph::PlanSteps<'static>>(),
         TypeId::of::<fluxen::PlanSteps<'static>>()
     );

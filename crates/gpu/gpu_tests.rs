@@ -1982,13 +1982,61 @@ fn separate_fusion_groups_keep_conversion_and_parameter_positions() {
             .collect::<Vec<_>>(),
         [(ids[0], 0), (ids[0], 16), (ids[2], 0), (ids[2], 16)]
     );
-    let suffix = plan.gpu_subplan(1, 3);
-    assert!(suffix.steps().eq(plan.steps().skip(1)));
-    assert_eq!(suffix.pass_ids(), &[ids[2]]);
-    assert_eq!(suffix.parameter_slots(), &plan.parameter_slots()[2..]);
-    let ordinary = plan.gpu_subplan_without_conversions(1, 3);
-    assert!(ordinary.tensor_conversions().is_empty());
-    assert!(ordinary.steps().eq(plan.steps().skip(2)));
+    let steps = plan.steps().collect::<Vec<_>>();
+    for start in 0..=steps.len() {
+        for end in start..=steps.len() {
+            let range = &steps[start..end];
+            let gpu = plan.gpu_subplan(start, end);
+            assert_subplan_owners(&plan, &gpu, range, start, end);
+
+            let ordinary = plan.gpu_subplan_without_conversions(start, end);
+            let passes = range
+                .iter()
+                .copied()
+                .filter(|step| step.pass_id().is_some())
+                .collect::<Vec<_>>();
+            assert_subplan_owners(&plan, &ordinary, &passes, start, end);
+        }
+    }
+}
+
+#[track_caller]
+fn assert_subplan_owners(
+    source: &RenderPlan,
+    subplan: &RenderPlan,
+    expected: &[PlanStep<'_>],
+    start: usize,
+    end: usize,
+) {
+    let ids = expected
+        .iter()
+        .filter_map(PlanStep::pass_id)
+        .collect::<Vec<_>>();
+    assert!(
+        subplan.steps().eq(expected.iter().copied()),
+        "{start}..{end}"
+    );
+    assert_eq!(subplan.pass_ids(), ids, "{start}..{end}");
+    assert_eq!(subplan.passes().len(), ids.len(), "{start}..{end}");
+    assert_eq!(
+        subplan.tensor_conversions().len(),
+        expected.len() - ids.len()
+    );
+    let slots = source
+        .parameter_slots()
+        .iter()
+        .filter(|slot| ids.contains(&slot.pass));
+    assert!(subplan.parameter_slots().iter().eq(slots), "{start}..{end}");
+
+    let mut owners = subplan.passes().iter();
+    for step in subplan.steps() {
+        match step {
+            PlanStep::Pass { pass, .. } => assert!(std::ptr::eq(pass, owners.next().unwrap())),
+            PlanStep::TensorConversion { conversion, .. } => {
+                assert!(std::ptr::eq(conversion, &subplan.tensor_conversions()[0]));
+            }
+        }
+    }
 }
 
 #[test]
