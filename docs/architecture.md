@@ -88,8 +88,9 @@ features, but the default core build must remain lightweight and backend-neutral
 
 Image-sequence transport accepts either an explicit `FrameRate` or `FrameRateSpec::Auto`. Auto
 does not infer timing from frame numbers; it omits the explicit demuxer option and reports the
-backend-resolved rate through `FrameStream::frame_rate()`. Timestamp-aware variable-rate output
-remains a separate IO roadmap item.
+backend-resolved rate through `FrameStream::frame_rate()`. For variable-rate output, the staged
+`FrameWriter` uses distinct millisecond starts and one image per frame. The streaming timed
+FFV1 packet writer also accepts the explicit end of the last presentation interval.
 
 Long-running consumers use a cloneable `CancellationToken` and a small `Progress` snapshot sent
 to a caller-owned `ProgressReporter`. `FrameStream::next_envelope_controlled` checks cancellation
@@ -205,8 +206,9 @@ The deterministic `blur_rgba8_tiled` reference validates the contract by requiri
 as large as the blur radius and comparing tiled output with the full-frame clamp implementation.
 The neutral `TilePassCompatibility` contract now distinguishes pointwise and declared halo-aware
 passes. Native Metal consumes that contract through dedicated registered MSL tile kernels and
-executes the core ROI with explicit tile uniforms. The wgpu backend remains an explicit typed
-unsupported boundary; this Metal implementation does not imply cross-backend support.
+executes the core ROI with explicit tile uniforms. The wgpu backend supports registered pointwise
+and two-pass Gaussian tile shaders for matching D2 RGBA8 textures with Clamp borders. Other tile
+layouts require a separate backend contract and validation.
 
 Color boundaries are explicit through `ColorConversion`. The conversion contract separates RGB
 transfer functions from alpha interpretation: premultiplied input is unpremultiplied before
@@ -381,6 +383,17 @@ compiled graph. Backend-specific `Executor` APIs remain available under the adva
 custom runtimes. No compatibility composition layer is retained: a linear effect chain is simply
 a graph segment, and multi-input operations are explicit graph nodes.
 
+The optimized plan retains the selected texture IDs. A fused dispatch can discard an
+intermediate write only if its sole reader is the next operation and the intermediate is
+private to that pair. The check covers named outputs, additional readers, history, tensor
+conversions and repeat regions. Eligible kernels reproduce clipping and quantization at each
+original RGBA8 boundary. Per-frame parameter slots follow the fused operation offsets.
+
+Synchronous processing starts with an empty queue. A busy call leaves the queue and the
+caller's iterator untouched. Full-frame drains check output compatibility before polling.
+Named batches keep the input descriptor. Owned image results use the selected output's
+declared color metadata or inherit the input color for a plain texture.
+
 Frame-oriented sessions may bind an ordered `GraphInputs` set of dynamic 2D textures. One
 `GraphSessionInput` payload is submitted for each binding in that exact order, with one shared frame
 descriptor. The host synchronizes source streams before submission; the session validates the full
@@ -540,6 +553,11 @@ Temporal history is bounded and policy-driven. The logical history may contain p
 motion fields, scalar statistics, or feature tracks. The backend decides whether those values
 remain on the device or are read back to host memory.
 
+The bounded wgpu session seeds one history slot from the current input and publishes the
+output copy after completion. Input, history and output must agree on dimensionality, extent,
+pixel format, mip count and layers. Each role validates its own usage flags. Rejecting a
+discontinuity leaves the last accepted timeline position and generation intact.
+
 ## Memory, caching, and synchronization
 
 The backend runtime owns:
@@ -553,7 +571,9 @@ The backend runtime owns:
 
 Effects request descriptors and lifetimes, not allocations. Pool keys must include every field
 that affects compatibility. Pipeline keys must include shader identity, entry point, layout,
-formats, constants, and all other compilation-relevant state.
+formats, constants, and all other compilation-relevant state. The native Metal backend checks
+plan WGSL on reuse, invalidates a registered MSL pipeline when its source is replaced and
+keeps tile kernels in a separate cache.
 
 The normal frame path is:
 

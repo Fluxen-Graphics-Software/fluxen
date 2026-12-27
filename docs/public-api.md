@@ -16,13 +16,13 @@ use fluxen::frame::{Frame, ImageBuffer};
 
 Use the focused namespaces below when a pipeline grows beyond a small example:
 
-- `prelude` — common graph, semantic descriptor, executor, and optional stream types;
+- `prelude` — frame and image types, semantic descriptors, texture and buffer types, optional streams
 - `algorithms` — reusable algorithm contracts, reference implementations, and graph builders;
 - `algorithms::shaders` — checked-in WGSL sources for custom or backend-specific effects;
 - `effects` — typed unary effect nodes and `ShaderEffect` used by graph nodes;
 - `graph` — the canonical neutral graph, plan, executor, IDs, capabilities, optimization/lifetime contracts, allocation
-  planning types, and typed
-  external-inference declarations. `TensorDescriptor`, `HostTensorPayload`,
+  planning types and typed external-inference declarations. Enable `wgpu` to also import
+  `GraphSession`, readback types and session errors from `graph`. `TensorDescriptor`, `HostTensorPayload`,
   `ExternalInferencePass`, segmented host-staged execution, provider policy, and the G0 interop
   contract are neutral graph vocabulary. The interop contract exposes opaque device/allocation
   identities, synchronization, leases, binding plans, lifetime inspection, and copy-count reports;
@@ -67,6 +67,23 @@ unknown because container duration may include a longer audio stream. Cached str
 duration metadata and therefore report `None`. Hosts must not infer a precise source end from decoder
 EOF or a nominal frame rate. Decoded media frames without a presentation timestamp return
 `fluxen::io::Error::MissingFrameTimestamp` instead of being assigned PTS zero.
+
+### Frame cache compatibility
+
+New raw-frame caches use version 5. Each entry retains its own color space and alpha mode,
+index and presentation timestamp. Version 4 caches remain readable with the original shared
+color metadata. Upgrade readers before sharing new caches with older installations, or rebuild
+caches on the consuming version. An empty input does not publish an empty cache.
+
+### Variable-rate frame starts
+
+`FrameWriter::open(Output::VideoVfr { path, codec })` stages packed RGBA8 images in a private
+directory until `finish()`. It rounds each nonnegative start to the nearest millisecond and
+requires strictly increasing ticks. A duplicate or earlier tick returns `Error::VariableFrameRate`
+before accepting the frame. The caller can retry with a later start. The writer emits one entry
+per accepted frame, including a nonzero first offset, and never repeats the final image to
+extend its duration. Use a codec and container that can represent the chosen clock.
+For an explicit final interval use the timed packet API below.
 
 ### Exact variable-rate video output
 
@@ -182,9 +199,22 @@ and a low compression level for throughput. If the linked library lacks the PNG 
 uses the installed `ffmpeg` executable. The writer preserves the packed RGBA8 bytes and writes
 full-range RGB with BT.2020 primaries and BT.2020-10 transfer for Rec.2020 input, or BT.709 primaries
 and transfer for the other supported input color spaces. Use `Output::Sequence` for multiple
-numbered PNG frames.
+numbered PNG frames. Readers recognize the Rec.2020 RGB tag combination. Other RGB outputs
+share BT.709 tags, so the reader cannot reconstruct a unique original transfer from those
+tags and retains the sRGB interpretation.
 The CLI applies staged publication and refuses to replace an existing still-image destination;
 lower-level `FrameWriter` users own their destination-path policy.
+
+### EXR edits and scientific calibration
+
+Flat `ImageDocument` channels must remain finite at their declared precision. A finite f32
+that overflows to infinity in binary16 is rejected for a Half channel. Use a Float channel
+to preserve the value. `replace_plane` validates every destination before applying any edits.
+
+The U16 OME-TIFF adapter uses one calibration unit for all spatial axes. It writes that unit
+for each spacing and position. Normalize mixed units before import. Differing explicit units
+return `ScientificFormatError::Unsupported`. Older files with omitted position units retain
+the shared spacing unit. The adapter uses the first plane for the origin.
 
 ## GPU-generated indirect dispatch
 
@@ -580,16 +610,11 @@ write. During watershed, `total_pages` is a checked upper bound until convergenc
 actual completed-page count.
 
 `ObjectMarkerOutOfCoreOptions::page_width` and `page_height` tune source, preprocessing, CCL, and
-final label pages independently of `watershed_page_shape`. Balanced Apple M1 Pro / Metal
-measurements found 240x128 faster than 128x128 at both 640x360 and 1920x1080 on sparse, dense,
-fragmented, and long-path fixtures, with checkerboard within the measured tail guard. At 1920x1080,
-the candidate added about 1.3 MB of estimated host and 1.1 MB of contour scratch; sampled physical
-RSS was effectively unchanged in the observed sparse/checkerboard runs. This is a device- and
-extent-specific explicit setting, not a default or universal optimum. A sparse 3840x2160 pilot showed
-only an 8.2% gain and was not advanced. The [full 640x360 comparison](audits/2026-10-31/object-marker-scale-and-input/ooc-source-page-240x128-balanced-640x360-plan-2026-11-03.md),
-[1920x1080 comparison and resource observations](audits/2026-10-31/object-marker-scale-and-input/ooc-source-page-240x128-balanced-1920x1080-2026-11-03.md),
-and [4K rejection pilot](audits/2026-10-31/object-marker-scale-and-input/ooc-source-page-240x128-pilot-3840x2160-2026-11-03.md)
-include exact ratios and measurement limits.
+final label pages independently of `watershed_page_shape`. The caller supplies both page
+dimensions. Larger source pages can increase the host and contour scratch estimates. Compare
+the estimates for your frame size and budget before changing them. The
+[full out-of-core session comparison](../benchmarks/README.md#full-out-of-core-session-comparison)
+documents the paired measurements and the workloads and devices they cover.
 
 `preflight_object_marker_out_of_core` computes checked quotas before worker creation. The worker
 then probes the adapter against the page graph before reading source pages, creating scratch, or
@@ -1017,8 +1042,10 @@ multi-input tile ABI.
 
 ### Semantic pointwise fusion
 
-Pointwise shader fusion is an opt-in semantic optimization of the immutable render plan. The
-neutral graph implementation associates a WGSL module with a typed `PointwiseSemantics` contract:
+`GraphSession` automatically considers eligible pointwise passes while preparing its plan.
+Low-level callers can inspect `RenderPlan::explain_pointwise_fusion` and call
+`RenderPlan::fuse_pointwise` explicitly. A custom shader opts in by registering the same
+operation, resource layout and uniform contract that it executes.
 
 ```rust
 graph.register_pointwise_wgsl(
@@ -1037,16 +1064,26 @@ The contract describes the operation, channel masks, alpha behavior, numeric dom
 parameter-block size, auxiliary resources, side effects, and explicit barrier status. The source
 is retained for normal execution; fusion does not inspect or concatenate arbitrary WGSL. The
 supported semantic operation vocabulary is `Exposure`, `Gamma`, `Levels`, `ColorMatrix`, `Clamp`,
-and `TransferFunction`. Built-in Fluxen pointwise shader identities have conservative
-default semantics; custom shader identities need explicit registration.
+and `TransferFunction`. The exact built-in identities for Exposure, Gamma and Levels have
+default semantics. Other shader identities require explicit registration. For example,
+Brightness/Contrast and Exposure have different equations even when their uniform sizes match.
 
 `RenderPlan::validate_pointwise_fusion` is the rejection boundary. Two passes must be adjacent,
 single-input/single-output compute passes connected by one intermediate texture, with matching
 formats and workgroups, compatible channel flow, alpha behavior, numeric domain, precision, and
 parameter sizes. Auxiliary resources, side effects, explicit barriers, uploads, buffer or mixed
 passes, external inference, temporal/reduction operations, unknown semantics, and incompatible
-resource metadata remain barriers. This conservative contract prevents an optimizer from
-silently changing sampling, ordering, alpha, or color-domain behavior.
+resource metadata remain barriers. The generated kernel needs matching D2 RGBA8 layouts,
+one mip and layer, F32 arithmetic, and workgroups covering the image with a 16×16 local size.
+A requested intermediate, another reader, a tensor conversion or a repeat boundary keeps its
+original producer. A new output selection replaces the old selection.
+
+Each step preserves the intermediate RGBA8 clipping and rounding before the next operation.
+The floating-point `evaluate_fused_pointwise` reference intentionally omits storage conversions.
+For Levels, the two 16-byte vectors are `[black, white, gamma, 0]` and
+`[output_black, output_white, 0, 0]`. Rebuild any saved 36-byte payloads with
+`Levels::parameters()`. The normalized and clamped input is raised to `1 / gamma` before
+mapping to the output interval.
 
 `RenderPlan::fuse_pointwise` generates a supported semantic WGSL module, preserves the operation
 order and parameter blocks, replaces the compatible pass group with one compute pass, and records
@@ -1244,7 +1281,9 @@ and index. The host synchronizes source streams before submission. GraphSession 
 batch before replacing uploads and retains FIFO/capacity behavior. Existing single-input session
 constructors remain available. A named binding may reuse exactly one upload already declared in
 the graph; aliasing two dynamic names to one texture or declaring multiple uploads for a dynamic
-texture is rejected as an unsupported session capability.
+texture is rejected as an unsupported session capability. Once multiple names are configured,
+single-payload submissions return `ProcessingSessionError::NamedInputMismatch`, including when
+output selection prunes one input. Resubmit a complete batch to continue.
 
 Each completed batch reports the sum of the packed byte lengths for caller inputs uploaded for
 that frame as `report.host_input_bytes`. The counter excludes graph-owned static uploads and
@@ -1409,14 +1448,29 @@ analysis remain separate reference contracts, not disguised GPU nodes.
 `EffectChainNode` is a public graph-level adapter for a linear effect chain; it avoids exposing
 `EffectChain::build` as the required application composition mechanism.
 
-For a graph that should be executed repeatedly, include an upload pass and use `GraphSession`:
+For `GraphSession::new` and `GraphSession::new_temporal`, declare an upload for the dynamic
+texture with `graph.add_upload` before passing the unfinished graph to the constructor.
+Importing the texture alone results in `GraphError::MissingUpload`.
+`new_with_selectable_outputs` and `new_with_inputs` insert a missing upload for each dynamic
+texture and reject duplicate uploads. A declared upload still needs fresh pixels for every
+submission. See the [complete first frame](../crates/fluxen/README.md#process-a-frame).
 
 ```rust,no_run
-let mut session = fluxen::GraphSession::new(graph, input, output, 3)?;
+graph.add_upload(input, vec![0; pixels.len()])?;
+let mut session = fluxen::graph::GraphSession::new(graph, input, output, 3)?;
 session.submit_borrowed(frame_descriptor, &pixels)?;
 let processed = session.finish()?.remove(0);
 # Ok::<(), fluxen::ProcessingSessionError>(())
 ```
+
+`process`, `process_frame`, `process_frames`, `process_stream` and `process_buffer` expect
+an idle session. `ProcessingSessionError::SessionBusy` preserves the earlier work, input iterator
+and sink. Drain texture submissions with `finish` and dedicated buffer submissions with
+`finish_buffer_output`. Use `poll_outputs_completed` for named sets, buffer-only sets or regions.
+A texture drain on a buffer-only selection returns `UnsupportedCapability` with `BufferReadback`
+and leaves the batch available. `GraphOutputBatch` describes the submission. `ProcessedFrame`
+carries the output texture shape and submitted timing and color. The owned `Frame` helpers
+use the declared color of the selected output image when present.
 
 The session compiles and applies safe plan optimization automatically. The ordinary constructors
 are texture-only and reject external-provider passes rather than staging them implicitly. For the
@@ -1432,7 +1486,7 @@ Temporal graphs use the bounded session constructor. The first runtime slice int
 one in-flight frame and one history frame so GPU history publication cannot race a later frame:
 
 ```rust,ignore
-let mut session = fluxen::GraphSession::new_temporal(
+let mut session = fluxen::graph::GraphSession::new_temporal(
     graph,
     input,
     output,
@@ -1449,6 +1503,11 @@ let mut session = fluxen::GraphSession::new_temporal(
 let result = session.process(frame_descriptor, pixels)?;
 assert!(result.temporal.is_some());
 ```
+
+Input, history and output must share dimension, extent, format, mip count and array layers.
+Their usage flags can differ by role. See the [named blend example](../examples/temporal_graph/main.rs).
+With `DiscontinuityPolicy::Reject`, a corrected frame can follow a rejected one. The scheduler
+compares it with the most recently accepted frame.
 
 The first or reset frame uses a GPU `SeedFromInput` copy. The output-to-history copy is submitted
 with the frame, but its slot is not published until submission completion. Lookahead, latency,
