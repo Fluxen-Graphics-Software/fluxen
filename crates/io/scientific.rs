@@ -1,9 +1,9 @@
 //! Narrow OME-TIFF and OME-Zarr scalar dataset adapters.
 
-use std::path::{Path, PathBuf};
+use std::path::Path;
 
 #[cfg(feature = "ome-zarr")]
-use std::fs;
+use std::{fs, path::PathBuf};
 
 use fluxen_core::scientific::{Axis, AxisSet, AxisType, PhysicalCalibration, ScalarType, Unit};
 use fluxen_science::{ChunkShape, DatasetDesc};
@@ -412,6 +412,8 @@ pub fn write_ome_tiff(
 ///
 /// The returned chunk shape is `[1, 1, 1, Y, X]` because TIFF strips do not encode the logical
 /// chunk shape used by a source dataset.
+/// The calibration has one shared unit. Explicit spacing and position units must agree
+/// with PhysicalSizeXUnit. Older files without position units inherit that same unit.
 pub fn read_ome_tiff(
     path: impl AsRef<Path>,
 ) -> Result<ScientificDatasetFile, ScientificFormatError> {
@@ -832,9 +834,17 @@ fn ome_tiff_metadata(
     let channel_xml = (0..channels)
         .map(|channel| format!("<Channel ID=\"Channel:0:{channel}\" SamplesPerPixel=\"1\"/>"))
         .collect::<String>();
+    let [x, y, z] = calibration.origin;
     let plane_xml = (0..time)
         .flat_map(|t| (0..channels).flat_map(move |c| (0..depth).map(move |z| (t, c, z))))
-        .map(|(t, c, z)| format!("<Plane TheT=\"{t}\" TheC=\"{c}\" TheZ=\"{z}\" PositionX=\"{}\" PositionY=\"{}\" PositionZ=\"{}\"/>", calibration.origin[0], calibration.origin[1], calibration.origin[2]))
+        .map(|(t, c, plane)| {
+            format!(
+                "<Plane TheT=\"{t}\" TheC=\"{c}\" TheZ=\"{plane}\" \
+                 PositionX=\"{x}\" PositionXUnit=\"{unit}\" \
+                 PositionY=\"{y}\" PositionYUnit=\"{unit}\" \
+                 PositionZ=\"{z}\" PositionZUnit=\"{unit}\"/>"
+            )
+        })
         .collect::<String>();
     format!(
         "<?xml version=\"1.0\" encoding=\"UTF-8\"?><OME xmlns=\"http://www.openmicroscopy.org/Schemas/OME/2016-06\"><Image ID=\"Image:0\"><Pixels ID=\"Pixels:0\" DimensionOrder=\"XYZCT\" Type=\"uint16\" SizeX=\"{width}\" SizeY=\"{height}\" SizeZ=\"{depth}\" SizeC=\"{channels}\" SizeT=\"{time}\" PhysicalSizeX=\"{}\" PhysicalSizeXUnit=\"{unit}\" PhysicalSizeY=\"{}\" PhysicalSizeYUnit=\"{unit}\" PhysicalSizeZ=\"{}\" PhysicalSizeZUnit=\"{unit}\">{channel_xml}<TiffData IFD=\"0\" PlaneCount=\"{plane_count}\"/>{plane_xml}</Pixels></Image></OME>",
@@ -868,6 +878,26 @@ fn parse_ome_tiff_metadata(
         xml_u64(pixels, "SizeX")?,
     ];
     let unit = parse_ome_unit(&xml_attribute(pixels, "PhysicalSizeXUnit")?)?;
+    let check_unit = |element: &str, attribute: &str| {
+        if element.contains(attribute)
+            && parse_ome_unit(&xml_attribute(element, attribute)?)? != unit
+        {
+            return Err(ScientificFormatError::Unsupported {
+                format: "OME-TIFF",
+                detail: "mixed physical spacing or position units",
+            });
+        }
+        Ok(())
+    };
+    for attribute in ["PhysicalSizeYUnit", "PhysicalSizeZUnit"] {
+        check_unit(pixels, attribute)?;
+    }
+    for (start, _) in metadata.match_indices("<Plane") {
+        let plane = xml_element(&metadata[start..], "Plane")?;
+        for attribute in ["PositionXUnit", "PositionYUnit", "PositionZUnit"] {
+            check_unit(plane, attribute)?;
+        }
+    }
     let spacing = [
         xml_f64(pixels, "PhysicalSizeX")?,
         xml_f64(pixels, "PhysicalSizeY")?,

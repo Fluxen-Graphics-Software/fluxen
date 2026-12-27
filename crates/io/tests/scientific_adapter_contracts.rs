@@ -1,9 +1,9 @@
 #![cfg(any(feature = "ome-tiff", feature = "ome-zarr"))]
 
 use fluxen_core::scientific::{Axis, AxisSet, AxisType, PhysicalCalibration, ScalarType, Unit};
-use fluxen_io::{
-    OmeZarrDataset, ScientificDatasetFile, ScientificFormatError, ZarrExecutionConfig,
-};
+#[cfg(feature = "ome-zarr")]
+use fluxen_io::{OmeZarrDataset, ZarrExecutionConfig};
+use fluxen_io::{ScientificDatasetFile, ScientificFormatError};
 use fluxen_science::{ChunkShape, DatasetDesc};
 
 fn u16_fixture() -> ScientificDatasetFile {
@@ -23,10 +23,7 @@ fn u16_fixture() -> ScientificDatasetFile {
     ScientificDatasetFile {
         descriptor,
         chunk_shape: ChunkShape::new([1, 1, 1, 1, 2]).unwrap(),
-        bytes: (1_u16..=24)
-            .into_iter()
-            .flat_map(u16::to_le_bytes)
-            .collect(),
+        bytes: (1_u16..=24).flat_map(u16::to_le_bytes).collect(),
     }
 }
 
@@ -60,6 +57,9 @@ fn ome_tiff_round_trip_contract_preserves_metadata_and_u16_payload() {
         .unwrap();
     assert!(metadata.contains("Schemas/OME/2016-06"));
     assert!(metadata.contains("DimensionOrder=\"XYZCT\""));
+    for axis in ['X', 'Y', 'Z'] {
+        assert!(metadata.contains(&format!("Position{axis}Unit=\"&#xB5;m\"")));
+    }
     assert!(decoder.more_images());
     let decoded = fluxen_io::read_ome_tiff(&path).unwrap();
     std::fs::remove_file(path).unwrap();
@@ -69,6 +69,78 @@ fn ome_tiff_round_trip_contract_preserves_metadata_and_u16_payload() {
         decoded.chunk_shape,
         ChunkShape::new([1, 1, 1, 2, 3]).unwrap()
     );
+}
+
+#[cfg(feature = "ome-tiff")]
+#[test]
+fn ome_tiff_rejects_mixed_spacing_and_origin_units() {
+    use tiff::encoder::{TiffEncoder, colortype::Gray16};
+    use tiff::tags::Tag;
+
+    let path = std::env::temp_dir().join(format!(
+        "motionforge-ome-tiff-units-{}.ome.tiff",
+        std::process::id()
+    ));
+    let read = |xml: &str| {
+        {
+            let file = std::fs::File::create(&path).unwrap();
+            let mut writer = TiffEncoder::new(file).unwrap();
+            let mut image = writer.new_image::<Gray16>(2, 2).unwrap();
+            image
+                .encoder()
+                .write_tag(Tag::ImageDescription, xml)
+                .unwrap();
+            image.write_data(&[10, 20, 30, 40]).unwrap();
+        }
+        let result = fluxen_io::read_ome_tiff(&path);
+        std::fs::remove_file(&path).unwrap();
+        result
+    };
+    let xml = r#"<?xml version="1.0" encoding="UTF-8"?>
+<OME xmlns="http://www.openmicroscopy.org/Schemas/OME/2016-06"><Image ID="Image:0">
+<Pixels ID="Pixels:0" DimensionOrder="XYZCT" Type="uint16"
+ SizeX="2" SizeY="2" SizeZ="1" SizeC="1" SizeT="1"
+ PhysicalSizeX="0.001" PhysicalSizeXUnit="mm" PhysicalSizeY="0.0005" PhysicalSizeYUnit="mm"
+ PhysicalSizeZ="0.002" PhysicalSizeZUnit="mm">
+<Channel ID="Channel:0:0" SamplesPerPixel="1"/><TiffData IFD="0" PlaneCount="1"/>
+<Plane TheT="0" TheC="0" TheZ="0" PositionX="1" PositionY="2" PositionZ="3"
+ PositionXUnit="mm" PositionYUnit="mm" PositionZUnit="mm"/>
+</Pixels></Image></OME>"#;
+    let control = read(xml).unwrap();
+    let legacy = xml.replace(
+        r#" PositionXUnit="mm" PositionYUnit="mm" PositionZUnit="mm""#,
+        "",
+    );
+    assert_eq!(read(&legacy).unwrap(), control);
+    assert_eq!(control.bytes, [10, 0, 20, 0, 30, 0, 40, 0]);
+    assert_eq!(
+        control.descriptor.calibration(),
+        PhysicalCalibration::new([0.001, 0.0005, 0.002], [1.0, 2.0, 3.0], Unit::Millimeter)
+            .unwrap()
+    );
+    for field in [
+        "PhysicalSizeYUnit",
+        "PhysicalSizeZUnit",
+        "PositionXUnit",
+        "PositionYUnit",
+        "PositionZUnit",
+    ] {
+        let mut mixed = xml.replace(&format!(r#"{field}="mm""#), &format!(r#"{field}="nm""#));
+        if field == "PhysicalSizeYUnit" {
+            mixed = mixed.replace("0.0005", "500");
+        }
+        let result = read(&mixed);
+        assert!(
+            matches!(
+                result,
+                Err(ScientificFormatError::Unsupported {
+                    format: "OME-TIFF",
+                    ..
+                })
+            ),
+            "mixed {field} returned {result:?}"
+        );
+    }
 }
 
 #[cfg(feature = "ome-zarr")]
