@@ -928,7 +928,10 @@ staging, idle pools, temporal history, other sessions, and driver overhead are e
 `GraphSession::known_payload_estimate()` exposes a broader partial snapshot as
 `fluxen::graph::KnownSessionPayloadEstimate`: in-flight plan resources, actual persistent
 temporal ring descriptors, retained upload `Vec::capacity`, active readback staging allocations,
-host output capacities retained by pending batches/pages, and the current idle-pool counter. The sum
+host output capacities retained by pending batches/pages, and the current idle-pool counter.
+Upload capacity includes texture and buffer data owned by both the pass list and the ordered
+steps, static uploads retained for selectable outputs, and reusable input vectors. Each allocation
+contributes its actual capacity, including any spare capacity in a replacement vector. The sum
 is checked, but it remains an estimate rather than admission control. Queue-write upload staging,
 allocator slack, and driver memory are not included. Host-staged sessions return a typed
 `UnsupportedCapability` because their external provider allocations are not observable here.
@@ -938,7 +941,14 @@ for known active plan reservations, padded readback staging, retained host uploa
 and the backend idle pool. It rejects incompatible host-staged sessions with a typed unsupported
 capability error. The plan reservation is conservative across session capacity and can overlap
 resources reusable from the idle pool, so it can reject a workload whose physical allocation would
-fit. Input-capacity rejection happens before replacing the plan upload. The idle-pool limit is
+fit. A single 1×1 RGBA8 input with tightly sized uploads and one matching output at capacity one
+requires 12 host bytes at preflight (two four-byte uploads and one four-byte output). Retaining
+a recycled four-byte input raises the requirement to 16. Budgets based on earlier estimates
+may need to increase. When the host budget rejects a named input batch, the plan uploads,
+reusable buffer capacities and pool order stay unchanged. Switching selectable outputs checks
+the new full-frame reservations before replacing the selection or
+clearing its readback regions. Temporary allocations during preparation are outside the retained
+payload estimate. The idle-pool limit is
 enforced by dropping idle resources when needed. This is not a hard process-memory or VRAM cap:
 queue-write staging, driver allocations, allocator overhead, and caller-owned returned outputs are
 outside the observable categories.

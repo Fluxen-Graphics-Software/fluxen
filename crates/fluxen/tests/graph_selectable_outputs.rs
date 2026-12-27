@@ -3,7 +3,10 @@
 mod support;
 use support::session_or_skip;
 
-use fluxen::graph::{BlurNode, GraphOutputs, OutputBinding, OutputResource, SobelNode};
+use fluxen::graph::{
+    BlurNode, GraphOutputs, KnownPayloadBudget, KnownPayloadBudgetCategory, OutputBinding,
+    OutputResource, SobelNode,
+};
 use fluxen::{
     ColorMetadata, ColorSpace, FrameDesc, GaussianBlur, GraphOutputValue, GraphSession,
     ProcessingSessionError, RenderGraph, TextureDesc, TextureUsage, Timestamp, blur_rgba8,
@@ -69,6 +72,82 @@ fn assert_pixels(actual: &[u8], expected: &[u8], tolerance: u8, label: &str) {
             "{label} byte {index}: GPU={actual}, CPU={expected}, tolerance={tolerance}"
         );
     }
+}
+
+#[test]
+fn known_payload_budget_counts_selectable_source_and_preserves_selection_on_rejection() {
+    let image = TextureDesc::rgba8_2d(1, 1, descriptor().usage);
+    let mut graph = RenderGraph::new();
+    let input = graph.import_texture(image).unwrap();
+    let fixed = graph.import_texture(image).unwrap();
+    graph.add_upload(fixed, vec![1, 2, 3, 255]).unwrap();
+    let both = || {
+        GraphOutputs::try_new(vec![
+            OutputBinding::new("fixed", OutputResource::Texture(fixed)),
+            OutputBinding::new("input", OutputResource::Texture(input)),
+        ])
+        .unwrap()
+    };
+    let Some(mut session) = session_or_skip(GraphSession::new_with_selectable_outputs(
+        graph,
+        input,
+        outputs("input", input),
+        1,
+    )) else {
+        return;
+    };
+    let retained = |session: &GraphSession| {
+        session
+            .known_payload_estimate()
+            .unwrap()
+            .retained_upload_capacity_bytes
+    };
+    assert_eq!(retained(&session), 16, "two active and two source copies");
+    let descriptor = FrameDesc { image, ..frame(1) };
+    session
+        .submit_outputs(descriptor, vec![10, 20, 30, 255])
+        .unwrap();
+    drop(next_batch(&mut session));
+    assert_eq!(retained(&session), 20, "one recycled input");
+
+    let budget = KnownPayloadBudget {
+        max_active_gpu_payload_bytes: u64::MAX,
+        max_transfer_staging_bytes: u64::MAX,
+        max_host_owned_payload_bytes: 35,
+        max_idle_backend_pool_payload_bytes: 0,
+    };
+    session = session.with_known_payload_budget(budget).unwrap();
+    let error = session.select_outputs(both()).unwrap_err();
+    assert!(matches!(
+        error,
+        ProcessingSessionError::KnownPayloadBudgetExceeded {
+            category: KnownPayloadBudgetCategory::HostOwned,
+            maximum_bytes: 35,
+            ..
+        }
+    ));
+    assert_eq!(session.output_texture(), input);
+    assert_eq!(retained(&session), 20);
+    session
+        .submit_outputs(FrameDesc { image, ..frame(2) }, vec![40, 50, 60, 255])
+        .unwrap();
+    let batch = next_batch(&mut session);
+    assert_eq!(batch.outputs.len(), 1);
+    assert_eq!(batch.outputs[0].resource, OutputResource::Texture(input));
+
+    session = session
+        .with_known_payload_budget(KnownPayloadBudget {
+            max_host_owned_payload_bytes: 36,
+            ..budget
+        })
+        .unwrap();
+    session.select_outputs(both()).unwrap();
+    assert_eq!(session.output_texture(), fixed);
+    assert_eq!(
+        retained(&session),
+        28,
+        "seven uploads plus two output reservations fit"
+    );
 }
 
 #[test]

@@ -107,6 +107,126 @@ fn facade_known_payload_estimate_counts_slots_and_declared_buffers() {
 }
 
 #[test]
+fn known_payload_preflight_counts_both_texture_and_static_buffer_uploads() {
+    let preflight = |include_buffer, limit| {
+        let mut graph = RenderGraph::new();
+        let input = graph.import_texture(descriptor()).unwrap();
+        graph.add_upload(input, vec![1, 2, 3, 255]).unwrap();
+        let mut outputs = vec![OutputBinding::new("image", OutputResource::Texture(input))];
+        if include_buffer {
+            let buffer = graph
+                .create_buffer(BufferDesc::new(
+                    8,
+                    BufferUsage::COPY_DST | BufferUsage::COPY_SRC,
+                ))
+                .unwrap();
+            graph.add_buffer_upload(buffer, vec![42; 8]).unwrap();
+            outputs.push(OutputBinding::new("static", OutputResource::Buffer(buffer)));
+        }
+        GraphSession::preflight_outputs_with_known_payload_budget(
+            graph,
+            input,
+            GraphOutputs::try_new(outputs).unwrap(),
+            1,
+            KnownPayloadBudget {
+                max_active_gpu_payload_bytes: u64::MAX,
+                max_transfer_staging_bytes: u64::MAX,
+                max_host_owned_payload_bytes: limit,
+                max_idle_backend_pool_payload_bytes: 0,
+            },
+        )
+    };
+
+    // Both the pass and the ordered step own the upload. One slot reserves one output.
+    for (include_buffer, retained, outputs) in [(false, 8, 4), (true, 8 + 16, 4 + 8)] {
+        let exact = retained + outputs;
+        preflight(include_buffer, exact).expect("exact host reservation must fit");
+        let error = preflight(include_buffer, exact - 1).unwrap_err();
+        assert!(
+            matches!(
+                error,
+                ProcessingSessionError::KnownPayloadBudgetExceeded {
+                    category: KnownPayloadBudgetCategory::HostOwned,
+                    current_bytes,
+                    requested_bytes,
+                    maximum_bytes,
+                } if current_bytes == retained && requested_bytes == outputs && maximum_bytes == exact - 1
+            ),
+            "static buffer {include_buffer}, expected {retained} + {outputs} bytes, got {error:?}"
+        );
+    }
+}
+
+#[test]
+fn known_payload_replacement_counts_spare_capacity_once_and_reuses_the_pool() {
+    let mut graph = RenderGraph::new();
+    let input = graph.import_texture(descriptor()).unwrap();
+    graph.add_upload(input, vec![0; 4]).unwrap();
+    let Some(session) = session_or_skip(GraphSession::new(graph, input, input, 1)) else {
+        return;
+    };
+    let mut replacement = Vec::with_capacity(13);
+    replacement.extend_from_slice(&[11, 22, 33, 255]);
+    let step_copy = 4;
+    let recycled_input = 4;
+    let retained = replacement.capacity() as u64 + step_copy + recycled_input;
+    let mut session = session
+        .with_known_payload_budget(KnownPayloadBudget {
+            max_active_gpu_payload_bytes: 4,
+            max_transfer_staging_bytes: 256,
+            max_host_owned_payload_bytes: retained + 4,
+            max_idle_backend_pool_payload_bytes: 0,
+        })
+        .unwrap();
+    let first = session
+        .process(frame(1, descriptor()), replacement)
+        .unwrap();
+    assert_eq!(first.pixels, [11, 22, 33, 255]);
+    let before = session.known_payload_estimate().unwrap();
+    assert_eq!(before.retained_upload_capacity_bytes, retained);
+
+    let next = [44, 55, 66, 255];
+    session
+        .submit_borrowed(frame(2, descriptor()), &next)
+        .unwrap();
+    let completed = session.finish().unwrap();
+    assert_eq!(completed.len(), 1);
+    assert_eq!(completed[0].pixels, next);
+    assert_eq!(session.known_payload_estimate().unwrap(), before);
+}
+
+#[test]
+fn borrowed_frames_reuse_the_only_pooled_input_with_two_slots() {
+    let mut graph = RenderGraph::new();
+    let input = graph.import_texture(descriptor()).unwrap();
+    graph.add_upload(input, vec![0; 4]).unwrap();
+    let Some(session) = session_or_skip(GraphSession::new(graph, input, input, 2)) else {
+        return;
+    };
+    let mut session = session
+        .with_known_payload_budget(KnownPayloadBudget {
+            max_active_gpu_payload_bytes: 8,
+            max_transfer_staging_bytes: 512,
+            max_host_owned_payload_bytes: 8 + 4 + 8,
+            max_idle_backend_pool_payload_bytes: 0,
+        })
+        .unwrap();
+    let frames = [[1, 2, 3, 255], [4, 5, 6, 255]];
+    for (index, pixels) in frames.iter().enumerate() {
+        session
+            .submit_borrowed(frame(index as u64, descriptor()), pixels)
+            .expect("one pooled input suffices while both outputs are pending");
+        let estimate = session.known_payload_estimate().unwrap();
+        assert_eq!(estimate.retained_upload_capacity_bytes, 12);
+        assert_eq!(session.pending_len(), index + 1);
+    }
+    let completed = session.finish().unwrap();
+    assert_eq!(completed.len(), 2);
+    assert_eq!(completed[0].pixels, frames[0]);
+    assert_eq!(completed[1].pixels, frames[1]);
+}
+
+#[test]
 fn graph_session_known_payload_report_separates_plan_upload_and_idle_pool() {
     let image = TextureDesc::rgba8_2d(
         1,
@@ -134,11 +254,11 @@ fn graph_session_known_payload_report_separates_plan_upload_and_idle_pool() {
         .known_payload_estimate()
         .expect("small plan and host payloads fit the known estimate");
     assert_eq!(estimate.in_flight_plan_bytes, 4);
-    assert_eq!(estimate.retained_upload_capacity_bytes, 4);
+    assert_eq!(estimate.retained_upload_capacity_bytes, 8);
     assert_eq!(estimate.active_readback_staging_bytes, 0);
     assert_eq!(estimate.retained_host_output_capacity_bytes, 0);
     assert_eq!(estimate.idle_pool_bytes, 0);
-    assert_eq!(estimate.total_bytes, 8);
+    assert_eq!(estimate.total_bytes, 12);
 
     session
         .submit_outputs(frame(1, image), vec![5, 6, 7, 255])
@@ -165,7 +285,7 @@ fn graph_session_known_payload_report_separates_plan_upload_and_idle_pool() {
         .known_payload_estimate()
         .expect("completed resources remain reportable");
     assert_eq!(estimate.in_flight_plan_bytes, 4);
-    assert_eq!(estimate.retained_upload_capacity_bytes, 8);
+    assert_eq!(estimate.retained_upload_capacity_bytes, 12);
     assert_eq!(estimate.active_readback_staging_bytes, 0);
     assert_eq!(estimate.retained_host_output_capacity_bytes, 0);
     assert!(
@@ -331,7 +451,7 @@ fn known_payload_budget_rejects_before_plan_upload_mutation() {
         }
     ));
     assert_eq!(session.pending_len(), 0);
-    assert_eq!(session.known_payload_estimate().unwrap().total_bytes, 8);
+    assert_eq!(session.known_payload_estimate().unwrap().total_bytes, 12);
 
     let mut oversized_input = Vec::with_capacity(64);
     oversized_input.extend_from_slice(&[9, 8, 7, 255]);
@@ -342,15 +462,15 @@ fn known_payload_budget_rejects_before_plan_upload_mutation() {
         error,
         ProcessingSessionError::KnownPayloadBudgetExceeded {
             category: KnownPayloadBudgetCategory::HostOwned,
-            current_bytes: 8,
+            current_bytes: 12,
             requested_bytes: 64,
             maximum_bytes: 16,
         }
     ));
     assert_eq!(session.pending_len(), 0);
     let after_rejection = session.known_payload_estimate().unwrap();
-    assert_eq!(after_rejection.retained_upload_capacity_bytes, 4);
-    assert_eq!(after_rejection.total_bytes, 8);
+    assert_eq!(after_rejection.retained_upload_capacity_bytes, 8);
+    assert_eq!(after_rejection.total_bytes, 12);
 
     session.set_idle_pool_budget_bytes(None).unwrap();
     session
@@ -390,7 +510,7 @@ fn known_payload_budget_rejects_unaligned_texture_staging_reservation() {
     let result = session.with_known_payload_budget(KnownPayloadBudget {
         max_active_gpu_payload_bytes: 4,
         max_transfer_staging_bytes: 255,
-        max_host_owned_payload_bytes: 8,
+        max_host_owned_payload_bytes: 12,
         max_idle_backend_pool_payload_bytes: 0,
     });
     let error = match result {
@@ -425,7 +545,7 @@ fn known_payload_budget_rejects_plan_reservation_over_limit() {
     let result = session.with_known_payload_budget(KnownPayloadBudget {
         max_active_gpu_payload_bytes: 3,
         max_transfer_staging_bytes: 256,
-        max_host_owned_payload_bytes: 8,
+        max_host_owned_payload_bytes: 12,
         max_idle_backend_pool_payload_bytes: 0,
     });
     let error = match result {
@@ -1272,7 +1392,7 @@ fn graph_session_streams_buffer_pages_with_exact_ranges_and_capacity_one_backpre
             KnownPayloadBudget {
                 max_active_gpu_payload_bytes: u64::MAX,
                 max_transfer_staging_bytes: 56,
-                max_host_owned_payload_bytes: 64,
+                max_host_owned_payload_bytes: 68,
                 max_idle_backend_pool_payload_bytes: 0,
             },
         ),
@@ -1419,7 +1539,7 @@ fn buffer_stream_known_payload_budget_reserves_one_page_per_slot() {
     let result = make_result(KnownPayloadBudget {
         max_active_gpu_payload_bytes: u64::MAX,
         max_transfer_staging_bytes: 55,
-        max_host_owned_payload_bytes: 60,
+        max_host_owned_payload_bytes: 64,
         max_idle_backend_pool_payload_bytes: 0,
     });
     let error = match result {
@@ -1439,20 +1559,20 @@ fn buffer_stream_known_payload_budget_reserves_one_page_per_slot() {
     let result = make_result(KnownPayloadBudget {
         max_active_gpu_payload_bytes: u64::MAX,
         max_transfer_staging_bytes: 56,
-        max_host_owned_payload_bytes: 59,
+        max_host_owned_payload_bytes: 63,
         max_idle_backend_pool_payload_bytes: 0,
     });
     let error = match result {
-        Ok(_) => panic!("one 56-byte page plus a 4-byte upload requires 60 host bytes"),
+        Ok(_) => panic!("one 56-byte page plus two 4-byte upload vectors require 64 host bytes"),
         Err(error) => error,
     };
     assert!(matches!(
         error,
         ProcessingSessionError::KnownPayloadBudgetExceeded {
             category: KnownPayloadBudgetCategory::HostOwned,
-            current_bytes: 4,
+            current_bytes: 8,
             requested_bytes: 56,
-            maximum_bytes: 59,
+            maximum_bytes: 63,
         }
     ));
 }
@@ -2582,7 +2702,7 @@ fn graph_session_reads_texture_and_buffer_outputs_in_one_ordered_batch() {
         KnownPayloadBudget {
             max_active_gpu_payload_bytes: u64::MAX,
             max_transfer_staging_bytes: 260,
-            max_host_owned_payload_bytes: 16,
+            max_host_owned_payload_bytes: 20,
             max_idle_backend_pool_payload_bytes: 0,
         },
     )) else {
@@ -2666,7 +2786,7 @@ fn multi_output_known_payload_budget_sums_texture_and_buffer_ranges() {
     let result = session.with_known_payload_budget(KnownPayloadBudget {
         max_active_gpu_payload_bytes: u64::MAX,
         max_transfer_staging_bytes: 259,
-        max_host_owned_payload_bytes: 12,
+        max_host_owned_payload_bytes: 16,
         max_idle_backend_pool_payload_bytes: 0,
     });
     let error = match result {
@@ -2691,20 +2811,20 @@ fn multi_output_known_payload_budget_sums_texture_and_buffer_ranges() {
     let result = session.with_known_payload_budget(KnownPayloadBudget {
         max_active_gpu_payload_bytes: u64::MAX,
         max_transfer_staging_bytes: 260,
-        max_host_owned_payload_bytes: 11,
+        max_host_owned_payload_bytes: 15,
         max_idle_backend_pool_payload_bytes: 0,
     });
     let error = match result {
-        Ok(_) => panic!("the 4-byte upload plus both 4-byte outputs need 12 host bytes"),
+        Ok(_) => panic!("two 4-byte uploads plus both 4-byte outputs need 16 host bytes"),
         Err(error) => error,
     };
     assert!(matches!(
         error,
         ProcessingSessionError::KnownPayloadBudgetExceeded {
             category: KnownPayloadBudgetCategory::HostOwned,
-            current_bytes: 4,
+            current_bytes: 8,
             requested_bytes: 8,
-            maximum_bytes: 11,
+            maximum_bytes: 15,
         }
     ));
 }
@@ -2720,7 +2840,7 @@ fn multi_output_budget_preflight_rejects_before_session_creation() {
         KnownPayloadBudget {
             max_active_gpu_payload_bytes: u64::MAX,
             max_transfer_staging_bytes: 259,
-            max_host_owned_payload_bytes: 12,
+            max_host_owned_payload_bytes: 16,
             max_idle_backend_pool_payload_bytes: 0,
         },
     );
@@ -2841,7 +2961,7 @@ fn temporal_known_payload_budget_rejects_before_backend_creation() {
         KnownPayloadBudget {
             max_active_gpu_payload_bytes: 27,
             max_transfer_staging_bytes: 256,
-            max_host_owned_payload_bytes: 8,
+            max_host_owned_payload_bytes: 12,
             max_idle_backend_pool_payload_bytes: 0,
         },
     );
@@ -2870,7 +2990,7 @@ fn temporal_known_payload_budget_checks_staging_and_host_categories() {
             KnownPayloadBudget {
                 max_active_gpu_payload_bytes: 28,
                 max_transfer_staging_bytes: 255,
-                max_host_owned_payload_bytes: 8,
+                max_host_owned_payload_bytes: 12,
                 max_idle_backend_pool_payload_bytes: 0,
             },
             KnownPayloadBudgetCategory::TransferStaging,
@@ -2882,13 +3002,13 @@ fn temporal_known_payload_budget_checks_staging_and_host_categories() {
             KnownPayloadBudget {
                 max_active_gpu_payload_bytes: 28,
                 max_transfer_staging_bytes: 256,
-                max_host_owned_payload_bytes: 7,
+                max_host_owned_payload_bytes: 11,
                 max_idle_backend_pool_payload_bytes: 0,
             },
             KnownPayloadBudgetCategory::HostOwned,
+            8,
             4,
-            4,
-            7,
+            11,
         ),
     ];
 
@@ -2976,7 +3096,7 @@ fn main(@builtin(global_invocation_id) id: vec3<u32>) {
         KnownPayloadBudget {
             max_active_gpu_payload_bytes: 76,
             max_transfer_staging_bytes: 256,
-            max_host_owned_payload_bytes: 12,
+            max_host_owned_payload_bytes: 16,
             max_idle_backend_pool_payload_bytes: 0,
         },
     )) else {
@@ -2987,8 +3107,8 @@ fn main(@builtin(global_invocation_id) id: vec3<u32>) {
         .expect("the bounded temporal session has a known graph and one history slot");
     assert_eq!(estimate.in_flight_plan_bytes, 24);
     assert_eq!(estimate.temporal_history_bytes, 4);
-    assert_eq!(estimate.retained_upload_capacity_bytes, 4);
-    assert_eq!(estimate.total_bytes, 32);
+    assert_eq!(estimate.retained_upload_capacity_bytes, 8);
+    assert_eq!(estimate.total_bytes, 36);
     let red = [255, 0, 0, 255];
     let blue = [0, 0, 255, 255];
     let first = session

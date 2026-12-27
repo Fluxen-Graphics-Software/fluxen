@@ -523,7 +523,7 @@ pub struct KnownSessionPayloadEstimate {
     pub in_flight_plan_bytes: u64,
     /// Persistent temporal ring texture payload, counted independently from plan descriptors.
     pub temporal_history_bytes: u64,
-    /// Capacities of upload vectors retained by the plan and its reusable input pool.
+    /// Upload capacities in active and selectable plans (passes and steps) and the input pool.
     pub retained_upload_capacity_bytes: u64,
     /// Descriptor-sized GPU staging buffers still owned by pending readback tickets.
     pub active_readback_staging_bytes: u64,
@@ -1130,13 +1130,23 @@ impl GraphSession {
         plan: &fluxen_gpu::RenderPlan,
         input: fluxen_gpu::TextureId,
     ) -> usize {
+        let mut allocations = HashSet::new();
+        let steps = plan.steps().iter().filter_map(|step| match step {
+            fluxen_gpu::PlanStep::Pass { pass, .. } => Some(pass),
+            _ => None,
+        });
         plan.passes()
             .iter()
-            .find_map(|pass| match pass {
-                Pass::Upload { texture, data } if *texture == input => Some(data.capacity()),
+            .chain(steps)
+            .filter_map(|pass| match pass {
+                Pass::Upload { texture, data }
+                    if *texture == input && allocations.insert(data.as_ptr()) =>
+                {
+                    Some(data.capacity())
+                }
                 _ => None,
             })
-            .unwrap_or(0)
+            .sum()
     }
 
     fn require_standard_executor(&self) -> Result<(), ProcessingSessionError> {
@@ -1205,45 +1215,42 @@ impl GraphSession {
             .expect("executor operation is guarded against out-of-core mode")
     }
 
-    fn estimate_known_upload_capacity(
-        plan: &fluxen_gpu::RenderPlan,
-        input_pool: &[Vec<u8>],
-    ) -> Result<u64, ProcessingSessionError> {
-        let plan_upload_bytes = plan.passes().iter().try_fold(0_u64, |total, pass| {
-            let capacity = match pass {
-                Pass::Upload { data, .. } | Pass::BufferUpload { data, .. } => data.capacity(),
-                Pass::CopyTexture { .. }
-                | Pass::Compute(_)
-                | Pass::MixedCompute(_)
-                | Pass::BufferCompute(_)
-                | Pass::IndirectBufferCompute(_)
-                | Pass::ExternalInference(_) => 0,
-            };
-            let capacity = u64::try_from(capacity).map_err(|_| {
-                ProcessingSessionError::PayloadEstimate(
-                    fluxen_gpu::KnownPayloadEstimateError::TotalOverflow,
-                )
-            })?;
-            total
-                .checked_add(capacity)
-                .ok_or(ProcessingSessionError::PayloadEstimate(
-                    fluxen_gpu::KnownPayloadEstimateError::TotalOverflow,
-                ))
-        })?;
-        input_pool
+    fn plan_upload_capacity(plan: &fluxen_gpu::RenderPlan) -> Result<u64, ProcessingSessionError> {
+        // Steps own clones. A replacement pass may have spare capacity that its clone lacks.
+        let step_passes = plan.steps().iter().filter_map(|step| match step {
+            fluxen_gpu::PlanStep::Pass { pass, .. } => Some(pass),
+            _ => None,
+        });
+        plan.passes()
             .iter()
-            .try_fold(plan_upload_bytes, |total, buffer| {
-                let capacity = u64::try_from(buffer.capacity()).map_err(|_| {
-                    ProcessingSessionError::PayloadEstimate(
-                        fluxen_gpu::KnownPayloadEstimateError::TotalOverflow,
-                    )
-                })?;
-                total
-                    .checked_add(capacity)
-                    .ok_or(ProcessingSessionError::PayloadEstimate(
-                        fluxen_gpu::KnownPayloadEstimateError::TotalOverflow,
-                    ))
+            .chain(step_passes)
+            .try_fold(0, |total, pass| match pass {
+                Pass::Upload { data, .. } | Pass::BufferUpload { data, .. } => {
+                    Self::checked_payload_add(total, Self::checked_capacity_bytes(data.capacity())?)
+                }
+                _ => Ok(total),
             })
+    }
+
+    fn additional_upload_capacity(&self) -> Result<u64, ProcessingSessionError> {
+        let source_bytes = self
+            .selectable_output_source
+            .as_ref()
+            .map(|source| Self::plan_upload_capacity(&source.plan))
+            .transpose()?
+            .unwrap_or(0);
+        self.input_pool
+            .iter()
+            .try_fold(source_bytes, |total, buffer| {
+                Self::checked_payload_add(total, Self::checked_capacity_bytes(buffer.capacity())?)
+            })
+    }
+
+    fn retained_upload_capacity(&self) -> Result<u64, ProcessingSessionError> {
+        Self::checked_payload_add(
+            Self::plan_upload_capacity(&self.compiled_plan.plan)?,
+            self.additional_upload_capacity()?,
+        )
     }
 
     fn checked_payload_add(total: u64, bytes: u64) -> Result<u64, ProcessingSessionError> {
@@ -1411,6 +1418,7 @@ impl GraphSession {
         output_ranges: &[Option<BufferRange>],
         capacity: usize,
         stream_page_bytes: Option<u64>,
+        additional_upload_bytes: u64,
         budget: KnownPayloadBudget,
     ) -> Result<(), ProcessingSessionError> {
         let pinned_textures = output_bindings
@@ -1442,7 +1450,10 @@ impl GraphSession {
             stream_page_bytes,
         )?;
         let transfer_staging = Self::checked_budget_capacity(staging_per_frame, capacity)?;
-        let current_upload = Self::estimate_known_upload_capacity(&compiled_plan.plan, &[])?;
+        let current_upload = Self::checked_payload_add(
+            Self::plan_upload_capacity(&compiled_plan.plan)?,
+            additional_upload_bytes,
+        )?;
         let host_owned = Self::checked_payload_add(
             current_upload,
             Self::checked_budget_capacity(host_output_per_frame, capacity)?,
@@ -2563,6 +2574,7 @@ impl GraphSession {
             &output_ranges,
             capacity,
             None,
+            0,
             budget,
         )
     }
@@ -2730,6 +2742,17 @@ impl GraphSession {
             self.compiled_plan.input,
             &outputs,
         )?;
+        if let Some(budget) = self.known_payload_budget {
+            Self::validate_compiled_outputs_budget(
+                &candidate,
+                &outputs,
+                &ranges,
+                self.capacity,
+                None,
+                self.additional_upload_capacity()?,
+                budget,
+            )?;
+        }
         self.executor()
             .backend()
             .preflight_plan_capabilities(&candidate.plan)?;
@@ -3193,6 +3216,7 @@ impl GraphSession {
             &output_ranges,
             1,
             None,
+            0,
             budget,
         )?;
 
@@ -4198,6 +4222,7 @@ impl GraphSession {
                 &output_ranges,
                 capacity,
                 stream_page_bytes,
+                0,
                 budget,
             )?;
         }
@@ -4701,7 +4726,7 @@ impl GraphSession {
             }
             let transfer_staging =
                 Self::checked_budget_capacity(staging_per_frame, options.capacity)?;
-            let current_upload = Self::estimate_known_upload_capacity(&compiled_plan.plan, &[])?;
+            let current_upload = Self::plan_upload_capacity(&compiled_plan.plan)?;
             let host_owned = Self::checked_payload_add(
                 current_upload,
                 Self::checked_budget_capacity(host_output_per_frame, options.capacity)?,
@@ -4891,8 +4916,7 @@ impl GraphSession {
         } else {
             0
         };
-        let retained_upload_capacity_bytes =
-            Self::estimate_known_upload_capacity(&self.compiled_plan.plan, &self.input_pool)?;
+        let retained_upload_capacity_bytes = self.retained_upload_capacity()?;
         let active_readback_staging_bytes = self.known_pending_readback_staging_bytes()?;
         let retained_host_output_capacity_bytes =
             self.known_retained_host_output_capacity_bytes()?;
@@ -5288,8 +5312,7 @@ impl GraphSession {
             let budget = self
                 .known_payload_budget
                 .expect("paged Object Marker sessions always carry their constructor budget");
-            let current_upload =
-                Self::estimate_known_upload_capacity(&self.compiled_plan.plan, &self.input_pool)?;
+            let current_upload = self.retained_upload_capacity()?;
             let current_input_upload = self
                 .compiled_plan
                 .plan
@@ -6600,11 +6623,27 @@ impl GraphSession {
 
     /// Returns a reusable host upload buffer with at least `len` bytes of capacity.
     pub fn acquire_input_buffer(&mut self, len: usize) -> Vec<u8> {
-        self.input_pool
+        self.take_input_buffer(len).0
+    }
+
+    fn take_input_buffer(&mut self, len: usize) -> (Vec<u8>, Option<usize>) {
+        match self
+            .input_pool
             .iter()
             .position(|buffer| buffer.capacity() >= len)
-            .map(|index| self.input_pool.swap_remove(index))
-            .unwrap_or_else(|| Vec::with_capacity(len))
+        {
+            Some(index) => (self.input_pool.swap_remove(index), Some(index)),
+            None => (Vec::with_capacity(len), None),
+        }
+    }
+
+    // Undo swap_remove in reverse acquisition order to preserve first-fit reuse.
+    fn restore_input_buffer(&mut self, buffer: Vec<u8>, index: Option<usize>) {
+        if let Some(index) = index {
+            let last = self.input_pool.len();
+            self.input_pool.push(buffer);
+            self.input_pool.swap(index, last);
+        }
     }
 
     fn recycle_input_buffer(&mut self, buffer: Vec<u8>) {
@@ -6625,10 +6664,16 @@ impl GraphSession {
             });
         }
         self.require_single_input()?;
-        self.check_known_payload_budget_for_input(pixels.len(), false)?;
-        let mut buffer = self.acquire_input_buffer(pixels.len());
+        if self.known_payload_budget.is_some() {
+            let reusable = self
+                .input_pool
+                .iter()
+                .any(|buffer| buffer.capacity() >= pixels.len());
+            self.check_known_payload_budget_for_input(pixels.len(), reusable)?;
+        }
+        let (mut buffer, index) = self.take_input_buffer(pixels.len());
         if let Err(error) = self.check_known_payload_budget_for_input(buffer.capacity(), false) {
-            self.recycle_input_buffer(buffer);
+            self.restore_input_buffer(buffer, index);
             return Err(error);
         }
         buffer.clear();
@@ -6776,33 +6821,33 @@ impl GraphSession {
             auxiliary_inputs.push((*texture, input.pixels));
         }
 
-        let mut primary_payload = self.acquire_input_buffer(primary_pixels.len());
+        let (mut primary_payload, primary_index) = self.take_input_buffer(primary_pixels.len());
         primary_payload.clear();
         primary_payload.extend_from_slice(primary_pixels);
         let mut staged_auxiliary = Vec::with_capacity(auxiliary_inputs.len());
         for (texture, pixels) in auxiliary_inputs {
-            let mut replacement = self.acquire_input_buffer(pixels.len());
+            let (mut replacement, index) = self.take_input_buffer(pixels.len());
             replacement.clear();
             replacement.extend_from_slice(pixels);
-            staged_auxiliary.push((texture, replacement));
+            staged_auxiliary.push((texture, replacement, index));
         }
         let auxiliary_capacities = staged_auxiliary
             .iter()
-            .map(|(texture, payload)| (*texture, payload.capacity()))
+            .map(|(texture, payload, _)| (*texture, payload.capacity()))
             .collect::<Vec<_>>();
         if let Err(error) = self.check_known_payload_budget_for_input_batch(
             primary_payload.capacity(),
             &auxiliary_capacities,
         ) {
-            self.recycle_input_buffer(primary_payload);
-            for (_, payload) in staged_auxiliary {
-                self.recycle_input_buffer(payload);
+            for (_, payload, index) in staged_auxiliary.into_iter().rev() {
+                self.restore_input_buffer(payload, index);
             }
+            self.restore_input_buffer(primary_payload, primary_index);
             return Err(error);
         }
 
         let mut replaced_uploads = Vec::with_capacity(staged_auxiliary.len());
-        for (texture, replacement) in staged_auxiliary {
+        for (texture, replacement, _) in staged_auxiliary {
             match self.compiled_plan.plan.replace_upload(texture, replacement) {
                 Ok(previous) => replaced_uploads.push((texture, previous)),
                 Err(error) => {
@@ -7529,11 +7574,15 @@ mod input_pool_tests {
             source_capacity, 0,
             "retained source omits frame payload bytes"
         );
+        assert_eq!(active_capacity, 2 * input_bytes);
         assert_eq!(
-            active_capacity, input_bytes,
-            "only the active plan retains a frame-sized upload allocation"
+            session
+                .known_payload_estimate()
+                .unwrap()
+                .retained_upload_capacity_bytes,
+            (source_capacity + active_capacity) as u64,
+            "all distinct dynamic upload allocations must be reported"
         );
-        assert_eq!(source_capacity + active_capacity, input_bytes);
     }
 
     #[test]

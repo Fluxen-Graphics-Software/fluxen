@@ -3,8 +3,8 @@
 use fluxen::algorithms::{ChannelShuffle, Exposure, RgbaChannel, ShuffleSource, exposure_rgba8};
 use fluxen::graph::{
     ExposureNode, GraphInputs, GraphParameterSnapshot, GraphParameterUpdate, GraphParameterValue,
-    GraphSessionInput, InputBinding, InputResource, KnownPayloadBudget, OutputBinding,
-    OutputResource, ReportValue, ShuffleNode,
+    GraphSessionInput, InputBinding, InputResource, KnownPayloadBudget, KnownPayloadBudgetCategory,
+    OutputBinding, OutputResource, ReportValue, ShuffleNode,
 };
 use fluxen::{
     ColorMetadata, ColorSpace, FrameDesc, GraphOutputValue, GraphSession, ProcessingSessionError,
@@ -143,6 +143,118 @@ fn session_or_skip<T>(result: Result<T, ProcessingSessionError>, test: &str) -> 
         }
         Err(error) => panic!("{test} setup failed: {error}"),
     }
+}
+
+#[test]
+fn known_payload_budget_rejection_keeps_named_uploads_and_pool_unchanged() {
+    let (graph, inputs, output) = graph_with_two_dynamic_inputs(1, 1);
+    let Some(session) = session_or_skip(
+        create_session(graph, inputs, output, 1),
+        "named upload admission",
+    ) else {
+        return;
+    };
+    let budget = KnownPayloadBudget {
+        max_active_gpu_payload_bytes: u64::MAX,
+        max_transfer_staging_bytes: u64::MAX,
+        max_host_owned_payload_bytes: 23,
+        max_idle_backend_pool_payload_bytes: 0,
+    };
+    let mut session = session.with_known_payload_budget(budget).unwrap();
+    let before = session.known_payload_estimate().unwrap();
+    let descriptor = frame(1, 1, color(ColorSpace::Linear), 1);
+    let primary = [1, 2, 3, 4];
+    let secondary = [5, 6, 7, 8];
+    let inputs = [
+        binding("primary", &primary),
+        binding("secondary", &secondary),
+    ];
+    let error = session.submit_inputs(descriptor, &inputs).unwrap_err();
+    assert!(matches!(
+        error,
+        ProcessingSessionError::KnownPayloadBudgetExceeded {
+            category: KnownPayloadBudgetCategory::HostOwned,
+            maximum_bytes: 23,
+            ..
+        }
+    ));
+    assert_eq!(session.pending_len(), 0);
+    assert_eq!(session.known_payload_estimate().unwrap(), before);
+    assert_eq!(
+        before.retained_upload_capacity_bytes, 16,
+        "two copies per input"
+    );
+
+    let mut session = session
+        .with_known_payload_budget(KnownPayloadBudget {
+            max_host_owned_payload_bytes: 24,
+            ..budget
+        })
+        .unwrap();
+    session.submit_inputs(descriptor, &inputs).unwrap();
+    let batch = next_batch(&mut session);
+    assert!(matches!(
+        &batch.outputs[0].value,
+        GraphOutputValue::Texture { pixels, .. } if pixels == &expected(&primary, &secondary)
+    ));
+    assert_eq!(
+        session
+            .known_payload_estimate()
+            .unwrap()
+            .retained_upload_capacity_bytes,
+        20,
+        "four upload copies and one pooled input"
+    );
+}
+
+#[test]
+fn rejected_named_batch_restores_only_the_previously_pooled_input() {
+    let (graph, inputs, output) = graph_with_two_dynamic_inputs(1, 1);
+    let Some(mut session) = session_or_skip(
+        create_session(graph, inputs, output, 2),
+        "partially pooled named uploads",
+    ) else {
+        return;
+    };
+    let descriptor = frame(1, 1, color(ColorSpace::Linear), 1);
+    let inputs = [
+        binding("primary", &[1, 2, 3, 4]),
+        binding("secondary", &[5, 6, 7, 8]),
+    ];
+    session.submit_inputs(descriptor, &inputs).unwrap();
+    drop(next_batch(&mut session));
+    drop(session.acquire_input_buffer(4));
+    let budget = KnownPayloadBudget {
+        max_active_gpu_payload_bytes: u64::MAX,
+        max_transfer_staging_bytes: u64::MAX,
+        max_host_owned_payload_bytes: 31,
+        max_idle_backend_pool_payload_bytes: 0,
+    };
+    let mut session = session.with_known_payload_budget(budget).unwrap();
+    let before = session.known_payload_estimate().unwrap();
+    assert_eq!(before.retained_upload_capacity_bytes, 20);
+    let next = frame(1, 1, color(ColorSpace::Linear), 2);
+    assert!(matches!(
+        session.submit_inputs(next, &inputs),
+        Err(ProcessingSessionError::KnownPayloadBudgetExceeded {
+            category: KnownPayloadBudgetCategory::HostOwned,
+            maximum_bytes: 31,
+            ..
+        })
+    ));
+    assert_eq!(session.known_payload_estimate().unwrap(), before);
+    let mut session = session
+        .with_known_payload_budget(KnownPayloadBudget {
+            max_host_owned_payload_bytes: 32,
+            ..budget
+        })
+        .unwrap();
+    session.submit_inputs(next, &inputs).unwrap();
+    let batch = next_batch(&mut session);
+    assert!(matches!(
+        &batch.outputs[0].value,
+        GraphOutputValue::Texture { pixels, .. } if pixels == &[7, 2, 1, 4]
+    ));
 }
 
 #[test]
