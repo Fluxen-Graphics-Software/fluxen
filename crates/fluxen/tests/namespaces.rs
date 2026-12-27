@@ -13,6 +13,34 @@ use fluxen::prelude::{
 use fluxen::testing::{TraceBackend, TraceEvent};
 
 #[test]
+fn graph_builder_contracts_share_identity_across_facade_paths() {
+    use std::any::TypeId;
+
+    use fluxen::graph::{GraphError, GraphNode};
+
+    assert_eq!(
+        TypeId::of::<RenderGraph>(),
+        TypeId::of::<fluxen::RenderGraph>()
+    );
+    assert_eq!(
+        TypeId::of::<RenderGraph>(),
+        TypeId::of::<fluxen::gpu::RenderGraph>()
+    );
+    assert_eq!(
+        TypeId::of::<GraphError>(),
+        TypeId::of::<fluxen::GraphError>()
+    );
+    assert_eq!(
+        TypeId::of::<GraphError>(),
+        TypeId::of::<fluxen::gpu::GraphError>()
+    );
+    assert_eq!(
+        TypeId::of::<dyn GraphNode<Output = (), Error = GraphError>>(),
+        TypeId::of::<dyn fluxen::gpu::GraphNode<Output = (), Error = GraphError>>()
+    );
+}
+
+#[test]
 fn graph_contracts_share_identity_with_the_existing_facade_exports() {
     use std::any::TypeId;
     assert_eq!(
