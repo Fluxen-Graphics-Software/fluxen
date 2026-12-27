@@ -500,6 +500,7 @@ fn object_distance_gpu_preserves_all_channels_for_edge_and_partial_extents() {
     }
 }
 
+#[cfg(feature = "wgpu")]
 fn distance_fixture(width: u32, height: u32, is_background: impl Fn(u32, u32) -> bool) -> Vec<u8> {
     let mut pixels = Vec::with_capacity((width * height * 4) as usize);
     for y in 0..height {
@@ -1581,6 +1582,7 @@ fn gpu_contour_4k_plan_exposes_adapter_dispatch_limit_before_execution() {
     assert_eq!(link.workgroups, [129_600, 1, 1]);
 }
 
+#[cfg(feature = "wgpu")]
 #[test]
 fn gpu_contour_4k_adapter_preflight_rejects_before_resource_allocation() {
     use fluxen::algorithms::add_object_contour_edges_to_graph;
@@ -1703,6 +1705,7 @@ fn gpu_contours_pack_internal_edges_and_size_the_wire_output() {
     }
 }
 
+#[cfg(feature = "wgpu")]
 #[test]
 fn gpu_contours_accept_a_640_by_360_showcase_extent() {
     use fluxen::algorithms::add_object_contour_edges_to_graph;

@@ -1,7 +1,10 @@
+#[cfg(feature = "wgpu")]
 use fluxen::graph::{
-    GraphOutputs, KnownPayloadBudget, KnownPayloadBudgetCategory, ObjectMarkerCleanupShape,
-    ObjectMarkerComponentSolver, ObjectMarkerConfig, ObjectMarkerMaskSource, ObjectMarkerNode,
-    OutputBinding, OutputResource, RenderGraph,
+    GraphOutputs, KnownPayloadBudget, KnownPayloadBudgetCategory, OutputBinding, OutputResource,
+};
+use fluxen::graph::{
+    ObjectMarkerCleanupShape, ObjectMarkerComponentSolver, ObjectMarkerConfig,
+    ObjectMarkerMaskSource, ObjectMarkerNode, RenderGraph,
 };
 use fluxen::prelude::{Extent, PixelFormat, ResourceDimension, TextureDesc, TextureUsage};
 
@@ -2275,6 +2278,7 @@ fn object_marker_node_attaches_contours_above_the_previous_portable_pixel_ceilin
     );
 }
 
+#[cfg(feature = "wgpu")]
 #[test]
 fn object_marker_outputs_support_backend_free_known_payload_preflight() {
     let image = TextureDesc::rgba8_2d(1, 1, TextureUsage::SAMPLED | TextureUsage::COPY_DST);
@@ -6297,6 +6301,7 @@ fn gpu_object_components_preserve_cross_tile_finite_budget_recurrence() {
     }
 }
 
+#[cfg(feature = "wgpu")]
 fn cpu_component_budget_recurrence(
     width: usize,
     height: usize,
@@ -6423,6 +6428,7 @@ fn cpu_component_budget_recurrence(
     result
 }
 
+#[cfg(feature = "wgpu")]
 fn cpu_component_tile_relaxation(
     mask: &[u8],
     width: usize,
@@ -6582,6 +6588,7 @@ fn gpu_object_components_converge_large_disk_with_default_budget() {
     );
 }
 
+#[cfg(feature = "wgpu")]
 fn execute_gpu_components(
     width: u32,
     height: u32,

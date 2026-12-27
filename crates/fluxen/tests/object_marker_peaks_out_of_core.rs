@@ -1,14 +1,18 @@
+#[cfg(feature = "wgpu")]
+use fluxen::algorithms::add_object_peaks_to_graph;
 use fluxen::algorithms::{
     ObjectMarkerOutOfCorePageOrder, ObjectMarkerOutOfCorePeaksOptions,
     ObjectMarkerOutOfCorePeaksPageSink, ObjectMarkerOutOfCorePeaksPageSource,
     ObjectMarkerOutOfCorePeaksPhase, ObjectMarkerOutOfCorePeaksPlan, ScratchIoByteCounts,
-    add_object_peaks_to_graph,
 };
-use fluxen::graph::{GraphOutputs, OutputBinding, OutputResource, RenderGraph};
+#[cfg(feature = "wgpu")]
+use fluxen::graph::{
+    GraphOutputValue, GraphOutputs, GraphSession, OutputBinding, OutputResource, RenderGraph,
+};
+#[cfg(feature = "wgpu")]
 use fluxen::prelude::{
     AlphaMode, ColorMetadata, ColorSpace, FrameDesc, TextureDesc, TextureUsage, Timestamp,
 };
-use fluxen::{GraphOutputValue, GraphSession};
 use std::io;
 
 const WIDTH: usize = 33;

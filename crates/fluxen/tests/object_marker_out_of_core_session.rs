@@ -1,3 +1,5 @@
+#![cfg(feature = "wgpu")]
+
 use fluxen::CancellationToken;
 use fluxen::GraphSession;
 use fluxen::algorithms::{
