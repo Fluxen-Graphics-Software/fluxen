@@ -274,3 +274,69 @@ fn pruned_plan_keeps_graph_ids_when_execution_reorders_passes() {
     );
     check_views(&plan, &[5, 6, 7, 8]);
 }
+
+#[test]
+fn tensor_declarations_keep_attachment_order_when_execution_reorders_conversions() {
+    use fluxen::graph::{BackendCapabilities, OutputResource, RenderPlan};
+
+    let mut graph = RenderGraph::new();
+    let desc = TextureDesc::rgba8_2d(1, 1, TextureUsage::COPY_DST | TextureUsage::COPY_SRC);
+    let early = graph.create_texture(desc).unwrap();
+    let late = graph.create_texture(desc).unwrap();
+    let copied = graph.create_texture(desc).unwrap();
+    let unused = graph.create_texture(desc).unwrap();
+
+    // The copy depends on the final upload, so the last conversion must execute first.
+    graph.add_texture_copy(late, copied).unwrap();
+    let convert = |texture| ImageToTensorNode::new(texture, rgba_tensor());
+    let first = graph.attach(convert(copied)).unwrap();
+    let discarded = graph.attach(convert(copied)).unwrap();
+    graph.add_upload(unused, vec![0; 4]).unwrap();
+    graph.add_upload(early, vec![1; 4]).unwrap();
+    let last = graph.attach(convert(early)).unwrap();
+    graph.add_upload(late, vec![2; 4]).unwrap();
+
+    let mut plan = graph.finish().unwrap();
+    let declarations = |plan: &RenderPlan| {
+        plan.tensor_conversions()
+            .iter()
+            .map(|conversion| conversion.tensor)
+            .collect::<Vec<_>>()
+    };
+    let schedule = |plan: &RenderPlan| {
+        plan.steps()
+            .iter()
+            .filter_map(|step| match step {
+                PlanStep::TensorConversion { id, conversion } => {
+                    Some((id.index(), conversion.tensor))
+                }
+                PlanStep::Pass { .. } => None,
+            })
+            .collect::<Vec<_>>()
+    };
+    let expected = [first, discarded, last];
+    let execution = [(5, last), (1, first), (2, discarded)];
+    assert_eq!(declarations(&plan), expected);
+    assert_eq!(schedule(&plan), execution);
+    let capabilities = BackendCapabilities {
+        dimensions: &[],
+        formats: &[],
+        max_additional_sampled_resources: 0,
+        supports_native_shaders: false,
+    };
+    let key = plan.cache_key(capabilities);
+    assert_eq!(plan.replace_upload(late, vec![3; 4]).unwrap(), [2; 4]);
+    assert_eq!(declarations(&plan), expected);
+    assert_eq!(plan.cache_key(capabilities), key);
+    assert_eq!(plan.take_upload(late).unwrap(), [3; 4]);
+    assert_eq!(declarations(&plan), expected);
+    assert_eq!(schedule(&plan), execution);
+    plan.replace_upload(late, vec![4; 4]).unwrap();
+    assert_eq!(plan.cache_key(capabilities), key);
+
+    let (selected, _) = plan
+        .optimize_for_outputs(&[OutputResource::Tensor(last), OutputResource::Tensor(first)])
+        .unwrap();
+    assert_eq!(declarations(&selected), [first, last]);
+    assert_eq!(schedule(&selected), [(5, last), (1, first)]);
+}

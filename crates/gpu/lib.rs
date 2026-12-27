@@ -3987,22 +3987,33 @@ impl RenderPlan {
             PlanStep::Pass { pass_id, .. } => self.pass_ids.contains(pass_id),
             PlanStep::TensorConversion { .. } => true,
         });
+        let mut conversion_count = 0;
         for step in &mut self.steps {
             let PlanStep::Pass { pass_id, pass, .. } = step else {
+                conversion_count += 1;
                 continue;
             };
             if let Some(index) = self.pass_ids.iter().position(|id| id == pass_id) {
                 *pass = self.passes[index].clone();
             }
         }
-        self.tensor_conversions = self
-            .steps
-            .iter()
-            .filter_map(|step| match step {
-                PlanStep::TensorConversion { conversion, .. } => Some(conversion.clone()),
-                PlanStep::Pass { .. } => None,
-            })
-            .collect();
+        // Refresh can remove conversions but never changes their declarations. Step IDs
+        // follow attachment order even when execution dependencies reorder the steps.
+        if conversion_count != self.tensor_conversions.len() {
+            let mut retained = self
+                .steps
+                .iter()
+                .filter_map(|step| match step {
+                    PlanStep::TensorConversion { id, conversion } => Some((id.index(), conversion)),
+                    PlanStep::Pass { .. } => None,
+                })
+                .collect::<Vec<_>>();
+            retained.sort_unstable_by_key(|(index, _)| *index);
+            self.tensor_conversions = retained
+                .into_iter()
+                .map(|(_, conversion)| conversion.clone())
+                .collect();
+        }
     }
 
     fn retain_parameter_slots_for_passes(&mut self) {
