@@ -8,13 +8,17 @@ fn main(@builtin(global_invocation_id) id: vec3<u32>) {
     let size = textureDimensions(input_texture);
     if (id.x >= size.x || id.y >= size.y) { return; }
     let height = parameters.values[0].y;
-    let center = max(height - 1.0, 1.0) * 0.5;
-    let row = (f32(id.y) - center) / center;
+    let center = (height - 1.0) * 0.5;
+    var row = 0.0;
+    if (center > 0.0) { row = (f32(id.y) - center) / center; }
     let offset = parameters.values[0].zw * row * parameters.values[1].x;
-    let source = vec2<i32>(vec2<f32>(id.xy) - offset);
+    let position = vec2<f32>(id.xy) - offset;
+    let whole = trunc(position);
+    // Rust f32::round resolves half-pixel ties away from zero.
+    let source = whole + sign(position) * step(vec2<f32>(0.5), abs(position - whole));
     var value = vec4<f32>(0.0);
-    if (source.x >= 0 && source.y >= 0 && source.x < i32(size.x) && source.y < i32(size.y)) {
-        value = textureLoad(input_texture, source, 0);
+    if (all(source >= vec2<f32>(0.0)) && all(source < vec2<f32>(size))) {
+        value = textureLoad(input_texture, vec2<i32>(source), 0);
     }
     textureStore(output_texture, vec2<i32>(id.xy), value);
 }

@@ -68,7 +68,6 @@ impl Levels {
             self.output_white,
             0.0,
             0.0,
-            0.0,
         ])
     }
 }
@@ -206,15 +205,16 @@ impl Sharpen {
         color_parameters([self.amount, 0.0, 0.0, 0.0])
     }
 
-    /// Applies a luminance-preserving 3x3 unsharp mask to RGBA8 pixels.
+    /// Sharpens RGB with eight neighboring taps, replicating edges and preserving alpha.
     pub fn apply_rgba8(
         self,
         input: &[u8],
         width: u32,
         height: u32,
     ) -> Result<Vec<u8>, ColorEffectError> {
-        let expected = (width as usize)
-            .checked_mul(height as usize)
+        let (width, height) = (width as usize, height as usize);
+        let expected = width
+            .checked_mul(height)
             .and_then(|pixels| pixels.checked_mul(4))
             .ok_or(ColorEffectError::ImageTooLarge)?;
         if input.len() != expected {
@@ -226,21 +226,24 @@ impl Sharpen {
         let mut output = input.to_vec();
         for y in 0..height {
             for x in 0..width {
-                let index = ((y * width + x) * 4) as usize;
-                for channel in 0..3 {
-                    let center = input[index + channel] as f32;
-                    let mut sum = 0.0;
-                    let mut count: f32 = 0.0;
-                    for oy in y.saturating_sub(1)..=(y + 1).min(height - 1) {
-                        for ox in x.saturating_sub(1)..=(x + 1).min(width - 1) {
-                            if ox == x && oy == y {
-                                continue;
-                            }
-                            sum += input[((oy * width + ox) * 4) as usize + channel] as f32;
-                            count += 1.0;
+                let mut sums = [0.0; 3];
+                for dy in -1..=1 {
+                    let sample_y = y.saturating_add_signed(dy).min(height - 1);
+                    for dx in -1..=1 {
+                        if dx == 0 && dy == 0 {
+                            continue;
+                        }
+                        let sample_x = x.saturating_add_signed(dx).min(width - 1);
+                        let sample = (sample_y * width + sample_x) * 4;
+                        for (channel, sum) in sums.iter_mut().enumerate() {
+                            *sum += f32::from(input[sample + channel]);
                         }
                     }
-                    let detail = center - sum / count.max(1.0);
+                }
+                let index = (y * width + x) * 4;
+                for (channel, sum) in sums.into_iter().enumerate() {
+                    let center = f32::from(input[index + channel]);
+                    let detail = center - sum / 8.0;
                     output[index + channel] =
                         (center + detail * self.amount).clamp(0.0, 255.0).round() as u8;
                 }
@@ -1395,7 +1398,7 @@ pub fn color_grade_rgba8(
                 + 0.5
                 + config.brightness_contrast.brightness
         });
-        rgb = rgb.map(|value| value.powf(1.0 / config.gamma.gamma));
+        rgb = rgb.map(|value| value.max(0.0).powf(1.0 / config.gamma.gamma));
         let temperature = config.white_balance.temperature_factor();
         let tint = config.white_balance.tint;
         rgb = [

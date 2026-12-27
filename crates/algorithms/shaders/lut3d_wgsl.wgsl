@@ -9,18 +9,6 @@ struct Params {
 @group(0) @binding(2) var<uniform> params: Params;
 @group(0) @binding(3) var lut: texture_3d<f32>;
 
-fn decode_transfer(value: f32, transfer: u32) -> f32 {
-    if (transfer == 0u) { return value; }
-    if (value <= 0.04045) { return value / 12.92; }
-    return pow((value + 0.055) / 1.055, 2.4);
-}
-
-fn encode_transfer(value: f32, transfer: u32) -> f32 {
-    if (transfer == 0u) { return value; }
-    if (value <= 0.0031308) { return value * 12.92; }
-    return 1.055 * pow(value, 1.0 / 2.4) - 0.055;
-}
-
 fn lut_value(coordinates: vec3<u32>) -> vec3<f32> {
     return textureLoad(lut, vec3<i32>(coordinates), 0).rgb;
 }

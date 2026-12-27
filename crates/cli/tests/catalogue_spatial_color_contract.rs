@@ -209,8 +209,7 @@ fn render(input: &Path, output: &Path) -> Output {
 }
 
 fn sharpen_with_replicated_edges(pixels: &[u8]) -> Vec<u8> {
-    // The CPU Sharpen omits unavailable neighbors at its own boundary. Pad by one texel
-    // on every side so the oracle's interior uses the graph shader's replicated edges.
+    // Explicit padding keeps the expected edge pixels independent of the host border policy.
     let padded_width = WIDTH + 2;
     let padded_height = HEIGHT + 2;
     let mut padded = Vec::with_capacity((padded_width * padded_height * 4) as usize);

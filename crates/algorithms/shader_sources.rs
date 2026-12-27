@@ -22,7 +22,10 @@ pub const BLEND_WGSL: &str = include_str!("shaders/blend_wgsl.wgsl");
 pub const APPLY_MASK_WGSL: &str = include_str!("shaders/apply_mask_wgsl.wgsl");
 
 /// WGSL source for an explicit sRGB/linear and alpha-mode conversion.
-pub const COLOR_CONVERSION_WGSL: &str = include_str!("shaders/color_conversion_wgsl.wgsl");
+pub const COLOR_CONVERSION_WGSL: &str = concat!(
+    include_str!("shaders/transfer_functions.wgsl"),
+    include_str!("shaders/color_conversion_wgsl.wgsl"),
+);
 
 /// WGSL source for the levels adjustment pass.
 pub const LEVELS_WGSL: &str = include_str!("shaders/levels_wgsl.wgsl");
@@ -67,7 +70,10 @@ pub const COLOR_GRADE_CHAIN_WGSL: &str = include_str!("shaders/color_grade_chain
 pub const COLOR_GRADE_LUT_WGSL: &str = include_str!("shaders/color_grade_lut_wgsl.wgsl");
 
 /// WGSL source for applying a sampled 3D LUT to a 2D RGBA8 image.
-pub const LUT3D_WGSL: &str = include_str!("shaders/lut3d_wgsl.wgsl");
+pub const LUT3D_WGSL: &str = concat!(
+    include_str!("shaders/transfer_functions.wgsl"),
+    include_str!("shaders/lut3d_wgsl.wgsl"),
+);
 
 /// WGSL implementation of [`AffineWarp`](crate::AffineWarp).
 pub const WARP_AFFINE_WGSL: &str = include_str!("shaders/warp_affine_wgsl.wgsl");

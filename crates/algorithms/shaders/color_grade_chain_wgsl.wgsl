@@ -28,8 +28,8 @@ fn main(@builtin(global_invocation_id) id: vec3<u32>) {
         pow(input_levels, vec3<f32>(1.0 / params.levels_input.z)) *
         (params.levels_output.y - params.levels_output.x);
     rgb = quantize_stage(rgb);
-    rgb = (rgb * pow(2.0, params.exposure_brightness_gamma.x) - vec3<f32>(0.5)) *
-        params.exposure_brightness_gamma.z +
+    rgb = quantize_stage(rgb * pow(2.0, params.exposure_brightness_gamma.x));
+    rgb = (rgb - vec3<f32>(0.5)) * params.exposure_brightness_gamma.z +
         vec3<f32>(0.5 + params.exposure_brightness_gamma.y);
     rgb = quantize_stage(rgb);
     rgb = pow(max(rgb, vec3<f32>(0.0)),
@@ -45,13 +45,16 @@ fn main(@builtin(global_invocation_id) id: vec3<u32>) {
     rgb = pow(max((rgb + params.lift.xyz) * params.gain.xyz, vec3<f32>(0.0)),
         vec3<f32>(1.0) / params.gamma.xyz);
     rgb = quantize_stage(rgb);
-    let luma = dot(rgb, vec3<f32>(0.2126, 0.7152, 0.0722));
+    let weights = vec3<f32>(0.2126, 0.7152, 0.0722);
+    var luma = dot(rgb, weights);
     rgb = vec3<f32>(luma) + (rgb - vec3<f32>(luma)) * params.creative.x;
     rgb = quantize_stage(rgb);
+    luma = dot(rgb, weights);
     let color_saturation = max(rgb.r, max(rgb.g, rgb.b)) - min(rgb.r, min(rgb.g, rgb.b));
     rgb = vec3<f32>(luma) + (rgb - vec3<f32>(luma)) *
         (1.0 + params.creative.y * (1.0 - color_saturation));
     rgb = quantize_stage(rgb);
+    luma = dot(rgb, weights);
     let sine = sin(params.creative.z);
     let cosine = cos(params.creative.z);
     rgb = vec3<f32>(
