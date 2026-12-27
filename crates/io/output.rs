@@ -182,7 +182,11 @@ pub enum Output {
         /// Video encoder selection.
         codec: VideoCodec,
     },
-    /// A timestamp-preserving video output for irregular presentation timestamps.
+    /// Irregular video output with nonnegative starts rounded to the nearest millisecond.
+    ///
+    /// Starts must remain strictly increasing after rounding. The selected codec and
+    /// container must support this clock. For an explicit final presentation bound use
+    /// [`crate::VideoPacketWriter::open_timed_ffv1`].
     VideoVfr {
         /// Destination video file path.
         path: PathBuf,

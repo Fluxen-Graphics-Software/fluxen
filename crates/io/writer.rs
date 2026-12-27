@@ -3,13 +3,14 @@ use std::{
     io::Write,
     path::{Path, PathBuf},
     process::{Child, ChildStdin, Command, Stdio},
+    sync::atomic::{AtomicU64, Ordering},
 };
 
 use ffmpeg_next::{Dictionary, Packet, Rational, codec, encoder, ffi, format, frame, util::color};
 use fluxen_core::ColorSpace;
 
 use crate::{
-    Error, FrameEnvelope, FrameRate, Output, PackedImage, PixelFormat, Result, VideoCodec,
+    Error, FrameEnvelope, FrameRate, Output, PackedImage, PixelFormat, Result, TimeBase, VideoCodec,
 };
 
 const PNG_COMPRESSION_LEVEL: usize = 1;
@@ -38,7 +39,29 @@ pub struct FrameWriter {
 
 struct VfrFrame {
     path: PathBuf,
-    pts_seconds: f64,
+    pts_millis: i64,
+}
+
+fn reserve_vfr_directory() -> Result<PathBuf> {
+    static NEXT_ID: AtomicU64 = AtomicU64::new(0);
+    loop {
+        let id = NEXT_ID.fetch_add(1, Ordering::Relaxed);
+        let path =
+            std::env::temp_dir().join(format!("motionforge-vfr-{}-{id}", std::process::id()));
+        match fs::create_dir(&path) {
+            Ok(()) => return Ok(path),
+            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(error) => return Err(error.into()),
+        }
+    }
+}
+
+impl Drop for FrameWriter {
+    fn drop(&mut self) {
+        if let Some(directory) = &self.vfr_dir {
+            let _ = fs::remove_dir_all(directory);
+        }
+    }
 }
 
 impl FrameWriter {
@@ -165,38 +188,26 @@ impl FrameWriter {
                 actual: frame.pixel_format,
             });
         }
-        if let Some(previous) = self.last_pts_seconds
-            && envelope.pts_seconds <= previous
+        let pts_millis = TimeBase::new(1, 1000)?.ticks(envelope.pts_seconds)?;
+        if let Some(previous) = self.vfr_frames.last()
+            && pts_millis <= previous.pts_millis
         {
             return Err(Error::VariableFrameRate);
         }
-        match (self.width, self.height) {
-            (None, None) => {
-                self.width = Some(frame.width);
-                self.height = Some(frame.height);
-            }
-            (Some(width), Some(height)) if (width, height) == (frame.width, frame.height) => {}
-            (Some(width), Some(height)) => {
-                return Err(Error::OutputFrameDimensionsChanged {
-                    expected_width: width,
-                    expected_height: height,
-                    actual_width: frame.width,
-                    actual_height: frame.height,
-                });
-            }
-            _ => unreachable!("frame dimensions are initialized together"),
+        if let (Some(width), Some(height)) = (self.width, self.height)
+            && (width, height) != (frame.width, frame.height)
+        {
+            return Err(Error::OutputFrameDimensionsChanged {
+                expected_width: width,
+                expected_height: height,
+                actual_width: frame.width,
+                actual_height: frame.height,
+            });
         }
         let directory = if let Some(directory) = &self.vfr_dir {
-            directory.clone()
-        } else {
-            let directory = std::env::temp_dir().join(format!(
-                "motionforge-vfr-{}-{}",
-                std::process::id(),
-                self.vfr_frames.len()
-            ));
-            fs::create_dir(&directory)?;
-            self.vfr_dir = Some(directory.clone());
             directory
+        } else {
+            self.vfr_dir.insert(reserve_vfr_directory()?)
         };
         let image_path = directory.join(format!("frame-{:08}.png", self.vfr_frames.len()));
         let mut command = encoder_command();
@@ -217,86 +228,64 @@ impl FrameWriter {
             .stdout(Stdio::null())
             .stderr(Stdio::null());
         let mut child = command.spawn()?;
-        child
+        let written = child
             .stdin
             .take()
-            .ok_or_else(|| Error::WriterFailed("FFmpeg VFR frame has no stdin".into()))?
-            .write_all(&frame.pixels)?;
+            .ok_or_else(|| Error::WriterFailed("FFmpeg VFR frame has no stdin".into()))
+            .and_then(|mut stdin| stdin.write_all(&frame.pixels).map_err(Error::from));
         let status = child.wait()?;
+        written?;
         if !status.success() {
             return Err(Error::WriterFailed(format!(
                 "FFmpeg VFR frame failed: {status}"
             )));
         }
+        self.width = Some(frame.width);
+        self.height = Some(frame.height);
         self.vfr_frames.push(VfrFrame {
             path: image_path,
-            pts_seconds: envelope.pts_seconds,
+            pts_millis,
         });
-        self.last_pts_seconds = Some(envelope.pts_seconds);
         Ok(())
     }
 
-    fn finish_vfr(mut self) -> Result<()> {
-        let directory = self
-            .vfr_dir
-            .take()
-            .ok_or_else(|| Error::WriterFailed("VFR output received no frames".into()))?;
-        let result = (|| {
-            let path = match &self.output {
-                Output::VideoVfr { path, .. } => path,
-                _ => unreachable!("finish_vfr is only called for VFR output"),
-            };
-            let first_pts = self.vfr_frames[0].pts_seconds;
-            let fallback_duration = self
-                .vfr_frames
-                .windows(2)
-                .next()
-                .map(|frames| frames[1].pts_seconds - frames[0].pts_seconds)
-                .unwrap_or(1.0 / 24.0);
-            let mut manifest = String::from("ffconcat version 1.0\n");
-            for (index, frame) in self.vfr_frames.iter().enumerate() {
-                manifest.push_str("file '");
-                manifest.push_str(&escape_concat_path(&frame.path));
-                manifest.push_str("'\n");
-                let duration = self
-                    .vfr_frames
-                    .get(index + 1)
-                    .map_or(fallback_duration, |next| {
-                        next.pts_seconds - frame.pts_seconds
-                    });
-                if duration <= 0.0 || !duration.is_finite() {
-                    return Err(Error::VariableFrameRate);
-                }
-                manifest.push_str(&format!("duration {duration:.12}\n"));
-            }
-            let last = self.vfr_frames.last().expect("non-empty VFR frames");
+    fn finish_vfr(&self) -> Result<()> {
+        let Output::VideoVfr { path, codec } = &self.output else {
+            unreachable!("finish_vfr is only called for VFR output");
+        };
+        let (Some(directory), Some(first)) = (&self.vfr_dir, self.vfr_frames.first()) else {
+            return Err(Error::WriterFailed("VFR output received no frames".into()));
+        };
+        let seconds = |ms: i64| format!("{}.{:03}", ms / 1000, ms % 1000);
+        let mut manifest = String::from("ffconcat version 1.0\n");
+        for (index, frame) in self.vfr_frames.iter().enumerate() {
             manifest.push_str("file '");
-            manifest.push_str(&escape_concat_path(&last.path));
-            manifest.push_str("'\n");
-            let manifest_path = directory.join("frames.ffconcat");
-            fs::write(&manifest_path, manifest)?;
-            let codec = match self.output {
-                Output::VideoVfr { codec, .. } => codec,
-                _ => unreachable!("finish_vfr is only called for VFR output"),
-            };
-            let mut command = encoder_command();
-            command
-                .args(["-y", "-itsoffset"])
-                .arg(format!("{first_pts:.12}"))
-                .args(["-f", "concat", "-safe", "0", "-i"])
-                .arg(manifest_path)
-                .args(["-fps_mode", "vfr"]);
-            if let Some(codec) = codec.ffmpeg_name() {
-                command.args(["-c:v", codec]);
+            manifest.push_str(&escape_concat_path(&frame.path));
+            // The PNG demuxer otherwise quantizes each start to a 25 fps clock.
+            manifest.push_str("'\noption framerate 1000\n");
+            if let Some(next) = self.vfr_frames.get(index + 1) {
+                manifest.push_str("duration ");
+                manifest.push_str(&seconds(next.pts_millis - frame.pts_millis));
+                manifest.push('\n');
             }
-            let status = command.arg(path).status()?;
-            if !status.success() {
-                return Err(Error::WriterFailed(format!("VFR FFmpeg failed: {status}")));
-            }
-            Ok(())
-        })();
-        let _ = fs::remove_dir_all(&directory);
-        result
+        }
+        let manifest_path = directory.join("frames.ffconcat");
+        fs::write(&manifest_path, manifest)?;
+        let mut command = encoder_command();
+        command
+            .args(["-y", "-itsoffset"])
+            .arg(seconds(first.pts_millis))
+            .args(["-f", "concat", "-safe", "0", "-i"])
+            .arg(manifest_path)
+            .args(["-fps_mode", "vfr", "-enc_time_base:v", "1/1000"]);
+        if let Some(codec) = codec.ffmpeg_name() {
+            command.args(["-c:v", codec]);
+        }
+        let status = command.arg(path).status()?;
+        if !status.success() {
+            return Err(Error::WriterFailed(format!("VFR FFmpeg failed: {status}")));
+        }
+        Ok(())
     }
 
     fn spawn(&mut self, mut command: Command, frame: &PackedImage) -> Result<()> {
@@ -641,6 +630,8 @@ mod tests {
         let actual = decoded
             .next_envelope()?
             .expect("encoded still should decode to one frame");
+        assert_eq!(actual.descriptor()?, image.descriptor()?);
+        assert_eq!(crate::read_still_rgba8(&path, None)?, image);
         let actual = actual.packed()?;
         assert_eq!((actual.width, actual.height), (17, 13));
         assert_eq!(actual.pixels, pixels);
@@ -899,6 +890,29 @@ mod tests {
     }
 
     #[test]
+    fn dropping_a_vfr_writer_removes_its_unpublished_frames() -> Result<()> {
+        let path = std::env::temp_dir().join(format!(
+            "motionforge-vfr-abandoned-{}.mkv",
+            std::process::id()
+        ));
+        let output = Output::VideoVfr {
+            path: path.clone(),
+            codec: VideoCodec::Ffv1,
+        };
+        assert!(matches!(
+            FrameWriter::open(output.clone())?.finish(),
+            Err(Error::WriterFailed(_))
+        ));
+        let mut writer = FrameWriter::open(output)?;
+        writer.write_envelope(&frame(0))?;
+        let directory = writer.vfr_dir.clone().expect("staged VFR frame");
+        drop(writer);
+        assert!(!directory.exists());
+        assert!(!path.exists());
+        Ok(())
+    }
+
+    #[test]
     fn preserves_irregular_timestamps_in_vfr_output() -> Result<()> {
         if Command::new("ffmpeg").arg("-version").status().is_err()
             || Command::new("ffprobe").arg("-version").status().is_err()
@@ -944,19 +958,12 @@ mod tests {
             ])
             .arg(&path)
             .output()?;
+        assert!(output.status.success(), "ffprobe failed: {output:?}");
         let timestamps = String::from_utf8_lossy(&output.stdout)
             .lines()
-            .filter_map(|line| line.trim().parse::<f64>().ok())
+            .map(|line| line.trim().parse::<f64>().expect("packet PTS"))
             .collect::<Vec<_>>();
-        assert!(timestamps.len() >= 3, "ffprobe returned {timestamps:?}");
-        assert!(
-            (timestamps[1] - timestamps[0] - 0.12).abs() < 0.01,
-            "{timestamps:?}"
-        );
-        assert!(
-            (timestamps[2] - timestamps[1] - 0.4).abs() < 0.01,
-            "{timestamps:?}"
-        );
+        assert_eq!(timestamps, [0.0, 0.12, 0.52]);
         let _ = fs::remove_file(path);
         Ok(())
     }
