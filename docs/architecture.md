@@ -347,6 +347,59 @@ EffectNode(s) → RenderGraph → validated RenderPlan → Executor<B>
 `RenderGraph` owns logical resource declarations and pass dependencies. `RenderPlan` is an
 immutable validated representation suitable for backend execution and inspection in tests.
 
+### Decision on render plan storage
+
+**Accepted for the next plan migration.** The current API still returns owned operations
+through two sets of slices. In particular, a texture upload owns a byte vector in the ordinary
+pass list and another in the corresponding execution step. Replacing a frame refreshes cloned
+steps. Session admission must count both allocations while this representation is in use.
+
+Keep one array of ordinary passes in execution order, a parallel array of their graph-local
+pass IDs, and a separate array of conversions in attachment order. An ordered schedule will
+contain each stable step ID and a typed position in one of those arrays. Resolving a schedule
+entry borrows the operation from its owner. This preserves three slice contracts used by
+backends, graph inspection and session code.
+
+| View | Order and identity | Migration |
+| --- | --- | --- |
+| `passes()` | Executable ordinary passes only | Keep `&[Pass]` and prefix slicing |
+| `pass_ids()` | Same positions as ordinary passes | Keep `&[PassId]` including gaps after pruning |
+| `tensor_conversions()` | Surviving declarations in attachment order | Keep `&[TensorConversionPass]` |
+| `steps()` | Complete execution order including conversions | Replace `&[PlanStep]` with a borrowed view in a breaking release |
+
+An alternative stores operations directly in ordered steps. It also removes duplicate uploads,
+but ordinary passes separated by conversions cannot form a contiguous slice. Recovering the
+other views would require filtering, separate indices or copies. Keeping the ordinary pass
+slice supports reversed prefix searches and positional access without materializing another
+list. The cost of the chosen design is maintaining valid positions across structural edits.
+
+For example, declaring a copy before its source upload and pruning an unrelated pass can
+leave pass IDs `[2, 0]` and step IDs `[2, 0, 3]`. The final conversion has no pass ID.
+Use dense positions only inside the current plan. A pass ID or step ID retains graph provenance
+and never doubles as an array offset. A conversion can execute before an earlier declaration,
+so its position must refer back to the declaration independently of its execution position.
+
+The migration must satisfy these conditions.
+
+- Move operations from the builder into the finished plan. Keep upload replacement and
+  extraction local to the owning pass. Replacing bytes at the same length must preserve
+  the schedule, declaration order and cache identity.
+- Rebuild dense positions after pruning, subplan extraction and fusion. Drop removed payloads.
+  Preserve external barriers, repeat membership and condition buffers, parameter offsets,
+  history and selected resources. Keep storage positions out of cache keys.
+- Provide borrowed iteration, length, emptiness and checked positional lookup. Callers that
+  match a step slice or index it must migrate to iterator matching or checked lookup.
+  Explicitly owned snapshots require an explicit copy. A borrowed step cannot outlive the
+  plan or cross a mutable upload replacement. Publish the exact signatures and migration
+  examples with the facade change.
+- Change session accounting in the same migration. Count each owned upload capacity once,
+  including spare capacity. Keep independent selectable-source and pool allocations in the
+  sum. A tightly sized one-pixel RGBA8 upload and one matching output at capacity one would
+  then require eight host bytes instead of the current twelve. This is a retained payload
+  calculation, with no prediction of peak process memory or execution speed.
+
+### Neutral pass vocabulary
+
 The initial neutral pass vocabulary is intentionally small:
 
 - upload host data to a resource;

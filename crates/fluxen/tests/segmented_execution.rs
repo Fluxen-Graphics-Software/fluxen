@@ -220,3 +220,57 @@ fn tensor_pruning_distinguishes_imported_unproduced_and_unknown_outputs() {
     assert!(selected.steps().is_empty());
     assert!(selected.segments().is_empty());
 }
+
+#[test]
+fn pruned_plan_keeps_graph_ids_when_execution_reorders_passes() {
+    let mut graph = RenderGraph::new();
+    let desc = TextureDesc::rgba8_2d(1, 1, TextureUsage::COPY_DST | TextureUsage::COPY_SRC);
+    let source = graph.create_texture(desc).unwrap();
+    let copied = graph.create_texture(desc).unwrap();
+    let unused = graph.create_texture(desc).unwrap();
+    let copy = graph.add_texture_copy(source, copied).unwrap();
+    graph.add_upload(unused, vec![0; 4]).unwrap();
+    let upload = graph.add_upload(source, vec![1, 2, 3, 4]).unwrap();
+    let tensor = graph
+        .attach(ImageToTensorNode::new(copied, rgba_tensor()))
+        .unwrap();
+
+    let (mut plan, _) = graph.finish().unwrap().optimize_for_tensor(tensor).unwrap();
+    let expected_steps = [(2, Some(upload)), (0, Some(copy)), (3, None)];
+    let check_views = |plan: &fluxen::graph::RenderPlan, expected: &[u8]| {
+        assert_eq!(plan.pass_ids(), &[upload, copy]);
+        let actual: Vec<_> = plan
+            .steps()
+            .iter()
+            .map(|step| (step.id().index(), step.pass_id()))
+            .collect();
+        assert_eq!(actual, expected_steps);
+        assert!(matches!(
+            plan.passes(),
+            [Pass::Upload { texture, data }, Pass::CopyTexture { source: from, destination }]
+            if *texture == source && data == expected && *from == source && *destination == copied
+        ));
+        let [
+            PlanStep::Pass { pass: first, .. },
+            PlanStep::Pass { pass: second, .. },
+            PlanStep::TensorConversion { conversion, .. },
+        ] = plan.steps()
+        else {
+            panic!("expected the retained upload, copy and conversion");
+        };
+        assert_eq!(first, &plan.passes()[0]);
+        assert_eq!(second, &plan.passes()[1]);
+        assert_eq!((conversion.texture, conversion.tensor), (copied, tensor));
+        assert_eq!(plan.tensor_conversions(), std::slice::from_ref(conversion));
+    };
+
+    check_views(&plan, &[1, 2, 3, 4]);
+    assert_eq!(plan.take_upload(source).unwrap(), [1, 2, 3, 4]);
+    check_views(&plan, &[]);
+    assert!(
+        plan.replace_upload(source, vec![5, 6, 7, 8])
+            .unwrap()
+            .is_empty()
+    );
+    check_views(&plan, &[5, 6, 7, 8]);
+}
