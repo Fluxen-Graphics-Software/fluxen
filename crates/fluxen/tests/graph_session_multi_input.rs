@@ -157,7 +157,7 @@ fn known_payload_budget_rejection_keeps_named_uploads_and_pool_unchanged() {
     let budget = KnownPayloadBudget {
         max_active_gpu_payload_bytes: u64::MAX,
         max_transfer_staging_bytes: u64::MAX,
-        max_host_owned_payload_bytes: 23,
+        max_host_owned_payload_bytes: 15,
         max_idle_backend_pool_payload_bytes: 0,
     };
     let mut session = session.with_known_payload_budget(budget).unwrap();
@@ -174,20 +174,20 @@ fn known_payload_budget_rejection_keeps_named_uploads_and_pool_unchanged() {
         error,
         ProcessingSessionError::KnownPayloadBudgetExceeded {
             category: KnownPayloadBudgetCategory::HostOwned,
-            maximum_bytes: 23,
+            maximum_bytes: 15,
             ..
         }
     ));
     assert_eq!(session.pending_len(), 0);
     assert_eq!(session.known_payload_estimate().unwrap(), before);
     assert_eq!(
-        before.retained_upload_capacity_bytes, 16,
-        "two copies per input"
+        before.retained_upload_capacity_bytes, 8,
+        "one upload per input"
     );
 
     let mut session = session
         .with_known_payload_budget(KnownPayloadBudget {
-            max_host_owned_payload_bytes: 24,
+            max_host_owned_payload_bytes: 16,
             ..budget
         })
         .unwrap();
@@ -202,8 +202,8 @@ fn known_payload_budget_rejection_keeps_named_uploads_and_pool_unchanged() {
             .known_payload_estimate()
             .unwrap()
             .retained_upload_capacity_bytes,
-        20,
-        "four upload copies and one pooled input"
+        12,
+        "two uploads and one pooled input"
     );
 }
 
@@ -227,25 +227,25 @@ fn rejected_named_batch_restores_only_the_previously_pooled_input() {
     let budget = KnownPayloadBudget {
         max_active_gpu_payload_bytes: u64::MAX,
         max_transfer_staging_bytes: u64::MAX,
-        max_host_owned_payload_bytes: 31,
+        max_host_owned_payload_bytes: 23,
         max_idle_backend_pool_payload_bytes: 0,
     };
     let mut session = session.with_known_payload_budget(budget).unwrap();
     let before = session.known_payload_estimate().unwrap();
-    assert_eq!(before.retained_upload_capacity_bytes, 20);
+    assert_eq!(before.retained_upload_capacity_bytes, 12);
     let next = frame(1, 1, color(ColorSpace::Linear), 2);
     assert!(matches!(
         session.submit_inputs(next, &inputs),
         Err(ProcessingSessionError::KnownPayloadBudgetExceeded {
             category: KnownPayloadBudgetCategory::HostOwned,
-            maximum_bytes: 31,
+            maximum_bytes: 23,
             ..
         })
     ));
     assert_eq!(session.known_payload_estimate().unwrap(), before);
     let mut session = session
         .with_known_payload_budget(KnownPayloadBudget {
-            max_host_owned_payload_bytes: 32,
+            max_host_owned_payload_bytes: 24,
             ..budget
         })
         .unwrap();

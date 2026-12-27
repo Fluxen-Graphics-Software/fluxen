@@ -1372,7 +1372,7 @@ fn graph_tensor_conversion_is_not_silently_skipped_by_wgpu() {
     let plan = graph.finish().unwrap();
     assert_eq!(plan.steps().len(), 1);
     assert!(matches!(
-        &plan.steps()[0],
+        plan.steps().get(0).unwrap(),
         PlanStep::TensorConversion { conversion, .. }
             if conversion.label == "image-to-host.tensor"
     ));

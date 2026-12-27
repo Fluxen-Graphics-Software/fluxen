@@ -181,7 +181,10 @@ fn tensor_pruning_keeps_the_upload_for_an_image_conversion_output() {
     inference(&mut graph, output, "unused");
     let (selected, _) = graph.finish().unwrap().optimize_for_tensor(output).unwrap();
     assert_eq!(selected.pass_ids(), &[upload]);
-    let [first, PlanStep::TensorConversion { conversion, .. }] = selected.steps() else {
+    let mut steps = selected.steps();
+    assert_eq!(steps.len(), 2);
+    let first = steps.next().unwrap();
+    let Some(PlanStep::TensorConversion { conversion, .. }) = steps.next() else {
         panic!("expected upload followed by conversion");
     };
     assert_eq!(first.pass_id(), Some(upload));
@@ -239,9 +242,9 @@ fn pruned_plan_keeps_graph_ids_when_execution_reorders_passes() {
     let expected_steps = [(2, Some(upload)), (0, Some(copy)), (3, None)];
     let check_views = |plan: &fluxen::graph::RenderPlan, expected: &[u8]| {
         assert_eq!(plan.pass_ids(), &[upload, copy]);
-        let actual: Vec<_> = plan
-            .steps()
-            .iter()
+        let mut steps = plan.steps();
+        let actual: Vec<_> = steps
+            .clone()
             .map(|step| (step.id().index(), step.pass_id()))
             .collect();
         assert_eq!(actual, expected_steps);
@@ -250,16 +253,29 @@ fn pruned_plan_keeps_graph_ids_when_execution_reorders_passes() {
             [Pass::Upload { texture, data }, Pass::CopyTexture { source: from, destination }]
             if *texture == source && data == expected && *from == source && *destination == copied
         ));
-        let [
-            PlanStep::Pass { pass: first, .. },
-            PlanStep::Pass { pass: second, .. },
-            PlanStep::TensorConversion { conversion, .. },
-        ] = plan.steps()
-        else {
-            panic!("expected the retained upload, copy and conversion");
+        assert_eq!(steps.len(), 3);
+        assert!(steps.get(3).is_none());
+        let Some(PlanStep::Pass { pass: first, .. }) = steps.next() else {
+            panic!("expected the retained upload");
         };
-        assert_eq!(first, &plan.passes()[0]);
-        assert_eq!(second, &plan.passes()[1]);
+        assert!(steps.get(usize::MAX).is_none());
+        assert_eq!(steps.get(0).unwrap().pass_id(), Some(copy));
+        assert_eq!(steps.get(1).unwrap().id().index(), 3);
+        let Some(PlanStep::TensorConversion { conversion, .. }) = steps.next_back() else {
+            panic!("expected a trailing conversion");
+        };
+        assert_eq!(steps.len(), 1);
+        assert!(steps.get(1).is_none());
+        let Some(PlanStep::Pass { pass: second, .. }) = steps.next() else {
+            panic!("expected the retained copy");
+        };
+        assert!(steps.is_empty());
+        assert!(steps.get(0).is_none());
+        assert!(steps.next_back().is_none());
+        assert!(steps.next().is_none());
+        assert!(std::ptr::eq(first, &plan.passes()[0]));
+        assert!(std::ptr::eq(second, &plan.passes()[1]));
+        assert!(std::ptr::eq(conversion, &plan.tensor_conversions()[0]));
         assert_eq!((conversion.texture, conversion.tensor), (copied, tensor));
         assert_eq!(plan.tensor_conversions(), std::slice::from_ref(conversion));
     };
@@ -305,9 +321,14 @@ fn tensor_declarations_keep_attachment_order_when_execution_reorders_conversions
     };
     let schedule = |plan: &RenderPlan| {
         plan.steps()
-            .iter()
             .filter_map(|step| match step {
                 PlanStep::TensorConversion { id, conversion } => {
+                    let owner = plan
+                        .tensor_conversions()
+                        .iter()
+                        .find(|item| item.tensor == conversion.tensor)
+                        .unwrap();
+                    assert!(std::ptr::eq(conversion, owner));
                     Some((id.index(), conversion.tensor))
                 }
                 PlanStep::Pass { .. } => None,

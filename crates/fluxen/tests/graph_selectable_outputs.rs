@@ -102,18 +102,18 @@ fn known_payload_budget_counts_selectable_source_and_preserves_selection_on_reje
             .unwrap()
             .retained_upload_capacity_bytes
     };
-    assert_eq!(retained(&session), 16, "two active and two source copies");
+    assert_eq!(retained(&session), 8, "one active and one source upload");
     let descriptor = FrameDesc { image, ..frame(1) };
     session
         .submit_outputs(descriptor, vec![10, 20, 30, 255])
         .unwrap();
     drop(next_batch(&mut session));
-    assert_eq!(retained(&session), 20, "one recycled input");
+    assert_eq!(retained(&session), 12, "one recycled input");
 
     let budget = KnownPayloadBudget {
         max_active_gpu_payload_bytes: u64::MAX,
         max_transfer_staging_bytes: u64::MAX,
-        max_host_owned_payload_bytes: 35,
+        max_host_owned_payload_bytes: 23,
         max_idle_backend_pool_payload_bytes: 0,
     };
     session = session.with_known_payload_budget(budget).unwrap();
@@ -122,12 +122,12 @@ fn known_payload_budget_counts_selectable_source_and_preserves_selection_on_reje
         error,
         ProcessingSessionError::KnownPayloadBudgetExceeded {
             category: KnownPayloadBudgetCategory::HostOwned,
-            maximum_bytes: 35,
+            maximum_bytes: 23,
             ..
         }
     ));
     assert_eq!(session.output_texture(), input);
-    assert_eq!(retained(&session), 20);
+    assert_eq!(retained(&session), 12);
     session
         .submit_outputs(FrameDesc { image, ..frame(2) }, vec![40, 50, 60, 255])
         .unwrap();
@@ -137,7 +137,7 @@ fn known_payload_budget_counts_selectable_source_and_preserves_selection_on_reje
 
     session = session
         .with_known_payload_budget(KnownPayloadBudget {
-            max_host_owned_payload_bytes: 36,
+            max_host_owned_payload_bytes: 24,
             ..budget
         })
         .unwrap();
@@ -145,8 +145,8 @@ fn known_payload_budget_counts_selectable_source_and_preserves_selection_on_reje
     assert_eq!(session.output_texture(), fixed);
     assert_eq!(
         retained(&session),
-        28,
-        "seven uploads plus two output reservations fit"
+        16,
+        "two active uploads, one source upload and one pooled input"
     );
 }
 

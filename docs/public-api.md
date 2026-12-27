@@ -929,9 +929,10 @@ staging, idle pools, temporal history, other sessions, and driver overhead are e
 `fluxen::graph::KnownSessionPayloadEstimate`: in-flight plan resources, actual persistent
 temporal ring descriptors, retained upload `Vec::capacity`, active readback staging allocations,
 host output capacities retained by pending batches/pages, and the current idle-pool counter.
-Upload capacity includes texture and buffer data owned by both the pass list and the ordered
-steps, static uploads retained for selectable outputs, and reusable input vectors. Each allocation
-contributes its actual capacity, including any spare capacity in a replacement vector. The sum
+Upload capacity includes texture and buffer data owned by ordinary passes, static uploads
+retained for selectable outputs, and reusable input vectors. Steps borrow these payloads.
+Each allocation contributes its actual capacity, including any spare capacity in a replacement
+vector. The sum
 is checked, but it remains an estimate rather than admission control. Queue-write upload staging,
 allocator slack, and driver memory are not included. Host-staged sessions return a typed
 `UnsupportedCapability` because their external provider allocations are not observable here.
@@ -942,16 +943,16 @@ and the backend idle pool. It rejects incompatible host-staged sessions with a t
 capability error. The plan reservation is conservative across session capacity and can overlap
 resources reusable from the idle pool, so it can reject a workload whose physical allocation would
 fit. A single 1×1 RGBA8 input with tightly sized uploads and one matching output at capacity one
-requires 12 host bytes at preflight (two four-byte uploads and one four-byte output). Retaining
-a recycled four-byte input raises the requirement to 16. Budgets based on earlier estimates
-may need to increase. When the host budget rejects a named input batch, the plan uploads,
-reusable buffer capacities and pool order stay unchanged. Switching selectable outputs checks
-the new full-frame reservations before replacing the selection or
-clearing its readback regions. Temporary allocations during preparation are outside the retained
-payload estimate. The idle-pool limit is
-enforced by dropping idle resources when needed. This is not a hard process-memory or VRAM cap:
-queue-write staging, driver allocations, allocator overhead, and caller-owned returned outputs are
-outside the observable categories.
+requires 8 host bytes at preflight (one four-byte upload and one four-byte output). Retaining
+a recycled four-byte input raises the requirement to 12. The previous dual-owner representation
+reserved an extra four bytes in both cases.
+
+When the host budget rejects a named input batch, the plan uploads, reusable buffer capacities
+and pool order stay unchanged. Switching selectable outputs checks the new full-frame
+reservations before replacing the selection or clearing its readback regions. The session
+drops idle resources as needed to enforce the idle-pool limit. Temporary allocations during
+preparation, queue-write staging, driver allocations, allocator overhead and caller-owned
+returned outputs are outside the estimate. The budget cannot bound process memory or VRAM.
 
 For selected texture and buffer outputs, `GraphSession::preflight_outputs_with_known_payload_budget`
 checks the optimized execution plan and output readback reservations without creating a backend.
@@ -1197,14 +1198,47 @@ Marker sessions reject non-empty snapshots with a typed unsupported-capability e
 values update per-frame uniform storage and do not alter pipeline identity. The graph-local IDs are
 runtime handles, not saved document IDs; a graph rebuild must resolve them again from its output.
 
-The canonical plan inspection surface is `RenderPlan::steps()`. It preserves ordinary passes and
-image/tensor conversions in one deterministic order through typed `PlanStep` and `StepId` values.
-`passes()` remains a compatibility projection containing ordinary passes, while `segments()` and
-`gpu_subplan()` preserve conversion steps for ordered executors. `Backend::execute_tensor_conversion`
-receives the validated `TensorConversionExecution` ABI; `TraceBackend` records it as an executable
-ordered event. The wgpu host-staged adapter now owns the concrete RGBA32Float readback and upload
-boundary for `SegmentedExecutor`; unsupported formats and layouts return typed errors. No
-conversion is silently skipped or reported as zero-copy.
+### Borrowed plan steps
+
+**Breaking change before 1.0.** `RenderPlan::steps()` previously returned `&[PlanStep]`
+with a second owned copy of each operation. It now returns `fluxen::graph::PlanSteps<'_>`,
+a cloneable, double-ended, exact-size iterator. Each `PlanStep<'a>` contains copied graph IDs
+and either a borrowed `&'a Pass` or a borrowed `&'a TensorConversionPass`. The same types
+are available under `fluxen::gpu` and at the crate root. No backend feature is required.
+
+| Earlier code | Current code |
+| --- | --- |
+| `plan.steps().iter().enumerate()` | `plan.steps().enumerate()` |
+| `&plan.steps()[i]` | `plan.steps().get(i)` returns an option |
+| `&plan.steps()[start..end]` | `plan.steps().skip(start).take(end - start)` for a validated range |
+| `let [a, b] = plan.steps() else { return };` | Match two calls to `next()` and check `is_empty()` |
+| `step.clone()` to retain an owned operation | Clone the referenced pass or conversion explicitly |
+
+Calling `get(0)` inspects the first remaining item without advancing the iterator.
+`len()` and `is_empty()` also describe the remaining range. A step may outlive its iterator
+but borrows its plan. Finish using the step before taking or replacing an upload.
+
+```rust
+use fluxen::graph::{Pass, PlanStep, RenderPlan};
+
+fn first_pass_snapshot(plan: &RenderPlan) -> Option<Pass> {
+    plan.steps().find_map(|step| match step {
+        PlanStep::Pass { pass, .. } => Some(pass.clone()),
+        PlanStep::TensorConversion { .. } => None,
+    })
+}
+```
+
+`passes()` and `pass_ids()` still return aligned slices in ordinary execution order.
+`tensor_conversions()` still returns a slice in attachment order. Use `steps()` when
+conversion placement matters. `segments()` preserves ordered GPU ranges and external
+barriers. `Backend::execute_tensor_conversion` receives the validated
+`TensorConversionExecution` ABI. `TraceBackend` records it as an ordered event. The wgpu
+host-staged adapter owns the RGBA32Float readback and upload boundary for
+`SegmentedExecutor`. Unsupported formats and layouts return typed errors.
+
+### Named graph inputs and outputs
+
 Named `GraphInputs` and `GraphOutputs` store typed bindings in insertion order and reject empty or
 duplicate names without relying on map iteration order. `OutputBinding::with_buffer_range` can bind
 a validated byte range of a buffer output when a graph produces a compact result inside a larger

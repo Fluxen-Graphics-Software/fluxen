@@ -209,7 +209,7 @@ impl Backend for TraceBackend {
         for step in plan.steps() {
             match step {
                 PlanStep::Pass { pass_id, pass, .. } => {
-                    if let Some(operations) = plan.fused_operations(pass_id)
+                    if let Some(operations) = plan.fused_operations(&pass_id)
                         && let Pass::Compute(compute) = pass
                     {
                         self.events.push(TraceEvent::EncodeFusedPointwise {

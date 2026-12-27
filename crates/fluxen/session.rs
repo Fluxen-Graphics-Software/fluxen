@@ -523,7 +523,7 @@ pub struct KnownSessionPayloadEstimate {
     pub in_flight_plan_bytes: u64,
     /// Persistent temporal ring texture payload, counted independently from plan descriptors.
     pub temporal_history_bytes: u64,
-    /// Upload capacities in active and selectable plans (passes and steps) and the input pool.
+    /// Upload capacities in the active plan, selectable source and input pool, each counted once.
     pub retained_upload_capacity_bytes: u64,
     /// Descriptor-sized GPU staging buffers still owned by pending readback tickets.
     pub active_readback_staging_bytes: u64,
@@ -1131,7 +1131,7 @@ impl GraphSession {
         input: fluxen_gpu::TextureId,
     ) -> usize {
         let mut allocations = HashSet::new();
-        let steps = plan.steps().iter().filter_map(|step| match step {
+        let steps = plan.steps().filter_map(|step| match step {
             fluxen_gpu::PlanStep::Pass { pass, .. } => Some(pass),
             _ => None,
         });
@@ -1216,20 +1216,12 @@ impl GraphSession {
     }
 
     fn plan_upload_capacity(plan: &fluxen_gpu::RenderPlan) -> Result<u64, ProcessingSessionError> {
-        // Steps own clones. A replacement pass may have spare capacity that its clone lacks.
-        let step_passes = plan.steps().iter().filter_map(|step| match step {
-            fluxen_gpu::PlanStep::Pass { pass, .. } => Some(pass),
-            _ => None,
-        });
-        plan.passes()
-            .iter()
-            .chain(step_passes)
-            .try_fold(0, |total, pass| match pass {
-                Pass::Upload { data, .. } | Pass::BufferUpload { data, .. } => {
-                    Self::checked_payload_add(total, Self::checked_capacity_bytes(data.capacity())?)
-                }
-                _ => Ok(total),
-            })
+        plan.passes().iter().try_fold(0, |total, pass| match pass {
+            Pass::Upload { data, .. } | Pass::BufferUpload { data, .. } => {
+                Self::checked_payload_add(total, Self::checked_capacity_bytes(data.capacity())?)
+            }
+            _ => Ok(total),
+        })
     }
 
     fn additional_upload_capacity(&self) -> Result<u64, ProcessingSessionError> {
@@ -7574,7 +7566,7 @@ mod input_pool_tests {
             source_capacity, 0,
             "retained source omits frame payload bytes"
         );
-        assert_eq!(active_capacity, 2 * input_bytes);
+        assert_eq!(active_capacity, input_bytes);
         assert_eq!(
             session
                 .known_payload_estimate()

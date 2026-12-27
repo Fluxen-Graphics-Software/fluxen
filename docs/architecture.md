@@ -355,23 +355,17 @@ pass dependencies and conversion barriers together, then moves passes into execu
 Initial upload vectors are trimmed to their payload length for session admission. Later
 frame replacements retain their actual capacity.
 
-**Next migration.** The finished plan still owns operations in two sets of slices. Each
-texture upload owns a byte vector in the ordinary pass list and another in the corresponding
-execution step. Replacing a frame refreshes cloned steps. Session admission must count both
-allocations while this representation is in use.
+The finished plan owns each operation once. Its ordered schedule contains stable step IDs
+and private slots pointing to the pass or conversion array. Resolving a step borrows the
+operation. The [public migration guide](public-api.md#borrowed-plan-steps) covers callers
+of the earlier slice interface.
 
-Keep one array of ordinary passes in execution order, a parallel array of their graph-local
-pass IDs, and a separate array of conversions in attachment order. An ordered schedule will
-contain each stable step ID and a typed position in one of those arrays. Resolving a schedule
-entry borrows the operation from its owner. This preserves three slice contracts used by
-backends, graph inspection and session code.
-
-| View | Order and identity | Migration |
+| View | Order and identity | Return type |
 | --- | --- | --- |
-| `passes()` | Executable ordinary passes only | Keep `&[Pass]` and prefix slicing |
-| `pass_ids()` | Same positions as ordinary passes | Keep `&[PassId]` including gaps after pruning |
-| `tensor_conversions()` | Surviving declarations in attachment order | Keep `&[TensorConversionPass]` |
-| `steps()` | Complete execution order including conversions | Replace `&[PlanStep]` with a borrowed view in a breaking release |
+| `passes()` | Executable ordinary passes only | `&[Pass]` |
+| `pass_ids()` | Same positions as ordinary passes, including ID gaps after pruning | `&[PassId]` |
+| `tensor_conversions()` | Surviving declarations in attachment order | `&[TensorConversionPass]` |
+| `steps()` | Complete execution order including conversions | `PlanSteps<'_>` yielding `PlanStep<'_>` |
 
 An alternative stores operations directly in ordered steps. It also removes duplicate uploads,
 but ordinary passes separated by conversions cannot form a contiguous slice. Recovering the
@@ -385,24 +379,15 @@ Use dense positions only inside the current plan. A pass ID or step ID retains g
 and never doubles as an array offset. A conversion can execute before an earlier declaration,
 so its position must refer back to the declaration independently of its execution position.
 
-The migration must satisfy these conditions.
+Pruning and subplan extraction compact owners in their original order and remap schedule
+slots. Fusion updates pass positions after every group, before inspecting the next pair.
+The schedule retains external barriers, parameter bindings and graph-local identities.
+Slot positions stay out of cache keys. Taking or replacing an upload mutates only the
+owning pass. Replacing an upload with the same length preserves the cache key.
 
-- Move operations from the builder into the finished plan. Keep upload replacement and
-  extraction local to the owning pass. Replacing bytes at the same length must preserve
-  the schedule, declaration order and cache identity.
-- Rebuild dense positions after pruning, subplan extraction and fusion. Drop removed payloads.
-  Preserve external barriers, repeat membership and condition buffers, parameter offsets,
-  history and selected resources. Keep storage positions out of cache keys.
-- Provide borrowed iteration, length, emptiness and checked positional lookup. Callers that
-  match a step slice or index it must migrate to iterator matching or checked lookup.
-  Explicitly owned snapshots require an explicit copy. A borrowed step cannot outlive the
-  plan or cross a mutable upload replacement. Publish the exact signatures and migration
-  examples with the facade change.
-- Change session accounting in the same migration. Count each owned upload capacity once,
-  including spare capacity. Keep independent selectable-source and pool allocations in the
-  sum. A tightly sized one-pixel RGBA8 upload and one matching output at capacity one would
-  then require eight host bytes instead of the current twelve. This is a retained payload
-  calculation, with no prediction of peak process memory or execution speed.
+Session accounting charges each upload once per owning plan, including spare capacity.
+A selectable source and the reusable pool may hold separate allocations. These estimates
+cover retained payloads. Cloning a plan or creating a subplan can still allocate storage.
 
 ### Neutral pass vocabulary
 

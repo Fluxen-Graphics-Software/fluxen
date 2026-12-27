@@ -23,6 +23,14 @@ fn graph_contracts_share_identity_with_the_existing_facade_exports() {
         TypeId::of::<fluxen::graph::BufferId>(),
         TypeId::of::<fluxen::BufferId>()
     );
+    assert_eq!(
+        TypeId::of::<fluxen::graph::PlanSteps<'static>>(),
+        TypeId::of::<fluxen::PlanSteps<'static>>()
+    );
+    assert_eq!(
+        TypeId::of::<fluxen::graph::PlanSteps<'static>>(),
+        TypeId::of::<fluxen::gpu::PlanSteps<'static>>()
+    );
 }
 
 #[cfg(feature = "wgpu")]
@@ -213,6 +221,11 @@ fn graph_namespace_composes_effect_chains_around_multi_input_nodes() {
 
 #[test]
 fn facade_exposes_ordered_outputs_steps_and_unavailable_report() {
+    fn first_step(plan: &fluxen::graph::RenderPlan) -> Option<PlanStep<'_>> {
+        let steps: fluxen::graph::PlanSteps<'_> = plan.steps();
+        steps.get(0)
+    }
+
     let descriptor = TextureDesc::rgba8_2d(8, 8, TextureUsage::SAMPLED | TextureUsage::STORAGE);
     let mut graph = RenderGraph::new();
     let input = graph.import_texture(descriptor).unwrap();
@@ -230,7 +243,7 @@ fn facade_exposes_ordered_outputs_steps_and_unavailable_report() {
     .unwrap();
 
     assert_eq!(outputs.bindings()[0].name, "image");
-    assert!(matches!(plan.steps()[0], PlanStep::Pass { .. }));
+    assert!(matches!(first_step(&plan), Some(PlanStep::Pass { .. })));
     assert!(matches!(
         ExecutionReport::unavailable().submissions,
         ReportValue::Unavailable(ReportUnavailable::NotExecuted)

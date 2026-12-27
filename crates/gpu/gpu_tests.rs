@@ -319,7 +319,7 @@ fn tensor_conversion_execution_contract_preserves_direction_and_descriptors() {
         .unwrap();
 
     let plan = graph.finish().unwrap();
-    let PlanStep::TensorConversion { conversion, .. } = &plan.steps()[0] else {
+    let PlanStep::TensorConversion { conversion, .. } = plan.steps().get(0).unwrap() else {
         panic!("expected an image-to-tensor step");
     };
     let execution = plan.tensor_conversion_execution(conversion).unwrap();
@@ -704,19 +704,19 @@ fn render_plan_steps_preserve_conversion_order() {
     let plan = graph.finish().unwrap();
     assert_eq!(plan.steps().len(), 3);
     assert!(matches!(
-        &plan.steps()[0],
+        plan.steps().get(0).unwrap(),
         PlanStep::Pass {
             pass: Pass::Compute(pass),
             ..
         } if pass.label == "before conversion"
     ));
     assert!(matches!(
-        &plan.steps()[1],
+        plan.steps().get(1).unwrap(),
         PlanStep::TensorConversion { conversion, .. }
             if conversion.kind == TensorConversionKind::ImageToTensor
     ));
     assert!(matches!(
-        &plan.steps()[2],
+        plan.steps().get(2).unwrap(),
         PlanStep::Pass { pass: Pass::Compute(pass), .. } if pass.label == "after conversion"
     ));
 
@@ -731,7 +731,7 @@ fn render_plan_steps_preserve_conversion_order() {
         }
     );
     let subplan = plan.gpu_subplan(0, 3);
-    assert_eq!(subplan.steps(), plan.steps());
+    assert!(subplan.steps().eq(plan.steps()));
     assert_eq!(subplan.tensor_conversions(), plan.tensor_conversions());
 }
 
@@ -780,7 +780,6 @@ fn optimize_for_outputs_prunes_unused_tensor_conversions() {
     assert!(
         optimized
             .steps()
-            .iter()
             .all(|step| !matches!(step, PlanStep::TensorConversion { .. }))
     );
     assert_eq!(optimized.passes().len(), 1);
@@ -1918,6 +1917,78 @@ fn optimizer_replaces_exposure_gamma_with_executable_shader() {
     assert!(plan.shader_source(&pass.shader).is_some_and(|source| {
         source.contains("params.exposure") && source.contains("params.gamma")
     }));
+}
+
+#[test]
+fn separate_fusion_groups_keep_conversion_and_parameter_positions() {
+    let mut graph = RenderGraph::new();
+    let desc = texture(TextureUsage::SAMPLED | TextureUsage::STORAGE | TextureUsage::COPY_SRC);
+    let mut input = graph.import_texture(desc).unwrap();
+    let shader = ShaderId::new("test.fusion.exposure");
+    graph
+        .register_pointwise_wgsl(
+            shader.clone(),
+            "@compute fn main() {}",
+            PointwiseSemantics::for_operation(PointwiseOperation::Exposure),
+        )
+        .unwrap();
+    let mut ids = Vec::new();
+    for index in 0..4 {
+        let output = graph.create_texture(desc).unwrap();
+        let pass = graph
+            .add_compute_pass(ComputePass {
+                label: format!("exposure {index}"),
+                shader: shader.clone(),
+                reads: vec![input],
+                writes: vec![output],
+                workgroups: [1, 1, 1],
+                parameters: vec![0; 16],
+            })
+            .unwrap();
+        ids.push(pass);
+        graph
+            .register_f32_parameter(pass, format!("gain_{index}"), 0, -4.0, 4.0, "stops")
+            .unwrap();
+        if index == 1 {
+            let tensor = graph
+                .create_tensor(tensor_resource_for_extent("intermediate", 8, 8))
+                .unwrap();
+            graph
+                .add_tensor_conversion_pass(TensorConversionPass {
+                    label: "intermediate".into(),
+                    kind: TensorConversionKind::ImageToTensor,
+                    texture: output,
+                    tensor,
+                    placement: TensorConversionPlacement::HostStaging {
+                        readback_copies: 1,
+                        upload_copies: 0,
+                    },
+                })
+                .unwrap();
+        }
+        input = output;
+    }
+    let mut plan = graph.finish().unwrap();
+    assert_eq!(plan.fuse_pointwise().fused_passes, 2);
+    assert_eq!(plan.pass_ids(), &[ids[0], ids[2]]);
+    assert_eq!(
+        plan.steps().map(|s| s.id().index()).collect::<Vec<_>>(),
+        [0, 2, 3]
+    );
+    assert_eq!(
+        plan.parameter_slots()
+            .iter()
+            .map(|slot| (slot.pass, slot.byte_offset))
+            .collect::<Vec<_>>(),
+        [(ids[0], 0), (ids[0], 16), (ids[2], 0), (ids[2], 16)]
+    );
+    let suffix = plan.gpu_subplan(1, 3);
+    assert!(suffix.steps().eq(plan.steps().skip(1)));
+    assert_eq!(suffix.pass_ids(), &[ids[2]]);
+    assert_eq!(suffix.parameter_slots(), &plan.parameter_slots()[2..]);
+    let ordinary = plan.gpu_subplan_without_conversions(1, 3);
+    assert!(ordinary.tensor_conversions().is_empty());
+    assert!(ordinary.steps().eq(plan.steps().skip(2)));
 }
 
 #[test]

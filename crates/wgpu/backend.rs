@@ -66,7 +66,6 @@ fn runtime_region_pass_end(
         .iter()
         .map(|pass_id| {
             plan.steps()
-                .iter()
                 .position(|step| step.pass_id() == Some(*pass_id))
         })
         .collect::<Option<Vec<_>>>()
@@ -3267,7 +3266,7 @@ impl Backend for WgpuBackend {
             resources.buffer_descs.insert(resource.id, resource.desc);
         }
 
-        for (step_index, step) in plan.steps().iter().enumerate() {
+        for (step_index, step) in plan.steps().enumerate() {
             if encoder
                 .step_filter
                 .is_some_and(|(start, end)| step_index < start || step_index >= end)
@@ -3290,12 +3289,12 @@ impl Backend for WgpuBackend {
                     if encoder
                         .pass_filter
                         .as_ref()
-                        .is_some_and(|filter| !filter.contains(pass_id))
+                        .is_some_and(|filter| !filter.contains(&pass_id))
                         || (encoder.skip_runtime_repeat_regions
                             && plan
                                 .runtime_repeat_regions()
                                 .iter()
-                                .any(|region| region.passes.contains(pass_id)))
+                                .any(|region| region.passes.contains(&pass_id)))
                     {
                         continue;
                     }
@@ -3504,7 +3503,7 @@ impl Backend for WgpuBackend {
                                 .parameter_snapshot
                                 .as_ref()
                                 .map(|snapshot| {
-                                    plan.resolve_parameter_bytes_for_pass(*pass_id, snapshot)
+                                    plan.resolve_parameter_bytes_for_pass(pass_id, snapshot)
                                 })
                                 .transpose()
                                 .map_err(WgpuBackendError::GraphParameter)?
@@ -3716,7 +3715,6 @@ impl Backend for WgpuBackend {
         }
         if plan
             .steps()
-            .iter()
             .any(|step| matches!(step, PlanStep::TensorConversion { .. }))
         {
             return Err(WgpuBackendError::UnsupportedTileExecution {

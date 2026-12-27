@@ -894,8 +894,8 @@ impl StepId {
 ///
 /// The compatibility [`RenderPlan::passes`] view contains only ordinary passes. Executors that
 /// need to preserve image/tensor boundaries must consume [`RenderPlan::steps`] instead.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub enum PlanStep {
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PlanStep<'a> {
     /// An ordinary graph pass with both its execution-step and legacy pass identity.
     Pass {
         /// Stable identity in the complete ordered plan.
@@ -903,18 +903,18 @@ pub enum PlanStep {
         /// Compatibility identity used by output bindings and existing pass APIs.
         pass_id: PassId,
         /// Neutral operation to execute.
-        pass: Pass,
+        pass: &'a Pass,
     },
     /// An explicit image/tensor boundary in the ordered plan.
     TensorConversion {
         /// Stable identity in the complete ordered plan.
         id: StepId,
         /// Conversion declaration and its copy policy.
-        conversion: TensorConversionPass,
+        conversion: &'a TensorConversionPass,
     },
 }
 
-impl PlanStep {
+impl PlanStep<'_> {
     /// Returns the complete-plan identity of this step.
     pub const fn id(&self) -> StepId {
         match self {
@@ -930,6 +930,81 @@ impl PlanStep {
         }
     }
 }
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum OperationSlot {
+    Pass(usize),
+    Conversion(usize),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct ScheduledStep {
+    id: StepId,
+    operation: OperationSlot,
+}
+
+impl ScheduledStep {
+    fn resolve(self, plan: &RenderPlan) -> PlanStep<'_> {
+        match self.operation {
+            OperationSlot::Pass(slot) => PlanStep::Pass {
+                id: self.id,
+                pass_id: plan.pass_ids[slot],
+                pass: &plan.passes[slot],
+            },
+            OperationSlot::Conversion(slot) => PlanStep::TensorConversion {
+                id: self.id,
+                conversion: &plan.tensor_conversions[slot],
+            },
+        }
+    }
+}
+
+/// A double-ended iterator over the remaining operations in execution order.
+///
+/// Steps borrow their payloads from the plan. Cloning the iterator copies only its cursor.
+#[derive(Clone)]
+pub struct PlanSteps<'a> {
+    plan: &'a RenderPlan,
+    remaining: std::slice::Iter<'a, ScheduledStep>,
+}
+
+impl<'a> PlanSteps<'a> {
+    /// Looks up a step relative to the remaining range without advancing the iterator.
+    pub fn get(&self, index: usize) -> Option<PlanStep<'a>> {
+        self.remaining
+            .as_slice()
+            .get(index)
+            .map(|step| step.resolve(self.plan))
+    }
+
+    /// Returns whether all steps have been consumed.
+    pub fn is_empty(&self) -> bool {
+        self.remaining.as_slice().is_empty()
+    }
+}
+
+impl<'a> Iterator for PlanSteps<'a> {
+    type Item = PlanStep<'a>;
+
+    fn next(&mut self) -> Option<Self::Item> {
+        self.remaining.next().map(|step| step.resolve(self.plan))
+    }
+
+    fn size_hint(&self) -> (usize, Option<usize>) {
+        self.remaining.size_hint()
+    }
+}
+
+impl DoubleEndedIterator for PlanSteps<'_> {
+    fn next_back(&mut self) -> Option<Self::Item> {
+        self.remaining
+            .next_back()
+            .map(|step| step.resolve(self.plan))
+    }
+}
+
+impl ExactSizeIterator for PlanSteps<'_> {}
+impl std::iter::FusedIterator for PlanSteps<'_> {}
 
 /// A runtime-controlled region that is replayed while its GPU-written status word equals one.
 /// Zero indicates successful convergence; values greater than one are terminal algorithm errors
@@ -2417,7 +2492,7 @@ pub struct RenderPlan {
     passes: Vec<Pass>,
     pass_ids: Vec<PassId>,
     parameter_slots: Vec<GraphParameterSlot>,
-    steps: Vec<PlanStep>,
+    steps: Vec<ScheduledStep>,
     tensor_conversions: Vec<TensorConversionPass>,
     shader_sources: Vec<(ShaderId, String)>,
     pointwise_semantics: Vec<(ShaderId, PointwiseSemantics)>,
@@ -3014,7 +3089,7 @@ impl RenderPlan {
             }))
             .collect::<Vec<_>>();
 
-        for (step_index, step) in self.steps.iter().enumerate() {
+        for (step_index, step) in self.steps().enumerate() {
             let resources = match step {
                 PlanStep::Pass { pass, .. } => pass_textures(pass)
                     .map(AllocationResource::Texture)
@@ -3069,7 +3144,7 @@ impl RenderPlan {
                 .iter()
                 .map(|region| AllocationResource::Buffer(region.condition_buffer)),
         );
-        for step in &self.steps {
+        for step in self.steps() {
             match step {
                 PlanStep::Pass { pass, .. } => {
                     used.extend(pass_textures(pass).map(AllocationResource::Texture));
@@ -3479,8 +3554,11 @@ impl RenderPlan {
     }
 
     /// Returns the canonical ordered execution steps, including tensor conversions.
-    pub fn steps(&self) -> &[PlanStep] {
-        &self.steps
+    pub fn steps(&self) -> PlanSteps<'_> {
+        PlanSteps {
+            plan: self,
+            remaining: self.steps.iter(),
+        }
     }
 
     /// Returns runtime repeat regions whose initial chunk is present in this plan.
@@ -3868,7 +3946,8 @@ impl RenderPlan {
                 .iter()
                 .any(|conversion| conversion.texture == intermediate)
                 && self.steps.windows(2).any(|pair| {
-                    pair[0].pass_id() == Some(first) && pair[1].pass_id() == Some(second)
+                    pair[0].resolve(self).pass_id() == Some(first)
+                        && pair[1].resolve(self).pass_id() == Some(second)
                 }))
     }
 
@@ -3877,7 +3956,7 @@ impl RenderPlan {
         let mut segments = Vec::new();
         let mut gpu_start = None;
 
-        for (index, step) in self.steps.iter().enumerate() {
+        for (index, step) in self.steps().enumerate() {
             if let PlanStep::Pass {
                 pass: Pass::ExternalInference(external),
                 ..
@@ -3907,7 +3986,7 @@ impl RenderPlan {
     }
 
     fn step_label(&self, index: usize) -> String {
-        match &self.steps[index] {
+        match self.steps[index].resolve(self) {
             PlanStep::Pass {
                 pass: Pass::Upload { texture, .. },
                 ..
@@ -3951,69 +4030,57 @@ impl RenderPlan {
     fn gpu_subplan(&self, start: usize, end: usize) -> Self {
         let mut plan = self.clone();
         plan.steps = self.steps[start..end].to_vec();
-        plan.passes = plan
-            .steps
-            .iter()
-            .filter_map(|step| match step {
-                PlanStep::Pass { pass, .. } => Some(pass.clone()),
-                PlanStep::TensorConversion { .. } => None,
-            })
-            .collect();
-        plan.pass_ids = plan.steps.iter().filter_map(PlanStep::pass_id).collect();
-        plan.refresh_pass_steps();
+        plan.compact_operations();
         plan
     }
 
     fn gpu_subplan_without_conversions(&self, start: usize, end: usize) -> Self {
         let mut plan = self.gpu_subplan(start, end);
         plan.steps
-            .retain(|step| matches!(step, PlanStep::Pass { .. }));
+            .retain(|step| matches!(step.operation, OperationSlot::Pass(_)));
         plan.tensor_conversions.clear();
-        plan.passes = plan
-            .steps
-            .iter()
-            .filter_map(|step| match step {
-                PlanStep::Pass { pass, .. } => Some(pass.clone()),
-                PlanStep::TensorConversion { .. } => None,
-            })
-            .collect();
-        plan.pass_ids = plan.steps.iter().filter_map(PlanStep::pass_id).collect();
         plan
     }
 
-    fn refresh_pass_steps(&mut self) {
-        self.retain_parameter_slots_for_passes();
-        self.steps.retain(|step| match step {
-            PlanStep::Pass { pass_id, .. } => self.pass_ids.contains(pass_id),
-            PlanStep::TensorConversion { .. } => true,
-        });
-        let mut conversion_count = 0;
-        for step in &mut self.steps {
-            let PlanStep::Pass { pass_id, pass, .. } = step else {
-                conversion_count += 1;
-                continue;
-            };
-            if let Some(index) = self.pass_ids.iter().position(|id| id == pass_id) {
-                *pass = self.passes[index].clone();
+    // After filtering steps, compact owners in their original order. Conversion
+    // declaration slots can occur in any order in the execution schedule.
+    fn compact_operations(&mut self) {
+        let mut passes = vec![false; self.passes.len()];
+        let mut conversions = vec![false; self.tensor_conversions.len()];
+        for step in &self.steps {
+            match step.operation {
+                OperationSlot::Pass(slot) => passes[slot] = true,
+                OperationSlot::Conversion(slot) => conversions[slot] = true,
             }
         }
-        // Refresh can remove conversions but never changes their declarations. Step IDs
-        // follow attachment order even when execution dependencies reorder the steps.
-        if conversion_count != self.tensor_conversions.len() {
-            let mut retained = self
-                .steps
-                .iter()
-                .filter_map(|step| match step {
-                    PlanStep::TensorConversion { id, conversion } => Some((id.index(), conversion)),
-                    PlanStep::Pass { .. } => None,
-                })
-                .collect::<Vec<_>>();
-            retained.sort_unstable_by_key(|(index, _)| *index);
-            self.tensor_conversions = retained
-                .into_iter()
-                .map(|(_, conversion)| conversion.clone())
-                .collect();
+        let mut pass_mask = passes.iter();
+        self.passes.retain(|_| *pass_mask.next().unwrap());
+        let mut id_mask = passes.iter();
+        self.pass_ids.retain(|_| *id_mask.next().unwrap());
+        let mut conversion_mask = conversions.iter();
+        self.tensor_conversions
+            .retain(|_| *conversion_mask.next().unwrap());
+
+        let mut next = 0;
+        let new_slots = conversions
+            .into_iter()
+            .map(|kept| {
+                let slot = next;
+                next += usize::from(kept);
+                slot
+            })
+            .collect::<Vec<_>>();
+        let mut pass_slot = 0;
+        for step in &mut self.steps {
+            match &mut step.operation {
+                OperationSlot::Pass(slot) => {
+                    *slot = pass_slot;
+                    pass_slot += 1;
+                }
+                OperationSlot::Conversion(slot) => *slot = new_slots[*slot],
+            }
         }
+        self.retain_parameter_slots_for_passes();
     }
 
     fn retain_parameter_slots_for_passes(&mut self) {
@@ -4063,8 +4130,7 @@ impl RenderPlan {
     /// Callers must invoke this only after the backend has encoded the plan. The backend has
     /// already copied upload data into its command queue at that point.
     pub fn take_upload_buffers(&mut self) -> Vec<Vec<u8>> {
-        let uploads = self
-            .passes
+        self.passes
             .iter_mut()
             .filter_map(|pass| match pass {
                 Pass::Upload { data, .. } if !data.is_empty() => Some(std::mem::take(data)),
@@ -4078,9 +4144,7 @@ impl RenderPlan {
                 Pass::Upload { .. } => None,
                 Pass::BufferUpload { .. } => None,
             })
-            .collect();
-        self.refresh_pass_steps();
-        uploads
+            .collect()
     }
 
     /// Takes the host payload for one texture upload while retaining the upload pass.
@@ -4089,24 +4153,20 @@ impl RenderPlan {
     /// payloads separately. The pass remains present with an empty payload and can be restored
     /// with [`Self::replace_upload`].
     pub fn take_upload(&mut self, texture: TextureId) -> Result<Vec<u8>, GraphError> {
-        let mut payload = None;
-        for pass in &mut self.passes {
-            if let Pass::Upload {
-                texture: upload_texture,
-                data,
-            } = pass
-                && *upload_texture == texture
-            {
-                payload = Some(std::mem::take(data));
-                break;
-            }
-        }
-        if let Some(payload) = payload {
-            self.refresh_pass_steps();
-            Ok(payload)
-        } else {
-            Err(GraphError::MissingUpload { texture })
-        }
+        self.upload_payload_mut(texture).map(std::mem::take)
+    }
+
+    fn upload_payload_mut(&mut self, texture: TextureId) -> Result<&mut Vec<u8>, GraphError> {
+        self.passes
+            .iter_mut()
+            .find_map(|pass| match pass {
+                Pass::Upload {
+                    texture: target,
+                    data,
+                } if *target == texture => Some(data),
+                _ => None,
+            })
+            .ok_or(GraphError::MissingUpload { texture })
     }
 
     /// Replaces one upload payload while retaining the validated graph topology.
@@ -4133,24 +4193,7 @@ impl RenderPlan {
                 actual: data.len(),
             });
         }
-        let mut previous = None;
-        for pass in &mut self.passes {
-            if let Pass::Upload {
-                texture: upload_texture,
-                data: payload,
-            } = pass
-                && *upload_texture == texture
-            {
-                previous = Some(std::mem::replace(payload, data));
-                break;
-            }
-        }
-        if let Some(previous) = previous {
-            self.refresh_pass_steps();
-            Ok(previous)
-        } else {
-            Err(GraphError::MissingUpload { texture })
-        }
+        Ok(std::mem::replace(self.upload_payload_mut(texture)?, data))
     }
 
     /// Returns whether a logical resource is a persistent history input.
@@ -4288,11 +4331,23 @@ impl RenderPlan {
             }
             self.passes.drain(index + 1..end);
             self.pass_ids.drain(index + 1..end);
+            // Later fusion candidates inspect schedule adjacency in the same loop.
+            self.steps.retain_mut(|step| {
+                let OperationSlot::Pass(slot) = &mut step.operation else {
+                    return true;
+                };
+                if *slot >= end {
+                    *slot -= end - index - 1;
+                    true
+                } else {
+                    *slot <= index
+                }
+            });
             fused_passes += 1;
             fused_operations += operations.len();
             index += 1;
         }
-        self.refresh_pass_steps();
+        self.retain_parameter_slots_for_passes();
         FusionReport {
             adjacent_pairs: explanation.adjacent_pairs,
             candidate_pairs: explanation.candidates.len(),
@@ -4557,12 +4612,12 @@ impl RenderPlan {
         let mut keep_pass_ids = HashSet::new();
         let mut keep_step_ids = HashSet::new();
         for pass_id in forced_runtime_passes {
-            if let Some(pass) = self.steps.iter().find_map(|step| match step {
+            if let Some(pass) = self.steps().find_map(|step| match step {
                 PlanStep::Pass {
                     pass_id: candidate,
                     pass,
                     ..
-                } if candidate == pass_id => Some(pass),
+                } if candidate == *pass_id => Some(pass),
                 _ => None,
             }) {
                 match pass {
@@ -4591,7 +4646,7 @@ impl RenderPlan {
                 }
             }
         }
-        for step in self.steps.iter().rev() {
+        for step in self.steps().rev() {
             match step {
                 PlanStep::TensorConversion { id, conversion } => {
                     let keep = match conversion.kind {
@@ -4613,11 +4668,11 @@ impl RenderPlan {
                         | TensorConversionKind::TensorToImage => false,
                     };
                     if keep {
-                        keep_step_ids.insert(*id);
+                        keep_step_ids.insert(id);
                     }
                 }
                 PlanStep::Pass { id, pass_id, pass } => {
-                    let keep = if forced_runtime_passes.contains(pass_id) {
+                    let keep = if forced_runtime_passes.contains(&pass_id) {
                         match pass {
                             Pass::Compute(compute) => {
                                 for texture in &compute.writes {
@@ -4771,30 +4826,22 @@ impl RenderPlan {
                         }
                     };
                     if keep {
-                        keep_step_ids.insert(*id);
-                        keep_pass_ids.insert(*pass_id);
+                        keep_step_ids.insert(id);
+                        keep_pass_ids.insert(pass_id);
                     }
                 }
             }
         }
 
         let original_passes = self.passes.len();
-        let (passes, pass_ids): (Vec<_>, Vec<_>) = self
-            .passes
-            .drain(..)
-            .zip(self.pass_ids.drain(..))
-            .filter(|(_, pass_id)| keep_pass_ids.contains(pass_id))
-            .unzip();
-        self.passes = passes;
-        self.pass_ids = pass_ids;
-        self.steps.retain(|step| keep_step_ids.contains(&step.id()));
+        self.steps.retain(|step| keep_step_ids.contains(&step.id));
+        self.compact_operations();
         self.runtime_repeat_regions.retain(|region| {
             region
                 .passes
                 .iter()
                 .all(|pass_id| keep_pass_ids.contains(pass_id))
         });
-        self.refresh_pass_steps();
         Ok((
             self,
             OptimizationReport {
@@ -5080,7 +5127,7 @@ impl RenderPlan {
             slot.minimum_bits.hash(&mut hasher);
             slot.maximum_bits.hash(&mut hasher);
         }
-        for step in &self.steps {
+        for step in self.steps() {
             match step {
                 PlanStep::Pass { id, pass_id, .. } => {
                     6_u8.hash(&mut hasher);
@@ -8023,7 +8070,7 @@ impl RenderGraph {
                 graph_id: self.graph_id,
                 index: index as u32,
             };
-            let step = match self.steps[index] {
+            let operation = match self.steps[index] {
                 GraphStep::Pass(pass_id) => {
                     let mut pass = declared[pass_id.index as usize]
                         .take()
@@ -8034,21 +8081,14 @@ impl RenderGraph {
                     {
                         *data = std::mem::take(data).into_boxed_slice().into_vec();
                     }
+                    let slot = passes.len();
                     pass_ids.push(pass_id);
-                    let step = PlanStep::Pass {
-                        id,
-                        pass_id,
-                        pass: pass.clone(),
-                    };
                     passes.push(pass);
-                    step
+                    OperationSlot::Pass(slot)
                 }
-                GraphStep::TensorConversion(slot) => PlanStep::TensorConversion {
-                    id,
-                    conversion: self.tensor_conversions[slot].clone(),
-                },
+                GraphStep::TensorConversion(slot) => OperationSlot::Conversion(slot),
             };
-            steps.push(step);
+            steps.push(ScheduledStep { id, operation });
         }
 
         Ok(RenderPlan {
@@ -9414,7 +9454,7 @@ where
             }
         };
 
-        for (index, step) in plan.steps().iter().enumerate() {
+        for (index, step) in plan.steps().enumerate() {
             match step {
                 PlanStep::TensorConversion { conversion, .. } => {
                     let operation = match plan.tensor_conversion_execution(conversion) {

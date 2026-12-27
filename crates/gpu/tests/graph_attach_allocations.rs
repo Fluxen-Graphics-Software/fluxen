@@ -158,27 +158,31 @@ fn check_upload_ownership(spare: usize) {
     assert_eq!(plan.pass_ids(), &[image_id, buffer_id]);
     assert_eq!(plan.steps().len(), 2);
     for (index, pass) in plan.passes().iter().enumerate() {
-        let PlanStep::Pass { pass: step, .. } = &plan.steps()[index] else {
+        let step = plan.steps().get(index).unwrap();
+        assert_eq!(step.pass_id(), Some(plan.pass_ids()[index]));
+        let PlanStep::Pass { pass: borrowed, .. } = step else {
             panic!("expected upload step {index}");
         };
-        let owners = [pass, step].map(|pass| match pass {
+        assert!(
+            std::ptr::eq(pass, borrowed),
+            "step {index} must borrow the plan's pass"
+        );
+        let bytes = match pass {
             Pass::Upload { texture: id, data } if index == 0 && *id == texture => data,
             Pass::BufferUpload { buffer: id, data } if index == 1 && *id == buffer => data,
             _ => panic!("unexpected upload at {index}"),
-        });
-        assert_ne!(owners[0].as_ptr(), owners[1].as_ptr());
-        for bytes in owners {
-            assert_eq!(bytes.len(), BYTES);
-            assert_eq!(
-                bytes.capacity(),
-                BYTES,
-                "retained spare capacity at {index}"
-            );
-            assert!(bytes.iter().all(|&b| b == [0x5a, 0xa5][index]));
-        }
+        };
+        assert_eq!(bytes.len(), BYTES);
+        assert_eq!(
+            bytes.capacity(),
+            BYTES,
+            "retained spare capacity at {index}"
+        );
+        assert!(bytes.iter().all(|&b| b == [0x5a, 0xa5][index]));
         if spare == 0 {
-            assert!(
-                owners.iter().any(|b| b.as_ptr() == original[index]),
+            assert_eq!(
+                bytes.as_ptr(),
+                original[index],
                 "finish discarded tight upload {index}"
             );
         }

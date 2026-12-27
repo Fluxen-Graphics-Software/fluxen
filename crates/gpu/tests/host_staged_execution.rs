@@ -228,7 +228,6 @@ fn host_staged_execution_preserves_order_bytes_and_suffix_submission() {
     let plan = graph();
     assert!(
         plan.steps()
-            .iter()
             .any(|step| matches!(step, PlanStep::TensorConversion { .. }))
     );
 
