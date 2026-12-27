@@ -1090,8 +1090,9 @@ mod tests {
 
     #[test]
     fn dropping_unpublished_sequence_output_removes_its_staging_directory() {
-        let target = test_path("new-sequence");
-        let parent = target.parent().unwrap();
+        let parent = test_path("new-sequence");
+        std::fs::create_dir(&parent).unwrap();
+        let target = parent.join("frames");
         let output = Output::Sequence {
             pattern: target.join("frame-%06d.png"),
             format: SequenceFormat::Png,
@@ -1109,7 +1110,7 @@ mod tests {
 
         assert!(!temporary.exists());
         assert!(!target.exists());
-        let _ = std::fs::remove_dir(parent);
+        std::fs::remove_dir(parent).expect("only the test's empty parent should remain");
     }
 
     #[test]

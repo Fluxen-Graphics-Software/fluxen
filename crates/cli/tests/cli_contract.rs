@@ -1202,11 +1202,8 @@ fn tui_edits_connected_graph_and_reopens_saved_headless_render_equivalent() {
     expected_layout["node_positions"]["grade-stable"]["x"] = json!(14.0);
     assert_eq!(saved_layout, expected_layout, "only the edited node moved");
 
-    exchange(
-        &mut editor,
-        b"\x1b[15~",
-        "video file or new sequence directory",
-    );
+    // The incremental repaint can reuse characters from the preceding saved path.
+    exchange(&mut editor, b"\x1b[15~", "Output path");
     editor.send(tui_directory.as_os_str().as_encoded_bytes());
     editor.send(b"\r");
     let tui_image = tui_directory.join("frame-000001.png");
