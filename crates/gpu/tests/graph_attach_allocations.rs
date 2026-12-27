@@ -2,7 +2,7 @@ use std::alloc::{GlobalAlloc, Layout, System};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
 use fluxen_core::{BufferDesc, BufferUsage, TextureDesc, TextureUsage};
-use fluxen_gpu::{GraphError, GraphNode, RenderGraph, ShaderId};
+use fluxen_gpu::{GraphError, GraphNode, Pass, PlanStep, RenderGraph, ShaderId};
 
 struct AllocationTracker;
 
@@ -117,4 +117,70 @@ fn attaching_a_node_does_not_copy_existing_upload_payloads() {
     assert_eq!(plan.shader_sources().count(), 0);
     assert_eq!(plan.passes().len(), 1);
     assert_eq!(plan.steps().len(), 1);
+    drop(plan);
+
+    // Keep every measurement in the same test because the allocator is process-wide.
+    check_upload_ownership(0);
+    check_upload_ownership(4096);
+}
+
+fn check_upload_ownership(spare: usize) {
+    const BYTES: usize = 4 * 1024 * 1024;
+    let mut graph = RenderGraph::new();
+    let texture = graph
+        .import_texture(TextureDesc::rgba8_2d(1024, 1024, TextureUsage::COPY_DST))
+        .unwrap();
+    let buffer = graph
+        .create_buffer(BufferDesc::new(BYTES as u64, BufferUsage::COPY_DST))
+        .unwrap();
+    let payload = |byte| {
+        let mut bytes = Vec::with_capacity(BYTES + spare);
+        bytes.resize(BYTES, byte);
+        bytes
+    };
+    let pixels = payload(0x5a);
+    let values = payload(0xa5);
+    let original = [pixels.as_ptr(), values.as_ptr()];
+
+    ALLOCATED_BYTES.store(0, Ordering::Relaxed);
+    TRACK_ALLOCATIONS.store(true, Ordering::Relaxed);
+    let image_id = graph.add_upload(texture, pixels).unwrap();
+    let buffer_id = graph.add_buffer_upload(buffer, values).unwrap();
+    TRACK_ALLOCATIONS.store(false, Ordering::Relaxed);
+    let staged = ALLOCATED_BYTES.load(Ordering::Relaxed);
+    eprintln!("staging two {BYTES}-byte uploads allocated {staged} bytes, spare={spare}");
+    assert!(
+        staged < BYTES,
+        "staging both uploads allocated {staged} bytes, spare={spare}"
+    );
+
+    let plan = graph.finish().unwrap();
+    assert_eq!(plan.pass_ids(), &[image_id, buffer_id]);
+    assert_eq!(plan.steps().len(), 2);
+    for (index, pass) in plan.passes().iter().enumerate() {
+        let PlanStep::Pass { pass: step, .. } = &plan.steps()[index] else {
+            panic!("expected upload step {index}");
+        };
+        let owners = [pass, step].map(|pass| match pass {
+            Pass::Upload { texture: id, data } if index == 0 && *id == texture => data,
+            Pass::BufferUpload { buffer: id, data } if index == 1 && *id == buffer => data,
+            _ => panic!("unexpected upload at {index}"),
+        });
+        assert_ne!(owners[0].as_ptr(), owners[1].as_ptr());
+        for bytes in owners {
+            assert_eq!(bytes.len(), BYTES);
+            assert_eq!(
+                bytes.capacity(),
+                BYTES,
+                "retained spare capacity at {index}"
+            );
+            assert!(bytes.iter().all(|&b| b == [0x5a, 0xa5][index]));
+        }
+        if spare == 0 {
+            assert!(
+                owners.iter().any(|b| b.as_ptr() == original[index]),
+                "finish discarded tight upload {index}"
+            );
+        }
+    }
 }

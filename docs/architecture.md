@@ -349,10 +349,16 @@ immutable validated representation suitable for backend execution and inspection
 
 ### Decision on render plan storage
 
-**Accepted for the next plan migration.** The current API still returns owned operations
-through two sets of slices. In particular, a texture upload owns a byte vector in the ordinary
-pass list and another in the corresponding execution step. Replacing a frame refreshes cloned
-steps. Session admission must count both allocations while this representation is in use.
+The builder owns each declared operation once. Its append-only schedule records a pass ID
+or a conversion index. The declaration position supplies the step ID. Compilation orders
+pass dependencies and conversion barriers together, then moves passes into execution order.
+Initial upload vectors are trimmed to their payload length for session admission. Later
+frame replacements retain their actual capacity.
+
+**Next migration.** The finished plan still owns operations in two sets of slices. Each
+texture upload owns a byte vector in the ordinary pass list and another in the corresponding
+execution step. Replacing a frame refreshes cloned steps. Session admission must count both
+allocations while this representation is in use.
 
 Keep one array of ordinary passes in execution order, a parallel array of their graph-local
 pass IDs, and a separate array of conversions in attachment order. An ordered schedule will

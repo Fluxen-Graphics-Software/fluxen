@@ -3023,6 +3023,35 @@ fn schedules_a_reader_after_a_writer_added_later() {
 }
 
 #[test]
+fn rejects_cycle_created_by_conversion_order() {
+    let mut graph = RenderGraph::new();
+    let desc = texture(TextureUsage::COPY_SRC | TextureUsage::COPY_DST);
+    let source = graph.create_texture(desc).unwrap();
+    let destination = graph.create_texture(desc).unwrap();
+    let tensor = graph
+        .create_tensor(tensor_resource_for_extent("output", 8, 8))
+        .unwrap();
+
+    // The copy needs the upload first, but the conversion orders the two in reverse.
+    graph.add_texture_copy(source, destination).unwrap();
+    graph
+        .add_tensor_conversion_pass(TensorConversionPass {
+            label: "read destination".into(),
+            kind: TensorConversionKind::ImageToTensor,
+            texture: destination,
+            tensor,
+            placement: TensorConversionPlacement::HostStaging {
+                readback_copies: 1,
+                upload_copies: 0,
+            },
+        })
+        .unwrap();
+    graph.add_upload(source, vec![0; 8 * 8 * 4]).unwrap();
+
+    assert_eq!(graph.finish(), Err(GraphError::DependencyCycle));
+}
+
+#[test]
 fn rejects_dependency_cycles() {
     let mut graph = RenderGraph::new();
     let first = graph

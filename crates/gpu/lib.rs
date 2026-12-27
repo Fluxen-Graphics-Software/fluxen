@@ -6540,6 +6540,13 @@ fn tensor_image_extent_for_conversion(
     ))
 }
 
+// The position in the append-only builder schedule is the graph-local StepId.
+#[derive(Clone, Copy)]
+enum GraphStep {
+    Pass(PassId),
+    TensorConversion(usize),
+}
+
 /// A mutable builder for graph-local resources and passes.
 #[derive(Default)]
 pub struct RenderGraph {
@@ -6549,7 +6556,7 @@ pub struct RenderGraph {
     tensors: Vec<TensorResource>,
     passes: Vec<Pass>,
     parameter_slots: Vec<GraphParameterSlot>,
-    steps: Vec<PlanStep>,
+    steps: Vec<GraphStep>,
     tensor_conversions: Vec<TensorConversionPass>,
     shader_sources: Vec<(ShaderId, String)>,
     pointwise_semantics: Vec<(ShaderId, PointwiseSemantics)>,
@@ -6907,22 +6914,10 @@ impl RenderGraph {
         }
     }
 
-    fn next_step_id(&mut self) -> StepId {
-        StepId {
-            graph_id: self.ensure_graph_id(),
-            index: self.steps.len() as u32,
-        }
-    }
-
     fn push_pass(&mut self, pass: Pass) -> PassId {
         let pass_id = self.next_pass_id();
-        let step_id = self.next_step_id();
-        self.passes.push(pass.clone());
-        self.steps.push(PlanStep::Pass {
-            id: step_id,
-            pass_id,
-            pass,
-        });
+        self.passes.push(pass);
+        self.steps.push(GraphStep::Pass(pass_id));
         pass_id
     }
 
@@ -7115,11 +7110,8 @@ impl RenderGraph {
             .expect("conversion tensor was checked above");
         validate_tensor_conversion_contract(&pass, texture_desc, tensor_desc)
             .map_err(GraphError::InvalidTensorConversion)?;
-        let id = self.next_step_id();
-        self.steps.push(PlanStep::TensorConversion {
-            id,
-            conversion: pass.clone(),
-        });
+        self.steps
+            .push(GraphStep::TensorConversion(self.tensor_conversions.len()));
         self.tensor_conversions.push(pass);
         Ok(())
     }
@@ -7807,10 +7799,17 @@ impl RenderGraph {
             }
         }
 
-        let mut edges = vec![HashSet::<usize>::new(); self.passes.len()];
+        // A single schedule includes both pass dependencies and conversion barriers.
+        let pass_steps = self
+            .steps
+            .iter()
+            .enumerate()
+            .filter_map(|(index, step)| matches!(step, GraphStep::Pass(_)).then_some(index))
+            .collect::<Vec<_>>();
+        let mut step_edges = vec![HashSet::<usize>::new(); self.steps.len()];
         let mut add_edge = |from: usize, to: usize| {
-            if from != to && edges[from].insert(to) {
-                // The indegree is calculated after all edges are known.
+            if from != to {
+                step_edges[pass_steps[from]].insert(pass_steps[to]);
             }
         };
         for (texture, texture_writers) in &writers {
@@ -7983,46 +7982,12 @@ impl RenderGraph {
             }
         }
 
-        let mut indegree = vec![0_usize; self.passes.len()];
-        for outgoing in &edges {
-            for &target in outgoing {
-                indegree[target] += 1;
-            }
-        }
-        let mut ready = (0..self.passes.len())
-            .filter(|index| indegree[*index] == 0)
-            .collect::<BTreeSet<_>>();
-        let mut order = Vec::with_capacity(self.passes.len());
-        while let Some(index) = ready.pop_first() {
-            order.push(index);
-            for &target in &edges[index] {
-                indegree[target] -= 1;
-                if indegree[target] == 0 {
-                    ready.insert(target);
-                }
-            }
-        }
-        if order.len() != self.passes.len() {
-            return Err(GraphError::DependencyCycle);
-        }
-        let mut pass_step_indices = vec![usize::MAX; self.passes.len()];
-        for (step_index, step) in self.steps.iter().enumerate() {
-            if let PlanStep::Pass { pass_id, .. } = step {
-                pass_step_indices[pass_id.index as usize] = step_index;
-            }
-        }
-
-        let mut step_edges = vec![HashSet::<usize>::new(); self.steps.len()];
-        for (from_pass, outgoing) in edges.iter().enumerate() {
-            for &to_pass in outgoing {
-                step_edges[pass_step_indices[from_pass]].insert(pass_step_indices[to_pass]);
-            }
-        }
-        for (left_index, pair) in self.steps.windows(2).enumerate() {
-            let left_is_conversion = matches!(pair[0], PlanStep::TensorConversion { .. });
-            let right_is_conversion = matches!(pair[1], PlanStep::TensorConversion { .. });
-            if left_is_conversion || right_is_conversion {
-                step_edges[left_index].insert(left_index + 1);
+        for (left, pair) in self.steps.windows(2).enumerate() {
+            if pair
+                .iter()
+                .any(|step| matches!(step, GraphStep::TensorConversion(_)))
+            {
+                step_edges[left].insert(left + 1);
             }
         }
 
@@ -8049,24 +8014,42 @@ impl RenderGraph {
             return Err(GraphError::DependencyCycle);
         }
 
-        let steps = step_order
-            .iter()
-            .map(|index| self.steps[*index].clone())
-            .collect::<Vec<_>>();
-        let pass_ids = steps
-            .iter()
-            .filter_map(|step| match step {
-                PlanStep::Pass { pass_id, .. } => Some(*pass_id),
-                PlanStep::TensorConversion { .. } => None,
-            })
-            .collect();
-        let passes = steps
-            .iter()
-            .filter_map(|step| match step {
-                PlanStep::Pass { pass, .. } => Some(pass.clone()),
-                PlanStep::TensorConversion { .. } => None,
-            })
-            .collect();
+        let mut declared = self.passes.into_iter().map(Some).collect::<Vec<_>>();
+        let mut passes = Vec::with_capacity(declared.len());
+        let mut pass_ids = Vec::with_capacity(declared.len());
+        let mut steps = Vec::with_capacity(step_order.len());
+        for index in step_order {
+            let id = StepId {
+                graph_id: self.graph_id,
+                index: index as u32,
+            };
+            let step = match self.steps[index] {
+                GraphStep::Pass(pass_id) => {
+                    let mut pass = declared[pass_id.index as usize]
+                        .take()
+                        .expect("each declared pass occurs in exactly one step");
+                    // Initial admission charges tight payloads. Runtime replacements retain spare capacity.
+                    if let Pass::Upload { data, .. } | Pass::BufferUpload { data, .. } = &mut pass
+                        && data.capacity() != data.len()
+                    {
+                        *data = std::mem::take(data).into_boxed_slice().into_vec();
+                    }
+                    pass_ids.push(pass_id);
+                    let step = PlanStep::Pass {
+                        id,
+                        pass_id,
+                        pass: pass.clone(),
+                    };
+                    passes.push(pass);
+                    step
+                }
+                GraphStep::TensorConversion(slot) => PlanStep::TensorConversion {
+                    id,
+                    conversion: self.tensor_conversions[slot].clone(),
+                },
+            };
+            steps.push(step);
+        }
 
         Ok(RenderPlan {
             graph_id: self.graph_id,
