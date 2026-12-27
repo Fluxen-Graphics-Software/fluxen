@@ -1783,18 +1783,21 @@ impl PointwiseOperation {
             Self::Levels => {
                 let black = read(0)?;
                 let white = read(1)?;
-                let output_black = read(2)?;
-                let output_white = read(3)?;
-                if ![black, white, output_black, output_white]
+                let gamma = read(2)?;
+                let output_black = read(4)?;
+                let output_white = read(5)?;
+                if ![black, white, gamma, output_black, output_white]
                     .iter()
                     .all(|value| value.is_finite())
                     || white <= black
+                    || gamma <= 0.0
                 {
                     return Err(PointwiseEvaluationError::InvalidParameter { operation: self });
                 }
                 for channel in &mut result[..3] {
                     let normalized = ((*channel - black) / (white - black)).clamp(0.0, 1.0);
-                    *channel = normalized * (output_white - output_black) + output_black;
+                    *channel =
+                        output_black + normalized.powf(1.0 / gamma) * (output_white - output_black);
                 }
             }
             Self::ColorMatrix => {
@@ -1851,11 +1854,12 @@ impl PointwiseOperation {
                 parameter(0)
             ),
             Self::Levels => format!(
-                "value = vec4<f32>(clamp((value.rgb - vec3<f32>({black})) / vec3<f32>({white} - {black}), vec3<f32>(0.0), vec3<f32>(1.0)) * vec3<f32>({output_white} - {output_black}) + vec3<f32>({output_black}), value.a);",
+                "value = vec4<f32>(vec3<f32>({output_black}) + pow(clamp((value.rgb - vec3<f32>({black})) / vec3<f32>({white} - {black}), vec3<f32>(0.0), vec3<f32>(1.0)), vec3<f32>(1.0 / {gamma})) * vec3<f32>({output_white} - {output_black}), value.a);",
                 black = parameter(0),
                 white = parameter(1),
-                output_black = parameter(2),
-                output_white = parameter(3),
+                gamma = parameter(2),
+                output_black = parameter(4),
+                output_white = parameter(5),
             ),
             Self::Clamp => format!(
                 "value = vec4<f32>(clamp(value.rgb, vec3<f32>({minimum}), vec3<f32>({maximum})), value.a);",
@@ -1863,7 +1867,7 @@ impl PointwiseOperation {
                 maximum = parameter(1),
             ),
             Self::ColorMatrix => {
-                let values = (0..4)
+                let values = (0..3)
                     .map(|row| {
                         let terms = (0..4)
                             .map(|column| {
@@ -1875,13 +1879,15 @@ impl PointwiseOperation {
                     })
                     .collect::<Vec<_>>()
                     .join(", ");
-                format!("value = vec4<f32>({values});")
+                format!("value = vec4<f32>({values}, value.a);")
             }
         }
     }
 }
 
-/// Evaluates a fused semantic chain using the same operation order as a generated dispatch.
+/// Evaluates a semantic chain in floating point, in dispatch order.
+///
+/// This reference does not simulate intermediate storage conversions such as RGBA8 rounding.
 pub fn evaluate_fused_pointwise(
     operations: &[PointwiseOperation],
     parameter_blocks: &[&[u8]],
@@ -2416,6 +2422,7 @@ pub struct RenderPlan {
     shader_sources: Vec<(ShaderId, String)>,
     pointwise_semantics: Vec<(ShaderId, PointwiseSemantics)>,
     fused_operations: Vec<(ShaderId, Vec<PointwiseOperation>)>,
+    selected_textures: Vec<TextureId>,
     history_textures: Vec<TextureId>,
     runtime_repeat_regions: Vec<RuntimeRepeatRegion>,
 }
@@ -3718,17 +3725,11 @@ impl RenderPlan {
                     shader: shader.clone(),
                 });
             }
-            if semantics.parameter_size % std::mem::size_of::<f32>() != 0 {
+            if semantics.parameter_size != semantics.operation.parameter_size() {
                 return Err(PointwiseFusionError::ParameterLength {
                     pass,
-                    expected: semantics.parameter_size,
-                    actual: pass_parameter_len(
-                        &self.passes[if pass == first {
-                            first_index
-                        } else {
-                            second_index
-                        }],
-                    ),
+                    expected: semantics.operation.parameter_size(),
+                    actual: semantics.parameter_size,
                 });
             }
         }
@@ -3762,17 +3763,40 @@ impl RenderPlan {
                 shader: second_pass.shader.clone(),
             });
         }
-        let texture_format = |id: TextureId| {
+        for (pass, shader, semantics) in [
+            (first, &first_pass.shader, first_semantics),
+            (second, &second_pass.shader, second_semantics),
+        ] {
+            let standard = PointwiseSemantics::for_operation(semantics.operation);
+            if semantics.source_channels != standard.source_channels
+                || semantics.destination_channels != standard.destination_channels
+            {
+                return Err(PointwiseFusionError::InvalidChannels {
+                    pass,
+                    shader: shader.clone(),
+                });
+            }
+            if semantics.precision != standard.precision
+                || semantics.alpha_behavior != standard.alpha_behavior
+            {
+                return Err(PointwiseFusionError::Barrier {
+                    pass,
+                    shader: shader.clone(),
+                });
+            }
+        }
+        let texture = |id: TextureId| {
             self.textures
                 .get(id.index() as usize)
                 .filter(|resource| resource.id == id)
                 .or_else(|| self.textures.iter().find(|resource| resource.id == id))
                 .expect("validated compute output has a texture descriptor")
-                .desc
-                .format
         };
-        let first_format = texture_format(first_pass.writes[0]);
-        let second_format = texture_format(second_pass.writes[0]);
+        let input = texture(first_pass.reads[0]);
+        let intermediate = texture(first_pass.writes[0]);
+        let output = texture(second_pass.writes[0]);
+        let first_format = intermediate.desc.format;
+        let second_format = output.desc.format;
         if first_format != second_format {
             return Err(PointwiseFusionError::FormatMismatch {
                 first,
@@ -3795,7 +3819,57 @@ impl RenderPlan {
                 actual: second_pass.parameters.len(),
             });
         }
+        if input.id == output.id
+            || intermediate.external
+            || [input, intermediate, output]
+                .iter()
+                .any(|resource| self.is_history_texture(resource.id))
+            || self.selected_textures.contains(&intermediate.id)
+            || !self.is_private_fusion_link(first, second, second_index, intermediate.id)
+            || !supports_pointwise_kernel([input, intermediate, output])
+        {
+            return Err(PointwiseFusionError::ResourceMismatch { first, second });
+        }
+        let [x, y, z] = first_pass.workgroups;
+        if z != 1
+            || x < input.desc.extent.width.div_ceil(16)
+            || y < input.desc.extent.height.div_ceil(16)
+        {
+            return Err(PointwiseFusionError::WorkgroupMismatch { first, second });
+        }
         Ok(())
+    }
+
+    fn is_private_fusion_link(
+        &self,
+        first: PassId,
+        second: PassId,
+        second_index: usize,
+        intermediate: TextureId,
+    ) -> bool {
+        if self
+            .passes
+            .iter()
+            .enumerate()
+            .any(|(index, pass)| index != second_index && pass_reads(pass, intermediate))
+            || self.runtime_repeat_regions.iter().any(|region| {
+                region
+                    .initial_passes
+                    .iter()
+                    .chain(&region.passes)
+                    .any(|&id| id == first || id == second)
+            })
+        {
+            return false;
+        }
+        self.tensor_conversions.is_empty()
+            || (!self
+                .tensor_conversions
+                .iter()
+                .any(|conversion| conversion.texture == intermediate)
+                && self.steps.windows(2).any(|pair| {
+                    pair[0].pass_id() == Some(first) && pair[1].pass_id() == Some(second)
+                }))
     }
 
     /// Splits the plan at external inference barriers without submitting or mapping anything.
@@ -4075,9 +4149,8 @@ impl RenderPlan {
 
     /// Returns adjacent, conservative candidates for pointwise pass fusion.
     ///
-    /// Only built-in pure pointwise shaders are reported. Custom WGSL and passes with auxiliary
-    /// sampled resources remain barriers because their side effects and binding semantics are not
-    /// known to the neutral optimizer.
+    /// Candidates require compatible built-in or explicitly registered semantics, a private
+    /// intermediate texture and a dispatch supported by the generated RGBA8 kernel.
     pub fn pointwise_fusion_candidates(&self) -> Vec<FusionCandidate> {
         self.pass_ids
             .windows(2)
@@ -4092,11 +4165,41 @@ impl RenderPlan {
             .collect()
     }
 
+    fn register_fused_shader(&mut self, operations: &[PointwiseOperation]) -> ShaderId {
+        if let Some((shader, _)) = self
+            .fused_operations
+            .iter()
+            .find(|(_, ops)| ops == operations)
+        {
+            return shader.clone();
+        }
+        let name = fused_shader_name(operations);
+        let mut shader = ShaderId::new(name.clone());
+        let mut suffix = 0;
+        while self.shader_source(&shader).is_some()
+            || self.passes.iter().any(|pass| match pass {
+                Pass::MixedCompute(compute) => compute.shader == shader,
+                Pass::BufferCompute(compute) => compute.shader == shader,
+                Pass::IndirectBufferCompute(compute) => compute.shader == shader,
+                _ => pass_shader(pass) == Some(&shader),
+            })
+        {
+            suffix += 1;
+            shader = ShaderId::new(format!("{name}.{suffix}"));
+        }
+        self.shader_sources
+            .push((shader.clone(), generate_fused_wgsl(operations)));
+        self.fused_operations
+            .push((shader.clone(), operations.to_vec()));
+        shader
+    }
+
     /// Fuses compatible adjacent semantic pointwise operations when it is safe to do so.
     ///
     /// This is an executable optimization: the returned plan contains a generated WGSL module,
     /// one dispatch instead of two, and no dependency on the intermediate texture contents.
-    /// Unknown shaders and custom WGSL remain barriers by design.
+    /// Each operation retains the rounding and clipping of its original RGBA8 output.
+    /// Register custom shaders with explicit pointwise semantics to opt in.
     pub fn fuse_pointwise(&mut self) -> FusionReport {
         let explanation = self.explain_pointwise_fusion();
         let passes_before = self.passes.len();
@@ -4110,6 +4213,12 @@ impl RenderPlan {
                     .validate_pointwise_fusion(self.pass_ids[end - 1], self.pass_ids[end])
                     .is_ok()
             {
+                if let (Pass::Compute(first), Pass::Compute(last)) =
+                    (&self.passes[index], &self.passes[end])
+                    && first.reads[0] == last.writes[0]
+                {
+                    break;
+                }
                 end += 1;
             }
             if end == index + 1 {
@@ -4128,11 +4237,7 @@ impl RenderPlan {
                         .operation
                 })
                 .collect::<Vec<_>>();
-            let shader = ShaderId::new(fused_shader_name(&operations));
-            if !self.shader_sources.iter().any(|(id, _)| id == &shader) {
-                self.shader_sources
-                    .push((shader.clone(), generate_fused_wgsl(&operations)));
-            }
+            let shader = self.register_fused_shader(&operations);
             let mut parameters = Vec::new();
             let mut labels = Vec::new();
             for pass in &passes {
@@ -4152,7 +4257,7 @@ impl RenderPlan {
             };
             self.passes[index] = Pass::Compute(ComputePass {
                 label: labels.join(" + "),
-                shader: shader.clone(),
+                shader,
                 reads: first.reads.clone(),
                 writes: last.writes.clone(),
                 workgroups: first.workgroups,
@@ -4172,12 +4277,8 @@ impl RenderPlan {
             }
             self.passes.drain(index + 1..end);
             self.pass_ids.drain(index + 1..end);
-            self.fused_operations
-                .retain(|(existing, _)| existing != &shader);
-            self.fused_operations.push((shader, operations.clone()));
             fused_passes += 1;
             fused_operations += operations.len();
-            let _ = pass_ids;
             index += 1;
         }
         self.refresh_pass_steps();
@@ -4437,6 +4538,9 @@ impl RenderPlan {
             }
         }
 
+        self.selected_textures = live_textures.iter().copied().collect();
+        self.selected_textures
+            .sort_unstable_by_key(|texture| texture.index());
         live_buffers.extend(forced_runtime_conditions.iter().copied());
 
         let mut keep_pass_ids = HashSet::new();
@@ -5035,6 +5139,7 @@ impl RenderPlan {
         self.shader_sources.hash(&mut hasher);
         self.pointwise_semantics.hash(&mut hasher);
         self.fused_operations.hash(&mut hasher);
+        self.selected_textures.hash(&mut hasher);
         self.history_textures.hash(&mut hasher);
         hasher.finish()
     }
@@ -5060,23 +5165,6 @@ fn allocation_resource_order(resource: AllocationResource) -> (u8, u32) {
         AllocationResource::Texture(texture) => (0, texture.index()),
         AllocationResource::Buffer(buffer) => (1, buffer.index()),
     }
-}
-
-fn is_pure_pointwise_shader(shader: &str) -> bool {
-    matches!(
-        shader,
-        "motionforge.levels"
-            | "motionforge.exposure"
-            | "motionforge.brightness-contrast"
-            | "motionforge.gamma"
-            | "motionforge.white-balance"
-            | "motionforge.lift-gamma-gain"
-            | "motionforge.saturation"
-            | "motionforge.vibrance"
-            | "motionforge.hue-rotate"
-            | "motionforge.color-grade"
-            | "motionforge.deflicker"
-    )
 }
 
 fn pass_shader(pass: &Pass) -> Option<&ShaderId> {
@@ -5105,22 +5193,31 @@ fn pass_parameter_len(pass: &Pass) -> usize {
     }
 }
 
-fn default_pointwise_semantics(shader: &ShaderId) -> Option<PointwiseSemantics> {
-    if !is_pure_pointwise_shader(shader.as_str()) {
-        return None;
+fn supports_pointwise_kernel(resources: [&TextureResource; 3]) -> bool {
+    let desc = resources[0].desc;
+    let layout = TextureDesc::rgba8_2d(desc.extent.width, desc.extent.height, desc.usage);
+    if resources
+        .iter()
+        .any(|texture| !layout.has_same_layout(texture.desc))
+    {
+        return false;
     }
+    let mut images = resources
+        .iter()
+        .filter_map(|texture| texture.image.as_ref());
+    let Some(first) = images.next() else {
+        return true;
+    };
+    images.all(|image| {
+        image.kind == first.kind && image.color == first.color && image.channels == first.channels
+    })
+}
+
+fn default_pointwise_semantics(shader: &ShaderId) -> Option<PointwiseSemantics> {
     let operation = match shader.as_str() {
         "motionforge.levels" => PointwiseOperation::Levels,
         "motionforge.exposure" => PointwiseOperation::Exposure,
-        "motionforge.brightness-contrast" => PointwiseOperation::Exposure,
         "motionforge.gamma" => PointwiseOperation::Gamma,
-        "motionforge.white-balance" => PointwiseOperation::ColorMatrix,
-        "motionforge.lift-gamma-gain" => PointwiseOperation::Levels,
-        "motionforge.saturation" => PointwiseOperation::ColorMatrix,
-        "motionforge.vibrance" => PointwiseOperation::ColorMatrix,
-        "motionforge.hue-rotate" => PointwiseOperation::ColorMatrix,
-        "motionforge.color-grade" => PointwiseOperation::ColorMatrix,
-        "motionforge.deflicker" => PointwiseOperation::Exposure,
         _ => return None,
     };
     Some(PointwiseSemantics::for_operation(operation))
@@ -5167,6 +5264,9 @@ fn generate_fused_wgsl(operations: &[PointwiseOperation]) -> String {
     let mut expressions = Vec::new();
     let mut parameter_offset = 0;
     for operation in operations {
+        if parameter_offset != 0 {
+            expressions.push("value = unpack4x8unorm(pack4x8unorm(value));".to_owned());
+        }
         expressions.push(operation.wgsl_expression(parameter_offset));
         parameter_offset += operation.parameter_size();
     }
@@ -5198,7 +5298,8 @@ fn main(@builtin(global_invocation_id) id: vec3<u32>) {
     if (id.x >= size.x || id.y >= size.y) { return; }
     let pixel = textureLoad(input_texture, vec2<i32>(id.xy), 0);
     let exposed = max(pixel.rgb * pow(2.0, params.exposure.x), vec3<f32>(0.0));
-    let corrected = pow(exposed, vec3<f32>(1.0 / params.gamma.x));
+    let stored = unpack4x8unorm(pack4x8unorm(vec4<f32>(exposed, pixel.a)));
+    let corrected = pow(stored.rgb, vec3<f32>(1.0 / params.gamma.x));
     textureStore(output_texture, vec2<i32>(id.xy), vec4<f32>(corrected, pixel.a));
 }
 "#;
@@ -5349,14 +5450,14 @@ pub enum PointwiseFusionError {
         /// Pixel format associated with the second pass.
         second_format: PixelFormat,
     },
-    /// The first pass output is not the second pass input.
+    /// The pair lacks a private intermediate or requires an unsupported texture layout.
     ResourceMismatch {
         /// First pass identifier in the comparison.
         first: PassId,
         /// Second pass identifier in the comparison.
         second: PassId,
     },
-    /// The adjacent passes dispatch different workgroup shapes.
+    /// The workgroup shapes differ or cannot cover the target with the generated kernel.
     WorkgroupMismatch {
         /// First pass identifier in the comparison.
         first: PassId,
@@ -5421,11 +5522,11 @@ impl fmt::Display for PointwiseFusionError {
             ),
             Self::ResourceMismatch { first, second } => write!(
                 formatter,
-                "fusion passes {first:?} and {second:?} do not share one intermediate texture"
+                "fusion passes {first:?} and {second:?} require a private intermediate and compatible RGBA8 textures"
             ),
             Self::WorkgroupMismatch { first, second } => write!(
                 formatter,
-                "fusion passes {first:?} and {second:?} use different workgroup shapes"
+                "fusion passes {first:?} and {second:?} require matching workgroups covering the target"
             ),
             Self::ParameterLength {
                 pass,
@@ -8022,6 +8123,7 @@ impl RenderGraph {
             shader_sources: self.shader_sources,
             pointwise_semantics: self.pointwise_semantics,
             fused_operations: Vec::new(),
+            selected_textures: Vec::new(),
             history_textures: self.history_textures,
             runtime_repeat_regions: self.runtime_repeat_regions,
         })

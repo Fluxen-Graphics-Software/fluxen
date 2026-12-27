@@ -32,8 +32,8 @@ run: ## Run the CLI (make run ARGS="input.mp4 -o out.mp4")
 test: ## Run workspace tests; executable examples are verified by examples-quality
 	$(PYTHON) scripts/run_with_timeout.py --timeout-seconds $(TEST_TIMEOUT_SECONDS) -- $(CARGO) test --workspace --all-targets --exclude fluxen-examples
 
-test-gpu-required: ## Run wgpu tests with an adapter required
-	MOTIONFORGE_REQUIRE_GPU=1 $(PYTHON) scripts/run_with_timeout.py --timeout-seconds $(TEST_TIMEOUT_SECONDS) -- $(CARGO) test -p fluxen-wgpu --all-targets
+test-gpu-required: ## Run wgpu and facade tests with an adapter required
+	MOTIONFORGE_REQUIRE_GPU=1 $(PYTHON) scripts/run_with_timeout.py --timeout-seconds $(TEST_TIMEOUT_SECONDS) -- $(CARGO) test -p fluxen-wgpu -p fluxen --all-targets -- --test-threads=1
 
 test-workflow-tools: ## Run bounded workflow helper tests
 	$(BOUNDED_COMMAND) $(PYTHON) -m unittest discover -s tests/scripts -p 'test_*.py'
@@ -88,7 +88,7 @@ examples-quality: ## Run every example and verify effect-specific pixel behavior
 	MFORGE_BIN=target/debug/mforge $(PYTHON) scripts/run_with_timeout.py --timeout-seconds $(EXAMPLE_TIMEOUT_SECONDS) -- $(CARGO) run -p fluxen-examples --bin temporal-graph
 	$(PYTHON) scripts/run_with_timeout.py --timeout-seconds $(EXAMPLE_TIMEOUT_SECONDS) -- $(CARGO) run -p fluxen-examples --bin verify-examples
 
-check-external-consumer: ## Check public facade use from a fresh consumer crate
+check-external-consumer: ## Run the public README example from a fresh consumer crate
 	$(BOUNDED_COMMAND) ./scripts/check-external-consumer.sh
 
 workflow-contract-check: ## Validate a task contract (make workflow-contract-check CONTRACT=.planning/example/general/task.json)

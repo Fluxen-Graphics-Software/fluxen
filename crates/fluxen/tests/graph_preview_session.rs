@@ -105,9 +105,9 @@ fn session_or_skip(
 ) -> Option<GraphSession> {
     match GraphSession::new_for_preview(graph, inputs, "source", request, 1) {
         Ok(session) => Some(session),
-        Err(ProcessingSessionError::Backend(error))
-            if std::env::var("MOTIONFORGE_REQUIRE_GPU").as_deref() != Ok("1") =>
-        {
+        Err(ProcessingSessionError::Backend(
+            error @ fluxen::wgpu::WgpuBackendError::Context(_),
+        )) if std::env::var("MOTIONFORGE_REQUIRE_GPU").as_deref() != Ok("1") => {
             eprintln!("SKIP: selected preview requires a working wgpu backend: {error}");
             None
         }

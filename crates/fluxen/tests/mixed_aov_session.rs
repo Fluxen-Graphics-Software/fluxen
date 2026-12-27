@@ -1,5 +1,8 @@
 #![cfg(feature = "wgpu")]
 
+mod support;
+use support::session_or_skip;
+
 use fluxen::graph::{
     GraphInputs, GraphSessionInput, InputBinding, InputResource, OutputBinding, OutputResource,
     TextureCopyNode,
@@ -109,19 +112,6 @@ fn create_session_without_copy_nodes(
     GraphSession::new_with_inputs(graph, inputs, "half", outputs, 1)
 }
 
-fn session_or_skip(result: Result<GraphSession, ProcessingSessionError>) -> Option<GraphSession> {
-    match result {
-        Ok(session) => Some(session),
-        Err(ProcessingSessionError::Backend(error))
-            if std::env::var("MOTIONFORGE_REQUIRE_GPU").as_deref() != Ok("1") =>
-        {
-            eprintln!("SKIP mixed AOV session: no wgpu adapter: {error}");
-            None
-        }
-        Err(error) => panic!("mixed AOV session setup failed: {error}"),
-    }
-}
-
 fn next_batch(session: &mut GraphSession) -> fluxen::GraphOutputBatch {
     loop {
         if let Some(batch) = session.poll_outputs_completed().unwrap() {
@@ -213,42 +203,55 @@ fn mixed_scalar_submissions_are_fifo_and_bad_later_plane_does_not_poison_retry()
             ],
         )
         .unwrap();
+    let before = session.known_payload_estimate().unwrap();
+    let malformed_float = &attempted_float[..attempted_float.len() - 1];
+    let submit = |session: &mut GraphSession, float: &[u8]| {
+        session.submit_inputs(
+            frame(width, height, 21),
+            &[
+                GraphSessionInput {
+                    name: "half",
+                    pixels: &attempted_half,
+                },
+                GraphSessionInput {
+                    name: "float",
+                    pixels: float,
+                },
+            ],
+        )
+    };
+    assert!(matches!(
+        submit(&mut session, malformed_float),
+        Err(ProcessingSessionError::InputLength { expected, actual })
+            if expected == attempted_float.len() && actual == malformed_float.len()
+    ));
+    assert_eq!(session.pending_len(), 1);
+    assert_eq!(session.known_payload_estimate().unwrap(), before);
     assert_batch(
         &next_batch(&mut session),
         20,
         &retained_half,
         &retained_float,
     );
-
-    let malformed_float = &attempted_float[..attempted_float.len() - 1];
-    assert!(
-        session
-            .submit_inputs(
-                frame(width, height, 21),
-                &[
-                    GraphSessionInput {
-                        name: "half",
-                        pixels: &attempted_half,
-                    },
-                    GraphSessionInput {
-                        name: "float",
-                        pixels: malformed_float,
-                    },
-                ],
-            )
-            .is_err()
-    );
     assert_eq!(session.pending_len(), 0);
+    let before = session.known_payload_estimate().unwrap();
+    assert!(matches!(
+        session.submit(frame(width, height, 21), attempted_half.clone()),
+        Err(ProcessingSessionError::NamedInputMismatch {
+            index: 1,
+            expected: Some(name),
+            actual: None,
+        }) if name == "float"
+    ));
+    assert_eq!(session.pending_len(), 0);
+    assert_eq!(session.known_payload_estimate().unwrap(), before);
 
-    let next_primary = half_payload(pixels, 1);
-    session
-        .submit(frame(width, height, 21), next_primary.clone())
-        .unwrap();
+    submit(&mut session, &attempted_float).unwrap();
     assert_batch(
         &next_batch(&mut session),
         21,
-        &next_primary,
-        &retained_float,
+        &attempted_half,
+        &attempted_float,
     );
 
     let half_1 = half_payload(pixels, 0);

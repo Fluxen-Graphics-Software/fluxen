@@ -135,9 +135,9 @@ fn next_batch(session: &mut GraphSession) -> fluxen::GraphOutputBatch {
 fn session_or_skip<T>(result: Result<T, ProcessingSessionError>, test: &str) -> Option<T> {
     match result {
         Ok(value) => Some(value),
-        Err(ProcessingSessionError::Backend(error))
-            if std::env::var("MOTIONFORGE_REQUIRE_GPU").as_deref() != Ok("1") =>
-        {
+        Err(ProcessingSessionError::Backend(
+            error @ fluxen::wgpu::WgpuBackendError::Context(_),
+        )) if std::env::var("MOTIONFORGE_REQUIRE_GPU").as_deref() != Ok("1") => {
             eprintln!("SKIP {test}: no wgpu adapter: {error}");
             None
         }
@@ -613,9 +613,9 @@ fn legacy_single_input_submit_wrapper_uses_stable_internal_input_name() {
     graph.add_upload(input, vec![0, 0, 0, 255]).unwrap();
     let mut session = match GraphSession::new(graph, input, output, 1) {
         Ok(session) => session,
-        Err(ProcessingSessionError::Backend(error))
-            if std::env::var("MOTIONFORGE_REQUIRE_GPU").as_deref() != Ok("1") =>
-        {
+        Err(ProcessingSessionError::Backend(
+            error @ fluxen::wgpu::WgpuBackendError::Context(_),
+        )) if std::env::var("MOTIONFORGE_REQUIRE_GPU").as_deref() != Ok("1") => {
             eprintln!("SKIP legacy single-input session: no wgpu adapter: {error}");
             return;
         }

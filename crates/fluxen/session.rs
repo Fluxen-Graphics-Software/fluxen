@@ -86,7 +86,7 @@ pub enum TemporalConfigurationError {
     CapacityMustBeOne,
     /// Exactly one history texture is required.
     HistoryCountMustBeOne,
-    /// History, input, and output descriptors must match exactly.
+    /// History, input and output textures must share a pixel layout. Usage flags may differ.
     HistoryDescriptorMismatch,
     /// Lookahead, latency, or a history window other than one is unsupported.
     RequirementsExceedBoundedMode,
@@ -997,6 +997,15 @@ impl fmt::Display for ProcessingSessionError {
 impl Error for ProcessingSessionError {
     fn source(&self) -> Option<&(dyn Error + 'static)> {
         match self {
+            Self::Backend(error) => Some(error),
+            Self::Graph(error) => Some(error),
+            Self::PayloadEstimate(error) => Some(error),
+            Self::TensorConversion(error) => Some(error),
+            Self::Effect(error) => Some(error),
+            Self::Temporal(error) => Some(error),
+            Self::Frame(error) => Some(error),
+            Self::BufferRange(error) => Some(error),
+            Self::OutputBinding(error) => Some(error),
             Self::ObjectMarkerPaged(error) => Some(error.as_ref()),
             Self::GraphParameter(error) => Some(error),
             Self::OutputReadbackRegion(error) => Some(error),
@@ -1137,6 +1146,57 @@ impl GraphSession {
             });
         }
         Ok(())
+    }
+
+    fn require_idle(&self) -> Result<(), ProcessingSessionError> {
+        let pending = self.pending_len();
+        if pending != 0 {
+            return Err(ProcessingSessionError::SessionBusy { pending });
+        }
+        Ok(())
+    }
+
+    fn require_single_input(&self) -> Result<(), ProcessingSessionError> {
+        if let Some((index, (name, _))) = self
+            .dynamic_inputs
+            .iter()
+            .enumerate()
+            .find(|(_, (_, texture))| *texture != self.compiled_plan.input)
+        {
+            return Err(ProcessingSessionError::NamedInputMismatch {
+                index,
+                expected: Some(name.clone()),
+                actual: None,
+            });
+        }
+        Ok(())
+    }
+
+    fn require_texture_readback(&self) -> Result<(), ProcessingSessionError> {
+        self.require_standard_executor()?;
+        if !self.output_readback_regions.is_empty() {
+            return Err(ProcessingSessionError::UnsupportedCapability {
+                capability: SessionCapability::SelectableOutputs,
+            });
+        }
+        if self.buffer_output.is_some()
+            || !self
+                .output_bindings
+                .bindings()
+                .iter()
+                .any(|binding| matches!(binding.resource, OutputResource::Texture(_)))
+        {
+            return Err(ProcessingSessionError::UnsupportedCapability {
+                capability: SessionCapability::BufferReadback,
+            });
+        }
+        Ok(())
+    }
+
+    fn require_synchronous_texture(&self) -> Result<(), ProcessingSessionError> {
+        self.require_texture_readback()?;
+        self.require_idle()?;
+        self.require_single_input()
     }
 
     fn executor(&self) -> &Executor<WgpuBackend> {
@@ -2405,7 +2465,7 @@ impl GraphSession {
             .find(|resource| resource.id == output)
             .expect("output resource exists")
             .desc;
-        if history != input_desc || history != output_desc {
+        if !history.has_same_layout(input_desc) || !history.has_same_layout(output_desc) {
             return Err(ProcessingSessionError::TemporalConfiguration {
                 reason: TemporalConfigurationError::HistoryDescriptorMismatch,
             });
@@ -4219,6 +4279,9 @@ impl GraphSession {
     }
 
     /// Compiles a neutral graph for the selected input and output resources.
+    ///
+    /// Declare an upload for the input with [`RenderGraph::add_upload`] before construction.
+    /// Its bytes are replaced by each submitted frame. Pass the unfinished graph directly.
     pub fn new(
         graph: RenderGraph,
         input: fluxen_gpu::TextureId,
@@ -5161,6 +5224,7 @@ impl GraphSession {
         pixels: Vec<u8>,
         parameters: GraphParameterSnapshot,
     ) -> Result<(), ProcessingSessionError> {
+        self.require_single_input()?;
         let input_bytes = Self::checked_capacity_bytes(pixels.len())?;
         self.submit_output_batch(descriptor, pixels, parameters, input_bytes)
     }
@@ -6444,6 +6508,7 @@ impl GraphSession {
     }
 
     /// Processes one texture input and waits for its typed buffer output.
+    /// Drain earlier submissions before calling this synchronous method.
     pub fn process_buffer(
         &mut self,
         descriptor: FrameDesc,
@@ -6454,6 +6519,8 @@ impl GraphSession {
                 capability: SessionCapability::BufferReadback,
             });
         }
+        self.require_standard_executor()?;
+        self.require_idle()?;
         self.submit_buffer(descriptor, pixels)?;
         loop {
             if let Some(output) = self.poll_buffer_completed()? {
@@ -6557,6 +6624,7 @@ impl GraphSession {
                 capability: SessionCapability::ExternalExecution,
             });
         }
+        self.require_single_input()?;
         self.check_known_payload_budget_for_input(pixels.len(), false)?;
         let mut buffer = self.acquire_input_buffer(pixels.len());
         if let Err(error) = self.check_known_payload_budget_for_input(buffer.capacity(), false) {
@@ -6765,6 +6833,7 @@ impl GraphSession {
     }
 
     /// Submits one frame without waiting for GPU completion.
+    /// Sessions with multiple named inputs require [`Self::submit_inputs`] for every frame.
     pub fn submit(
         &mut self,
         descriptor: FrameDesc,
@@ -6886,19 +6955,11 @@ impl GraphSession {
     }
 
     /// Polls the oldest frame and returns it after GPU completion and readback.
+    /// Use [`Self::poll_outputs_completed`] for buffer-only or region outputs.
+    /// An incompatible readback request leaves the pending batch in place.
     pub fn poll_completed(&mut self) -> Result<Option<ProcessedFrame>, ProcessingSessionError> {
-        self.require_standard_executor()?;
-        if self.temporal.is_none() && !self.output_readback_regions.is_empty() {
-            return Err(ProcessingSessionError::UnsupportedCapability {
-                capability: SessionCapability::SelectableOutputs,
-            });
-        }
+        self.require_texture_readback()?;
         if self.temporal.is_none() {
-            if self.buffer_output.is_some() {
-                return Err(ProcessingSessionError::UnsupportedCapability {
-                    capability: SessionCapability::BufferReadback,
-                });
-            }
             let Some(batch) = self.poll_outputs_completed()? else {
                 return Ok(None);
             };
@@ -6911,7 +6972,9 @@ impl GraphSession {
                     GraphOutputValue::TextureRegion { .. } => None,
                     GraphOutputValue::Buffer(_) => None,
                 })
-                .expect("texture session has a texture output");
+                .ok_or(ProcessingSessionError::UnsupportedCapability {
+                    capability: SessionCapability::BufferReadback,
+                })?;
             return Ok(Some(ProcessedFrame {
                 descriptor: FrameDesc {
                     image: output_descriptor,
@@ -6920,11 +6983,6 @@ impl GraphSession {
                 pixels: output,
                 temporal: None,
             }));
-        }
-        if self.buffer_output.is_some() {
-            return Err(ProcessingSessionError::UnsupportedCapability {
-                capability: SessionCapability::BufferReadback,
-            });
         }
         let Some(front) = self.pending.front_mut() else {
             return Ok(None);
@@ -6972,12 +7030,15 @@ impl GraphSession {
         }))
     }
 
-    /// Processes one frame synchronously through the graph session.
+    /// Processes one frame synchronously through an idle graph session.
+    ///
+    /// Drain earlier submissions first. Pending results remain queued on a busy error.
     pub fn process(
         &mut self,
         descriptor: FrameDesc,
         pixels: Vec<u8>,
     ) -> Result<ProcessedFrame, ProcessingSessionError> {
+        self.require_synchronous_texture()?;
         self.submit(descriptor, pixels)?;
         loop {
             if let Some(frame) = self.poll_completed()? {
@@ -7100,43 +7161,69 @@ impl GraphSession {
         ))
     }
 
+    fn processed_to_frame(
+        &self,
+        processed: ProcessedFrame,
+    ) -> Result<Frame, ProcessingSessionError> {
+        let descriptor = processed.descriptor;
+        let color = self
+            .compiled_plan
+            .plan
+            .textures()
+            .iter()
+            .find(|texture| texture.id == self.compiled_plan.output)
+            .and_then(|texture| texture.image.as_ref())
+            .map_or(descriptor.color, |image| image.color);
+        let image = ImageBuffer::from_raw(
+            descriptor.image.extent.width,
+            descriptor.image.extent.height,
+            descriptor.image.format,
+            processed.pixels,
+            color,
+        )
+        .map_err(|error| ProcessingSessionError::Frame(FrameError::Image(error)))?;
+        Frame::new(image, descriptor.index, descriptor.timestamp)
+            .map_err(ProcessingSessionError::Frame)
+    }
     /// Processes an owned frame while preserving its index and presentation timestamp.
+    ///
+    /// The output uses the selected image's declared color metadata when available.
+    /// A plain texture inherits the submitted color metadata. Pending work yields
+    /// [`ProcessingSessionError::SessionBusy`] before submission.
     pub fn process_frame(&mut self, frame: Frame) -> Result<Frame, ProcessingSessionError> {
-        self.submit(frame.descriptor(), frame.image.pixels)?;
-        loop {
-            if let Some(processed) = self.poll_completed()? {
-                return processed_to_frame(processed);
-            }
-            std::thread::yield_now();
-        }
+        let processed = self.process(frame.descriptor(), frame.image.pixels)?;
+        self.processed_to_frame(processed)
     }
 
     /// Processes a finite frame batch with bounded in-flight GPU work and ordered results.
+    /// A busy session returns an error before advancing the input iterator.
     pub fn process_frames<I>(&mut self, frames: I) -> Result<Vec<Frame>, ProcessingSessionError>
     where
         I: IntoIterator<Item = Frame>,
     {
+        self.require_synchronous_texture()?;
         let mut outputs = Vec::new();
         for frame in frames {
             while self.pending_len() >= self.capacity {
                 if let Some(processed) = self.poll_completed()? {
-                    outputs.push(processed_to_frame(processed)?);
+                    outputs.push(self.processed_to_frame(processed)?);
                 } else {
                     std::thread::yield_now();
                 }
             }
             self.submit(frame.descriptor(), frame.image.pixels)?;
             if let Some(processed) = self.poll_completed()? {
-                outputs.push(processed_to_frame(processed)?);
+                outputs.push(self.processed_to_frame(processed)?);
             }
         }
         for processed in self.finish()? {
-            outputs.push(processed_to_frame(processed)?);
+            outputs.push(self.processed_to_frame(processed)?);
         }
         Ok(outputs)
     }
 
     /// Processes frames incrementally and forwards completed results to a caller-owned sink.
+    /// A busy session returns an error before advancing the iterator or invoking the sink.
     pub fn process_stream<I, F>(
         &mut self,
         frames: I,
@@ -7146,21 +7233,22 @@ impl GraphSession {
         I: IntoIterator<Item = Frame>,
         F: FnMut(Frame) -> Result<(), ProcessingSessionError>,
     {
+        self.require_synchronous_texture()?;
         for frame in frames {
             while self.pending_len() >= self.capacity {
                 if let Some(processed) = self.poll_completed()? {
-                    sink(processed_to_frame(processed)?)?;
+                    sink(self.processed_to_frame(processed)?)?;
                 } else {
                     std::thread::yield_now();
                 }
             }
             self.submit(frame.descriptor(), frame.image.pixels)?;
             if let Some(processed) = self.poll_completed()? {
-                sink(processed_to_frame(processed)?)?;
+                sink(self.processed_to_frame(processed)?)?;
             }
         }
         for processed in self.finish()? {
-            sink(processed_to_frame(processed)?)?;
+            sink(self.processed_to_frame(processed)?)?;
         }
         Ok(())
     }
@@ -7184,11 +7272,7 @@ impl GraphSession {
 
     /// Drains all in-flight frames in submission order.
     pub fn finish(&mut self) -> Result<Vec<ProcessedFrame>, ProcessingSessionError> {
-        if self.buffer_output.is_some() {
-            return Err(ProcessingSessionError::UnsupportedCapability {
-                capability: SessionCapability::BufferReadback,
-            });
-        }
+        self.require_texture_readback()?;
         let mut completed = Vec::with_capacity(self.pending_len());
         while self.pending_len() != 0 {
             if let Some(frame) = self.poll_completed()? {
@@ -7281,19 +7365,6 @@ fn map_legacy_output_binding_error(error: ProcessingSessionError) -> ProcessingS
         }) => ProcessingSessionError::Graph(GraphError::OutputNotProduced { texture }),
         error => error,
     }
-}
-
-fn processed_to_frame(processed: ProcessedFrame) -> Result<Frame, ProcessingSessionError> {
-    let descriptor = processed.descriptor;
-    let image = ImageBuffer::from_raw(
-        descriptor.image.extent.width,
-        descriptor.image.extent.height,
-        descriptor.image.format,
-        processed.pixels,
-        descriptor.color,
-    )
-    .map_err(|error| ProcessingSessionError::Frame(FrameError::Image(error)))?;
-    Frame::new(image, descriptor.index, descriptor.timestamp).map_err(ProcessingSessionError::Frame)
 }
 
 #[cfg(test)]

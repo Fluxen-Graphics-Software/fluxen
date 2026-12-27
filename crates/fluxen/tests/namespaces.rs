@@ -13,6 +13,39 @@ use fluxen::prelude::{
 use fluxen::testing::{TraceBackend, TraceEvent};
 
 #[test]
+fn graph_contracts_share_identity_with_the_existing_facade_exports() {
+    use std::any::TypeId;
+    assert_eq!(
+        TypeId::of::<fluxen::graph::BackendCapabilities>(),
+        TypeId::of::<fluxen::BackendCapabilities>()
+    );
+    assert_eq!(
+        TypeId::of::<fluxen::graph::BufferId>(),
+        TypeId::of::<fluxen::BufferId>()
+    );
+}
+
+#[cfg(feature = "wgpu")]
+#[test]
+fn graph_sessions_and_wrapped_errors_are_available_under_graph() {
+    use fluxen::graph::{GraphError, GraphOutputBatch, GraphSession, ProcessingSessionError};
+    use std::{any::TypeId, error::Error};
+    assert_eq!(
+        TypeId::of::<GraphSession>(),
+        TypeId::of::<fluxen::GraphSession>()
+    );
+    assert_eq!(
+        TypeId::of::<GraphOutputBatch>(),
+        TypeId::of::<fluxen::GraphOutputBatch>()
+    );
+    let error = ProcessingSessionError::from(GraphError::EmptyOutputSelection);
+    assert!(matches!(
+        error.source().and_then(|e| e.downcast_ref::<GraphError>()),
+        Some(GraphError::EmptyOutputSelection)
+    ));
+}
+
+#[test]
 fn canonical_namespaces_build_and_execute_a_pipeline() {
     let blur = GaussianBlur::new(1, 1.0).unwrap();
     let mut graph = RenderGraph::new();
@@ -56,6 +89,7 @@ fn shader_sources_have_a_dedicated_advanced_path() {
     assert!(fluxen::algorithms::shaders::CURVES_WGSL.contains("@compute"));
 }
 
+#[cfg(feature = "ffmpeg")]
 #[test]
 fn io_namespace_exposes_a_typed_single_png_output() {
     let output = fluxen::io::Output::Image {

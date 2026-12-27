@@ -757,26 +757,33 @@ impl TemporalScheduler {
     }
 
     /// Classifies a frame and selects the host action required by the temporal contract.
+    ///
+    /// Rejected frames leave the timeline and generation unchanged so the caller can retry.
     pub fn observe(
         &mut self,
         frame: FrameDesc,
     ) -> Result<TemporalFrameAction, TemporalScheduleError> {
-        let continuity = self.timeline.observe(frame);
-        match continuity {
-            FrameContinuity::Start => Ok(TemporalFrameAction::Start),
-            FrameContinuity::Continuous => Ok(TemporalFrameAction::Continue),
+        let mut next = self.timeline;
+        let continuity = next.observe(frame);
+        let action = match continuity {
+            FrameContinuity::Start => TemporalFrameAction::Start,
+            FrameContinuity::Continuous => TemporalFrameAction::Continue,
             FrameContinuity::Discontinuity { .. } => match self.requirements.discontinuity {
                 DiscontinuityPolicy::ResetHistory => {
-                    self.timeline.reset();
-                    self.timeline.observe(frame);
-                    Ok(TemporalFrameAction::ResetHistory)
+                    next.reset();
+                    next.observe(frame);
+                    TemporalFrameAction::ResetHistory
                 }
-                DiscontinuityPolicy::HoldLast => Ok(TemporalFrameAction::HoldHistory),
-                DiscontinuityPolicy::Reject => Err(TemporalScheduleError {
-                    discontinuity: continuity,
-                }),
+                DiscontinuityPolicy::HoldLast => TemporalFrameAction::HoldHistory,
+                DiscontinuityPolicy::Reject => {
+                    return Err(TemporalScheduleError {
+                        discontinuity: continuity,
+                    });
+                }
             },
-        }
+        };
+        self.timeline = next;
+        Ok(action)
     }
 
     /// Resets the timeline and starts a new independent stream generation.
@@ -991,6 +998,16 @@ pub struct TextureDesc {
 }
 
 impl TextureDesc {
+    /// Checks that two textures have the same dimensions, format, mip count and layers.
+    ///
+    /// Callers must validate the usage flags for each resource's role separately.
+    pub fn has_same_layout(self, other: Self) -> bool {
+        Self {
+            usage: other.usage,
+            ..self
+        } == other
+    }
+
     /// Creates a conventional 2D texture descriptor with one mip and one layer.
     pub const fn rgba8_2d(width: u32, height: u32, usage: TextureUsage) -> Self {
         Self {

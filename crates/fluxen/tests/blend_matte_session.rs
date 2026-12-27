@@ -139,9 +139,9 @@ fn differently_sized_dynamic_matte_can_be_shuffled_before_blend() {
     let output_id = fixture.output;
     let mut session = match fixture.session(false) {
         Ok(session) => session,
-        Err(ProcessingSessionError::Backend(error))
-            if std::env::var("MOTIONFORGE_REQUIRE_GPU").as_deref() != Ok("1") =>
-        {
+        Err(ProcessingSessionError::Backend(
+            error @ fluxen::wgpu::WgpuBackendError::Context(_),
+        )) if std::env::var("MOTIONFORGE_REQUIRE_GPU").as_deref() != Ok("1") => {
             eprintln!("SKIP: no runtime adapter for the dynamic gray matte: {error}");
             return;
         }

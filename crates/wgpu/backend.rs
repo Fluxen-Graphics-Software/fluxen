@@ -1094,7 +1094,7 @@ impl WgpuBackend {
             .get(&source)
             .copied()
             .ok_or(WgpuBackendError::UnknownTexture { texture: source })?;
-        if source_desc != history.descriptor {
+        if !source_desc.has_same_layout(history.descriptor) {
             return Err(WgpuBackendError::HistoryDescriptorMismatch {
                 expected: history.descriptor,
                 actual: source_desc,
@@ -3334,9 +3334,10 @@ impl Backend for WgpuBackend {
                                 .filter(|seed| seed.source == *texture)
                             {
                                 let desc = plan_texture(plan, *texture)?.desc;
-                                if desc != plan_texture(plan, seed.history_texture)?.desc {
+                                let history_desc = plan_texture(plan, seed.history_texture)?.desc;
+                                if !desc.has_same_layout(history_desc) {
                                     return Err(WgpuBackendError::HistoryDescriptorMismatch {
-                                        expected: plan_texture(plan, seed.history_texture)?.desc,
+                                        expected: history_desc,
                                         actual: desc,
                                     });
                                 }

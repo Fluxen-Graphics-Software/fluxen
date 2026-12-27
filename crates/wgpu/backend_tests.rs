@@ -44,17 +44,26 @@ fn active_graph_buffer_count(backend: &WgpuBackend) -> usize {
         .sum()
 }
 
+fn test_backend() -> Option<WgpuBackend> {
+    match WgpuBackend::new() {
+        Ok(backend) => Some(backend),
+        Err(error @ WgpuBackendError::Context(_))
+            if std::env::var("MOTIONFORGE_REQUIRE_GPU").as_deref() != Ok("1") =>
+        {
+            eprintln!(
+                "skipping {} without an adapter: {error}",
+                std::thread::current().name().unwrap_or("GPU test")
+            );
+            None
+        }
+        Err(error) => panic!("GPU backend setup failed: {error}"),
+    }
+}
+
 #[test]
 fn direct_texture_readback_uses_backend_owned_copy_source_usage() {
-    let mut backend = match WgpuBackend::new() {
-        Ok(backend) => backend,
-        Err(error) if std::env::var("MOTIONFORGE_REQUIRE_GPU").as_deref() == Ok("1") => {
-            panic!("MOTIONFORGE_REQUIRE_GPU=1 requires wgpu: {error}");
-        }
-        Err(error) => {
-            eprintln!("skipping direct readback backend capability: {error}");
-            return;
-        }
+    let Some(mut backend) = test_backend() else {
+        return;
     };
     let descriptor = TextureDesc::rgba8_2d(1, 1, TextureUsage::SAMPLED | TextureUsage::COPY_DST);
     let mut graph = RenderGraph::new();
@@ -87,15 +96,8 @@ fn direct_texture_readback_uses_backend_owned_copy_source_usage() {
 
 #[test]
 fn regional_texture_readback_returns_tightly_packed_non_origin_pixels() {
-    let mut backend = match WgpuBackend::new() {
-        Ok(backend) => backend,
-        Err(error) if std::env::var("MOTIONFORGE_REQUIRE_GPU").as_deref() == Ok("1") => {
-            panic!("MOTIONFORGE_REQUIRE_GPU=1 requires wgpu: {error}");
-        }
-        Err(error) => {
-            eprintln!("skipping regional texture readback: {error}");
-            return;
-        }
+    let Some(mut backend) = test_backend() else {
+        return;
     };
     let descriptor = TextureDesc::rgba8_2d(17, 13, TextureUsage::SAMPLED | TextureUsage::COPY_DST);
     let pixels = (0..13_u8)
@@ -198,15 +200,8 @@ fn regional_texture_readback_returns_tightly_packed_non_origin_pixels() {
 
 #[test]
 fn frame_parameter_updates_change_uniform_values_without_rebuilding_pipeline() {
-    let mut backend = match WgpuBackend::new() {
-        Ok(backend) => backend,
-        Err(error) if std::env::var("MOTIONFORGE_REQUIRE_GPU").as_deref() == Ok("1") => {
-            panic!("MOTIONFORGE_REQUIRE_GPU=1 requires wgpu: {error}");
-        }
-        Err(error) => {
-            eprintln!("SKIP frame parameter backend test: no wgpu adapter: {error}");
-            return;
-        }
+    let Some(mut backend) = test_backend() else {
+        return;
     };
     let adapter_info = backend.context.adapter().get_info();
     eprintln!(
@@ -321,12 +316,8 @@ use std::process::Command;
 
 #[test]
 fn executes_graph_storage_buffer_pass_and_reads_back_in_one_submission() {
-    let mut backend = match WgpuBackend::new() {
-        Ok(backend) => backend,
-        Err(error) => {
-            eprintln!("skipping graph storage execution validation: {error}");
-            return;
-        }
+    let Some(mut backend) = test_backend() else {
+        return;
     };
     let input = (0_u32..37).collect::<Vec<_>>();
     let mut graph = RenderGraph::new();
@@ -442,15 +433,8 @@ fn main(@builtin(global_invocation_id) id: vec3<u32>) {
 
 #[test]
 fn executes_gpu_generated_indirect_dispatch_and_reads_partial_workgroup_output() {
-    let mut backend = match WgpuBackend::new() {
-        Ok(backend) => backend,
-        Err(error) => {
-            if std::env::var("MOTIONFORGE_REQUIRE_GPU").as_deref() == Ok("1") {
-                panic!("MOTIONFORGE_REQUIRE_GPU=1 but wgpu is unavailable: {error}");
-            }
-            eprintln!("skipping indirect dispatch execution validation: {error}");
-            return;
-        }
+    let Some(mut backend) = test_backend() else {
+        return;
     };
     let mut graph = RenderGraph::new();
     let arguments = graph
@@ -554,12 +538,8 @@ fn storage_buffer_descriptor_and_capabilities_are_explicit() {
     assert_eq!(descriptor.size, 148);
     assert!(descriptor.usage.contains(StorageBufferUsage::STORAGE));
 
-    let backend = match WgpuBackend::new() {
-        Ok(backend) => backend,
-        Err(error) => {
-            eprintln!("skipping storage capability validation: {error}");
-            return;
-        }
+    let Some(backend) = test_backend() else {
+        return;
     };
     let capabilities = backend.storage_capabilities();
     assert!(capabilities.supports_storage_buffers);
@@ -568,15 +548,8 @@ fn storage_buffer_descriptor_and_capabilities_are_explicit() {
 
 #[test]
 fn graph_storage_buffer_above_adapter_limit_returns_typed_error() {
-    let mut backend = match WgpuBackend::new() {
-        Ok(backend) => backend,
-        Err(error) => {
-            if std::env::var("MOTIONFORGE_REQUIRE_GPU").as_deref() == Ok("1") {
-                panic!("MOTIONFORGE_REQUIRE_GPU=1 but wgpu is unavailable: {error}");
-            }
-            eprintln!("skipping graph storage limit validation: {error}");
-            return;
-        }
+    let Some(mut backend) = test_backend() else {
+        return;
     };
     let maximum = backend.storage_capabilities().max_storage_buffer_size;
     let size = maximum + 4;
@@ -591,15 +564,8 @@ fn graph_storage_buffer_above_adapter_limit_returns_typed_error() {
 
 #[test]
 fn graph_texture_above_adapter_dimension_limit_returns_typed_error() {
-    let mut backend = match WgpuBackend::new() {
-        Ok(backend) => backend,
-        Err(error) => {
-            if std::env::var("MOTIONFORGE_REQUIRE_GPU").as_deref() == Ok("1") {
-                panic!("MOTIONFORGE_REQUIRE_GPU=1 but wgpu is unavailable: {error}");
-            }
-            eprintln!("skipping graph texture extent validation: {error}");
-            return;
-        }
+    let Some(mut backend) = test_backend() else {
+        return;
     };
     let maximum = backend.context.device().limits().max_texture_dimension_2d;
     let requested = maximum + 1;
@@ -613,15 +579,8 @@ fn graph_texture_above_adapter_dimension_limit_returns_typed_error() {
 
 #[test]
 fn graph_dispatch_above_adapter_limit_fails_before_texture_allocation() {
-    let mut backend = match WgpuBackend::new() {
-        Ok(backend) => backend,
-        Err(error) => {
-            if std::env::var("MOTIONFORGE_REQUIRE_GPU").as_deref() == Ok("1") {
-                panic!("MOTIONFORGE_REQUIRE_GPU=1 but wgpu is unavailable: {error}");
-            }
-            eprintln!("skipping graph dispatch limit validation: {error}");
-            return;
-        }
+    let Some(mut backend) = test_backend() else {
+        return;
     };
     let maximum = backend
         .context
@@ -675,15 +634,8 @@ fn graph_dispatch_above_adapter_limit_fails_before_texture_allocation() {
 
 #[test]
 fn plan_capability_preflight_rejects_adapter_limits_without_resource_side_effects() {
-    let backend = match WgpuBackend::new() {
-        Ok(backend) => backend,
-        Err(error) => {
-            if std::env::var("MOTIONFORGE_REQUIRE_GPU").as_deref() == Ok("1") {
-                panic!("MOTIONFORGE_REQUIRE_GPU=1 but wgpu is unavailable: {error}");
-            }
-            eprintln!("skipping plan capability preflight validation: {error}");
-            return;
-        }
+    let Some(backend) = test_backend() else {
+        return;
     };
     let limits = backend.context.device().limits();
     let small = TextureDesc::rgba8_2d(1, 1, TextureUsage::SAMPLED | TextureUsage::STORAGE);
@@ -729,15 +681,8 @@ fn plan_capability_preflight_rejects_adapter_limits_without_resource_side_effect
 
 #[test]
 fn valid_plan_capability_preflight_passes_without_allocating_or_submitting() {
-    let backend = match WgpuBackend::new() {
-        Ok(backend) => backend,
-        Err(error) => {
-            if std::env::var("MOTIONFORGE_REQUIRE_GPU").as_deref() == Ok("1") {
-                panic!("MOTIONFORGE_REQUIRE_GPU=1 but wgpu is unavailable: {error}");
-            }
-            eprintln!("skipping valid plan capability preflight validation: {error}");
-            return;
-        }
+    let Some(backend) = test_backend() else {
+        return;
     };
     let texture = TextureDesc::rgba8_2d(1, 1, TextureUsage::SAMPLED | TextureUsage::STORAGE);
     let plan = capability_preflight_plan(texture, [1, 1, 1]);
@@ -754,15 +699,8 @@ fn valid_plan_capability_preflight_passes_without_allocating_or_submitting() {
 
 #[test]
 fn graph_texture_descriptor_failure_precedes_every_texture_allocation() {
-    let mut backend = match WgpuBackend::new() {
-        Ok(backend) => backend,
-        Err(error) => {
-            if std::env::var("MOTIONFORGE_REQUIRE_GPU").as_deref() == Ok("1") {
-                panic!("MOTIONFORGE_REQUIRE_GPU=1 but wgpu is unavailable: {error}");
-            }
-            eprintln!("skipping graph texture preflight validation: {error}");
-            return;
-        }
+    let Some(mut backend) = test_backend() else {
+        return;
     };
     let maximum = backend.context.device().limits().max_texture_dimension_2d;
     let small = TextureDesc::rgba8_2d(
@@ -813,15 +751,8 @@ fn graph_texture_descriptor_failure_precedes_every_texture_allocation() {
 
 #[test]
 fn graph_buffer_descriptor_failure_precedes_every_texture_allocation() {
-    let mut backend = match WgpuBackend::new() {
-        Ok(backend) => backend,
-        Err(error) => {
-            if std::env::var("MOTIONFORGE_REQUIRE_GPU").as_deref() == Ok("1") {
-                panic!("MOTIONFORGE_REQUIRE_GPU=1 but wgpu is unavailable: {error}");
-            }
-            eprintln!("skipping graph buffer preflight validation: {error}");
-            return;
-        }
+    let Some(mut backend) = test_backend() else {
+        return;
     };
     let maximum = backend.storage_capabilities().max_storage_buffer_size;
     let texture_desc = TextureDesc::rgba8_2d(
@@ -870,15 +801,8 @@ fn graph_buffer_descriptor_failure_precedes_every_texture_allocation() {
 
 #[test]
 fn graph_storage_binding_count_is_rejected_before_resource_allocation() {
-    let mut backend = match WgpuBackend::new() {
-        Ok(backend) => backend,
-        Err(error) => {
-            if std::env::var("MOTIONFORGE_REQUIRE_GPU").as_deref() == Ok("1") {
-                panic!("MOTIONFORGE_REQUIRE_GPU=1 but wgpu is unavailable: {error}");
-            }
-            eprintln!("skipping graph storage binding preflight validation: {error}");
-            return;
-        }
+    let Some(mut backend) = test_backend() else {
+        return;
     };
     let maximum = backend
         .context
@@ -971,15 +895,8 @@ fn execute_upload_only_plan_and_wait(backend: &mut WgpuBackend) {
 
 #[test]
 fn idle_pool_budget_retains_a_texture_that_fits_exactly() {
-    let mut backend = match WgpuBackend::new() {
-        Ok(backend) => backend,
-        Err(error) => {
-            if std::env::var("MOTIONFORGE_REQUIRE_GPU").as_deref() == Ok("1") {
-                panic!("MOTIONFORGE_REQUIRE_GPU=1 but wgpu is unavailable: {error}");
-            }
-            eprintln!("skipping idle-pool exact-budget validation: {error}");
-            return;
-        }
+    let Some(mut backend) = test_backend() else {
+        return;
     };
     let image = TextureDesc::rgba8_2d(
         1,
@@ -997,15 +914,8 @@ fn idle_pool_budget_retains_a_texture_that_fits_exactly() {
 
 #[test]
 fn idle_pool_budget_drops_a_texture_that_exceeds_the_remaining_bytes() {
-    let mut backend = match WgpuBackend::new() {
-        Ok(backend) => backend,
-        Err(error) => {
-            if std::env::var("MOTIONFORGE_REQUIRE_GPU").as_deref() == Ok("1") {
-                panic!("MOTIONFORGE_REQUIRE_GPU=1 but wgpu is unavailable: {error}");
-            }
-            eprintln!("skipping idle-pool over-budget validation: {error}");
-            return;
-        }
+    let Some(mut backend) = test_backend() else {
+        return;
     };
     let image = TextureDesc::rgba8_2d(1, 1, TextureUsage::SAMPLED | TextureUsage::COPY_DST);
     let texture_bytes = image.byte_size().unwrap() as u64;
@@ -1019,15 +929,8 @@ fn idle_pool_budget_drops_a_texture_that_exceeds_the_remaining_bytes() {
 
 #[test]
 fn lowering_idle_pool_budget_drops_existing_idle_resources() {
-    let mut backend = match WgpuBackend::new() {
-        Ok(backend) => backend,
-        Err(error) => {
-            if std::env::var("MOTIONFORGE_REQUIRE_GPU").as_deref() == Ok("1") {
-                panic!("MOTIONFORGE_REQUIRE_GPU=1 but wgpu is unavailable: {error}");
-            }
-            eprintln!("skipping idle-pool budget reduction validation: {error}");
-            return;
-        }
+    let Some(mut backend) = test_backend() else {
+        return;
     };
     let image = TextureDesc::rgba8_2d(1, 1, TextureUsage::SAMPLED | TextureUsage::COPY_DST);
     let texture_bytes = image.byte_size().unwrap() as u64;
@@ -1050,15 +953,8 @@ fn lowering_idle_pool_budget_drops_existing_idle_resources() {
 
 #[test]
 fn idle_pool_budget_counts_recycled_storage_buffers_and_drops_overflow() {
-    let mut backend = match WgpuBackend::new() {
-        Ok(backend) => backend,
-        Err(error) => {
-            if std::env::var("MOTIONFORGE_REQUIRE_GPU").as_deref() == Ok("1") {
-                panic!("MOTIONFORGE_REQUIRE_GPU=1 but wgpu is unavailable: {error}");
-            }
-            eprintln!("skipping storage idle-pool budget validation: {error}");
-            return;
-        }
+    let Some(mut backend) = test_backend() else {
+        return;
     };
     let descriptor = StorageBufferDescriptor::storage(256);
     backend.set_idle_pool_budget_bytes(Some(256));
@@ -1074,15 +970,8 @@ fn idle_pool_budget_counts_recycled_storage_buffers_and_drops_overflow() {
 
 #[test]
 fn idle_pool_budget_counts_completed_graph_buffers_and_drops_overflow() {
-    let mut backend = match WgpuBackend::new() {
-        Ok(backend) => backend,
-        Err(error) => {
-            if std::env::var("MOTIONFORGE_REQUIRE_GPU").as_deref() == Ok("1") {
-                panic!("MOTIONFORGE_REQUIRE_GPU=1 but wgpu is unavailable: {error}");
-            }
-            eprintln!("skipping graph-buffer idle-pool budget validation: {error}");
-            return;
-        }
+    let Some(mut backend) = test_backend() else {
+        return;
     };
     backend.set_idle_pool_budget_bytes(Some(256));
     let mut graph = RenderGraph::new();
@@ -1123,15 +1012,8 @@ fn idle_pool_budget_counts_completed_graph_buffers_and_drops_overflow() {
 
 #[test]
 fn idle_pool_budget_counts_uniform_parameter_buffers() {
-    let mut backend = match WgpuBackend::new() {
-        Ok(backend) => backend,
-        Err(error) => {
-            if std::env::var("MOTIONFORGE_REQUIRE_GPU").as_deref() == Ok("1") {
-                panic!("MOTIONFORGE_REQUIRE_GPU=1 but wgpu is unavailable: {error}");
-            }
-            eprintln!("skipping uniform idle-pool budget validation: {error}");
-            return;
-        }
+    let Some(mut backend) = test_backend() else {
+        return;
     };
     let desc = TextureDesc::rgba8_2d(
         1,
@@ -1180,15 +1062,8 @@ fn idle_pool_budget_counts_uniform_parameter_buffers() {
 
 #[test]
 fn idle_pool_budget_counts_storage_readback_staging_buffers() {
-    let mut backend = match WgpuBackend::new() {
-        Ok(backend) => backend,
-        Err(error) => {
-            if std::env::var("MOTIONFORGE_REQUIRE_GPU").as_deref() == Ok("1") {
-                panic!("MOTIONFORGE_REQUIRE_GPU=1 but wgpu is unavailable: {error}");
-            }
-            eprintln!("skipping storage readback idle-pool budget validation: {error}");
-            return;
-        }
+    let Some(mut backend) = test_backend() else {
+        return;
     };
     backend.set_idle_pool_budget_bytes(Some(8));
     let mut graph = RenderGraph::new();
@@ -1234,15 +1109,8 @@ fn idle_pool_budget_counts_storage_readback_staging_buffers() {
 
 #[test]
 fn idle_pool_budget_counts_texture_readback_staging_buffers() {
-    let mut backend = match WgpuBackend::new() {
-        Ok(backend) => backend,
-        Err(error) => {
-            if std::env::var("MOTIONFORGE_REQUIRE_GPU").as_deref() == Ok("1") {
-                panic!("MOTIONFORGE_REQUIRE_GPU=1 but wgpu is unavailable: {error}");
-            }
-            eprintln!("skipping texture readback idle-pool budget validation: {error}");
-            return;
-        }
+    let Some(mut backend) = test_backend() else {
+        return;
     };
     let image = TextureDesc::rgba8_2d(1, 1, TextureUsage::SAMPLED | TextureUsage::COPY_DST);
     let texture_bytes = image.byte_size().unwrap() as u64;
@@ -1287,15 +1155,8 @@ fn idle_pool_budget_counts_texture_readback_staging_buffers() {
 
 #[test]
 fn lowering_idle_pool_budget_does_not_invalidate_pending_readback_tickets() {
-    let mut backend = match WgpuBackend::new() {
-        Ok(backend) => backend,
-        Err(error) => {
-            if std::env::var("MOTIONFORGE_REQUIRE_GPU").as_deref() == Ok("1") {
-                panic!("MOTIONFORGE_REQUIRE_GPU=1 but wgpu is unavailable: {error}");
-            }
-            eprintln!("skipping active readback idle-pool budget validation: {error}");
-            return;
-        }
+    let Some(mut backend) = test_backend() else {
+        return;
     };
     let image = TextureDesc::rgba8_2d(1, 1, TextureUsage::SAMPLED | TextureUsage::COPY_DST);
     backend.set_idle_pool_budget_bytes(Some(4));
@@ -1337,12 +1198,8 @@ fn lowering_idle_pool_budget_does_not_invalidate_pending_readback_tickets() {
 
 #[test]
 fn storage_rgba8_histogram_matches_the_cpu_reference() {
-    let mut backend = match WgpuBackend::new() {
-        Ok(backend) => backend,
-        Err(error) => {
-            eprintln!("skipping storage histogram validation: {error}");
-            return;
-        }
+    let Some(mut backend) = test_backend() else {
+        return;
     };
     let pixels = [
         0_u8, 0, 0, 255, 255, 255, 255, 255, 255, 0, 0, 255, 0, 255, 0, 255,
@@ -1357,15 +1214,8 @@ fn storage_rgba8_histogram_matches_the_cpu_reference() {
 
 #[test]
 fn watershed_report_labels_stop_at_the_configured_budget() {
-    let mut backend = match WgpuBackend::new() {
-        Ok(backend) => backend,
-        Err(error) => {
-            if std::env::var("MOTIONFORGE_REQUIRE_GPU").as_deref() == Ok("1") {
-                panic!("MOTIONFORGE_REQUIRE_GPU=1 but wgpu is unavailable: {error}");
-            }
-            eprintln!("skipping watershed budget boundary validation: {error}");
-            return;
-        }
+    let Some(mut backend) = test_backend() else {
+        return;
     };
     let config = GpuWatershedConfig::new(3, 1, 1).unwrap();
     let labels = backend
@@ -1404,12 +1254,8 @@ fn watershed_report_labels_stop_at_the_configured_budget() {
 
 #[test]
 fn storage_buffer_pool_reuses_matching_allocations() {
-    let mut backend = match WgpuBackend::new() {
-        Ok(backend) => backend,
-        Err(error) => {
-            eprintln!("skipping storage pool validation: {error}");
-            return;
-        }
+    let Some(mut backend) = test_backend() else {
+        return;
     };
     let descriptor = StorageBufferDescriptor::storage(256);
     let buffer = backend.create_storage_buffer(descriptor).unwrap();
@@ -1423,12 +1269,8 @@ fn storage_buffer_pool_reuses_matching_allocations() {
 
 #[test]
 fn storage_compute_and_typed_async_readback_handle_partial_workgroups() {
-    let mut backend = match WgpuBackend::new() {
-        Ok(backend) => backend,
-        Err(error) => {
-            eprintln!("skipping storage execution validation: {error}");
-            return;
-        }
+    let Some(mut backend) = test_backend() else {
+        return;
     };
     let input = (0_u32..37).collect::<Vec<_>>();
     let input_buffer = backend
@@ -1496,12 +1338,8 @@ fn typed_buffer_readback_rejects_misaligned_values() {
 
 #[test]
 fn graph_tensor_conversion_is_not_silently_skipped_by_wgpu() {
-    let backend = match WgpuBackend::new() {
-        Ok(backend) => backend,
-        Err(error) => {
-            eprintln!("skipping tensor conversion boundary validation: {error}");
-            return;
-        }
+    let Some(backend) = test_backend() else {
+        return;
     };
     let descriptor = TextureDesc::rgba8_2d(1, 1, TextureUsage::COPY_SRC | TextureUsage::SAMPLED);
     let mut graph = RenderGraph::new();
@@ -1566,17 +1404,8 @@ fn graph_tensor_conversion_is_not_silently_skipped_by_wgpu() {
 
 #[test]
 fn execute_tiles_rejects_unregistered_shader_with_typed_pass_context() {
-    let backend = match WgpuBackend::new() {
-        Ok(backend) => backend,
-        Err(error) => {
-            if std::env::var_os("MOTIONFORGE_REQUIRE_GPU").is_some() {
-                panic!(
-                    "MOTIONFORGE_REQUIRE_GPU is set, but no usable wgpu adapter is available: {error}"
-                );
-            }
-            eprintln!("skipping tiled execution boundary validation: {error}");
-            return;
-        }
+    let Some(backend) = test_backend() else {
+        return;
     };
     let descriptor = TextureDesc::rgba8_2d(1, 1, TextureUsage::SAMPLED | TextureUsage::STORAGE);
     let mut graph = RenderGraph::new();
@@ -1670,17 +1499,8 @@ impl ExternalPassExecutor for AddOneHostProvider {
 
 #[test]
 fn host_staged_wgpu_bridge_round_trips_rgba32f_with_two_submissions() {
-    let backend = match WgpuBackend::new() {
-        Ok(backend) => backend,
-        Err(error) => {
-            if std::env::var_os("MOTIONFORGE_REQUIRE_GPU").is_some() {
-                panic!(
-                    "MOTIONFORGE_REQUIRE_GPU is set, but no usable wgpu adapter is available: {error}"
-                );
-            }
-            eprintln!("skipping host-staged wgpu bridge validation: {error}");
-            return;
-        }
+    let Some(backend) = test_backend() else {
+        return;
     };
     let descriptor = TextureDesc::rgba32_float_2d(
         1,
@@ -1890,7 +1710,7 @@ fn as_bytes(values: &[u32]) -> Vec<u8> {
 
 #[test]
 fn required_gpu_policy_fails_when_an_adapter_is_unavailable() {
-    if std::env::var_os("MOTIONFORGE_REQUIRE_GPU").is_none() {
+    if std::env::var("MOTIONFORGE_REQUIRE_GPU").as_deref() != Ok("1") {
         return;
     }
     WgpuBackend::new()
@@ -1899,12 +1719,8 @@ fn required_gpu_policy_fails_when_an_adapter_is_unavailable() {
 
 #[test]
 fn advertises_the_formats_used_by_the_wgpu_executor() {
-    let backend = match WgpuBackend::new() {
-        Ok(backend) => backend,
-        Err(error) => {
-            eprintln!("skipping wgpu capability validation: {error}");
-            return;
-        }
+    let Some(backend) = test_backend() else {
+        return;
     };
     let capabilities = backend.capabilities();
     assert!(capabilities.supports_dimension(ResourceDimension::D3));
@@ -1915,12 +1731,8 @@ fn advertises_the_formats_used_by_the_wgpu_executor() {
 
 #[test]
 fn allocates_bounded_persistent_gpu_history_and_resets_generation() {
-    let backend = match WgpuBackend::new() {
-        Ok(backend) => backend,
-        Err(error) => {
-            eprintln!("skipping temporal history GPU validation: {error}");
-            return;
-        }
+    let Some(backend) = test_backend() else {
+        return;
     };
     let descriptor = TextureDesc::rgba8_2d(8, 8, TextureUsage::SAMPLED);
     assert!(matches!(
@@ -1939,12 +1751,8 @@ fn allocates_bounded_persistent_gpu_history_and_resets_generation() {
 
 #[test]
 fn temporal_gpu_session_applies_first_frame_and_reset_policy() {
-    let mut backend = match WgpuBackend::new() {
-        Ok(backend) => backend,
-        Err(error) => {
-            eprintln!("skipping temporal session validation: {error}");
-            return;
-        }
+    let Some(mut backend) = test_backend() else {
+        return;
     };
     let descriptor = TextureDesc::rgba8_2d(8, 8, TextureUsage::SAMPLED);
     let requirements = TemporalRequirements::new(1, 0, 0, DiscontinuityPolicy::ResetHistory);
@@ -1979,12 +1787,8 @@ fn temporal_gpu_session_applies_first_frame_and_reset_policy() {
 
 #[test]
 fn copies_active_frame_texture_into_persistent_history() {
-    let mut backend = match WgpuBackend::new() {
-        Ok(backend) => backend,
-        Err(error) => {
-            eprintln!("skipping temporal history copy validation: {error}");
-            return;
-        }
+    let Some(mut backend) = test_backend() else {
+        return;
     };
     let descriptor = TextureDesc::rgba8_2d(4, 4, TextureUsage::SAMPLED | TextureUsage::COPY_DST);
     let mut graph = RenderGraph::new();
@@ -2018,12 +1822,8 @@ fn copies_active_frame_texture_into_persistent_history() {
 
 #[test]
 fn binds_latest_history_texture_as_a_graph_sampled_input() {
-    let mut backend = match WgpuBackend::new() {
-        Ok(backend) => backend,
-        Err(error) => {
-            eprintln!("skipping temporal history binding validation: {error}");
-            return;
-        }
+    let Some(mut backend) = test_backend() else {
+        return;
     };
     let width = 8_u32;
     let height = 8_u32;
@@ -2110,12 +1910,8 @@ textureStore(output_texture, vec2<i32>(id.xy), textureLoad(input_texture, vec2<i
 
 #[test]
 fn temporal_submission_publishes_history_only_after_completion() {
-    let mut backend = match WgpuBackend::new() {
-        Ok(backend) => backend,
-        Err(error) => {
-            eprintln!("skipping temporal submission ordering validation: {error}");
-            return;
-        }
+    let Some(mut backend) = test_backend() else {
+        return;
     };
     let descriptor = TextureDesc::rgba8_2d(
         1,
@@ -2194,12 +1990,8 @@ fn main(@builtin(global_invocation_id) id: vec3<u32>) {
 
 #[test]
 fn executes_a_graph_plan_and_reads_back_the_result() {
-    let backend = match WgpuBackend::new() {
-        Ok(backend) => backend,
-        Err(error) => {
-            eprintln!("skipping graph GPU validation: {error}");
-            return;
-        }
+    let Some(backend) = test_backend() else {
+        return;
     };
     let width = 17;
     let height = 13;
@@ -2264,17 +2056,8 @@ fn executes_a_graph_plan_and_reads_back_the_result() {
 
 #[test]
 fn native_wgpu_pointwise_tiles_match_cpu_reference_on_partial_tiles() {
-    let backend = match WgpuBackend::new() {
-        Ok(backend) => backend,
-        Err(error) => {
-            if std::env::var_os("MOTIONFORGE_REQUIRE_GPU").is_some() {
-                panic!(
-                    "MOTIONFORGE_REQUIRE_GPU is set, but no usable wgpu adapter is available: {error}"
-                );
-            }
-            eprintln!("skipping native pointwise tile validation: {error}");
-            return;
-        }
+    let Some(backend) = test_backend() else {
+        return;
     };
     let width = 19_u32;
     let height = 13_u32;
@@ -2387,17 +2170,8 @@ fn main(@builtin(global_invocation_id) id: vec3<u32>) {
 
 #[test]
 fn native_wgpu_tiled_gaussian_matches_independent_cpu_reference() {
-    let backend = match WgpuBackend::new() {
-        Ok(backend) => backend,
-        Err(error) => {
-            if std::env::var_os("MOTIONFORGE_REQUIRE_GPU").is_some() {
-                panic!(
-                    "MOTIONFORGE_REQUIRE_GPU is set, but no usable wgpu adapter is available: {error}"
-                );
-            }
-            eprintln!("skipping native Gaussian tile validation: {error}");
-            return;
-        }
+    let Some(backend) = test_backend() else {
+        return;
     };
     let width = 19_u32;
     let height = 13_u32;
@@ -2467,17 +2241,8 @@ fn native_wgpu_tiled_gaussian_matches_independent_cpu_reference() {
 
 #[test]
 fn allocation_report_proves_graph_pool_handle_reuse_without_memory_aliasing_claims() {
-    let mut backend = match WgpuBackend::new() {
-        Ok(backend) => backend,
-        Err(error) => {
-            if std::env::var_os("MOTIONFORGE_REQUIRE_GPU").is_some() {
-                panic!(
-                    "MOTIONFORGE_REQUIRE_GPU is set, but no usable wgpu adapter is available: {error}"
-                );
-            }
-            eprintln!("skipping allocation reuse validation: {error}");
-            return;
-        }
+    let Some(mut backend) = test_backend() else {
+        return;
     };
     assert_eq!(
         Backend::allocation_capabilities(&backend).resource_handle_reuse,
@@ -2647,17 +2412,8 @@ fn poll_graph_texture_readbacks(
 
 #[test]
 fn output_readback_executes_alias_plan_without_replacing_requested_texture() {
-    let mut backend = match WgpuBackend::new() {
-        Ok(backend) => backend,
-        Err(error) => {
-            if std::env::var_os("MOTIONFORGE_REQUIRE_GPU").is_some() {
-                panic!(
-                    "MOTIONFORGE_REQUIRE_GPU is set, but no usable wgpu adapter is available: {error}"
-                );
-            }
-            eprintln!("skipping output readback allocation alias validation: {error}");
-            return;
-        }
+    let Some(mut backend) = test_backend() else {
+        return;
     };
     let (plan, outputs) = serial_transient_texture_graph();
     let allocation_plan = plan.allocation_plan();
@@ -2698,17 +2454,8 @@ fn output_readback_executes_alias_plan_without_replacing_requested_texture() {
 
 #[test]
 fn output_readback_pins_multiple_requested_textures_sharing_an_allocation_slot() {
-    let mut backend = match WgpuBackend::new() {
-        Ok(backend) => backend,
-        Err(error) => {
-            if std::env::var_os("MOTIONFORGE_REQUIRE_GPU").is_some() {
-                panic!(
-                    "MOTIONFORGE_REQUIRE_GPU is set, but no usable wgpu adapter is available: {error}"
-                );
-            }
-            eprintln!("skipping multiple output allocation pin validation: {error}");
-            return;
-        }
+    let Some(mut backend) = test_backend() else {
+        return;
     };
     let (plan, outputs) = serial_transient_texture_graph();
     let requests = [outputs[0], outputs[2]].map(|texture| OutputReadbackRequest::Texture {
@@ -2736,17 +2483,8 @@ fn output_readback_pins_multiple_requested_textures_sharing_an_allocation_slot()
 
 #[test]
 fn aliased_unrequested_texture_rejects_late_readback_but_pinned_output_remains_readable() {
-    let mut backend = match WgpuBackend::new() {
-        Ok(backend) => backend,
-        Err(error) => {
-            if std::env::var_os("MOTIONFORGE_REQUIRE_GPU").is_some() {
-                panic!(
-                    "MOTIONFORGE_REQUIRE_GPU is set, but no usable wgpu adapter is available: {error}"
-                );
-            }
-            eprintln!("skipping aliased late readback validation: {error}");
-            return;
-        }
+    let Some(mut backend) = test_backend() else {
+        return;
     };
     let (plan, outputs) = serial_transient_texture_graph();
     let frame = FrameDesc {
@@ -2825,12 +2563,8 @@ fn executes_grayscale_morphology_against_cpu_reference_on_non_aligned_rgba8_inpu
         graph.add_upload(input, input_data.clone()).unwrap();
         let output = config.add_to_graph(&mut graph, input, operation).unwrap();
         let plan = graph.finish().unwrap();
-        let backend = match WgpuBackend::new() {
-            Ok(backend) => backend,
-            Err(error) => {
-                eprintln!("skipping morphology GPU validation: {error}");
-                return;
-            }
+        let Some(backend) = test_backend() else {
+            return;
         };
         let mut executor = Executor::new(backend);
         let (mut submission, mut readback) = executor
@@ -2861,12 +2595,8 @@ fn executes_grayscale_morphology_against_cpu_reference_on_non_aligned_rgba8_inpu
 
 #[test]
 fn executes_luminance_morphology_with_exact_reference_quantization() {
-    let backend = match WgpuBackend::new() {
-        Ok(backend) => backend,
-        Err(error) => {
-            eprintln!("skipping morphology luminance validation: {error}");
-            return;
-        }
+    let Some(backend) = test_backend() else {
+        return;
     };
     let width = 3;
     let height = 1;
@@ -2974,12 +2704,8 @@ fn executes_binary_morphology_composites_against_independent_fixture() {
             .add_transform_to_graph(&mut graph, input_texture, transform)
             .unwrap();
         let plan = graph.finish().unwrap();
-        let backend = match WgpuBackend::new() {
-            Ok(backend) => backend,
-            Err(error) => {
-                eprintln!("skipping binary morphology GPU validation: {error}");
-                return;
-            }
+        let Some(backend) = test_backend() else {
+            return;
         };
         let mut executor = Executor::new(backend);
         let (mut submission, mut readback) = executor
@@ -3004,12 +2730,8 @@ fn executes_binary_morphology_composites_against_independent_fixture() {
 
 #[test]
 fn executes_binary_and_composite_morphology_against_cpu_reference_on_partial_workgroups() {
-    let backend = match WgpuBackend::new() {
-        Ok(backend) => backend,
-        Err(error) => {
-            eprintln!("skipping binary morphology GPU validation: {error}");
-            return;
-        }
+    let Some(backend) = test_backend() else {
+        return;
     };
     let width = 7;
     let height = 5;
@@ -3151,12 +2873,8 @@ fn executes_binary_morphology_transforms_against_an_independent_reference() {
             .unwrap();
         let plan = graph.finish().unwrap();
         let expected = binary_reference_transform(&input, width, height, transform);
-        let backend = match WgpuBackend::new() {
-            Ok(backend) => backend,
-            Err(error) => {
-                eprintln!("skipping binary morphology validation: {error}");
-                return;
-            }
+        let Some(backend) = test_backend() else {
+            return;
         };
         let mut executor = Executor::new(backend);
         let (mut submission, mut readback) = executor
@@ -3260,12 +2978,8 @@ fn binary_reference_transform(
 
 #[test]
 fn executes_gpu_equalization_with_texture_and_storage_stages() {
-    let backend = match WgpuBackend::new() {
-        Ok(backend) => backend,
-        Err(error) => {
-            eprintln!("skipping mixed statistics GPU validation: {error}");
-            return;
-        }
+    let Some(backend) = test_backend() else {
+        return;
     };
     let width = 17;
     let height = 13;
@@ -3330,12 +3044,8 @@ fn executes_gpu_equalization_with_texture_and_storage_stages() {
 
 #[test]
 fn executes_gpu_auto_levels_with_percentile_parameters() {
-    let backend = match WgpuBackend::new() {
-        Ok(backend) => backend,
-        Err(error) => {
-            eprintln!("skipping auto-levels GPU validation: {error}");
-            return;
-        }
+    let Some(backend) = test_backend() else {
+        return;
     };
     let width = 17;
     let height = 13;
@@ -3414,12 +3124,8 @@ fn executes_gpu_auto_levels_with_percentile_parameters() {
 
 #[test]
 fn keeps_multiple_frame_slots_in_flight() {
-    let backend = match WgpuBackend::new() {
-        Ok(backend) => backend,
-        Err(error) => {
-            eprintln!("skipping frame-slot GPU validation: {error}");
-            return;
-        }
+    let Some(backend) = test_backend() else {
+        return;
     };
     let width = 8_u32;
     let height = 8_u32;
@@ -3497,13 +3203,10 @@ fn keeps_multiple_frame_slots_in_flight() {
 
 #[test]
 fn enforces_the_configured_in_flight_limit() {
-    let backend = match WgpuBackend::new() {
-        Ok(backend) => backend.with_max_in_flight(1).unwrap(),
-        Err(error) => {
-            eprintln!("skipping frame-limit GPU validation: {error}");
-            return;
-        }
+    let Some(backend) = test_backend() else {
+        return;
     };
+    let backend = backend.with_max_in_flight(1).unwrap();
     let frame = FrameDesc {
         image: TextureDesc::rgba8_2d(1, 1, TextureUsage::SAMPLED),
         color: ColorMetadata {
@@ -3524,12 +3227,8 @@ fn enforces_the_configured_in_flight_limit() {
 
 #[test]
 fn executes_shader_source_embedded_in_a_graph_plan() {
-    let backend = match WgpuBackend::new() {
-        Ok(backend) => backend,
-        Err(error) => {
-            eprintln!("skipping custom shader GPU validation: {error}");
-            return;
-        }
+    let Some(backend) = test_backend() else {
+        return;
     };
     let width = 8_u32;
     let height = 8_u32;
@@ -3606,12 +3305,8 @@ textureStore(output_texture, vec2<i32>(id.xy), textureLoad(input_texture, vec2<i
 
 #[test]
 fn executes_fused_exposure_gamma_and_matches_unfused_plan() {
-    let backend = match WgpuBackend::new() {
-        Ok(backend) => backend,
-        Err(error) => {
-            eprintln!("skipping fused shader GPU validation: {error}");
-            return;
-        }
+    let Some(backend) = test_backend() else {
+        return;
     };
     let width = 8_u32;
     let height = 8_u32;
@@ -3701,15 +3396,8 @@ fn executes_fused_exposure_gamma_and_matches_unfused_plan() {
 
 #[test]
 fn frame_parameters_match_between_fused_and_unfused_exposure_gamma_graphs() {
-    let mut unfused_backend = match WgpuBackend::new() {
-        Ok(backend) => backend,
-        Err(error) if std::env::var("MOTIONFORGE_REQUIRE_GPU").as_deref() == Ok("1") => {
-            panic!("MOTIONFORGE_REQUIRE_GPU=1 requires wgpu: {error}");
-        }
-        Err(error) => {
-            eprintln!("SKIP fused frame parameters: no wgpu adapter: {error}");
-            return;
-        }
+    let Some(mut unfused_backend) = test_backend() else {
+        return;
     };
     let mut fused_backend = WgpuBackend::new().expect("second backend uses the available adapter");
     let adapter_info = unfused_backend.context.adapter().get_info();
@@ -3915,12 +3603,8 @@ fn frame_parameters_match_between_fused_and_unfused_exposure_gamma_graphs() {
 
 #[test]
 fn gpu_fft_matches_the_cpu_reference() {
-    let backend = match WgpuBackend::new() {
-        Ok(backend) => backend,
-        Err(error) => {
-            eprintln!("skipping GPU FFT validation: {error}");
-            return;
-        }
+    let Some(backend) = test_backend() else {
+        return;
     };
     let width = 4_u32;
     let height = 4_u32;
@@ -3992,12 +3676,8 @@ fn gpu_fft_matches_the_cpu_reference() {
 
 #[test]
 fn gpu_phase_correlation_finds_translation() {
-    let backend = match WgpuBackend::new() {
-        Ok(backend) => backend,
-        Err(error) => {
-            eprintln!("skipping GPU phase-correlation validation: {error}");
-            return;
-        }
+    let Some(backend) = test_backend() else {
+        return;
     };
     let width = 8_u32;
     let height = 8_u32;
@@ -4071,12 +3751,8 @@ fn gpu_phase_correlation_finds_translation() {
 
 #[test]
 fn gpu_panorama_reduces_registration_to_one_texel_and_matches_cpu_stitch_reference() {
-    let backend = match WgpuBackend::new() {
-        Ok(backend) => backend,
-        Err(error) => {
-            eprintln!("skipping GPU panorama validation: {error}");
-            return;
-        }
+    let Some(backend) = test_backend() else {
+        return;
     };
     let (width, height) = (16_u32, 8_u32);
     let mut reference = vec![0_u8; (width * height * 4) as usize];
@@ -4216,15 +3892,8 @@ fn gpu_panorama_reduces_registration_to_one_texel_and_matches_cpu_stitch_referen
 
 #[test]
 fn gpu_panorama_grid_registers_vertical_and_horizontal_edges_and_matches_cpu_reference() {
-    let backend = match WgpuBackend::new() {
-        Ok(backend) => backend,
-        Err(error) => {
-            if std::env::var_os("MOTIONFORGE_REQUIRE_GPU").is_some() {
-                panic!("GPU is required for panorama grid validation: {error}");
-            }
-            eprintln!("skipping GPU panorama grid validation: {error}");
-            return;
-        }
+    let Some(backend) = test_backend() else {
+        return;
     };
 
     let (width, height, scene_width, scene_height) = (64_u32, 64_u32, 96_u32, 96_u32);
@@ -4397,15 +4066,8 @@ fn gpu_panorama_grid_registers_vertical_and_horizontal_edges_and_matches_cpu_ref
 
 #[test]
 fn gpu_panorama_rejects_ambiguous_flat_registration_from_the_compact_control_texel() {
-    let backend = match WgpuBackend::new() {
-        Ok(backend) => backend,
-        Err(error) => {
-            if std::env::var_os("MOTIONFORGE_REQUIRE_GPU").is_some() {
-                panic!("GPU is required for panorama validation: {error}");
-            }
-            eprintln!("skipping GPU panorama ambiguity validation: {error}");
-            return;
-        }
+    let Some(backend) = test_backend() else {
+        return;
     };
     let (width, height) = (16_u32, 8_u32);
     let flat = [96_u8, 96, 96, 255].repeat((width * height) as usize);
@@ -4456,12 +4118,8 @@ fn gpu_panorama_rejects_ambiguous_flat_registration_from_the_compact_control_tex
 
 #[test]
 fn gpu_multifocus_laplacian_stack_matches_cpu_reference_at_640x360() {
-    let backend = match WgpuBackend::new() {
-        Ok(backend) => backend,
-        Err(error) => {
-            eprintln!("skipping GPU multifocus validation: {error}");
-            return;
-        }
+    let Some(backend) = test_backend() else {
+        return;
     };
     let (width, height) = (640_u32, 360_u32);
     let make_frame = |focus_left: bool| {
@@ -4554,15 +4212,8 @@ fn gpu_multifocus_processes_all_original_frames_at_native_resolution() {
             return;
         }
     }
-    let backend = match WgpuBackend::new() {
-        Ok(backend) => backend,
-        Err(error) if gpu_required => {
-            panic!("MOTIONFORGE_REQUIRE_GPU=1 but wgpu is unavailable: {error}")
-        }
-        Err(error) => {
-            eprintln!("skipping multifocus fixture: {error}");
-            return;
-        }
+    let Some(backend) = test_backend() else {
+        return;
     };
     let fixture_dir =
         std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../examples/multifocus/input");
@@ -4914,15 +4565,8 @@ fn clip_test_half_plane(polygon: &[[f32; 2]], a: f32, b: f32, limit: f32) -> Vec
 
 #[test]
 fn gpu_dense_optical_flow_matches_scalar_reference_for_the_full_field_and_border() {
-    let backend = match WgpuBackend::new() {
-        Ok(backend) => backend,
-        Err(error) => {
-            if std::env::var("MOTIONFORGE_REQUIRE_GPU").as_deref() == Ok("1") {
-                panic!("MOTIONFORGE_REQUIRE_GPU=1 but wgpu is unavailable: {error}");
-            }
-            eprintln!("skipping GPU dense-flow validation: {error}");
-            return;
-        }
+    let Some(backend) = test_backend() else {
+        return;
     };
     let width = 53_u32;
     let height = 47_u32;
@@ -5030,15 +4674,8 @@ fn gpu_dense_optical_flow_matches_scalar_reference_for_the_full_field_and_border
 
 #[test]
 fn gpu_dense_optical_flow_preserves_byte_scale_low_contrast_classification() {
-    let backend = match WgpuBackend::new() {
-        Ok(backend) => backend,
-        Err(error) => {
-            if std::env::var("MOTIONFORGE_REQUIRE_GPU").as_deref() == Ok("1") {
-                panic!("MOTIONFORGE_REQUIRE_GPU=1 but wgpu is unavailable: {error}");
-            }
-            eprintln!("skipping GPU low-contrast dense-flow validation: {error}");
-            return;
-        }
+    let Some(backend) = test_backend() else {
+        return;
     };
     let width = 19_u32;
     let height = 15_u32;
@@ -5153,15 +4790,8 @@ fn gpu_dense_optical_flow_preserves_byte_scale_low_contrast_classification() {
 
 #[test]
 fn gpu_dense_optical_flow_preserves_near_cutoff_classification() {
-    let backend = match WgpuBackend::new() {
-        Ok(backend) => backend,
-        Err(error) => {
-            if std::env::var("MOTIONFORGE_REQUIRE_GPU").as_deref() == Ok("1") {
-                panic!("MOTIONFORGE_REQUIRE_GPU=1 but wgpu is unavailable: {error}");
-            }
-            eprintln!("skipping near-cutoff dense-flow validation: {error}");
-            return;
-        }
+    let Some(backend) = test_backend() else {
+        return;
     };
     let width = 19_u32;
     let height = 19_u32;
@@ -5344,12 +4974,8 @@ fn scalar_dense_flow_reference_for_gpu(
 
 #[test]
 fn executes_all_photoshop_blend_modes_against_cpu_reference() {
-    let backend = match WgpuBackend::new() {
-        Ok(backend) => backend,
-        Err(error) => {
-            eprintln!("skipping blend mode GPU validation: {error}");
-            return;
-        }
+    let Some(backend) = test_backend() else {
+        return;
     };
     let width = 7_u32;
     let height = 5_u32;
@@ -5459,12 +5085,8 @@ fn executes_all_photoshop_blend_modes_against_cpu_reference() {
 
 #[test]
 fn executes_translation_warp_from_the_algorithm_graph_builder() {
-    let backend = match WgpuBackend::new() {
-        Ok(backend) => backend,
-        Err(error) => {
-            eprintln!("skipping translation warp GPU validation: {error}");
-            return;
-        }
+    let Some(backend) = test_backend() else {
+        return;
     };
     let width = 19_u32;
     let height = 11_u32;
@@ -5517,12 +5139,8 @@ fn executes_translation_warp_from_the_algorithm_graph_builder() {
 
 #[test]
 fn executes_bilinear_translation_warp_from_the_algorithm_graph_builder() {
-    let backend = match WgpuBackend::new() {
-        Ok(backend) => backend,
-        Err(error) => {
-            eprintln!("skipping bilinear translation warp GPU validation: {error}");
-            return;
-        }
+    let Some(backend) = test_backend() else {
+        return;
     };
     let width = 19_u32;
     let height = 11_u32;
@@ -5571,12 +5189,8 @@ fn executes_bilinear_translation_warp_from_the_algorithm_graph_builder() {
 
 #[test]
 fn executes_affine_warp_from_the_algorithm_graph_builder() {
-    let backend = match WgpuBackend::new() {
-        Ok(backend) => backend,
-        Err(error) => {
-            eprintln!("skipping affine warp GPU validation: {error}");
-            return;
-        }
+    let Some(backend) = test_backend() else {
+        return;
     };
     let width = 19_u32;
     let height = 11_u32;
@@ -5625,17 +5239,8 @@ fn executes_affine_warp_from_the_algorithm_graph_builder() {
 
 #[test]
 fn executes_affine_warp_into_a_distinct_partial_workgroup_extent() {
-    let backend = match WgpuBackend::new() {
-        Ok(backend) => backend,
-        Err(error) => {
-            if std::env::var_os("MOTIONFORGE_REQUIRE_GPU").is_some() {
-                panic!(
-                    "MOTIONFORGE_REQUIRE_GPU is set, but no usable wgpu adapter is available: {error}"
-                );
-            }
-            eprintln!("skipping cropped affine warp GPU validation: {error}");
-            return;
-        }
+    let Some(backend) = test_backend() else {
+        return;
     };
     let (input_width, input_height) = (37_u32, 29_u32);
     let (output_width, output_height) = (31_u32, 23_u32);
@@ -5700,12 +5305,8 @@ fn executes_affine_warp_into_a_distinct_partial_workgroup_extent() {
 
 #[test]
 fn executes_projective_warp_from_the_algorithm_graph_builder() {
-    let backend = match WgpuBackend::new() {
-        Ok(backend) => backend,
-        Err(error) => {
-            eprintln!("skipping projective warp GPU validation: {error}");
-            return;
-        }
+    let Some(backend) = test_backend() else {
+        return;
     };
     let width = 19_u32;
     let height = 11_u32;
@@ -5755,12 +5356,8 @@ fn executes_projective_warp_from_the_algorithm_graph_builder() {
 
 #[test]
 fn executes_float16_and_float32_custom_formats() {
-    let backend = match WgpuBackend::new() {
-        Ok(backend) => backend,
-        Err(error) => {
-            eprintln!("skipping wide-format GPU validation: {error}");
-            return;
-        }
+    let Some(backend) = test_backend() else {
+        return;
     };
     let source = r#"
 @group(0) @binding(0) var input_texture: texture_2d<INPUT>;
@@ -5859,12 +5456,8 @@ textureStore(output_texture, vec2<i32>(id.xy), textureLoad(input_texture, vec2<i
 
 #[test]
 fn lens_flare_float_output_preserves_energy_above_one() {
-    let backend = match WgpuBackend::new() {
-        Ok(backend) => backend,
-        Err(error) => {
-            eprintln!("skipping HDR lens-flare validation: {error}");
-            return;
-        }
+    let Some(backend) = test_backend() else {
+        return;
     };
     let mut parameters = Vec::with_capacity(33 * 16);
     let mut push = |values: [f32; 4]| {
@@ -5939,12 +5532,8 @@ fn lens_flare_float_output_preserves_energy_above_one() {
 
 #[test]
 fn lens_flare_occlusion_reads_an_external_matte() {
-    let backend = match WgpuBackend::new() {
-        Ok(backend) => backend,
-        Err(error) => {
-            eprintln!("skipping lens-flare occlusion validation: {error}");
-            return;
-        }
+    let Some(backend) = test_backend() else {
+        return;
     };
     let mut parameters = Vec::with_capacity(34 * 16);
     let mut push = |values: [f32; 4]| {
@@ -6022,12 +5611,8 @@ fn lens_flare_occlusion_reads_an_external_matte() {
 
 #[test]
 fn gpu_luminance_source_extraction_matches_the_threshold_contract() {
-    let backend = match WgpuBackend::new() {
-        Ok(backend) => backend,
-        Err(error) => {
-            eprintln!("skipping luminance source extraction validation: {error}");
-            return;
-        }
+    let Some(backend) = test_backend() else {
+        return;
     };
     let mut graph = RenderGraph::new();
     let input = graph
@@ -6092,12 +5677,8 @@ fn gpu_luminance_source_extraction_matches_the_threshold_contract() {
 
 #[test]
 fn gpu_multi_source_flare_renders_in_one_dispatch() {
-    let backend = match WgpuBackend::new() {
-        Ok(backend) => backend,
-        Err(error) => {
-            eprintln!("skipping multi-source flare validation: {error}");
-            return;
-        }
+    let Some(backend) = test_backend() else {
+        return;
     };
     let mut parameters = Vec::with_capacity(41 * 16);
     let mut push = |values: [f32; 4]| {
@@ -6171,12 +5752,8 @@ fn gpu_multi_source_flare_renders_in_one_dispatch() {
 
 #[test]
 fn gpu_source_confidence_reduction_reads_one_visibility_value_per_source() {
-    let backend = match WgpuBackend::new() {
-        Ok(backend) => backend,
-        Err(error) => {
-            eprintln!("skipping source confidence reduction validation: {error}");
-            return;
-        }
+    let Some(backend) = test_backend() else {
+        return;
     };
     let mut confidence_data = Vec::new();
     for confidence in [1.0_f32, 0.0] {
@@ -6250,12 +5827,8 @@ fn gpu_source_confidence_reduction_reads_one_visibility_value_per_source() {
 
 #[test]
 fn gpu_multi_source_flare_consumes_reduced_visibility_texture() {
-    let backend = match WgpuBackend::new() {
-        Ok(backend) => backend,
-        Err(error) => {
-            eprintln!("skipping multi-source confidence flare validation: {error}");
-            return;
-        }
+    let Some(backend) = test_backend() else {
+        return;
     };
     let mut visibility_data = vec![0_u8; 8 * 4];
     visibility_data[0] = 255;
@@ -6363,12 +5936,8 @@ fn color_effect_shaders_compile_and_execute_on_gpu() {
         ("motionforge.color-grade", COLOR_GRADE_WGSL, vec![0; 128]),
     ];
     for (shader_name, source, parameters) in shaders {
-        let backend = match WgpuBackend::new() {
-            Ok(backend) => backend,
-            Err(error) => {
-                eprintln!("skipping color shader GPU validation: {error}");
-                return;
-            }
+        let Some(backend) = test_backend() else {
+            return;
         };
         let width = 4;
         let height = 4;
@@ -6433,12 +6002,8 @@ fn color_effect_shaders_compile_and_execute_on_gpu() {
 
 #[test]
 fn executes_identity_3d_lut_on_a_2d_image() {
-    let backend = match WgpuBackend::new() {
-        Ok(backend) => backend,
-        Err(error) => {
-            eprintln!("skipping 3D LUT GPU validation: {error}");
-            return;
-        }
+    let Some(backend) = test_backend() else {
+        return;
     };
     let width = 4_u32;
     let height = 2_u32;
@@ -6508,12 +6073,8 @@ fn executes_identity_3d_lut_on_a_2d_image() {
 
 #[test]
 fn executes_fused_color_grade_with_identity_lut_on_gpu() {
-    let backend = match WgpuBackend::new() {
-        Ok(backend) => backend,
-        Err(error) => {
-            eprintln!("skipping fused color grade LUT validation: {error}");
-            return;
-        }
+    let Some(backend) = test_backend() else {
+        return;
     };
     let width = 2_u32;
     let height = 1_u32;
@@ -6592,12 +6153,8 @@ fn executes_fused_color_grade_with_identity_lut_on_gpu() {
 
 #[test]
 fn executes_and_reads_back_a_3d_texture() {
-    let backend = match WgpuBackend::new() {
-        Ok(backend) => backend,
-        Err(error) => {
-            eprintln!("skipping 3D texture GPU validation: {error}");
-            return;
-        }
+    let Some(backend) = test_backend() else {
+        return;
     };
     let width = 4_u32;
     let height = 3_u32;
@@ -6713,15 +6270,8 @@ fn executes_hsl_threshold_on_partial_workgroup() {
         timestamp: Timestamp(0.0),
         index: 0,
     };
-    let backend = match WgpuBackend::new() {
-        Ok(backend) => backend,
-        Err(error) => {
-            if std::env::var("MOTIONFORGE_REQUIRE_GPU").as_deref() == Ok("1") {
-                panic!("required GPU unavailable: {error}");
-            }
-            eprintln!("skipping HSL GPU validation: {error}");
-            return;
-        }
+    let Some(backend) = test_backend() else {
+        return;
     };
     let mut executor = Executor::new(backend);
     let (mut submission, mut readback) = executor
@@ -6773,15 +6323,8 @@ fn executes_gaussian_adaptive_threshold_for_dark_center() {
         timestamp: Timestamp(0.0),
         index: 0,
     };
-    let backend = match WgpuBackend::new() {
-        Ok(backend) => backend,
-        Err(error) => {
-            if std::env::var("MOTIONFORGE_REQUIRE_GPU").as_deref() == Ok("1") {
-                panic!("required GPU unavailable: {error}");
-            }
-            eprintln!("skipping adaptive GPU validation: {error}");
-            return;
-        }
+    let Some(backend) = test_backend() else {
+        return;
     };
     let mut executor = Executor::new(backend);
     let (mut submission, mut readback) = executor
@@ -6839,15 +6382,8 @@ fn executes_elliptical_binary_dilation_as_cross_for_unit_radius() {
         timestamp: Timestamp(0.0),
         index: 0,
     };
-    let backend = match WgpuBackend::new() {
-        Ok(b) => b,
-        Err(error) => {
-            if std::env::var("MOTIONFORGE_REQUIRE_GPU").as_deref() == Ok("1") {
-                panic!("required GPU unavailable: {error}");
-            }
-            eprintln!("skipping elliptical GPU validation: {error}");
-            return;
-        }
+    let Some(backend) = test_backend() else {
+        return;
     };
     let mut executor = Executor::new(backend);
     let (mut submission, mut readback) = executor
@@ -6902,15 +6438,8 @@ fn binary_morphology_applies_threshold_to_gray_pixels() {
         timestamp: Timestamp(0.0),
         index: 0,
     };
-    let backend = match WgpuBackend::new() {
-        Ok(b) => b,
-        Err(error) => {
-            if std::env::var("MOTIONFORGE_REQUIRE_GPU").as_deref() == Ok("1") {
-                panic!("required GPU unavailable: {error}");
-            }
-            eprintln!("skipping elliptical GPU validation: {error}");
-            return;
-        }
+    let Some(backend) = test_backend() else {
+        return;
     };
     let mut executor = Executor::new(backend);
     let (mut submission, mut readback) = executor
@@ -6957,15 +6486,8 @@ fn executes_object_distance_transform_on_gpu_against_fixed_reference() {
         timestamp: Timestamp(0.0),
         index: 0,
     };
-    let backend = match WgpuBackend::new() {
-        Ok(b) => b,
-        Err(error) => {
-            if std::env::var("MOTIONFORGE_REQUIRE_GPU").as_deref() == Ok("1") {
-                panic!("required GPU unavailable: {error}");
-            }
-            eprintln!("skipping distance GPU validation: {error}");
-            return;
-        }
+    let Some(backend) = test_backend() else {
+        return;
     };
     let mut executor = Executor::new(backend);
     let (mut submission, mut readback) = executor
@@ -7045,15 +6567,8 @@ fn gpu_object_distance_peaks_select_center_of_single_object() {
         timestamp: Timestamp(0.0),
         index: 0,
     };
-    let backend = match WgpuBackend::new() {
-        Ok(b) => b,
-        Err(error) => {
-            if std::env::var("MOTIONFORGE_REQUIRE_GPU").as_deref() == Ok("1") {
-                panic!("required GPU unavailable: {error}");
-            }
-            eprintln!("skipping GPU peak validation: {error}");
-            return;
-        }
+    let Some(backend) = test_backend() else {
+        return;
     };
     let mut executor = Executor::new(backend);
     let (mut submission, mut readback) = executor
@@ -7107,15 +6622,8 @@ fn gpu_object_boundary_extracts_outer_pixels_of_filled_square() {
         timestamp: Timestamp(0.0),
         index: 0,
     };
-    let backend = match WgpuBackend::new() {
-        Ok(b) => b,
-        Err(e) => {
-            if std::env::var("MOTIONFORGE_REQUIRE_GPU").as_deref() == Ok("1") {
-                panic!("GPU required: {e}");
-            }
-            eprintln!("skipping object boundary: {e}");
-            return;
-        }
+    let Some(backend) = test_backend() else {
+        return;
     };
     let mut executor = Executor::new(backend);
     let (mut submission, mut readback) = executor
@@ -7140,15 +6648,8 @@ fn gpu_object_boundary_extracts_outer_pixels_of_filled_square() {
 #[cfg(feature = "internal-candidate-tests")]
 #[test]
 fn injected_submit_rejection_retires_slot_and_backend_recovers() {
-    let mut backend = match WgpuBackend::new() {
-        Ok(backend) => backend,
-        Err(error) => {
-            if std::env::var("MOTIONFORGE_REQUIRE_GPU").as_deref() == Ok("1") {
-                panic!("GPU required for submit rejection lifecycle test: {error}");
-            }
-            eprintln!("skipping submit rejection lifecycle test: {error}");
-            return;
-        }
+    let Some(mut backend) = test_backend() else {
+        return;
     };
     let values = [7_u32];
     let mut graph = RenderGraph::new();

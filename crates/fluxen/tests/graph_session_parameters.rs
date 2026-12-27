@@ -1,5 +1,8 @@
 #![cfg(feature = "wgpu")]
 
+mod support;
+use support::session_or_skip;
+
 use fluxen::algorithms::{
     Exposure, FlareColor, FlareElement, FlareSource, Gamma, LensFlare, lens_flare_rgba8,
     sobel_rgba8,
@@ -9,8 +12,8 @@ use fluxen::graph::{
     OpticalFlareNode, SobelNode,
 };
 use fluxen::{
-    AlphaMode, ColorMetadata, ColorSpace, FrameDesc, GraphSession, ProcessingSessionError,
-    RenderGraph, TextureDesc, TextureUsage, Timestamp,
+    AlphaMode, ColorMetadata, ColorSpace, FrameDesc, GraphSession, RenderGraph, TextureDesc,
+    TextureUsage, Timestamp,
 };
 
 fn descriptor() -> TextureDesc {
@@ -88,19 +91,6 @@ fn next_frame(session: &mut GraphSession) -> fluxen::ProcessedFrame {
             return frame;
         }
         std::thread::yield_now();
-    }
-}
-
-fn session_or_skip(result: Result<GraphSession, ProcessingSessionError>) -> Option<GraphSession> {
-    match result {
-        Ok(session) => Some(session),
-        Err(ProcessingSessionError::Backend(error))
-            if std::env::var("MOTIONFORGE_REQUIRE_GPU").as_deref() != Ok("1") =>
-        {
-            eprintln!("SKIP frame-scoped parameters: GPU unavailable: {error}");
-            None
-        }
-        Err(error) => panic!("GraphSession setup failed: {error}"),
     }
 }
 

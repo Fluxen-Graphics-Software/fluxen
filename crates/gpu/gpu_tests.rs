@@ -1650,7 +1650,184 @@ fn automatic_tile_policy_selects_full_frame_or_tiled_schedule() {
 }
 
 #[test]
-fn optimizer_replaces_exposure_gamma_with_executable_shader() {
+fn selected_intermediate_stays_observable_until_a_new_output_selection() {
+    let mut graph = RenderGraph::new();
+    let input = graph
+        .import_texture(texture(TextureUsage::SAMPLED))
+        .unwrap();
+    let mut stage = |source, name: &str, value: f32| {
+        let output = graph
+            .create_texture(texture(TextureUsage::SAMPLED | TextureUsage::STORAGE))
+            .unwrap();
+        graph
+            .add_compute_pass(ComputePass {
+                label: name.into(),
+                shader: ShaderId::new(name),
+                reads: vec![source],
+                writes: vec![output],
+                workgroups: [1, 1, 1],
+                parameters: [value, 0.0, 0.0, 0.0]
+                    .into_iter()
+                    .flat_map(f32::to_le_bytes)
+                    .collect(),
+            })
+            .unwrap();
+        output
+    };
+    let intermediate = stage(input, "motionforge.exposure", 1.0);
+    let output = stage(intermediate, "motionforge.gamma", 1.0);
+    let (mut dual, _) = graph
+        .finish()
+        .unwrap()
+        .optimize_for_outputs(&[
+            OutputResource::Texture(intermediate),
+            OutputResource::Texture(output),
+        ])
+        .unwrap();
+    let before = dual.clone();
+    assert!(dual.pointwise_fusion_candidates().is_empty());
+    assert_eq!(dual.fuse_pointwise().fused_passes, 0);
+    assert_eq!(
+        dual, before,
+        "both requested textures need their original producers"
+    );
+    let (mut single, _) = dual.optimize_for(output).unwrap();
+    assert_eq!(single.fuse_pointwise().fused_passes, 1);
+    let [Pass::Compute(pass)] = single.passes() else {
+        panic!("one terminal compute dispatch expected")
+    };
+    assert_eq!(pass.reads, [input]);
+    assert_eq!(pass.writes, [output]);
+    assert_eq!(pass.shader.as_str(), "motionforge.fused.exposure-gamma");
+    assert_eq!(pass.workgroups, [1, 1, 1]);
+    assert_eq!(pass.parameters.len(), 32);
+    assert_eq!(pass.parameters[..4], 1.0_f32.to_le_bytes());
+    assert_eq!(pass.parameters[16..20], 1.0_f32.to_le_bytes());
+}
+
+#[test]
+fn growing_a_fusion_group_must_not_alias_the_original_input() {
+    let mut graph = RenderGraph::new();
+    let desc = texture(TextureUsage::SAMPLED | TextureUsage::STORAGE | TextureUsage::COPY_DST);
+    let a = graph.import_texture(desc).unwrap();
+    let b = graph.create_texture(desc).unwrap();
+    let c = graph.create_texture(desc).unwrap();
+    graph
+        .add_upload(a, vec![88; desc.byte_size().unwrap()])
+        .unwrap();
+    for (from, to) in [(a, b), (b, c), (c, a)] {
+        graph
+            .add_compute_pass(ComputePass {
+                label: "exposure".into(),
+                shader: ShaderId::new("motionforge.exposure"),
+                reads: vec![from],
+                writes: vec![to],
+                workgroups: [1, 1, 1],
+                parameters: vec![0; 16],
+            })
+            .unwrap();
+    }
+    let mut plan = graph.finish().unwrap();
+    assert_eq!(plan.fuse_pointwise().fused_operations, 2);
+    let [
+        Pass::Upload { texture, .. },
+        Pass::Compute(first),
+        Pass::Compute(last),
+    ] = plan.passes()
+    else {
+        panic!("the final write must stay separate")
+    };
+    assert_eq!(*texture, a);
+    assert_eq!(first.reads, [a]);
+    assert_eq!(first.writes, [c]);
+    assert_eq!(first.shader.as_str(), "motionforge.fused.exposure-exposure");
+    assert_eq!(first.parameters.len(), 32);
+    assert_eq!(first.workgroups, [1, 1, 1]);
+    assert_eq!(last.reads, [c]);
+    assert_eq!(last.writes, [a]);
+    assert_eq!(last.shader.as_str(), "motionforge.exposure");
+}
+
+#[test]
+fn matching_pass_declarations_must_also_fit_the_generated_pointwise_kernel() {
+    let standard = PointwiseSemantics::for_operation(PointwiseOperation::Exposure);
+    let usage = TextureUsage::SAMPLED | TextureUsage::STORAGE;
+    let rgba = TextureDesc::rgba8_2d(17, 9, usage);
+    for (desc, groups, semantics) in [
+        (
+            TextureDesc::rgba32_float_2d(17, 9, usage),
+            [2, 1, 1],
+            standard,
+        ),
+        (rgba, [1, 1, 1], standard),
+        (rgba, [2, 1, 2], standard),
+        (
+            rgba,
+            [2, 1, 1],
+            PointwiseSemantics {
+                parameter_size: 32,
+                ..standard
+            },
+        ),
+        (
+            rgba,
+            [2, 1, 1],
+            PointwiseSemantics {
+                source_channels: 1,
+                destination_channels: 1,
+                ..standard
+            },
+        ),
+    ] {
+        let mut graph = RenderGraph::new();
+        let mut previous = graph.import_texture(desc).unwrap();
+        let shader = ShaderId::new("test.typed.exposure");
+        graph
+            .register_pointwise_wgsl(shader.clone(), "@compute fn main() {}", semantics)
+            .unwrap();
+        for label in ["first", "second"] {
+            let output = graph.create_texture(desc).unwrap();
+            graph
+                .add_compute_pass(ComputePass {
+                    label: label.to_owned(),
+                    shader: shader.clone(),
+                    reads: vec![previous],
+                    writes: vec![output],
+                    workgroups: groups,
+                    parameters: vec![0; semantics.parameter_size],
+                })
+                .unwrap();
+            previous = output;
+        }
+        let mut plan = graph.finish().unwrap();
+        let before = plan.clone();
+        assert!(
+            plan.pointwise_fusion_candidates().is_empty(),
+            "{desc:?}, {groups:?}, {semantics:?}"
+        );
+        assert_eq!(plan.fuse_pointwise().fused_passes, 0);
+        assert_eq!(plan, before);
+    }
+}
+
+#[test]
+fn pointwise_levels_reference_reads_gamma_and_output_limits_from_two_vectors() {
+    let block = |values: &[f32]| {
+        values
+            .iter()
+            .flat_map(|v| v.to_le_bytes())
+            .collect::<Vec<_>>()
+    };
+    let levels = block(&[0.0, 1.0, 2.0, 0.0, 0.25, 0.75, 0.0, 0.0]);
+    assert_eq!(
+        PointwiseOperation::Levels
+            .evaluate([0.0, 0.25, 1.0, 0.75], &levels)
+            .unwrap(),
+        [0.25, 0.5, 0.75, 0.75]
+    );
+}
+
+fn exposure_gamma_graph() -> RenderGraph {
     let mut graph = RenderGraph::new();
     let input = graph
         .import_texture(texture(TextureUsage::SAMPLED))
@@ -1681,7 +1858,50 @@ fn optimizer_replaces_exposure_gamma_with_executable_shader() {
             parameters: vec![2; 16],
         })
         .unwrap();
+    graph
+}
+
+#[test]
+fn generated_shader_id_does_not_replace_or_reuse_an_unrelated_program() {
+    let mut graph = exposure_gamma_graph();
+    let occupied = ShaderId::new("motionforge.fused.exposure-gamma");
+    let original = "@compute @workgroup_size(1) fn main() {}";
+    graph.register_wgsl(occupied.clone(), original).unwrap();
+    let backend_shader = ShaderId::new("motionforge.fused.exposure-gamma.1");
+    let buffer = graph.create_buffer(BufferDesc::storage(4)).unwrap();
+    graph
+        .add_buffer_compute_pass(BufferComputePass {
+            label: "backend-supplied program".into(),
+            shader: backend_shader.clone(),
+            reads: vec![],
+            writes: vec![buffer],
+            bindings: vec![BufferBinding::storage(0, buffer, Access::Write)],
+            workgroups: [1, 1, 1],
+            parameters: vec![],
+        })
+        .unwrap();
     let mut plan = graph.finish().unwrap();
+    assert_eq!(plan.fuse_pointwise().fused_passes, 1);
+    let [Pass::Compute(pass), Pass::BufferCompute(buffer_pass)] = plan.passes() else {
+        panic!("a generated pass followed by the backend program expected");
+    };
+    assert_eq!(buffer_pass.shader, backend_shader);
+    assert_eq!(plan.shader_source(&backend_shader), None);
+    assert_ne!(pass.shader, occupied);
+    assert_eq!(plan.shader_source(&occupied), Some(original));
+    assert_eq!(
+        plan.shader_source(&pass.shader),
+        Some(FUSED_EXPOSURE_GAMMA_WGSL)
+    );
+    assert_eq!(pass.parameters, [vec![1; 16], vec![2; 16]].concat());
+    assert_eq!(pass.workgroups, [1, 1, 1]);
+    assert_eq!(pass.reads[0].index(), 0);
+    assert_eq!(pass.writes[0].index(), 2);
+}
+
+#[test]
+fn optimizer_replaces_exposure_gamma_with_executable_shader() {
+    let mut plan = exposure_gamma_graph().finish().unwrap();
     let report = plan.fuse_pointwise();
     assert_eq!(report.adjacent_pairs, 1);
     assert_eq!(report.candidate_pairs, 1);

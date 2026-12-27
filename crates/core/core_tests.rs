@@ -3,6 +3,28 @@ use std::num::NonZeroU32;
 use super::*;
 
 #[test]
+fn matching_texture_layout_keeps_all_shape_constraints_but_allows_distinct_roles() {
+    let input = TextureDesc::rgba8_2d(17, 9, TextureUsage::SAMPLED | TextureUsage::COPY_DST);
+    let output = TextureDesc::rgba8_2d(17, 9, TextureUsage::STORAGE | TextureUsage::COPY_SRC);
+    assert!(input.has_same_layout(output));
+    for different in [
+        TextureDesc::rgba8_2d(17, 8, output.usage),
+        TextureDesc::rgba8_3d(17, 9, 1, output.usage),
+        TextureDesc::rgba32_float_2d(17, 9, output.usage),
+        TextureDesc {
+            mip_levels: 2,
+            ..output
+        },
+        TextureDesc {
+            array_layers: 2,
+            ..output
+        },
+    ] {
+        assert!(!input.has_same_layout(different), "{different:?}");
+    }
+}
+
+#[test]
 fn validates_2d_frame_descriptor() {
     let descriptor = FrameDesc {
         image: TextureDesc::rgba8_2d(1920, 1080, TextureUsage::SAMPLED),
@@ -448,4 +470,10 @@ fn temporal_scheduler_applies_discontinuity_policy_and_generation() {
             discontinuity: FrameContinuity::Discontinuity { .. }
         })
     ));
+    assert_eq!(
+        rejecting.observe(descriptor(1, 1.0)),
+        Ok(TemporalFrameAction::Continue),
+        "retry must compare with the last accepted frame"
+    );
+    assert_eq!(rejecting.generation(), 0);
 }

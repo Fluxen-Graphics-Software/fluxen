@@ -22,8 +22,8 @@ ownership; those are integration contracts, not a third recommended processing m
 - `volume/main.rs` — create a procedural 3D volume and run a custom `texture_3d` shader;
 - `lut/main.rs` — load a `.cube` file and attach a 3D LUT node;
 - `temporal_blend/main.rs` — bind persistent history and build a temporal blend graph;
-- `temporal_graph/main.rs` — execute a temporal graph through `GraphSession` with GPU seed,
-  ordered history commit, and discontinuity reset;
+- `temporal_graph/main.rs` — move a bar across a 17×13 image with `TemporalBlendNode` and
+  verify the seed, mixed pixels and reset after an index gap through `GraphSession`
 - `blend/main.rs` — decode two owned image sequences and compose them with a Photoshop-style blend mode and a generated alpha mask;
 - `shuffle/main.rs` — route RGBA channels from two synchronized image inputs through one GPU graph node and verify the decoded output pixels;
 - `exr/main.rs` — write and round-trip flat, tiled, multipart, deep-scanline, and deep-tiled EXR;

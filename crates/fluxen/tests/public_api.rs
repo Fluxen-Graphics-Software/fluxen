@@ -19,6 +19,22 @@ use fluxen::{
 };
 use std::time::{SystemTime, UNIX_EPOCH};
 
+fn test_backend() -> Option<fluxen::WgpuBackend> {
+    match fluxen::WgpuBackend::new() {
+        Ok(backend) => Some(backend),
+        Err(error @ fluxen::WgpuBackendError::Context(_))
+            if std::env::var("MOTIONFORGE_REQUIRE_GPU").as_deref() != Ok("1") =>
+        {
+            eprintln!(
+                "skipping {} without an adapter: {error}",
+                std::thread::current().name().unwrap_or("GPU test")
+            );
+            None
+        }
+        Err(error) => panic!("GPU backend setup failed: {error}"),
+    }
+}
+
 #[test]
 fn facade_frame_stream_exposes_absolute_source_end_pts() {
     use fluxen::io::FrameStream as _;
@@ -892,9 +908,8 @@ fn facade_selects_named_exr_channels_for_explicit_gpu_upload() {
 
 #[test]
 fn selected_exr_plane_round_trips_through_wgpu_float_readback() {
-    let backend = match fluxen::WgpuBackend::new() {
-        Ok(backend) => backend,
-        Err(_) => return,
+    let Some(backend) = test_backend() else {
+        return;
     };
     let plane_document = ImageDocument::new(
         1,
@@ -938,9 +953,8 @@ fn selected_exr_plane_round_trips_through_wgpu_float_readback() {
 
 #[test]
 fn gaussian_blur_executes_on_rgba32_float_without_clamping_hdr_values() {
-    let backend = match fluxen::WgpuBackend::new() {
-        Ok(backend) => backend,
-        Err(_) => return,
+    let Some(backend) = test_backend() else {
+        return;
     };
     let descriptor = TextureDesc {
         dimension: fluxen::ResourceDimension::D2,
@@ -988,15 +1002,8 @@ fn gaussian_blur_executes_on_rgba32_float_without_clamping_hdr_values() {
 
 #[test]
 fn public_wgpu_executor_preflights_dispatch_before_allocating_plan_textures() {
-    let backend = match fluxen::WgpuBackend::new() {
-        Ok(backend) => backend,
-        Err(error) => {
-            if std::env::var("MOTIONFORGE_REQUIRE_GPU").as_deref() == Ok("1") {
-                panic!("MOTIONFORGE_REQUIRE_GPU=1 but wgpu is unavailable: {error}");
-            }
-            eprintln!("skipping public dispatch preflight test: {error}");
-            return;
-        }
+    let Some(backend) = test_backend() else {
+        return;
     };
     let maximum = backend
         .adapter()
@@ -1050,15 +1057,8 @@ fn public_wgpu_executor_preflights_dispatch_before_allocating_plan_textures() {
 
 #[test]
 fn public_wgpu_executor_preflights_graph_buffer_limits() {
-    let backend = match fluxen::WgpuBackend::new() {
-        Ok(backend) => backend,
-        Err(error) => {
-            if std::env::var("MOTIONFORGE_REQUIRE_GPU").as_deref() == Ok("1") {
-                panic!("MOTIONFORGE_REQUIRE_GPU=1 but wgpu is unavailable: {error}");
-            }
-            eprintln!("skipping public graph buffer preflight test: {error}");
-            return;
-        }
+    let Some(backend) = test_backend() else {
+        return;
     };
     let maximum = backend.storage_capabilities().max_storage_buffer_size;
     let mut graph = RenderGraph::new();
@@ -1107,15 +1107,8 @@ fn public_wgpu_executor_preflights_graph_buffer_limits() {
 
 #[test]
 fn wgpu_idle_pool_budget_is_available_through_the_public_facade() {
-    let mut backend = match fluxen::WgpuBackend::new() {
-        Ok(backend) => backend,
-        Err(error) => {
-            if std::env::var("MOTIONFORGE_REQUIRE_GPU").as_deref() == Ok("1") {
-                panic!("MOTIONFORGE_REQUIRE_GPU=1 but wgpu is unavailable: {error}");
-            }
-            eprintln!("skipping public idle-pool budget API test: {error}");
-            return;
-        }
+    let Some(mut backend) = test_backend() else {
+        return;
     };
 
     assert_eq!(backend.known_idle_pool_payload_bytes(), 0);
@@ -1126,9 +1119,8 @@ fn wgpu_idle_pool_budget_is_available_through_the_public_facade() {
 
 #[test]
 fn exposure_executes_on_rgba32_float_without_unexpected_clamping() {
-    let backend = match fluxen::WgpuBackend::new() {
-        Ok(backend) => backend,
-        Err(_) => return,
+    let Some(backend) = test_backend() else {
+        return;
     };
     let descriptor = TextureDesc {
         dimension: fluxen::ResourceDimension::D2,
@@ -1177,9 +1169,8 @@ fn exposure_executes_on_rgba32_float_without_unexpected_clamping() {
 
 #[test]
 fn gamma_executes_on_rgba32_float_without_normalizing_hdr_input() {
-    let backend = match fluxen::WgpuBackend::new() {
-        Ok(backend) => backend,
-        Err(_) => return,
+    let Some(backend) = test_backend() else {
+        return;
     };
     let descriptor = TextureDesc {
         dimension: fluxen::ResourceDimension::D2,

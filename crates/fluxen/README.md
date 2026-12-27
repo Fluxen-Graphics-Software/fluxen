@@ -22,8 +22,8 @@ fluxen = { version = "0.1", default-features = false }
 
 Enable `wgpu`, `ffmpeg`, `metal`, `scientific`, `onnx`, `ome-tiff`, or `ome-zarr` explicitly
 as needed. Provider-specific ONNX features have additional platform and runtime requirements.
-See the [public API guide](https://codeberg.org/sacrilegewastaken/fluxen/src/branch/main/docs/public-api.md)
-and [repository](https://codeberg.org/sacrilegewastaken/fluxen) for supported configurations.
+See the [public API guide](https://github.com/Fluxen-Graphics-Software/fluxen/blob/main/docs/public-api.md)
+and [repository](https://github.com/Fluxen-Graphics-Software/fluxen) for supported configurations.
 
 ## Build a graph
 
@@ -45,16 +45,45 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 }
 ```
 
-A graph declares resources and processing operations; compiling it produces an immutable
-`RenderPlan`. Use `GraphSession` to manage frame execution and readback, or the graph executor
-interfaces for advanced integrations. The example constructs a plan but does not submit GPU work.
+Calling `finish` consumes the graph and produces an immutable `RenderPlan` for the low-level
+executor. To let a session compile and run a graph, give it the graph before calling `finish`.
+
+## Process a frame
+
+Enable `wgpu` and declare an upload for the dynamic input before calling `GraphSession::new`.
+The session replaces the initial bytes on every submission. This Sobel graph turns the first
+two pixels of the step edge white and the last one black, preserving each alpha value.
+
+```rust
+use fluxen::graph::{GraphSession, RenderGraph, SobelNode};
+use fluxen::prelude::{AlphaMode, ColorMetadata, ColorSpace, Frame, ImageBuffer, Timestamp};
+
+fn process_first_frame() -> Result<Frame, Box<dyn std::error::Error>> {
+    let color = ColorMetadata {
+        color_space: ColorSpace::Srgb,
+        alpha_mode: AlphaMode::Straight,
+    };
+    let pixels = vec![0, 0, 0, 64, 255, 255, 255, 128, 255, 255, 255, 255];
+    let frame = Frame::new(ImageBuffer::rgba8(3, 1, pixels, color)?, 7, Timestamp(0.28))?;
+    let mut graph = RenderGraph::new();
+    let input = graph.import_texture(frame.descriptor().image)?;
+    graph.add_upload(input, vec![0; frame.image.pixels.len()])?;
+    let output = graph.attach(SobelNode::new(input))?;
+    let mut session = GraphSession::new(graph, input, output, 1)?;
+    Ok(session.process_frame(frame)?)
+}
+```
+
+Reuse the session for frames with matching input descriptors. Drain asynchronous submissions
+before switching to synchronous processing. For multiple named inputs, call `submit_inputs`
+with every configured binding. Use `poll_outputs_completed` for named outputs and regions.
 
 ## Documentation and examples
 
 - [API documentation](https://docs.rs/fluxen)
-- [Public API and execution guide](https://codeberg.org/sacrilegewastaken/fluxen/src/branch/main/docs/public-api.md)
-- [Runnable examples](https://codeberg.org/sacrilegewastaken/fluxen/src/branch/main/examples)
-- [Architecture and supported boundaries](https://codeberg.org/sacrilegewastaken/fluxen/src/branch/main/docs/architecture.md)
+- [Public API and execution guide](https://github.com/Fluxen-Graphics-Software/fluxen/blob/main/docs/public-api.md)
+- [Runnable examples](https://github.com/Fluxen-Graphics-Software/fluxen/tree/main/examples)
+- [Architecture and supported boundaries](https://github.com/Fluxen-Graphics-Software/fluxen/blob/main/docs/architecture.md)
 
 Applications should depend on `fluxen`; the `fluxen-*` packages are implementation crates.
-Fluxen is licensed under GPL-3.0-or-later; see the [license](https://codeberg.org/sacrilegewastaken/fluxen/src/branch/main/LICENSE).
+Fluxen is licensed under GPL-3.0-or-later; see the [license](https://github.com/Fluxen-Graphics-Software/fluxen/blob/main/LICENSE).

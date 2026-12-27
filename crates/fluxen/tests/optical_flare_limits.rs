@@ -129,7 +129,9 @@ fn static_single_glow_matches_the_general_gpu_kernel_in_all_output_formats() {
     let gpu_required = std::env::var("MOTIONFORGE_REQUIRE_GPU").as_deref() == Ok("1");
     let mut session = match GraphSession::new_outputs(graph, input, outputs, 1) {
         Ok(session) => session,
-        Err(ProcessingSessionError::Backend(error)) if !gpu_required => {
+        Err(ProcessingSessionError::Backend(
+            error @ fluxen::wgpu::WgpuBackendError::Context(_),
+        )) if !gpu_required => {
             eprintln!("SKIP static Glow GPU equivalence: {error}");
             return;
         }

@@ -1,5 +1,8 @@
 #![cfg(feature = "wgpu")]
 
+mod support;
+use support::session_or_skip;
+
 use fluxen::graph::{
     GraphAdapterIdentity, KnownPayloadBudget, KnownPayloadBudgetCategory, KnownPayloadEstimate,
     KnownSessionPayloadEstimate,
@@ -113,15 +116,8 @@ fn graph_session_known_payload_report_separates_plan_upload_and_idle_pool() {
     let mut graph = RenderGraph::new();
     let input = graph.import_texture(image).unwrap();
     graph.add_upload(input, vec![1, 2, 3, 255]).unwrap();
-    let mut session = match GraphSession::new(graph, input, input, 1) {
-        Ok(session) => session,
-        Err(ProcessingSessionError::Backend(error))
-            if std::env::var("MOTIONFORGE_REQUIRE_GPU").as_deref() != Ok("1") =>
-        {
-            eprintln!("skipping known session payload report: {error}");
-            return;
-        }
-        Err(error) => panic!("known session payload setup failed: {error}"),
+    let Some(mut session) = session_or_skip(GraphSession::new(graph, input, input, 1)) else {
+        return;
     };
     let adapter: GraphAdapterIdentity = session
         .adapter_identity()
@@ -197,15 +193,8 @@ fn capacity_two_budget_tracks_both_pending_readbacks_and_releases_caller_output(
     let mut graph = RenderGraph::new();
     let input = graph.import_texture(image).unwrap();
     graph.add_upload(input, vec![0, 0, 0, 255]).unwrap();
-    let session = match GraphSession::new(graph, input, input, 2) {
-        Ok(session) => session,
-        Err(ProcessingSessionError::Backend(error))
-            if std::env::var("MOTIONFORGE_REQUIRE_GPU").as_deref() != Ok("1") =>
-        {
-            eprintln!("SKIP capacity-two payload accounting: {error}");
-            return;
-        }
-        Err(error) => panic!("capacity-two session setup failed: {error}"),
+    let Some(session) = session_or_skip(GraphSession::new(graph, input, input, 2)) else {
+        return;
     };
     let mut session = session
         .with_known_payload_budget(KnownPayloadBudget {
@@ -317,15 +306,8 @@ fn known_payload_budget_rejects_before_plan_upload_mutation() {
     let mut graph = RenderGraph::new();
     let input = graph.import_texture(image).unwrap();
     graph.add_upload(input, vec![1, 2, 3, 255]).unwrap();
-    let session = match GraphSession::new(graph, input, input, 1) {
-        Ok(session) => session,
-        Err(ProcessingSessionError::Backend(error))
-            if std::env::var("MOTIONFORGE_REQUIRE_GPU").as_deref() != Ok("1") =>
-        {
-            eprintln!("skipping known payload budget contract: {error}");
-            return;
-        }
-        Err(error) => panic!("known payload budget setup failed: {error}"),
+    let Some(session) = session_or_skip(GraphSession::new(graph, input, input, 1)) else {
+        return;
     };
     let budget = KnownPayloadBudget {
         max_active_gpu_payload_bytes: 4,
@@ -401,15 +383,8 @@ fn known_payload_budget_rejects_unaligned_texture_staging_reservation() {
     let mut graph = RenderGraph::new();
     let input = graph.import_texture(image).unwrap();
     graph.add_upload(input, vec![1, 2, 3, 255]).unwrap();
-    let session = match GraphSession::new(graph, input, input, 1) {
-        Ok(session) => session,
-        Err(ProcessingSessionError::Backend(error))
-            if std::env::var("MOTIONFORGE_REQUIRE_GPU").as_deref() != Ok("1") =>
-        {
-            eprintln!("skipping known payload staging budget contract: {error}");
-            return;
-        }
-        Err(error) => panic!("known payload staging budget setup failed: {error}"),
+    let Some(session) = session_or_skip(GraphSession::new(graph, input, input, 1)) else {
+        return;
     };
 
     let result = session.with_known_payload_budget(KnownPayloadBudget {
@@ -443,15 +418,8 @@ fn known_payload_budget_rejects_plan_reservation_over_limit() {
     let mut graph = RenderGraph::new();
     let input = graph.import_texture(image).unwrap();
     graph.add_upload(input, vec![1, 2, 3, 255]).unwrap();
-    let session = match GraphSession::new(graph, input, input, 1) {
-        Ok(session) => session,
-        Err(ProcessingSessionError::Backend(error))
-            if std::env::var("MOTIONFORGE_REQUIRE_GPU").as_deref() != Ok("1") =>
-        {
-            eprintln!("skipping known payload active budget contract: {error}");
-            return;
-        }
-        Err(error) => panic!("known payload active budget setup failed: {error}"),
+    let Some(session) = session_or_skip(GraphSession::new(graph, input, input, 1)) else {
+        return;
     };
 
     let result = session.with_known_payload_budget(KnownPayloadBudget {
@@ -847,15 +815,9 @@ fn graph_session_executes_host_staged_external_graph_through_facade() {
         })
         .unwrap();
 
-    let mut session = match GraphSession::new_host_staged(graph, input, output, 1) {
-        Ok(session) => session,
-        Err(error) if std::env::var_os("MOTIONFORGE_REQUIRE_GPU").is_none() => {
-            eprintln!("SKIP: GraphSession host-staged GPU prerequisite unavailable: {error}");
-            return;
-        }
-        Err(error) => {
-            panic!("MOTIONFORGE_REQUIRE_GPU=1 requires host-staged GraphSession: {error}")
-        }
+    let Some(mut session) = session_or_skip(GraphSession::new_host_staged(graph, input, output, 1))
+    else {
+        return;
     };
     let descriptor = frame(0, image);
     let input_pixels = [1.0_f32, 2.0, 3.0, 4.0]
@@ -1190,15 +1152,15 @@ fn graph_session_processes_buffer_outputs_in_submission_order() {
         })
         .unwrap();
 
-    let mut session =
-        match GraphSession::new_buffer_output(graph, input, output, BufferRange::new(0, 4), 2) {
-            Ok(session) => session,
-            Err(ProcessingSessionError::Backend(_)) => {
-                eprintln!("SKIP graph session buffer output: no wgpu adapter available");
-                return;
-            }
-            Err(error) => panic!("buffer session setup failed unexpectedly: {error}"),
-        };
+    let Some(mut session) = session_or_skip(GraphSession::new_buffer_output(
+        graph,
+        input,
+        output,
+        BufferRange::new(0, 4),
+        2,
+    )) else {
+        return;
+    };
 
     session
         .submit_buffer(frame(1, descriptor()), vec![42, 0, 0, 255])
@@ -1299,29 +1261,23 @@ fn graph_session_streams_buffer_pages_with_exact_ranges_and_capacity_one_backpre
     assert!(dispatch.parameters.is_empty());
 
     let (graph, input, output) = paged_buffer_output_graph();
-    let mut session = match GraphSession::new_buffer_output_stream_with_known_payload_budget(
-        graph,
-        input,
-        output,
-        BufferRange::new(0, 35 * 4),
-        2 * 7 * 4,
-        1,
-        KnownPayloadBudget {
-            max_active_gpu_payload_bytes: u64::MAX,
-            max_transfer_staging_bytes: 56,
-            max_host_owned_payload_bytes: 64,
-            max_idle_backend_pool_payload_bytes: 0,
-        },
-    ) {
-        Ok(session) => session,
-        Err(ProcessingSessionError::Backend(_)) => {
-            if std::env::var("MOTIONFORGE_REQUIRE_GPU").as_deref() == Ok("1") {
-                panic!("GPU required for paged buffer output contract");
-            }
-            eprintln!("SKIP paged buffer output: no wgpu adapter available");
-            return;
-        }
-        Err(error) => panic!("paged buffer output setup failed: {error}"),
+    let Some(mut session) = session_or_skip(
+        GraphSession::new_buffer_output_stream_with_known_payload_budget(
+            graph,
+            input,
+            output,
+            BufferRange::new(0, 35 * 4),
+            2 * 7 * 4,
+            1,
+            KnownPayloadBudget {
+                max_active_gpu_payload_bytes: u64::MAX,
+                max_transfer_staging_bytes: 56,
+                max_host_owned_payload_bytes: 64,
+                max_idle_backend_pool_payload_bytes: 0,
+            },
+        ),
+    ) else {
+        return;
     };
     let frame_descriptor = frame(23, descriptor());
     session
@@ -1662,23 +1618,15 @@ fn graph_session_streams_only_after_runtime_repeat_and_suffix_converge() {
         })
         .unwrap();
 
-    let mut session = match GraphSession::new_buffer_output_stream(
+    let Some(mut session) = session_or_skip(GraphSession::new_buffer_output_stream(
         graph,
         input,
         output,
         BufferRange::new(0, 24),
         4,
         1,
-    ) {
-        Ok(session) => session,
-        Err(ProcessingSessionError::Backend(_)) => {
-            if std::env::var("MOTIONFORGE_REQUIRE_GPU").as_deref() == Ok("1") {
-                panic!("GPU required for runtime paged output contract");
-            }
-            eprintln!("SKIP runtime paged output: no wgpu adapter available");
-            return;
-        }
-        Err(error) => panic!("runtime paged output setup failed: {error}"),
+    )) else {
+        return;
     };
     let descriptor = frame(31, descriptor());
     session
@@ -1749,23 +1697,15 @@ fn graph_session_cancels_in_flight_buffer_page_and_reuses_retired_capacity_one_s
     use fluxen::BufferOutputStreamEvent;
 
     let (graph, input, output) = paged_buffer_output_graph();
-    let mut session = match GraphSession::new_buffer_output_stream(
+    let Some(mut session) = session_or_skip(GraphSession::new_buffer_output_stream(
         graph,
         input,
         output,
         BufferRange::new(0, 35 * 4),
         14 * 4,
         1,
-    ) {
-        Ok(session) => session,
-        Err(ProcessingSessionError::Backend(_)) => {
-            if std::env::var("MOTIONFORGE_REQUIRE_GPU").as_deref() == Ok("1") {
-                panic!("GPU required for paged stream cancellation contract");
-            }
-            eprintln!("SKIP paged stream cancellation: no wgpu adapter available");
-            return;
-        }
-        Err(error) => panic!("paged stream cancellation setup failed: {error}"),
+    )) else {
+        return;
     };
 
     let cancelled_frame = frame(40, descriptor());
@@ -2132,16 +2072,9 @@ fn graph_session_runs_ordered_runtime_repeat_regions_before_final_outputs() {
         OutputResource::Buffer(output),
     )])
     .unwrap();
-    let mut session = match GraphSession::new_outputs(graph, input, outputs, 1) {
-        Ok(session) => session,
-        Err(ProcessingSessionError::Backend(_)) => {
-            if std::env::var("MOTIONFORGE_REQUIRE_GPU").as_deref() == Ok("1") {
-                panic!("GPU required for ordered runtime repeat contract");
-            }
-            eprintln!("SKIP ordered runtime repeat contract: no wgpu adapter available");
-            return;
-        }
-        Err(error) => panic!("ordered runtime repeat session setup failed: {error}"),
+    let Some(mut session) = session_or_skip(GraphSession::new_outputs(graph, input, outputs, 1))
+    else {
+        return;
     };
 
     session
@@ -2335,17 +2268,7 @@ fn graph_session_runtime_status_distinguishes_success_continue_and_algorithm_fai
             OutputResource::Buffer(output),
         )])
         .unwrap();
-        let mut session = match GraphSession::new_outputs(graph, input, outputs, 1) {
-            Ok(session) => session,
-            Err(ProcessingSessionError::Backend(_)) => {
-                if std::env::var("MOTIONFORGE_REQUIRE_GPU").as_deref() == Ok("1") {
-                    panic!("GPU required for runtime status contract");
-                }
-                eprintln!("SKIP runtime status contract: no wgpu adapter available");
-                return None;
-            }
-            Err(error) => panic!("runtime status session setup failed: {error}"),
-        };
+        let mut session = session_or_skip(GraphSession::new_outputs(graph, input, outputs, 1))?;
         session
             .submit_outputs(frame(43, descriptor()), vec![0; 4])
             .unwrap();
@@ -2651,7 +2574,7 @@ fn graph_session_reads_texture_and_buffer_outputs_in_one_ordered_batch() {
         OutputBinding::new("stats", OutputResource::Buffer(buffer_output)),
     ])
     .unwrap();
-    let mut session = match GraphSession::new_outputs_with_known_payload_budget(
+    let Some(mut session) = session_or_skip(GraphSession::new_outputs_with_known_payload_budget(
         graph,
         input,
         outputs,
@@ -2662,13 +2585,8 @@ fn graph_session_reads_texture_and_buffer_outputs_in_one_ordered_batch() {
             max_host_owned_payload_bytes: 16,
             max_idle_backend_pool_payload_bytes: 0,
         },
-    ) {
-        Ok(session) => session,
-        Err(ProcessingSessionError::Backend(_)) => {
-            eprintln!("SKIP graph session multi-output: no wgpu adapter available");
-            return;
-        }
-        Err(error) => panic!("multi-output session setup failed unexpectedly: {error}"),
+    )) else {
+        return;
     };
 
     session
@@ -2742,15 +2660,8 @@ fn multi_output_budget_graph() -> (RenderGraph, fluxen::TextureId, GraphOutputs)
 #[test]
 fn multi_output_known_payload_budget_sums_texture_and_buffer_ranges() {
     let (graph, input, outputs) = multi_output_budget_graph();
-    let session = match GraphSession::new_outputs(graph, input, outputs, 1) {
-        Ok(session) => session,
-        Err(ProcessingSessionError::Backend(error))
-            if std::env::var("MOTIONFORGE_REQUIRE_GPU").as_deref() != Ok("1") =>
-        {
-            eprintln!("skipping multi-output budget contract: {error}");
-            return;
-        }
-        Err(error) => panic!("multi-output budget setup failed: {error}"),
+    let Some(session) = session_or_skip(GraphSession::new_outputs(graph, input, outputs, 1)) else {
+        return;
     };
     let result = session.with_known_payload_budget(KnownPayloadBudget {
         max_active_gpu_payload_bytes: u64::MAX,
@@ -3052,7 +2963,7 @@ fn main(@builtin(global_invocation_id) id: vec3<u32>) {
 
     let requirements =
         TemporalRequirements::new(1, 0, 0, fluxen::DiscontinuityPolicy::ResetHistory);
-    let mut session = match GraphSession::new_temporal_with_known_payload_budget(
+    let Some(mut session) = session_or_skip(GraphSession::new_temporal_with_known_payload_budget(
         graph,
         input,
         output,
@@ -3068,12 +2979,8 @@ fn main(@builtin(global_invocation_id) id: vec3<u32>) {
             max_host_owned_payload_bytes: 12,
             max_idle_backend_pool_payload_bytes: 0,
         },
-    ) {
-        Ok(session) => session,
-        Err(error) => {
-            eprintln!("skipping temporal graph runtime validation: {error}");
-            return;
-        }
+    )) else {
+        return;
     };
     let estimate = session
         .known_payload_estimate()
@@ -3279,13 +3186,8 @@ fn graph_session_publishes_selected_output_descriptor_and_readback_bytes() {
         })
         .unwrap();
 
-    let mut session = match GraphSession::new(graph, input, output, 1) {
-        Ok(session) => session,
-        Err(ProcessingSessionError::Backend(_)) => {
-            eprintln!("SKIP graph session output publication: no wgpu adapter available");
-            return;
-        }
-        Err(error) => panic!("session setup failed unexpectedly: {error}"),
+    let Some(mut session) = session_or_skip(GraphSession::new(graph, input, output, 1)) else {
+        return;
     };
     let input_frame = frame(7, input_desc);
     let pixels = vec![17, 29, 43, 255];
@@ -3336,13 +3238,9 @@ fn graph_session_unified_output_readback_preserves_output_descriptor_usage() {
     )])
     .unwrap();
 
-    let mut session = match GraphSession::new_outputs(graph, input, outputs, 1) {
-        Ok(session) => session,
-        Err(ProcessingSessionError::Backend(_)) => {
-            eprintln!("SKIP graph session unified descriptor: no wgpu adapter available");
-            return;
-        }
-        Err(error) => panic!("unified output session setup failed unexpectedly: {error}"),
+    let Some(mut session) = session_or_skip(GraphSession::new_outputs(graph, input, outputs, 1))
+    else {
+        return;
     };
     assert_eq!(session.output_descriptor(), output_desc);
 
@@ -3368,13 +3266,8 @@ fn graph_session_preserves_submit_poll_order() {
     let input = graph.import_texture(descriptor()).unwrap();
     graph.add_upload(input, vec![0; 4]).unwrap();
 
-    let mut session = match GraphSession::new(graph, input, input, 2) {
-        Ok(session) => session,
-        Err(ProcessingSessionError::Backend(_)) => {
-            eprintln!("SKIP graph session ordering: no wgpu adapter available");
-            return;
-        }
-        Err(error) => panic!("session setup failed unexpectedly: {error}"),
+    let Some(mut session) = session_or_skip(GraphSession::new(graph, input, input, 2)) else {
+        return;
     };
     let image = descriptor();
     session.submit(frame(1, image), vec![1, 2, 3, 4]).unwrap();
@@ -3405,13 +3298,8 @@ fn graph_session_enforces_idle_pool_budget_on_completed_frames() {
     let input = graph.import_texture(descriptor()).unwrap();
     graph.add_upload(input, vec![0; 4]).unwrap();
 
-    let mut session = match GraphSession::new(graph, input, input, 1) {
-        Ok(session) => session,
-        Err(ProcessingSessionError::Backend(_)) => {
-            eprintln!("SKIP graph session idle-pool budget: no wgpu adapter available");
-            return;
-        }
-        Err(error) => panic!("session setup failed unexpectedly: {error}"),
+    let Some(mut session) = session_or_skip(GraphSession::new(graph, input, input, 1)) else {
+        return;
     };
     session.set_idle_pool_budget_bytes(Some(0)).unwrap();
     session
@@ -3436,13 +3324,8 @@ fn graph_session_stream_forwards_results_incrementally_in_order() {
     let input = graph.import_texture(stream_descriptor).unwrap();
     graph.add_upload(input, vec![0; 4]).unwrap();
 
-    let mut session = match GraphSession::new(graph, input, input, 2) {
-        Ok(session) => session,
-        Err(ProcessingSessionError::Backend(_)) => {
-            eprintln!("SKIP graph session stream: no wgpu adapter available");
-            return;
-        }
-        Err(error) => panic!("session setup failed unexpectedly: {error}"),
+    let Some(mut session) = session_or_skip(GraphSession::new(graph, input, input, 2)) else {
+        return;
     };
     let frames = (1..=3).map(|index| {
         fluxen::Frame::new(

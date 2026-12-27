@@ -1,5 +1,8 @@
 #![cfg(feature = "wgpu")]
 
+mod support;
+use support::session_or_skip;
+
 use fluxen::graph::{BlurNode, GraphOutputs, OutputBinding, OutputResource, SobelNode};
 use fluxen::{
     AlphaMode, ColorMetadata, ColorSpace, FrameDesc, GaussianBlur, GraphOutputValue, GraphSession,
@@ -77,15 +80,10 @@ fn selected_intermediate_roi_matches_cpu_crop_and_full_readback_stays_unchanged(
         OutputResource::Texture(edge),
     )])
     .unwrap();
-    let mut session = match GraphSession::new_with_selectable_outputs(graph, input, outputs, 1) {
-        Ok(session) => session,
-        Err(ProcessingSessionError::Backend(error))
-            if std::env::var("MOTIONFORGE_REQUIRE_GPU").as_deref() != Ok("1") =>
-        {
-            eprintln!("skipping regional graph output test: {error}");
-            return;
-        }
-        Err(error) => panic!("regional graph session construction failed: {error}"),
+    let Some(mut session) = session_or_skip(GraphSession::new_with_selectable_outputs(
+        graph, input, outputs, 1,
+    )) else {
+        return;
     };
 
     session
@@ -141,7 +139,7 @@ fn invalid_or_pending_readback_regions_do_not_change_configuration() {
     let mut graph = RenderGraph::new();
     let input = graph.import_texture(descriptor()).unwrap();
     let edge = graph.attach(SobelNode::new(input)).unwrap();
-    let mut session = match GraphSession::new_with_selectable_outputs(
+    let Some(mut session) = session_or_skip(GraphSession::new_with_selectable_outputs(
         graph,
         input,
         GraphOutputs::try_new(vec![OutputBinding::new(
@@ -150,15 +148,8 @@ fn invalid_or_pending_readback_regions_do_not_change_configuration() {
         )])
         .unwrap(),
         1,
-    ) {
-        Ok(session) => session,
-        Err(ProcessingSessionError::Backend(error))
-            if std::env::var("MOTIONFORGE_REQUIRE_GPU").as_deref() != Ok("1") =>
-        {
-            eprintln!("skipping regional validation test: {error}");
-            return;
-        }
-        Err(error) => panic!("regional validation session construction failed: {error}"),
+    )) else {
+        return;
     };
     assert!(matches!(
         session.set_output_readback_regions(&[OutputReadbackRegion::new(

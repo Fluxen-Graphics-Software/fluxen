@@ -1,5 +1,8 @@
 #![cfg(feature = "wgpu")]
 
+mod support;
+use support::session_or_skip;
+
 use fluxen::graph::{BlurNode, GraphOutputs, OutputBinding, OutputResource, SobelNode};
 use fluxen::{
     ColorMetadata, ColorSpace, FrameDesc, GaussianBlur, GraphOutputValue, GraphSession,
@@ -80,20 +83,13 @@ fn graph_session_switches_output_variants_transactionally_after_pending_work_ret
         .attach(BlurNode::new(input, GaussianBlur::new(1, 0.75).unwrap()))
         .unwrap();
 
-    let mut session = match GraphSession::new_with_selectable_outputs(
+    let Some(mut session) = session_or_skip(GraphSession::new_with_selectable_outputs(
         graph,
         input,
         outputs(EDGE_OUTPUT, edge),
         1,
-    ) {
-        Ok(session) => session,
-        Err(ProcessingSessionError::Backend(error))
-            if std::env::var("MOTIONFORGE_REQUIRE_GPU").as_deref() != Ok("1") =>
-        {
-            eprintln!("skipping selectable graph output test: {error}");
-            return;
-        }
-        Err(error) => panic!("selectable output session construction failed: {error}"),
+    )) else {
+        return;
     };
 
     assert_eq!(session.output_texture(), edge);

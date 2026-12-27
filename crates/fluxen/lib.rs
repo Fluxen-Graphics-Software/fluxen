@@ -4,7 +4,7 @@
 //! `GraphSession` (with the `wgpu` feature). The default features provide the wgpu backend and FFmpeg media
 //! integration; disable default features when those dependencies are not needed.
 //!
-//! See the [project documentation](https://codeberg.org/sacrilegewastaken/fluxen) for
+//! See the [project documentation](https://github.com/Fluxen-Graphics-Software/fluxen) for
 //! examples and feature-specific platform requirements.
 //!
 //! # Build a graph
@@ -27,7 +27,10 @@
 //! # }
 //! ```
 //!
-//! This example constructs a plan without submitting GPU work.
+//! This example constructs a plan without submitting GPU work. For `graph::GraphSession::new`
+//! and `new_temporal`, declare a replaceable input with [`graph::RenderGraph::add_upload`] and
+//! pass the unfinished graph to the constructor. The named-input and selectable-output constructors
+//! insert missing uploads. See the package README for a complete frame.
 //!
 //! This is the only crate application code should depend on. The workspace crates that power
 //! this facade are implementation details and may be reorganized without changing the public
@@ -417,10 +420,13 @@ pub mod graph {
     pub use crate::preview_cache::GraphPreviewCache;
     #[cfg(feature = "wgpu")]
     pub use crate::session::{
-        GraphAdapterIdentity, GraphPreviewGeometry, GraphPreviewGeometryError, GraphPreviewRequest,
-        GraphSessionInput, KnownPayloadBudget, KnownPayloadBudgetCategory,
+        BufferOutputPage, BufferOutputStreamEvent, GraphAdapterIdentity, GraphOutput,
+        GraphOutputBatch, GraphOutputValue, GraphPreviewGeometry, GraphPreviewGeometryError,
+        GraphPreviewRequest, GraphSession, GraphSessionInput, GraphSessionOutput,
+        HostStagedProcessingError, KnownPayloadBudget, KnownPayloadBudgetCategory,
         KnownSessionPayloadEstimate, ObjectMarkerPagedOptions, ObjectMarkerPagedProgress,
-        TemporalSessionOptions,
+        OutputReadbackRegion, OutputReadbackRegionError, ProcessedFrame, ProcessingSessionError,
+        SessionCapability, TemporalConfigurationError, TemporalFrameReport, TemporalSessionOptions,
     };
     #[cfg(feature = "wgpu")]
     pub use crate::watershed_page_session::ObjectWatershedPagedSessionError;
@@ -429,8 +435,9 @@ pub mod graph {
     pub use fluxen_gpu::{
         Access, AllocationClass, AllocationInspection, AllocationPlan, AllocationReport,
         AllocationResource, AllocationReuseLevel, AllocationSlot, AllocationSlotId, AutoTilePolicy,
-        AutoTilePolicyError, Backend, BorderPolicy, BufferBinding, BufferComputePass, BufferDesc,
-        BufferUsage, ComputePass, ExecutionReport, ExecutionSegment, ExecutionSelection,
+        AutoTilePolicyError, Backend, BackendApi, BackendCapabilities, BorderPolicy, BufferBinding,
+        BufferComputePass, BufferDesc, BufferId, BufferResource, BufferUsage, ComputePass,
+        DeviceIdentity, ExecutionReport, ExecutionSegment, ExecutionSelection,
         ExecutionSelectionError, Executor, ExternalExecutionState, ExternalInferencePass,
         ExternalOperationIdentity, ExternalPassExecutor, ExternalResourceLease,
         ExternalTensorBinding, FusionBarrier, FusionCandidate, FusionExecutionReport,
