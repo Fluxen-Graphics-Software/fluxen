@@ -216,13 +216,19 @@ mod native {
     }
     impl Error for MetalError {}
 
+    struct CachedPipeline {
+        plan_wgsl: Option<String>,
+        handle: Handle,
+    }
+
     /// Native Metal backend using the Objective-C++ bridge.
     pub struct MetalBackend {
         device: Handle,
         queue: Handle,
         shaders: HashMap<String, String>,
         tile_shaders: HashMap<String, String>,
-        pipelines: HashMap<String, Handle>,
+        pipelines: HashMap<String, CachedPipeline>,
+        tile_pipelines: HashMap<String, Handle>,
     }
 
     impl MetalBackend {
@@ -238,17 +244,22 @@ mod native {
                 shaders: HashMap::new(),
                 tile_shaders: HashMap::new(),
                 pipelines: HashMap::new(),
+                tile_pipelines: HashMap::new(),
             })
         }
 
         /// Registers MSL source for a logical shader identifier.
         pub fn register_msl(&mut self, shader: impl Into<String>, source: impl Into<String>) {
-            self.shaders.insert(shader.into(), source.into());
+            let shader = shader.into();
+            self.pipelines.remove(&shader);
+            self.shaders.insert(shader, source.into());
         }
 
         /// Registers dedicated MSL for the tile-coordinate ABI of a logical shader.
         pub fn register_tile_msl(&mut self, shader: impl Into<String>, source: impl Into<String>) {
-            self.tile_shaders.insert(shader.into(), source.into());
+            let shader = shader.into();
+            self.tile_pipelines.remove(&shader);
+            self.tile_shaders.insert(shader, source.into());
         }
 
         /// Reads a packed output texture after its submission completes.
@@ -357,41 +368,44 @@ mod native {
             shader: &str,
             plan_source: Option<&str>,
         ) -> Result<Handle, MetalError> {
-            if let Some(pipeline) = self.pipelines.get(shader) {
-                return Ok(pipeline.retained());
+            let registered = self.shaders.get(shader);
+            let wgsl = plan_source.filter(|_| registered.is_none());
+            if let Some(cached) = self.pipelines.get(shader)
+                && cached.plan_wgsl.as_deref() == wgsl
+            {
+                return Ok(cached.handle.retained());
             }
-            let source = self
-                .shaders
-                .get(shader)
-                .map(String::as_str)
-                .or(plan_source)
-                .ok_or_else(|| MetalError::MissingShader(shader.into()))?;
-            let source = if self.shaders.contains_key(shader) {
-                source.to_owned()
+            let pipeline = if let Some(msl) = registered {
+                self.compile_pipeline(msl)?
             } else {
-                translate_wgsl_to_msl(source)?
+                let source = wgsl.ok_or_else(|| MetalError::MissingShader(shader.into()))?;
+                self.compile_pipeline(&translate_wgsl_to_msl(source)?)?
             };
-            self.create_pipeline_from_source(shader, source)
+            self.pipelines.insert(
+                shader.into(),
+                CachedPipeline {
+                    plan_wgsl: wgsl.map(str::to_owned),
+                    handle: pipeline.retained(),
+                },
+            );
+            Ok(pipeline)
         }
 
         fn create_tile_pipeline(&mut self, shader: &str) -> Result<Handle, MetalError> {
-            let cache_key = format!("tile::{shader}");
-            if let Some(pipeline) = self.pipelines.get(&cache_key) {
+            if let Some(pipeline) = self.tile_pipelines.get(shader) {
                 return Ok(pipeline.retained());
             }
             let source = self
                 .tile_shaders
                 .get(shader)
-                .cloned()
                 .ok_or_else(|| MetalError::MissingTileShader(shader.into()))?;
-            self.create_pipeline_from_source(&cache_key, source)
+            let pipeline = self.compile_pipeline(source)?;
+            self.tile_pipelines
+                .insert(shader.into(), pipeline.retained());
+            Ok(pipeline)
         }
 
-        fn create_pipeline_from_source(
-            &mut self,
-            cache_key: &str,
-            source: String,
-        ) -> Result<Handle, MetalError> {
+        fn compile_pipeline(&self, source: &str) -> Result<Handle, MetalError> {
             let source = CString::new(source.as_bytes())
                 .map_err(|_| MetalError::Pipeline("MSL contains an interior NUL".into()))?;
             let mut error = vec![0_i8; 2048];
@@ -411,9 +425,7 @@ mod native {
                         .into_owned(),
                 )
             })?;
-            let cached = pipeline.retained();
-            self.pipelines.insert(cache_key.into(), pipeline);
-            Ok(cached)
+            Ok(pipeline)
         }
     }
 
@@ -955,6 +967,22 @@ mod tests {
     };
     use fluxen_gpu::{Backend, ComputePass, Executor, RenderGraph, ShaderId, SubmissionStatus};
 
+    fn test_backend() -> Option<MetalBackend> {
+        match MetalBackend::new() {
+            Ok(backend) => Some(backend),
+            Err(error @ MetalError::DeviceUnavailable)
+                if std::env::var("MOTIONFORGE_REQUIRE_GPU").as_deref() != Ok("1") =>
+            {
+                eprintln!(
+                    "skipping {} without an adapter: {error}",
+                    std::thread::current().name().unwrap_or("GPU test")
+                );
+                None
+            }
+            Err(error) => panic!("GPU backend setup failed: {error}"),
+        }
+    }
+
     #[test]
     fn tile_uniforms_have_stable_native_abi_size() {
         assert_eq!(std::mem::size_of::<crate::native::MetalTileUniforms>(), 96);
@@ -968,15 +996,8 @@ mod tests {
             IndirectDispatch,
         };
 
-        let mut backend = match MetalBackend::new() {
-            Ok(backend) => backend,
-            Err(error) if std::env::var("MOTIONFORGE_REQUIRE_GPU").as_deref() == Ok("1") => {
-                panic!("MOTIONFORGE_REQUIRE_GPU=1 requires a working Metal device: {error}");
-            }
-            Err(error) => {
-                eprintln!("skipping Metal indirect-pass contract: {error}");
-                return;
-            }
+        let Some(mut backend) = test_backend() else {
+            return;
         };
         let label = "indirect storage buffer is unsupported on Metal";
         let mut graph = RenderGraph::new();
@@ -1024,12 +1045,8 @@ mod tests {
 
     #[test]
     fn objective_cxx_bridge_executes_native_copy() {
-        let backend = match MetalBackend::new() {
-            Ok(backend) => backend,
-            Err(error) => {
-                eprintln!("skipping native Metal validation: {error}");
-                return;
-            }
+        let Some(backend) = test_backend() else {
+            return;
         };
         let capabilities = backend.capabilities();
         assert!(capabilities.supports_dimension(ResourceDimension::D2));
@@ -1039,78 +1056,79 @@ mod tests {
         let descriptor =
             TextureDesc::rgba8_2d(2, 2, TextureUsage::SAMPLED | TextureUsage::COPY_DST);
         let input_data = [12_u8, 34, 56, 255].repeat(4);
-        let mut graph = RenderGraph::new();
-        let input = graph.import_texture(descriptor).unwrap();
-        graph.add_upload(input, input_data.clone()).unwrap();
-        let output = graph
-            .create_texture(TextureDesc::rgba8_2d(
-                2,
-                2,
-                TextureUsage::SAMPLED | TextureUsage::STORAGE,
-            ))
-            .unwrap();
-        graph
-            .register_wgsl(
-                ShaderId::new("test.copy"),
-                r#"
+        let mut executor = Executor::new(backend);
+        for (name, order, expected) in [
+            ("test.copy", "rgba", [12, 34, 56, 255]),
+            ("test.copy", "bgra", [56, 34, 12, 255]),
+            ("test.distinct", "bgra", [56, 34, 12, 255]),
+            ("test.copy", "rgba", [12, 34, 56, 255]),
+        ] {
+            let mut graph = RenderGraph::new();
+            let input = graph.import_texture(descriptor).unwrap();
+            graph.add_upload(input, input_data.clone()).unwrap();
+            let output = graph
+                .create_texture(TextureDesc::rgba8_2d(
+                    2,
+                    2,
+                    TextureUsage::SAMPLED | TextureUsage::STORAGE,
+                ))
+                .unwrap();
+            graph
+                .register_wgsl(
+                    ShaderId::new(name),
+                    r#"
 @group(0) @binding(0) var input_texture: texture_2d<f32>;
 @group(0) @binding(1) var output_texture: texture_storage_2d<rgba8unorm, write>;
 
 @compute @workgroup_size(1, 1, 1)
 fn main(@builtin(global_invocation_id) id: vec3<u32>) {
     let coordinate = vec2<i32>(id.xy);
-    textureStore(output_texture, coordinate, textureLoad(input_texture, coordinate, 0));
+    textureStore(output_texture, coordinate, textureLoad(input_texture, coordinate, 0).SWIZZLE);
 }
-"#,
-            )
-            .unwrap();
-        graph
-            .add_compute_pass(ComputePass {
-                label: "native copy".into(),
-                shader: ShaderId::new("test.copy"),
-                reads: vec![input],
-                writes: vec![output],
-                workgroups: [2, 2, 1],
-                parameters: vec![],
-            })
-            .unwrap();
-        let plan = graph.finish().unwrap();
-        let frame = FrameDesc {
-            image: descriptor,
-            color: ColorMetadata {
-                color_space: ColorSpace::Srgb,
-                alpha_mode: AlphaMode::Straight,
-            },
-            timestamp: Timestamp(0.0),
-            index: 0,
-        };
-        let mut executor = Executor::new(backend);
-        let mut submission = executor.execute(&frame, &plan).unwrap();
-        while executor.poll_submission(&mut submission).unwrap() == SubmissionStatus::Pending {
-            std::thread::yield_now();
+"#
+                    .replace("SWIZZLE", order),
+                )
+                .unwrap();
+            graph
+                .add_compute_pass(ComputePass {
+                    label: "native copy".into(),
+                    shader: ShaderId::new(name),
+                    reads: vec![input],
+                    writes: vec![output],
+                    workgroups: [2, 2, 1],
+                    parameters: vec![],
+                })
+                .unwrap();
+            let plan = graph.finish().unwrap();
+            let frame = FrameDesc {
+                image: descriptor,
+                color: ColorMetadata {
+                    color_space: ColorSpace::Srgb,
+                    alpha_mode: AlphaMode::Straight,
+                },
+                timestamp: Timestamp(0.0),
+                index: 0,
+            };
+            let mut submission = executor.execute(&frame, &plan).unwrap();
+            while executor.poll_submission(&mut submission).unwrap() == SubmissionStatus::Pending {
+                std::thread::yield_now();
+            }
+            assert_eq!(
+                executor
+                    .backend()
+                    .readback_rgba8(&submission, output, 2, 2)
+                    .unwrap(),
+                expected.repeat(4),
+                "shader {name}, channel order {order}"
+            );
         }
-        assert_eq!(
-            executor
-                .backend()
-                .readback_rgba8(&submission, output, 2, 2)
-                .unwrap(),
-            input_data
-        );
     }
 
     #[test]
     fn native_scalar_texture_copy_matches_cpu_bytes_on_tiny_and_non_aligned_extents() {
-        let gpu_required = std::env::var("MOTIONFORGE_REQUIRE_GPU").as_deref() == Ok("1");
         for format in [PixelFormat::R16Float, PixelFormat::R32Float] {
-            let capability_backend = match MetalBackend::new() {
-                Ok(backend) => backend,
-                Err(error) if gpu_required => {
-                    panic!("MOTIONFORGE_REQUIRE_GPU=1 requires Metal: {error}");
-                }
-                Err(error) => {
-                    eprintln!("skipping native scalar copy: {error}");
-                    return;
-                }
+            let Some(capability_backend) = test_backend() else {
+                return;
             };
             assert!(
                 capability_backend.capabilities().supports_format(format),
@@ -1207,12 +1225,8 @@ fn main(@builtin(global_invocation_id) id: vec3<u32>) {
 
     #[test]
     fn native_tile_execution_matches_cpu_copy_reference_on_partial_tiles() {
-        let mut backend = match MetalBackend::new() {
-            Ok(backend) => backend,
-            Err(error) => {
-                eprintln!("skipping native Metal tile validation: {error}");
-                return;
-            }
+        let Some(mut backend) = test_backend() else {
+            return;
         };
         let descriptor =
             TextureDesc::rgba8_2d(5, 3, TextureUsage::SAMPLED | TextureUsage::COPY_DST);
@@ -1321,12 +1335,8 @@ kernel void motionforge_main(
 
     #[test]
     fn native_halo_tile_execution_matches_cpu_reference_on_edge_tiles() {
-        let mut backend = match MetalBackend::new() {
-            Ok(backend) => backend,
-            Err(error) => {
-                eprintln!("skipping native Metal halo validation: {error}");
-                return;
-            }
+        let Some(mut backend) = test_backend() else {
+            return;
         };
         let descriptor =
             TextureDesc::rgba8_2d(5, 3, TextureUsage::SAMPLED | TextureUsage::COPY_DST);
@@ -1451,12 +1461,8 @@ kernel void motionforge_main(
 
     #[test]
     fn native_tile_execution_rejects_missing_dedicated_shader() {
-        let backend = match MetalBackend::new() {
-            Ok(backend) => backend,
-            Err(error) => {
-                eprintln!("skipping native Metal tile capability validation: {error}");
-                return;
-            }
+        let Some(backend) = test_backend() else {
+            return;
         };
         let descriptor = TextureDesc::rgba8_2d(1, 1, TextureUsage::SAMPLED | TextureUsage::STORAGE);
         let mut graph = RenderGraph::new();
@@ -1520,6 +1526,12 @@ kernel void motionforge_main(
             ("vibrance", fluxen_algorithms::VIBRANCE_WGSL),
             ("hue_rotate", fluxen_algorithms::HUE_ROTATE_WGSL),
             ("color_grade", fluxen_algorithms::COLOR_GRADE_WGSL),
+            (
+                "color_grade_chain",
+                fluxen_algorithms::COLOR_GRADE_CHAIN_WGSL,
+            ),
+            ("rolling_shutter", fluxen_algorithms::ROLLING_SHUTTER_WGSL),
+            ("sharpen", fluxen_algorithms::SHARPEN_WGSL),
             ("color_grade_lut", fluxen_algorithms::COLOR_GRADE_LUT_WGSL),
             ("lut3d", fluxen_algorithms::LUT3D_WGSL),
             ("warp_affine", fluxen_algorithms::WARP_AFFINE_WGSL),
