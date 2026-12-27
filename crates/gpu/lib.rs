@@ -4948,67 +4948,14 @@ impl RenderPlan {
         })
     }
 
-    /// Removes external inference passes that cannot contribute to the requested tensor output.
+    /// Retains the complete dependency chain of a tensor, including image conversions.
     ///
-    /// G0 tensor plans contain only external inference boundaries, so this method retains their
-    /// complete transitive input chain while preserving the validated order established by
-    /// [`RenderGraph::finish`].
+    /// Equivalent to selecting one tensor with [`Self::optimize_for_outputs`].
     pub fn optimize_for_tensor(
-        mut self,
+        self,
         output: TensorId,
     ) -> Result<(Self, OptimizationReport), GraphError> {
-        let output_resource = self
-            .tensor(output)
-            .ok_or(GraphError::UnknownTensor { tensor: output })?;
-        if !output_resource.external
-            && !self.passes.iter().any(|pass| {
-                matches!(pass, Pass::ExternalInference(inference) if inference.outputs.iter().any(|binding| binding.tensor == output))
-            })
-        {
-            return Err(GraphError::TensorOutputNotProduced { tensor: output });
-        }
-
-        let mut live = HashSet::from([output]);
-        let mut keep = vec![false; self.passes.len()];
-        for (index, pass) in self.passes.iter().enumerate().rev() {
-            let Pass::ExternalInference(inference) = pass else {
-                continue;
-            };
-            if inference
-                .outputs
-                .iter()
-                .any(|binding| live.contains(&binding.tensor))
-            {
-                keep[index] = true;
-                for binding in &inference.outputs {
-                    live.remove(&binding.tensor);
-                }
-                live.extend(inference.inputs.iter().map(|binding| binding.tensor));
-            }
-        }
-
-        let original_passes = self.passes.len();
-        self.passes = self
-            .passes
-            .into_iter()
-            .enumerate()
-            .filter_map(|(index, pass)| keep[index].then_some(pass))
-            .collect();
-        self.pass_ids = self
-            .pass_ids
-            .iter()
-            .copied()
-            .enumerate()
-            .filter_map(|(index, pass_id)| keep[index].then_some(pass_id))
-            .collect();
-        self.retain_parameter_slots_for_passes();
-        Ok((
-            self,
-            OptimizationReport {
-                original_passes,
-                retained_passes: original_passes - keep.iter().filter(|value| !**value).count(),
-            },
-        ))
+        self.optimize_for_outputs(&[OutputResource::Tensor(output)])
     }
 
     /// Computes a stable process-local cache key for this plan and backend capability set.

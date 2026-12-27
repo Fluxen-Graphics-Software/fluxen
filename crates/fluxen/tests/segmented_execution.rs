@@ -1,3 +1,6 @@
+use fluxen::graph::{
+    GraphError, ImageToTensorNode, Pass, PlanStep, TensorConversionKind, TensorId,
+};
 use fluxen::{
     AlphaMode, ColorMetadata, ColorSpace, ComputePass, Extent, ExternalInferencePass,
     ExternalOperationIdentity, ExternalTensorBinding, InferencePlacement, PixelFormat,
@@ -16,6 +19,37 @@ fn frame() -> fluxen::FrameDesc {
         timestamp: Timestamp(0.0),
         index: 0,
     }
+}
+
+fn inference(graph: &mut RenderGraph, input: TensorId, label: &str) -> TensorId {
+    let descriptor = graph.tensor_descriptor(input).unwrap().clone();
+    let output = graph
+        .create_tensor(TensorResource::new(label, descriptor.clone()))
+        .unwrap();
+    graph
+        .add_external_inference_pass(ExternalInferencePass {
+            label: label.into(),
+            operation: "test.inference".into(),
+            identity: ExternalOperationIdentity {
+                model_hash: [3; 32],
+                signature_hash: [4; 32],
+                runtime_abi: "trace-1".into(),
+            },
+            inputs: vec![ExternalTensorBinding {
+                name: "input".into(),
+                tensor: input,
+                descriptor: descriptor.clone(),
+            }],
+            outputs: vec![ExternalTensorBinding {
+                name: "output".into(),
+                tensor: output,
+                descriptor,
+            }],
+            provider: ProviderPolicy::required(ProviderKind::Cpu),
+            placement: InferencePlacement::HostStaging,
+        })
+        .unwrap();
+    output
 }
 
 #[test]
@@ -55,34 +89,9 @@ fn facade_exposes_segmented_execution_without_internal_crate_imports() {
         memory: TensorMemory::Host,
     };
     let input = graph
-        .import_tensor(TensorResource::new("input", descriptor.clone()))
+        .import_tensor(TensorResource::new("input", descriptor))
         .unwrap();
-    let output = graph
-        .create_tensor(TensorResource::new("output", descriptor.clone()))
-        .unwrap();
-    graph
-        .add_external_inference_pass(ExternalInferencePass {
-            label: "inference".into(),
-            operation: "test.inference".into(),
-            identity: ExternalOperationIdentity {
-                model_hash: [3; 32],
-                signature_hash: [4; 32],
-                runtime_abi: "trace-1".into(),
-            },
-            inputs: vec![ExternalTensorBinding {
-                name: "input".into(),
-                tensor: input,
-                descriptor: descriptor.clone(),
-            }],
-            outputs: vec![ExternalTensorBinding {
-                name: "output".into(),
-                tensor: output,
-                descriptor,
-            }],
-            provider: ProviderPolicy::required(ProviderKind::Cpu),
-            placement: InferencePlacement::HostStaging,
-        })
-        .unwrap();
+    inference(&mut graph, input, "inference");
 
     let plan = graph.finish().unwrap();
     let mut executor = SegmentedExecutor::new(
@@ -98,4 +107,116 @@ fn facade_exposes_segmented_execution_without_internal_crate_imports() {
             label: "inference".into(),
         }
     );
+}
+
+fn rgba_tensor() -> TensorDescriptor {
+    TensorDescriptor {
+        scalar: fluxen::ScalarType::F32,
+        shape: TensorShape::Static(vec![1, 1, 1, 4]),
+        layout: TensorLayout::NHWC,
+        strides: vec![16, 16, 16, 4],
+        alignment: 16,
+        memory: TensorMemory::Host,
+    }
+}
+
+#[test]
+fn tensor_pruning_executes_only_the_selected_dependency_chain() {
+    let mut graph = RenderGraph::new();
+    let input = graph
+        .import_tensor(TensorResource::new("input", rgba_tensor()))
+        .unwrap();
+    let intermediate = inference(&mut graph, input, "prepare");
+    inference(&mut graph, input, "unused");
+    let output = inference(&mut graph, intermediate, "selected");
+    let plan = graph.finish().unwrap();
+    let (selected, report) = plan.optimize_for_tensor(output).unwrap();
+    assert_eq!(report.original_passes, 3);
+    assert_eq!(report.retained_passes, 2);
+    let [
+        Pass::ExternalInference(first),
+        Pass::ExternalInference(last),
+    ] = selected.passes()
+    else {
+        panic!("expected exactly the two selected inference passes");
+    };
+    assert_eq!(first.inputs[0].tensor, input);
+    assert_eq!(first.outputs[0].tensor, intermediate);
+    assert_eq!(last.inputs[0].tensor, intermediate);
+    assert_eq!(last.outputs[0].tensor, output);
+    assert_eq!(last.outputs[0].descriptor, rgba_tensor());
+
+    let mut executor = SegmentedExecutor::new(
+        fluxen::testing::TraceBackend::new(),
+        fluxen::testing::TraceExternalExecutor::new(),
+    );
+    let execution = executor.execute(&frame(), &selected).unwrap();
+    let invoked: Vec<_> = execution
+        .events()
+        .iter()
+        .filter_map(|event| match event {
+            SegmentedEvent::ExternalInvoked { label } => Some(label.as_str()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(invoked, ["prepare", "selected"]);
+    assert_eq!(selected.steps().len(), 2);
+    assert_eq!(selected.segments().len(), 2);
+}
+
+#[test]
+fn tensor_pruning_keeps_the_upload_for_an_image_conversion_output() {
+    let mut graph = RenderGraph::new();
+    let texture = graph
+        .import_texture(TextureDesc::rgba8_2d(
+            1,
+            1,
+            TextureUsage::COPY_DST | TextureUsage::COPY_SRC,
+        ))
+        .unwrap();
+    let upload = graph.add_upload(texture, vec![1, 2, 3, 4]).unwrap();
+    let output = graph
+        .attach(ImageToTensorNode::new(texture, rgba_tensor()))
+        .unwrap();
+    inference(&mut graph, output, "unused");
+    let (selected, _) = graph.finish().unwrap().optimize_for_tensor(output).unwrap();
+    assert_eq!(selected.pass_ids(), &[upload]);
+    let [first, PlanStep::TensorConversion { conversion, .. }] = selected.steps() else {
+        panic!("expected upload followed by conversion");
+    };
+    assert_eq!(first.pass_id(), Some(upload));
+    assert_eq!(conversion.kind, TensorConversionKind::ImageToTensor);
+    assert_eq!(conversion.texture, texture);
+    assert_eq!(conversion.tensor, output);
+    assert_eq!(
+        selected.tensor_conversions(),
+        std::slice::from_ref(conversion)
+    );
+}
+
+#[test]
+fn tensor_pruning_distinguishes_imported_unproduced_and_unknown_outputs() {
+    let mut graph = RenderGraph::new();
+    let input = graph
+        .import_tensor(TensorResource::new("input", rgba_tensor()))
+        .unwrap();
+    let unused = graph
+        .create_tensor(TensorResource::new("unproduced", rgba_tensor()))
+        .unwrap();
+    let foreign = RenderGraph::new()
+        .import_tensor(TensorResource::new("foreign", rgba_tensor()))
+        .unwrap();
+    inference(&mut graph, input, "unused");
+    let plan = graph.finish().unwrap();
+    assert!(matches!(
+        plan.clone().optimize_for_tensor(foreign),
+        Err(GraphError::UnknownTensor { tensor }) if tensor == foreign
+    ));
+    assert!(matches!(
+        plan.clone().optimize_for_tensor(unused),
+        Err(GraphError::TensorOutputNotProduced { tensor }) if tensor == unused
+    ));
+    let (selected, _) = plan.optimize_for_tensor(input).unwrap();
+    assert!(selected.steps().is_empty());
+    assert!(selected.segments().is_empty());
 }
