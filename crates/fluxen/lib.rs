@@ -199,7 +199,7 @@ pub mod frame {
 pub mod algorithms {
     pub use fluxen_algorithms::*;
 
-    #[cfg(feature = "internal-candidate-tests")]
+    #[cfg(all(feature = "internal-candidate-tests", feature = "wgpu"))]
     pub use crate::watershed_page_session::{
         ObjectWatershedPagedSession, ObjectWatershedPagedSessionError,
     };

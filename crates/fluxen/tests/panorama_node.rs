@@ -1,8 +1,8 @@
 #![cfg(feature = "wgpu")]
 
 use fluxen::{
-    AlphaMode, ColorMetadata, ColorSpace, Extent, FrameDesc, FrameRate, FrameSequence, FrameStream,
-    Input, PixelFormat, TextureDesc, TextureUsage, Timestamp,
+    AlphaMode, ColorMetadata, ColorSpace, Extent, FrameDesc, PixelFormat, TextureDesc,
+    TextureUsage, Timestamp,
     algorithms::{PanoramaCanvas, PanoramaDiagnostics, PanoramaReadback, PanoramaRegistration},
     graph::{Executor, PanoramaNode, RenderGraph},
     wgpu::WgpuBackend,
@@ -1626,8 +1626,11 @@ fn gpu_panorama_refines_coarse_registration_to_off_grid_full_resolution_translat
     );
 }
 
+#[cfg(feature = "ffmpeg")]
 #[test]
 fn gpu_panorama_rejects_weaker_false_edges_and_stitches_nine_shuffled_sources() {
+    use fluxen::io::{FrameRate, FrameSequence, FrameStream, Input};
+
     let backend = match WgpuBackend::new() {
         Ok(backend) => backend,
         Err(error) => {
