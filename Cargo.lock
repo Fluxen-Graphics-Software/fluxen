@@ -777,7 +777,7 @@ dependencies = [
 
 [[package]]
 name = "fluxen"
-version = "0.1.1"
+version = "0.1.2"
 dependencies = [
  "fluxen-algorithms",
  "fluxen-core",
@@ -792,7 +792,7 @@ dependencies = [
 
 [[package]]
 name = "fluxen-algorithms"
-version = "0.1.1"
+version = "0.1.2"
 dependencies = [
  "fluxen-core",
  "fluxen-gpu",
@@ -802,7 +802,7 @@ dependencies = [
 
 [[package]]
 name = "fluxen-benchmarks"
-version = "0.1.1"
+version = "0.1.2"
 dependencies = [
  "fluxen",
  "libc",
@@ -811,7 +811,7 @@ dependencies = [
 
 [[package]]
 name = "fluxen-cli"
-version = "0.1.1"
+version = "0.1.2"
 dependencies = [
  "clap",
  "crossterm",
@@ -828,11 +828,11 @@ dependencies = [
 
 [[package]]
 name = "fluxen-core"
-version = "0.1.1"
+version = "0.1.2"
 
 [[package]]
 name = "fluxen-examples"
-version = "0.1.1"
+version = "0.1.2"
 dependencies = [
  "fluxen",
  "serde_json",
@@ -840,7 +840,7 @@ dependencies = [
 
 [[package]]
 name = "fluxen-exr-sys"
-version = "0.1.1"
+version = "0.1.2"
 dependencies = [
  "cc",
  "pkg-config",
@@ -848,7 +848,7 @@ dependencies = [
 
 [[package]]
 name = "fluxen-fx"
-version = "0.1.1"
+version = "0.1.2"
 dependencies = [
  "fluxen-algorithms",
  "fluxen-core",
@@ -857,14 +857,14 @@ dependencies = [
 
 [[package]]
 name = "fluxen-gpu"
-version = "0.1.1"
+version = "0.1.2"
 dependencies = [
  "fluxen-core",
 ]
 
 [[package]]
 name = "fluxen-io"
-version = "0.1.1"
+version = "0.1.2"
 dependencies = [
  "exr",
  "ffmpeg-next",
@@ -877,7 +877,7 @@ dependencies = [
 
 [[package]]
 name = "fluxen-metal"
-version = "0.1.1"
+version = "0.1.2"
 dependencies = [
  "fluxen-algorithms",
  "fluxen-core",
@@ -888,14 +888,14 @@ dependencies = [
 
 [[package]]
 name = "fluxen-metal-sys"
-version = "0.1.1"
+version = "0.1.2"
 dependencies = [
  "cc",
 ]
 
 [[package]]
 name = "fluxen-onnx"
-version = "0.1.1"
+version = "0.1.2"
 dependencies = [
  "bytemuck",
  "fluxen-core",
@@ -908,14 +908,14 @@ dependencies = [
 
 [[package]]
 name = "fluxen-science"
-version = "0.1.1"
+version = "0.1.2"
 dependencies = [
  "fluxen-core",
 ]
 
 [[package]]
 name = "fluxen-wgpu"
-version = "0.1.1"
+version = "0.1.2"
 dependencies = [
  "fluxen-algorithms",
  "fluxen-core",

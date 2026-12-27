@@ -1,5 +1,23 @@
 # Fluxen Implementation Roadmap
 
+## Correctness scope for 0.1.2
+
+The current library work covers graph output retention, RGBA8 intermediate precision, typed
+session failures, named temporal nodes, per-frame media metadata, timestamped output, scientific
+calibration and tracking. The [public guide](public-api.md) describes the supported inputs,
+including cache v5 compatibility and the 32-byte Levels uniform. The
+[numerical register](numerical-validation.md) records the scope of validation per operation.
+
+Upgrade readers before sharing new frame caches. Fluxen 0.1.2 can still read v4 caches and
+writes v5 to preserve color metadata per frame. Rebuild saved 36-byte Levels parameter blocks
+with `Levels::parameters()` to use the 32-byte layout.
+
+Before expanding production claims, exercise the same cases across additional GPU families,
+qualify individual codec and container combinations, and establish repeatable hosted checks for
+minimal, default and optional feature builds. Explicit mixed calibration units require caller
+normalization. Broader precision, native provider interop and the long-term facade migration
+remain separate work.
+
 ## Autonomous roadmap 1–6 progress
 
 The first production slice for EXR metadata, flat-layout policy, HDR shader output, bounded wgpu
@@ -12,8 +30,8 @@ The 0.1 readiness/performance pass converted scientific Euclidean distance to ex
 reduced nine-source unordered Panorama registration about 15.8x through per-source GPU feature
 reuse, and reduced default-budget full-HD Object Marker latency about 6x with tile-local component
 propagation and parallel status checks. `make ci` and strict-GPU workspace tests passed in this validation.
-Version 0.1.0 and its sibling crates are published on crates.io. No hosted CI workflow is
-configured; hosted CI remains an open gate.
+The [Fluxen package](https://crates.io/crates/fluxen) and its sibling crates are available on
+crates.io. Hosted CI remains an open gate.
 
 This roadmap describes the implementation path from the current GPU video library to a
 reusable engine for professional ImageJ/Nuke-like applications. Fluxen remains an engine

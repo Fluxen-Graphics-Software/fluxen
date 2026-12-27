@@ -6,7 +6,7 @@
 //!
 //! Applications should enable the `scientific` feature of `fluxen` and use its
 //! `scientific` and `dataset` namespaces. Consult the
-//! [numerical validation register](https://codeberg.org/sacrilegewastaken/fluxen/src/branch/main/docs/numerical-validation.md)
+//! [numerical validation register](https://github.com/Fluxen-Graphics-Software/fluxen/blob/main/docs/numerical-validation.md)
 //! for operation-specific evidence and limitations.
 
 use fluxen_core::{PhysicalCalibration, Unit};

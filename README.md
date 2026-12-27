@@ -7,7 +7,7 @@
 ### GPU-powered temporal image and video processing in Rust
 
 <p>
-  <a href="https://codeberg.org/sacrilegewastaken/fluxen"><img src="https://img.shields.io/badge/source-Codeberg-2185d0?style=for-the-badge&logo=codeberg&logoColor=white" alt="Source on Codeberg"></a>
+  <a href="https://github.com/Fluxen-Graphics-Software/fluxen"><img src="https://img.shields.io/badge/source-GitHub-24292f?style=for-the-badge&logo=github&logoColor=white" alt="Source on GitHub"></a>
   <a href="LICENSE"><img src="https://img.shields.io/badge/license-GPL--3.0--or--later-2f80ed?style=for-the-badge" alt="GPL-3.0-or-later license"></a>
   <a href="https://www.rust-lang.org/"><img src="https://img.shields.io/badge/Rust-2024-ed5a29?style=for-the-badge&logo=rust&logoColor=white" alt="Rust 2024"></a>
   <a href="https://wgpu.rs"><img src="https://img.shields.io/badge/GPU-wgpu-40b4c4?style=for-the-badge" alt="wgpu backend"></a>
@@ -19,9 +19,8 @@
 
 </div>
 
-> **Status: experimental; version 0.1.0 is published.** Fluxen is
-> usable for experiments, demos, research and early integrations. The public API may change before
-> the first stable release.
+> **Fluxen 0.1.2 is experimental.** You can use it for demos, research and early integrations.
+> The public API may change before the first stable release.
 
 ## Overview
 
@@ -103,12 +102,16 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 }
 ```
 
-This example constructs a plan; it does not submit GPU work. For complete frame execution, see
-the [runnable examples](examples/README.md) and [public API guide](docs/public-api.md).
+This example constructs a plan. For `fluxen::graph::GraphSession::new`, declare
+an upload with `graph.add_upload(input, initial_pixels)?` and give the unfinished graph to
+the constructor. The [first-frame example](crates/fluxen/README.md#process-a-frame) includes
+the upload, GPU submission and pixel readback. See the [public API guide](docs/public-api.md)
+for additional modes.
 
 `process_frame` is the latency-oriented convenience operation. `process_frames` and
 `process_stream` retain input order while using bounded GPU overlap. Temporal graphs use the same
-session and keep history state at the session boundary.
+session and keep history state at the session boundary. Drain any queued submissions before
+using a synchronous helper. A busy call preserves the pending results.
 
 The session caches compiled graph plans, applies supported pointwise fusion, reuses backend
 allocations, and updates cached state when the graph changes. Applications do not need to choose
@@ -543,8 +546,8 @@ nix develop --command make ci
   validated by the separate example-quality gate because their Cargo test harnesses contain no
   tests;
 - `make examples-quality` for runnable examples and decoded-pixel assertions;
-- `make check-external-consumer` to verify that a fresh downstream crate can use the public
-  `fluxen` facade.
+- `make check-external-consumer` to run the package README's first frame and a scientific
+  distance calculation in a fresh application with `wgpu` and `scientific` enabled.
 
 Behavior changes follow test-first development: add a focused failing contract test or reproducible
 fixture, observe the failure when the environment permits, implement the change, then rerun focused
@@ -563,8 +566,9 @@ execution explicitly with:
 nix develop --command make test-gpu-required
 ```
 
-This target sets `MOTIONFORGE_REQUIRE_GPU=1` for the wgpu crate tests. The variable makes GPU
-availability mandatory: a missing adapter or skipped required execution fails the gate. Set the
+This target sets `MOTIONFORGE_REQUIRE_GPU=1` for the wgpu and facade tests and runs them
+serially. A missing adapter fails the gate. The default facade features need the media SDKs.
+The external consumer also honors `MOTIONFORGE_REQUIRE_GPU=1`. Set the
 target backend when the test needs a specific adapter, for example `WGPU_BACKEND=metal` on macOS.
 For required GPU coverage across workspace tests, run:
 
@@ -622,8 +626,8 @@ change. This documentation build is not part of `make ci`.
 
 ## Project status and roadmap
 
-The project is in experimental 0.1.0 development. The initial scope is a composable 2D video/image
-library with a graph-first facade; the public API can evolve before the first stable release.
+The initial scope is a composable 2D video and image library with a graph-first facade.
+See the [0.1.2 compatibility notes](docs/roadmap.md#correctness-scope-for-012) before upgrading.
 
 Planned follow-up work includes broader kernel specialization, more automatic graph scheduling,
 decoder-to-GPU transport improvements, expanded backend coverage, and a future WASM target. The

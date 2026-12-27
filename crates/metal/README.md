@@ -6,8 +6,8 @@ The optional native Metal backend for Fluxen on macOS. It implements the backend
 
 Use the [`fluxen`](https://crates.io/crates/fluxen) facade with its `metal` feature; backend-specific integration is exposed through `fluxen::metal` on macOS. The native backend requires Apple Metal and the corresponding platform tooling.
 
-Graphs remain backend-neutral; effects declare operations and do not submit GPU work themselves. See the [public API guide](https://codeberg.org/sacrilegewastaken/fluxen/src/branch/main/docs/public-api.md) for the supported contract.
+Graphs remain backend-neutral; effects declare operations and do not submit GPU work themselves. See the [public API guide](https://github.com/Fluxen-Graphics-Software/fluxen/blob/main/docs/public-api.md) for the supported contract.
 
 ## License
 
-GPL-3.0-or-later. See the [license](https://codeberg.org/sacrilegewastaken/fluxen/src/branch/main/LICENSE).
+GPL-3.0-or-later. See the [license](https://github.com/Fluxen-Graphics-Software/fluxen/blob/main/LICENSE).

@@ -8,8 +8,8 @@ Use the [`fluxen`](https://crates.io/crates/fluxen) facade instead of depending 
 
 ## Development
 
-The types describe data and scheduling requirements; executors and media transports are implemented elsewhere. See the [public API guide](https://codeberg.org/sacrilegewastaken/fluxen/src/branch/main/docs/public-api.md) and [architecture](https://codeberg.org/sacrilegewastaken/fluxen/src/branch/main/docs/architecture.md) for the contracts.
+The types describe data and scheduling requirements; executors and media transports are implemented elsewhere. See the [public API guide](https://github.com/Fluxen-Graphics-Software/fluxen/blob/main/docs/public-api.md) and [architecture](https://github.com/Fluxen-Graphics-Software/fluxen/blob/main/docs/architecture.md) for the contracts.
 
 ## License
 
-GPL-3.0-or-later. See the [license](https://codeberg.org/sacrilegewastaken/fluxen/src/branch/main/LICENSE).
+GPL-3.0-or-later. See the [license](https://github.com/Fluxen-Graphics-Software/fluxen/blob/main/LICENSE).

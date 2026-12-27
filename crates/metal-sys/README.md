@@ -4,8 +4,8 @@ Low-level C ABI bridge between the optional Fluxen Metal backend and Apple's Met
 
 This is an internal implementation crate. Application code should use the [`fluxen`](https://crates.io/crates/fluxen) facade and its feature-gated `fluxen::metal` namespace instead. Native Metal support is for macOS and requires Apple's platform tooling.
 
-See the [Fluxen architecture](https://codeberg.org/sacrilegewastaken/fluxen/src/branch/main/docs/architecture.md) for backend boundaries.
+See the [Fluxen architecture](https://github.com/Fluxen-Graphics-Software/fluxen/blob/main/docs/architecture.md) for backend boundaries.
 
 ## License
 
-GPL-3.0-or-later. See the [license](https://codeberg.org/sacrilegewastaken/fluxen/src/branch/main/LICENSE).
+GPL-3.0-or-later. See the [license](https://github.com/Fluxen-Graphics-Software/fluxen/blob/main/LICENSE).
