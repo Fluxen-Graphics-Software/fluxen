@@ -629,7 +629,7 @@ impl FrameTimeline {
         let result = match self.last {
             None => FrameContinuity::Start,
             Some((previous_index, previous_timestamp)) => {
-                let index_continuous = frame.index == previous_index.saturating_add(1);
+                let index_continuous = previous_index.checked_add(1) == Some(frame.index);
                 let delta = frame.timestamp.0 - previous_timestamp.0;
                 let timestamp_continuous = delta.is_finite()
                     && delta > 0.0
@@ -1511,6 +1511,10 @@ pub struct TileWindow {
 }
 
 /// Deterministic 2D tile scheduler contract independent of backend allocation.
+///
+/// If a public field is changed to give a tile zero width or height, the affected
+/// axis has zero tiles, iteration is empty and window requests return
+/// [`TileGridError::InvalidExtent`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct TileGrid {
     /// Full image extent being tiled.
@@ -1520,22 +1524,38 @@ pub struct TileGrid {
 }
 
 impl TileGrid {
-    /// Creates a tile grid for a non-empty 2D image.
+    /// Creates a grid for a non-empty 2D image and non-zero tile dimensions.
     pub fn new(extent: Extent, shape: TileShape) -> Result<Self, TileGridError> {
         if extent.width == 0 || extent.height == 0 || extent.depth != 1 {
             return Err(TileGridError::InvalidExtent);
         }
-        Ok(Self { extent, shape })
+        let grid = Self { extent, shape };
+        grid.validate_tile_extent()?;
+        Ok(grid)
+    }
+
+    fn validate_tile_extent(self) -> Result<(), TileGridError> {
+        if self.shape.width == 0 || self.shape.height == 0 {
+            return Err(TileGridError::InvalidExtent);
+        }
+        Ok(())
+    }
+
+    const fn tiles_along_axis(length: u32, tile_length: u32) -> u32 {
+        if tile_length == 0 {
+            return 0;
+        }
+        length.div_ceil(tile_length)
     }
 
     /// Returns the number of tiles along the horizontal axis.
     pub const fn columns(self) -> u32 {
-        self.extent.width.div_ceil(self.shape.width)
+        Self::tiles_along_axis(self.extent.width, self.shape.width)
     }
 
     /// Returns the number of tiles along the vertical axis.
     pub const fn rows(self) -> u32 {
-        self.extent.height.div_ceil(self.shape.height)
+        Self::tiles_along_axis(self.extent.height, self.shape.height)
     }
 
     /// Returns the total tile count when it fits in `usize`.
@@ -1561,6 +1581,7 @@ impl TileGrid {
     /// Source windows retain their full halo, allowing a tiled backend to skip unrelated output
     /// tiles without changing the border contract of the effect.
     pub fn windows_for_roi(self, roi: Roi) -> Result<Vec<TileWindow>, TileGridError> {
+        self.validate_tile_extent()?;
         let roi = roi
             .clipped_to(self.extent)
             .ok_or(TileGridError::InvalidExtent)?;
@@ -1576,6 +1597,7 @@ impl TileGrid {
 
     /// Returns the core and in-bounds halo window for a tile coordinate.
     pub fn window(self, coord: TileCoord) -> Result<TileWindow, TileGridError> {
+        self.validate_tile_extent()?;
         if coord.x >= self.columns() || coord.y >= self.rows() {
             return Err(TileGridError::OutOfBounds { coord });
         }
@@ -1653,7 +1675,7 @@ impl Iterator for TileIter {
 /// Errors from tile-grid construction and lookup.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum TileGridError {
-    /// The grid extent is not a non-empty 2D extent.
+    /// The image is empty or non-2D, or a tile has zero width or height.
     InvalidExtent,
     /// The tile coordinate is outside the grid.
     OutOfBounds {
@@ -1667,7 +1689,8 @@ pub enum TileGridError {
 impl std::fmt::Display for TileGridError {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
-            Self::InvalidExtent => formatter.write_str("tile grid requires a non-empty 2D extent"),
+            Self::InvalidExtent => formatter
+                .write_str("tile grid requires a non-empty 2D image and non-zero tile dimensions"),
             Self::OutOfBounds { coord } => {
                 write!(formatter, "tile coordinate {coord:?} is out of bounds")
             }

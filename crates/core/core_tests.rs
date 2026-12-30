@@ -259,6 +259,58 @@ fn roi_clipping_and_tile_halo_are_deterministic() {
 }
 
 #[test]
+fn tile_grid_rejects_zero_tile_dimensions() {
+    let extent = Extent::new_2d(9, 7);
+    for (width, height) in [(0, 3), (4, 0), (0, 0)] {
+        assert_eq!(TileShape::new(width, height, 1), Err(TileError::Empty));
+        let shape = TileShape {
+            width,
+            height,
+            halo: 1,
+        };
+        assert_eq!(
+            TileGrid::new(extent, shape),
+            Err(TileGridError::InvalidExtent)
+        );
+    }
+}
+
+#[test]
+fn tile_grid_with_zero_tile_dimensions_has_empty_traversal() {
+    let extent = Extent::new_2d(9, 7);
+    for (width, height, columns, rows) in [(0, 3, 0, 3), (4, 0, 3, 0), (0, 0, 0, 0)] {
+        let shape = TileShape {
+            width,
+            height,
+            halo: 1,
+        };
+        let grid = TileGrid { extent, shape };
+        assert_eq!(grid.columns(), columns, "{shape:?}");
+        assert_eq!(grid.rows(), rows, "{shape:?}");
+        assert_eq!(grid.len(), Some(0));
+        assert!(grid.is_empty());
+        assert_eq!(grid.tiles().next(), None);
+    }
+}
+
+#[test]
+fn tile_grid_rejects_window_lookups_after_tile_dimension_mutation() {
+    let extent = Extent::new_2d(9, 7);
+    let valid = TileGrid::new(extent, TileShape::new(4, 3, 1).unwrap()).unwrap();
+    let roi = Roi::new(8, 6, 2, 2).unwrap();
+    for (width, height) in [(0, 3), (4, 0)] {
+        let mut grid = valid;
+        grid.shape.width = width;
+        grid.shape.height = height;
+        assert_eq!(
+            grid.window(TileCoord { x: 0, y: 0 }),
+            Err(TileGridError::InvalidExtent)
+        );
+        assert_eq!(grid.windows_for_roi(roi), Err(TileGridError::InvalidExtent));
+    }
+}
+
+#[test]
 fn tile_grid_iterates_row_major_and_reports_edge_padding() {
     let shape = TileShape::new(4, 3, 1).unwrap();
     let grid = TileGrid::new(Extent::new_2d(9, 7), shape).unwrap();
@@ -386,26 +438,31 @@ fn temporal_requirements_combine_sequential_effects() {
     );
 }
 
-#[test]
-fn frame_timeline_detects_index_and_timestamp_discontinuities() {
-    let image = TextureDesc::rgba8_2d(2, 2, TextureUsage::SAMPLED);
-    let descriptor = |index, timestamp| FrameDesc {
-        image,
+fn temporal_descriptor(index: u64, timestamp: f64) -> FrameDesc {
+    FrameDesc {
+        image: TextureDesc::rgba8_2d(2, 2, TextureUsage::SAMPLED),
         color: ColorMetadata {
             color_space: ColorSpace::Srgb,
             alpha_mode: AlphaMode::Opaque,
         },
         timestamp: Timestamp(timestamp),
         index,
-    };
+    }
+}
+
+#[test]
+fn frame_timeline_detects_index_and_timestamp_discontinuities() {
     let mut timeline = FrameTimeline::new(Some(1.0 / 24.0), 0.0001).unwrap();
-    assert_eq!(timeline.observe(descriptor(0, 0.0)), FrameContinuity::Start);
     assert_eq!(
-        timeline.observe(descriptor(1, 1.0 / 24.0)),
+        timeline.observe(temporal_descriptor(0, 0.0)),
+        FrameContinuity::Start
+    );
+    assert_eq!(
+        timeline.observe(temporal_descriptor(1, 1.0 / 24.0)),
         FrameContinuity::Continuous
     );
     assert!(matches!(
-        timeline.observe(descriptor(3, 0.2)),
+        timeline.observe(temporal_descriptor(3, 0.2)),
         FrameContinuity::Discontinuity {
             previous_index: 1,
             current_index: 3,
@@ -415,7 +472,7 @@ fn frame_timeline_detects_index_and_timestamp_discontinuities() {
     timeline.reset();
     assert_eq!(timeline.generation(), 1);
     assert_eq!(
-        timeline.observe(descriptor(10, 2.0)),
+        timeline.observe(temporal_descriptor(10, 2.0)),
         FrameContinuity::Start
     );
 }
@@ -434,46 +491,152 @@ fn frame_timeline_rejects_invalid_configuration() {
 
 #[test]
 fn temporal_scheduler_applies_discontinuity_policy_and_generation() {
-    let image = TextureDesc::rgba8_2d(2, 2, TextureUsage::SAMPLED);
-    let descriptor = |index, timestamp| FrameDesc {
-        image,
-        color: ColorMetadata {
-            color_space: ColorSpace::Srgb,
-            alpha_mode: AlphaMode::Opaque,
-        },
-        timestamp: Timestamp(timestamp),
-        index,
-    };
     let requirements = TemporalRequirements::new(1, 0, 0, DiscontinuityPolicy::ResetHistory);
     let mut scheduler = TemporalScheduler::new(Some(1.0), 0.001, requirements).unwrap();
 
     assert_eq!(
-        scheduler.observe(descriptor(0, 0.0)),
+        scheduler.observe(temporal_descriptor(0, 0.0)),
         Ok(TemporalFrameAction::Start)
     );
     assert_eq!(
-        scheduler.observe(descriptor(1, 1.0)),
+        scheduler.observe(temporal_descriptor(1, 1.0)),
         Ok(TemporalFrameAction::Continue)
     );
     assert_eq!(
-        scheduler.observe(descriptor(3, 3.0)),
+        scheduler.observe(temporal_descriptor(3, 3.0)),
         Ok(TemporalFrameAction::ResetHistory)
     );
     assert_eq!(scheduler.generation(), 1);
 
     let reject = TemporalRequirements::new(1, 0, 0, DiscontinuityPolicy::Reject);
     let mut rejecting = TemporalScheduler::new(Some(1.0), 0.001, reject).unwrap();
-    rejecting.observe(descriptor(0, 0.0)).unwrap();
+    rejecting.observe(temporal_descriptor(0, 0.0)).unwrap();
     assert!(matches!(
-        rejecting.observe(descriptor(2, 2.0)),
+        rejecting.observe(temporal_descriptor(2, 2.0)),
         Err(TemporalScheduleError {
             discontinuity: FrameContinuity::Discontinuity { .. }
         })
     ));
     assert_eq!(
-        rejecting.observe(descriptor(1, 1.0)),
+        rejecting.observe(temporal_descriptor(1, 1.0)),
         Ok(TemporalFrameAction::Continue),
         "retry must compare with the last accepted frame"
     );
     assert_eq!(rejecting.generation(), 0);
+}
+
+#[test]
+fn fixed_rate_timeline_requires_a_representable_successor() {
+    check_timeline_at_maximum_index(Some(1.0), 1.0, 2.0, 3.0);
+}
+
+#[test]
+fn variable_rate_timeline_requires_a_representable_successor() {
+    check_timeline_at_maximum_index(None, 0.5, 2.0, 4.0);
+}
+
+fn check_timeline_at_maximum_index(duration: Option<f64>, second: f64, third: f64, fourth: f64) {
+    let mut timeline = FrameTimeline::new(duration, 0.0).unwrap();
+    assert_eq!(
+        timeline.observe(temporal_descriptor(u64::MAX - 1, 0.0)),
+        FrameContinuity::Start
+    );
+    assert_eq!(
+        timeline.observe(temporal_descriptor(u64::MAX, second)),
+        FrameContinuity::Continuous
+    );
+    assert_eq!(
+        timeline.observe(temporal_descriptor(u64::MAX, third)),
+        FrameContinuity::Discontinuity {
+            previous_index: u64::MAX,
+            current_index: u64::MAX,
+            previous_timestamp: second,
+            current_timestamp: third,
+        },
+        "frame duration {duration:?}"
+    );
+    assert_eq!(
+        timeline.observe(temporal_descriptor(0, fourth)),
+        FrameContinuity::Discontinuity {
+            previous_index: u64::MAX,
+            current_index: 0,
+            previous_timestamp: third,
+            current_timestamp: fourth,
+        }
+    );
+    assert_eq!(timeline.generation(), 0);
+    timeline.reset();
+    assert_eq!(timeline.generation(), 1);
+    assert_eq!(
+        timeline.observe(temporal_descriptor(u64::MAX, 0.0)),
+        FrameContinuity::Start
+    );
+}
+
+fn scheduler_at_maximum_index(
+    duration: Option<f64>,
+    policy: DiscontinuityPolicy,
+) -> TemporalScheduler {
+    let requirements = TemporalRequirements::new(1, 0, 0, policy);
+    let mut scheduler = TemporalScheduler::new(duration, 0.0, requirements).unwrap();
+    assert_eq!(
+        scheduler.observe(temporal_descriptor(u64::MAX - 1, 0.0)),
+        Ok(TemporalFrameAction::Start)
+    );
+    assert_eq!(
+        scheduler.observe(temporal_descriptor(u64::MAX, 1.0)),
+        Ok(TemporalFrameAction::Continue)
+    );
+    scheduler
+}
+
+#[test]
+fn temporal_scheduler_resets_history_at_repeated_maximum_index() {
+    for duration in [Some(1.0), None] {
+        let mut scheduler = scheduler_at_maximum_index(duration, DiscontinuityPolicy::ResetHistory);
+        assert_eq!(
+            scheduler.observe(temporal_descriptor(u64::MAX, 2.0)),
+            Ok(TemporalFrameAction::ResetHistory)
+        );
+        assert_eq!(scheduler.generation(), 1);
+    }
+}
+
+#[test]
+fn temporal_scheduler_holds_history_at_repeated_maximum_index() {
+    for duration in [Some(1.0), None] {
+        let mut scheduler = scheduler_at_maximum_index(duration, DiscontinuityPolicy::HoldLast);
+        assert_eq!(
+            scheduler.observe(temporal_descriptor(u64::MAX, 2.0)),
+            Ok(TemporalFrameAction::HoldHistory)
+        );
+        assert_eq!(scheduler.generation(), 0);
+    }
+}
+
+#[test]
+fn temporal_scheduler_rejects_repeated_maximum_index_without_advancing() {
+    for duration in [Some(1.0), None] {
+        let mut scheduler = scheduler_at_maximum_index(duration, DiscontinuityPolicy::Reject);
+        for seconds in [2.0, 3.0] {
+            assert_eq!(
+                scheduler.observe(temporal_descriptor(u64::MAX, seconds)),
+                Err(TemporalScheduleError {
+                    discontinuity: FrameContinuity::Discontinuity {
+                        previous_index: u64::MAX,
+                        current_index: u64::MAX,
+                        previous_timestamp: 1.0,
+                        current_timestamp: seconds,
+                    },
+                })
+            );
+            assert_eq!(scheduler.generation(), 0);
+        }
+        scheduler.reset();
+        assert_eq!(scheduler.generation(), 1);
+        assert_eq!(
+            scheduler.observe(temporal_descriptor(u64::MAX, 2.0)),
+            Ok(TemporalFrameAction::Start)
+        );
+    }
 }

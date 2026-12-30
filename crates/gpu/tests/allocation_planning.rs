@@ -112,6 +112,72 @@ fn allocation_plan_assigns_texture_and_buffer_slots_deterministically() {
 }
 
 #[test]
+fn allocation_plan_preserves_sparse_ids_and_inclusive_branch_lifetimes() {
+    let mut graph = RenderGraph::new();
+    let desc = texture(TextureUsage::SAMPLED | TextureUsage::STORAGE);
+    let source = graph.create_texture(desc).unwrap();
+    let unused = graph.create_texture(desc).unwrap();
+    let left = graph.create_texture(desc).unwrap();
+    let right = graph.create_texture(desc).unwrap();
+    let output = graph.create_texture(desc).unwrap();
+
+    for (label, reads, write) in [
+        ("test.branch.source", vec![], source),
+        ("test.branch.left", vec![source], left),
+        ("test.branch.right", vec![source], right),
+        ("test.branch.join", vec![left, right], output),
+    ] {
+        graph
+            .add_compute_pass(ComputePass {
+                label: label.into(),
+                shader: ShaderId::new(label),
+                reads,
+                writes: vec![write],
+                workgroups: [1, 1, 1],
+                parameters: Vec::new(),
+            })
+            .unwrap();
+    }
+
+    let mut plan = graph.finish().unwrap();
+    plan.discard_unused_allocations(&[]);
+    let allocations = plan.allocation_plan();
+    assert!(allocations.resource(unused).is_none());
+    assert_eq!(allocations.resources().len(), 4);
+
+    // Both branches overlap the source at their first use. Only the source
+    // has expired when the join reads both branches and writes the output.
+    for (resource, id, first, last, slot) in [
+        (source, 0, 0, 2, 0),
+        (left, 2, 1, 3, 1),
+        (right, 3, 2, 3, 2),
+        (output, 4, 3, 3, 0),
+    ] {
+        let record = allocations.resource(resource).unwrap();
+        assert_eq!(record.resource, AllocationResource::Texture(resource));
+        assert_eq!(resource.index(), id);
+        assert_eq!(record.lifetime.first_use, Some(first), "texture {id}");
+        assert_eq!(record.lifetime.last_use, Some(last), "texture {id}");
+        assert_eq!(record.slot.unwrap().index(), slot, "texture {id}");
+    }
+    assert_eq!(allocations.slot_count(), 3);
+    assert_eq!(allocations.peak_live_resources(), 3);
+    assert_eq!(allocations.logical_reuse_count(), 1);
+    assert_eq!(
+        allocations.logical_alias_decision(source.into(), right.into()),
+        Err(AllocationAliasError::OverlappingLifetimes {
+            first: source.into(),
+            second: right.into(),
+        })
+    );
+    let reuse = allocations
+        .logical_alias_decision(source.into(), output.into())
+        .unwrap();
+    assert_eq!(reuse.slot.index(), 0);
+    assert_eq!(reuse.level, AllocationReuseLevel::LogicalSlot);
+}
+
+#[test]
 fn allocation_plan_excludes_external_and_history_resources() {
     let mut graph = RenderGraph::new();
     let external = graph
