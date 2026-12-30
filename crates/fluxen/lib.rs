@@ -27,10 +27,9 @@
 //! # }
 //! ```
 //!
-//! This example constructs a plan without submitting GPU work. For `graph::GraphSession::new`
-//! and `new_temporal`, declare a replaceable input with [`graph::RenderGraph::add_upload`] and
-//! pass the unfinished graph to the constructor. The named-input and selectable-output constructors
-//! insert missing uploads. See the package README for a complete frame.
+//! This example constructs a plan without submitting GPU work. To process frames with `wgpu`,
+//! pass the unfinished graph to `graph::GraphSession::for_frames` and call `process_frame`.
+//! The session prepares the input upload. See the package README for a complete example.
 //!
 //! This is the only crate application code should depend on. The workspace crates that power
 //! this facade are implementation details and may be reorganized without changing the public
@@ -192,10 +191,66 @@ pub mod frame {
     pub use fluxen_core::{BufferError, Frame, FrameError, ImageBuffer};
 }
 
+/// Bounded PNG decoding and straight RGBA8 encoding without FFmpeg.
+#[cfg(feature = "png")]
+pub mod png;
+
 /// Backend-independent image algorithms and their deterministic reference contracts.
 ///
 /// The module is the canonical home for algorithm configuration types, CPU reference helpers,
 /// graph builders, and the checked-in shader sources used by portable effects.
+///
+/// Fit a sampling transform from four output pins to their matching input locations.
+///
+/// ```
+/// use fluxen::algorithms::ProjectiveWarp;
+///
+/// let input = [[1., 1.], [8., 1.], [8., 6.], [1., 6.]];
+/// let output = [[2., 1.], [7., 1.], [8., 6.], [1., 6.]];
+/// let warp = ProjectiveWarp::from_quads(output, input, [10, 8])?;
+/// assert_eq!(warp.matrix[8], 1.0);
+/// # Ok::<(), fluxen::algorithms::MotionError>(())
+/// ```
+///
+/// Estimate motion from unordered observations and sample the reference on the current grid.
+///
+/// ```
+/// use fluxen::algorithms::{PlanarDirection, PlanarFit, PlanarPair};
+///
+/// let mut pairs = [[1., 1.], [8., 1.], [8., 6.], [1., 6.], [3., 4.], [5., 2.]]
+///     .into_iter()
+///     .enumerate()
+///     .map(|(id, [x, y])| PlanarPair {
+///         id: id as u64,
+///         reference: [x, y],
+///         current: [x + 1., y],
+///     })
+///     .collect::<Vec<_>>();
+/// pairs[5].current = [2., 7.];
+/// let fit = PlanarFit::estimate(&pairs, 0.25)?;
+/// assert_eq!(fit.inlier_count(), 5);
+/// let warp = fit.warp(PlanarDirection::CurrentToReference, [10, 8])?;
+/// assert_eq!(warp.matrix[2], -1.0);
+/// # Ok::<(), Box<dyn std::error::Error>>(())
+/// ```
+///
+/// Bound a key drag to avoid crossing neighboring keys.
+///
+/// ```
+/// use fluxen::algorithms::animation::{
+///     CurveKey, Interpolation, KeySelection, move_keys, movement_bounds,
+/// };
+/// let keys = [
+///     CurveKey { frame: 2, value: 1., interpolation: Interpolation::Linear },
+///     CurveKey { frame: 6, value: 3., interpolation: Interpolation::Hold },
+/// ];
+/// let channels = [KeySelection { keys: &keys, indices: &[0] }];
+/// let bounds = movement_bounds(&channels)?;
+/// let delta = 10.clamp(*bounds.start(), *bounds.end());
+/// let edited = move_keys(&channels, delta)?;
+/// assert_eq!(edited[0][0].frame, 5);
+/// # Ok::<(), fluxen::algorithms::animation::EditError>(())
+/// ```
 pub mod algorithms {
     pub use fluxen_algorithms::*;
 
@@ -340,6 +395,38 @@ pub mod inference {
 #[cfg(any(feature = "ffmpeg", feature = "ome-tiff", feature = "ome-zarr"))]
 pub mod io {
     pub use fluxen_io::*;
+
+    /// Bound the logical sample payload of one retained flat EXR template.
+    ///
+    /// The original decoded channels remain live during selection, color graph
+    /// execution, RGB replacement and encoding. Zero passes selects the direct
+    /// path. The estimate excludes metadata, codec scratch, caches and allocator
+    /// or driver overhead. The caller supplies its own limit.
+    ///
+    /// Returns None on overflow, inconsistent header counts, zero dimensions
+    /// or fewer than three channels.
+    pub fn exr_template_payload_bytes(header: ExrReadHeader, passes: u64) -> Option<u64> {
+        let pixels = u64::from(header.width).checked_mul(u64::from(header.height))?;
+        let channels = u64::try_from(header.channels).ok()?;
+        if pixels == 0
+            || header.layers == 0
+            || header.layers > header.channels
+            || channels < 3
+            || pixels.checked_mul(channels)? != header.samples
+        {
+            return None;
+        }
+        let document = header.samples.checked_mul(4)?;
+        // Two packed planes cover selection plus upload, or the packed result
+        // plus three deinterleaved channels. Encoding adds at most one document.
+        let staging = pixels.checked_mul(32)?.max(document);
+        let graph = if passes == 0 {
+            0
+        } else {
+            crate::algorithms::rgba32f_branch_payload_bytes(header.width, header.height, 1, passes)?
+        };
+        document.checked_add(staging.max(graph))
+    }
 }
 
 /// The concrete wgpu backend exposed through the facade.
@@ -430,11 +517,17 @@ pub mod graph {
     };
     #[cfg(feature = "wgpu")]
     pub use crate::watershed_page_session::ObjectWatershedPagedSessionError;
+    pub use crate::{
+        Roi, RoiError, ScalarType, TensorLayout, TileCoord, TileError, TileGrid, TileGridError,
+        TileIter, TileWindow,
+    };
     pub use fluxen_algorithms::BlendMaskFit;
     pub use fluxen_algorithms::{StatisticsGpuError, StatisticsGraphError};
     pub use fluxen_gpu::{
-        Access, AllocationClass, AllocationInspection, AllocationPlan, AllocationReport,
-        AllocationResource, AllocationReuseLevel, AllocationSlot, AllocationSlotId, AutoTilePolicy,
+        Access, AllocationAliasDecision, AllocationAliasError, AllocationCapabilities,
+        AllocationCapability, AllocationCapabilityUnavailable, AllocationClass,
+        AllocationInspection, AllocationPlan, AllocationReport, AllocationResource,
+        AllocationReuseLevel, AllocationSlot, AllocationSlotId, AutoTilePolicy,
         AutoTilePolicyError, Backend, BackendApi, BackendCapabilities, BorderPolicy, BufferBinding,
         BufferComputePass, BufferDesc, BufferId, BufferResource, BufferUsage, ComputePass,
         DeviceIdentity, ExecutionReport, ExecutionSegment, ExecutionSelection,
@@ -458,9 +551,9 @@ pub mod graph {
         TensorConversionExecutionError, TensorConversionKind, TensorConversionPass,
         TensorConversionPlacement, TensorDescriptor, TensorDescriptorError, TensorDimension,
         TensorId, TensorMemory, TensorResource, TensorShape, TextureAllocationInspection,
-        TextureId, TextureLifetime, TextureResource, TileExecutionError, TileExecutionPlan,
-        TileExecutionReport, TileLoweringError, TilePassCompatibility, TilePassRejection,
-        TilePlanError, TileShape,
+        TextureId, TextureLifetime, TextureResource, TileDispatch, TileExecutionError,
+        TileExecutionPlan, TileExecutionReport, TileLoweringError, TilePass, TilePassCompatibility,
+        TilePassRejection, TilePlanError, TileShape,
     };
     #[cfg(feature = "onnx")]
     pub use fluxen_onnx::{CudaZeroCopyCertificate, CudaZeroCopyError, CudaZeroCopyRuntime};
@@ -473,6 +566,7 @@ pub mod graph {
 pub mod advanced {
     pub use crate::Executor;
     pub use fluxen_fx::{EffectChain, EffectContext, EffectError, EffectNode};
+    pub use fluxen_gpu::{HostStagedExecutionWithBridge, HostTensorBridge};
 
     #[cfg(feature = "wgpu")]
     pub use crate::{GraphSession, ProcessingSessionError};

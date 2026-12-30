@@ -1522,6 +1522,62 @@ fn map_rgba8(
     Ok(output)
 }
 
+/// Failures when converting straight linear sRGB samples to preview bytes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum LinearDisplayError {
+    /// A non-finite component occurred at this zero-based pixel index.
+    NonFinitePixel {
+        /// Position in the input slice.
+        index: usize,
+    },
+    /// The packed output exceeds the host allocation limit.
+    ImageTooLarge,
+}
+
+impl std::fmt::Display for LinearDisplayError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::NonFinitePixel { index } => write!(f, "Non-finite linear RGBA pixel {index}"),
+            Self::ImageTooLarge => f.write_str("Linear display output exceeds host limits"),
+        }
+    }
+}
+
+impl std::error::Error for LinearDisplayError {}
+
+/// Convert straight scene-linear sRGB samples into packed straight RGBA8.
+///
+/// Clip each RGB component to [0, 1] before encoding with
+/// [TransferFunction::Srgb]. Clip alpha independently without a transfer
+/// function. Quantize each component using f32 multiplication by 255 and
+/// nearest rounding, with half steps rounded up. Preserve hidden RGB and
+/// input order. An empty input produces an empty buffer. No tone mapping,
+/// premultiplication, exposure adjustment or gamut conversion is applied.
+///
+/// # Errors
+///
+/// Reject non-finite samples or an unrepresentable output allocation
+/// without returning partial output.
+pub fn linear_srgb_to_rgba8(input: &[[f32; 4]]) -> Result<Vec<u8>, LinearDisplayError> {
+    let len = input
+        .len()
+        .checked_mul(4)
+        .ok_or(LinearDisplayError::ImageTooLarge)?;
+    let mut output = Vec::new();
+    output
+        .try_reserve_exact(len)
+        .map_err(|_| LinearDisplayError::ImageTooLarge)?;
+    let quantize = |v: f32| (v.clamp(0.0, 1.0) * 255.0).round() as u8;
+    let encode = |v: f32| quantize(TransferFunction::Srgb.encode(v.clamp(0.0, 1.0)));
+    for (index, &[r, g, b, a]) in input.iter().enumerate() {
+        if ![r, g, b, a].into_iter().all(f32::is_finite) {
+            return Err(LinearDisplayError::NonFinitePixel { index });
+        }
+        output.extend_from_slice(&[encode(r), encode(g), encode(b), quantize(a)]);
+    }
+    Ok(output)
+}
+
 /// Errors returned by the color adjustment reference implementations.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ColorEffectError {

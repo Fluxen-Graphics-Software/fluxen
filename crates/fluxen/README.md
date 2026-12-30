@@ -50,13 +50,20 @@ executor. To let a session compile and run a graph, give it the graph before cal
 
 ## Process a frame
 
-Enable `wgpu` and declare an upload for the dynamic input before calling `GraphSession::new`.
-The session replaces the initial bytes on every submission. This Sobel graph turns the first
-two pixels of the step edge white and the last one black, preserving each alpha value.
+Enable `wgpu` for this development version example. The session prepares the upload.
+The Sobel graph turns the first two pixels of a step edge white and the last one black,
+preserving each alpha value.
 
 ```rust
-use fluxen::graph::{GraphSession, RenderGraph, SobelNode};
+use fluxen::graph::{GraphSession, ProcessingSessionError, RenderGraph, SobelNode};
 use fluxen::prelude::{AlphaMode, ColorMetadata, ColorSpace, Frame, ImageBuffer, Timestamp};
+
+fn sobel_session(frame: &Frame) -> Result<GraphSession, ProcessingSessionError> {
+    let mut graph = RenderGraph::new();
+    let input = graph.import_texture(frame.descriptor().image)?;
+    let output = graph.attach(SobelNode::new(input))?;
+    GraphSession::for_frames(graph, input, output, 1)
+}
 
 fn process_first_frame() -> Result<Frame, Box<dyn std::error::Error>> {
     let color = ColorMetadata {
@@ -65,16 +72,14 @@ fn process_first_frame() -> Result<Frame, Box<dyn std::error::Error>> {
     };
     let pixels = vec![0, 0, 0, 64, 255, 255, 255, 128, 255, 255, 255, 255];
     let frame = Frame::new(ImageBuffer::rgba8(3, 1, pixels, color)?, 7, Timestamp(0.28))?;
-    let mut graph = RenderGraph::new();
-    let input = graph.import_texture(frame.descriptor().image)?;
-    graph.add_upload(input, vec![0; frame.image.pixels.len()])?;
-    let output = graph.attach(SobelNode::new(input))?;
-    let mut session = GraphSession::new(graph, input, output, 1)?;
+    let mut session = sobel_session(&frame)?;
     Ok(session.process_frame(frame)?)
 }
 ```
 
-Reuse the session for frames with matching input descriptors. Drain asynchronous submissions
+Keep the session and call `process_frame` again for frames with matching descriptors.
+Capacity one is enough for synchronous calls. For explicit control over upload placement,
+use `graph.add_upload` and `GraphSession::new`. Drain asynchronous submissions
 before switching to synchronous processing. For multiple named inputs, call `submit_inputs`
 with every configured binding. Use `poll_outputs_completed` for named outputs and regions.
 

@@ -102,11 +102,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 }
 ```
 
-This example constructs a plan. For `fluxen::graph::GraphSession::new`, declare
-an upload with `graph.add_upload(input, initial_pixels)?` and give the unfinished graph to
-the constructor. The [first-frame example](crates/fluxen/README.md#process-a-frame) includes
-the upload, GPU submission and pixel readback. See the [public API guide](docs/public-api.md)
-for additional modes.
+This example constructs a plan. To process frames with `wgpu`, pass the unfinished graph
+to `GraphSession::for_frames(graph, input, output, 1)?` and call `session.process_frame(frame)?`.
+The session prepares the upload. See the [first-frame example](crates/fluxen/README.md#process-a-frame)
+for the development version and the [public API guide](docs/public-api.md) for explicit uploads.
 
 `process_frame` is the latency-oriented convenience operation. `process_frames` and
 `process_stream` retain input order while using bounded GPU overlap. Temporal graphs use the same

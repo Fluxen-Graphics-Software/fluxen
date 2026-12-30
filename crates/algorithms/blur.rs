@@ -1218,6 +1218,26 @@ impl BilinearTranslationWarp {
     }
 }
 
+/// Invalid dimensions or parameters for an affine sampling map.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum AffineWarpError {
+    /// The input or output has an empty axis.
+    InvalidExtent,
+    /// A control is invalid or a coefficient cannot be represented as finite f32.
+    InvalidTransform,
+}
+
+impl std::fmt::Display for AffineWarpError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::InvalidExtent => f.write_str("Expected nonempty affine image dimensions"),
+            Self::InvalidTransform => f.write_str("Invalid centered affine transform"),
+        }
+    }
+}
+
+impl std::error::Error for AffineWarpError {}
+
 /// A subpixel affine warp using a 2x3 output-to-input transform matrix.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct AffineWarp {
@@ -1239,6 +1259,97 @@ impl AffineWarp {
             x: [1.0, 0.0, 0.0],
             y: [0.0, 1.0, 0.0],
         }
+    }
+
+    /// Invert a forward displacement in pixels, positive right and down.
+    ///
+    /// # Errors
+    ///
+    /// Returns [AffineWarpError::InvalidTransform] for a nonfinite displacement.
+    pub fn from_translation([dx, dy]: [f32; 2]) -> Result<Self, AffineWarpError> {
+        if !dx.is_finite() || !dy.is_finite() {
+            return Err(AffineWarpError::InvalidTransform);
+        }
+        Ok(Self::new([1., 0., -dx], [0., 1., -dy]))
+    }
+
+    /// Sample an integer crop from a signed input origin.
+    ///
+    /// The first output center maps to the supplied input index, rounded to f32.
+    /// Supply the target dimensions separately to [Self::add_to_graph_with_extent].
+    pub fn crop([x, y]: [i32; 2]) -> Self {
+        Self::new([1., 0., x as f32], [0., 1., y as f32])
+    }
+
+    /// Invert a forward scale, clockwise rotation and translation on one image grid.
+    ///
+    /// Supply [width, height] and a translation in pixels, positive right and down.
+    /// The first pixel center is (0, 0). Scale and rotate about the midpoint of
+    /// the first and last centers, then translate. Quarter turns use exact axes.
+    ///
+    /// # Errors
+    ///
+    /// Reject empty axes, nonfinite controls, nonpositive scale or nonfinite
+    /// coefficients after narrowing to f32.
+    pub fn from_centered_transform(
+        [width, height]: [u32; 2],
+        [x, y]: [f32; 2],
+        scale: f32,
+        degrees: f32,
+    ) -> Result<Self, AffineWarpError> {
+        if width == 0 || height == 0 {
+            return Err(AffineWarpError::InvalidExtent);
+        }
+        if scale <= 0. || ![x, y, scale, degrees].iter().all(|v| v.is_finite()) {
+            return Err(AffineWarpError::InvalidTransform);
+        }
+        let cx = f64::from(width - 1) / 2.;
+        let cy = f64::from(height - 1) / 2.;
+        let dx = cx + f64::from(x);
+        let dy = cy + f64::from(y);
+        let (sin, cos) = match f64::from(degrees).rem_euclid(360.) {
+            0. => (0., 1.),
+            90. => (1., 0.),
+            180. => (0., -1.),
+            270. => (-1., 0.),
+            angle => angle.to_radians().sin_cos(),
+        };
+        let c = cos / f64::from(scale);
+        let s = sin / f64::from(scale);
+        let warp = Self::new(
+            [c as f32, s as f32, (cx - c * dx - s * dy) as f32],
+            [-s as f32, c as f32, (cy + s * dx - c * dy) as f32],
+        );
+        if !warp.x.iter().chain(&warp.y).all(|v| v.is_finite()) {
+            return Err(AffineWarpError::InvalidTransform);
+        }
+        Ok(warp)
+    }
+
+    /// Align the first and last pixel centers independently on each axis.
+    ///
+    /// Supply input and output [width, height]. A singleton destination samples
+    /// the source midpoint. A singleton source repeats its only center. Use
+    /// [Self::add_to_graph_with_extent] with the same output size.
+    ///
+    /// # Errors
+    ///
+    /// Reject an empty axis in either image.
+    pub fn reformat(input: [u32; 2], output: [u32; 2]) -> Result<Self, AffineWarpError> {
+        fn axis(source: u32, target: u32) -> (f32, f32) {
+            let span = (source - 1) as f32;
+            if target == 1 {
+                (0., span / 2.)
+            } else {
+                (span / (target - 1) as f32, 0.)
+            }
+        }
+        if input.contains(&0) || output.contains(&0) {
+            return Err(AffineWarpError::InvalidExtent);
+        }
+        let (sx, x) = axis(input[0], output[0]);
+        let (sy, y) = axis(input[1], output[1]);
+        Ok(Self::new([sx, 0., x], [0., sy, y]))
     }
 
     /// Encodes the warp as a single RGBA8 compute pass.
@@ -1336,14 +1447,15 @@ impl ProjectiveWarp {
         if self.matrix.iter().any(|value| !value.is_finite()) {
             return Err(MotionError::InvalidTransform);
         }
-        let determinant = self.matrix[0]
-            * (self.matrix[4] * self.matrix[8] - self.matrix[5] * self.matrix[7])
-            - self.matrix[1] * (self.matrix[3] * self.matrix[8] - self.matrix[5] * self.matrix[6])
-            + self.matrix[2] * (self.matrix[3] * self.matrix[7] - self.matrix[4] * self.matrix[6]);
-        if determinant.abs() <= f32::EPSILON {
+        if self.determinant().abs() <= f32::EPSILON {
             return Err(MotionError::InvalidTransform);
         }
         Ok(())
+    }
+
+    pub(super) fn determinant(self) -> f32 {
+        let [a, b, c, d, e, f, g, h, i] = self.matrix;
+        a * (e * i - f * h) - b * (d * i - f * g) + c * (d * h - e * g)
     }
 
     /// Encodes the projective warp as a single RGBA8 compute pass.
@@ -1517,14 +1629,14 @@ pub fn warp_rgba8_bilinear_translation(
             let weight_y = source_y - base_y as f32;
             let destination = (y * width + x) as usize * 4;
             for channel in 0..4 {
-                let top_left = sample_rgba8(input, width, height, base_x, base_y, channel);
-                let top_right = sample_rgba8(input, width, height, base_x + 1, base_y, channel);
-                let bottom_left = sample_rgba8(input, width, height, base_x, base_y + 1, channel);
-                let bottom_right =
-                    sample_rgba8(input, width, height, base_x + 1, base_y + 1, channel);
-                let top = top_left.mul_add(1.0 - weight_x, top_right * weight_x);
-                let bottom = bottom_left.mul_add(1.0 - weight_x, bottom_right * weight_x);
-                let value = top.mul_add(1.0 - weight_y, bottom * weight_y);
+                let value = bilinear_sample_channel(
+                    input,
+                    width,
+                    height,
+                    [base_x, base_y],
+                    [weight_x, weight_y],
+                    channel,
+                );
                 output[destination + channel] = (value.clamp(0.0, 255.0) + 0.5) as u8;
             }
         }
@@ -1655,6 +1767,10 @@ fn bilinear_sample_channel(
     weights: [f32; 2],
     channel: usize,
 ) -> f32 {
+    // A base of -1 still has a visible neighbor. Reject saturated bases before adding one.
+    if !(-1..i64::from(width)).contains(&base[0]) || !(-1..i64::from(height)).contains(&base[1]) {
+        return 0.0;
+    }
     let top_left = sample_rgba8(input, width, height, base[0], base[1], channel);
     let top_right = sample_rgba8(input, width, height, base[0] + 1, base[1], channel);
     let bottom_left = sample_rgba8(input, width, height, base[0], base[1] + 1, channel);

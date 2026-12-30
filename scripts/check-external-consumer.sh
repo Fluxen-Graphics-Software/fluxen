@@ -26,11 +26,11 @@ awk '
 cat > "$consumer_dir/src/main.rs" <<'EOF'
 include!("first_frame.rs");
 
-use fluxen::graph::ProcessingSessionError;
-use fluxen::scientific::{BinaryMask, distance_transform};
-use fluxen::wgpu::WgpuBackendError;
-
 fn main() -> Result<(), Box<dyn std::error::Error>> {
+    use fluxen::graph::ProcessingSessionError;
+    use fluxen::scientific::{BinaryMask, distance_transform};
+    use fluxen::wgpu::WgpuBackendError;
+
     let mask = BinaryMask::new(2, 1, vec![1, 0])?;
     let distances = distance_transform(&mask, [1.0, 1.0])?;
     assert_eq!(distances.values(), &[1.0, 0.0]);

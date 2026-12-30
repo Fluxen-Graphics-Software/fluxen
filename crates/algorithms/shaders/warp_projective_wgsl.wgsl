@@ -24,7 +24,8 @@ fn main(@builtin(global_invocation_id) id: vec3<u32>) {
     if (id.x >= parameters.width || id.y >= parameters.height) { return; }
     let output = vec2<f32>(id.xy);
     let denominator = parameters.m20 * output.x + parameters.m21 * output.y + parameters.m22;
-    if (abs(denominator) <= 0.000001) {
+    let denominator_limit = 1.1920928955078125e-7f; // f32::EPSILON, as in warp_rgba8_projective
+    if (abs(denominator) <= denominator_limit) {
         textureStore(output_texture, vec2<i32>(id.xy), vec4<f32>(0.0));
         return;
     }

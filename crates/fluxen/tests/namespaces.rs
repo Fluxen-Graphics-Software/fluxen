@@ -41,6 +41,43 @@ fn graph_builder_contracts_share_identity_across_facade_paths() {
 }
 
 #[test]
+fn graph_signatures_and_advanced_bridges_keep_their_type_identity() {
+    use std::any::TypeId;
+
+    use fluxen::advanced::{HostStagedExecutionWithBridge, HostTensorBridge};
+    use fluxen::graph::{AllocationAliasDecision, AllocationAliasError, ScalarType, TensorLayout};
+    use fluxen::testing::TraceError;
+
+    type AliasResult = Result<AllocationAliasDecision, AllocationAliasError>;
+    type LegacyAliasResult =
+        Result<fluxen::gpu::AllocationAliasDecision, fluxen::gpu::AllocationAliasError>;
+    type BridgeResult = HostStagedExecutionWithBridge<TraceError, TraceError, TraceError>;
+    type LegacyBridgeResult =
+        fluxen::gpu::HostStagedExecutionWithBridge<TraceError, TraceError, TraceError>;
+
+    assert_eq!(
+        TypeId::of::<AliasResult>(),
+        TypeId::of::<LegacyAliasResult>()
+    );
+    assert_eq!(
+        TypeId::of::<ScalarType>(),
+        TypeId::of::<fluxen::ScalarType>()
+    );
+    assert_eq!(
+        TypeId::of::<TensorLayout>(),
+        TypeId::of::<fluxen::TensorLayout>()
+    );
+    assert_eq!(
+        TypeId::of::<BridgeResult>(),
+        TypeId::of::<LegacyBridgeResult>()
+    );
+    assert_eq!(
+        TypeId::of::<dyn HostTensorBridge<TraceBackend, Error = TraceError>>(),
+        TypeId::of::<dyn fluxen::gpu::HostTensorBridge<TraceBackend, Error = TraceError>>()
+    );
+}
+
+#[test]
 fn graph_contracts_share_identity_with_the_existing_facade_exports() {
     use std::any::TypeId;
     assert_eq!(
@@ -169,7 +206,46 @@ fn graph_namespace_exposes_custom_pointwise_semantics() {
 }
 
 #[test]
+fn graph_tile_types_keep_their_legacy_identity() {
+    use fluxen::graph::{
+        Roi, RoiError, TileCoord, TileDispatch, TileError, TileGrid, TileGridError, TileIter,
+        TilePass, TileWindow,
+    };
+    use std::any::TypeId;
+
+    type Schedule = (
+        Roi,
+        RoiError,
+        TileCoord,
+        TileError,
+        TileGrid,
+        TileGridError,
+        TileIter,
+        TileWindow,
+        TilePass,
+        TileDispatch,
+    );
+    type LegacySchedule = (
+        fluxen::Roi,
+        fluxen::RoiError,
+        fluxen::TileCoord,
+        fluxen::TileError,
+        fluxen::TileGrid,
+        fluxen::TileGridError,
+        fluxen::TileIter,
+        fluxen::TileWindow,
+        fluxen::gpu::TilePass,
+        fluxen::gpu::TileDispatch,
+    );
+    assert_eq!(TypeId::of::<Schedule>(), TypeId::of::<LegacySchedule>());
+}
+
+#[test]
 fn graph_namespace_exposes_automatic_execution_selection() {
+    use fluxen::graph::{
+        BorderPolicy, Roi, TileCoord, TileDispatch, TileGrid, TileIter, TilePass, TileWindow,
+    };
+
     let descriptor = TextureDesc::rgba8_2d(8, 8, TextureUsage::SAMPLED | TextureUsage::STORAGE);
     let mut graph = RenderGraph::new();
     let input = graph.import_texture(descriptor).unwrap();
@@ -180,10 +256,11 @@ fn graph_namespace_exposes_automatic_execution_selection() {
             TextureUsage::SAMPLED | TextureUsage::STORAGE,
         ))
         .unwrap();
+    let shader = fluxen::graph::ShaderId::new("motionforge.tileable.copy");
     graph
         .add_compute_pass(fluxen::graph::ComputePass {
             label: "tileable facade copy".into(),
-            shader: fluxen::graph::ShaderId::new("motionforge.tileable.copy"),
+            shader: shader.clone(),
             reads: vec![input],
             writes: vec![output],
             workgroups: [1, 1, 1],
@@ -193,17 +270,53 @@ fn graph_namespace_exposes_automatic_execution_selection() {
     let plan = graph.finish().unwrap();
     let policy = AutoTilePolicy::new(
         1,
-        TileShape::new(4, 4, 0).unwrap(),
-        fluxen::Roi::new(0, 0, 8, 8).unwrap(),
-        fluxen::BorderPolicy::Clamp,
+        TileShape::new(3, 3, 1).unwrap(),
+        Roi::new(0, 0, 8, 8).unwrap(),
+        BorderPolicy::Clamp,
     )
     .unwrap();
     assert_eq!(policy.max_output_bytes, 1);
-
-    assert!(matches!(
-        plan.select_execution(output, policy).unwrap(),
-        ExecutionSelection::Tiled(_)
-    ));
+    let ExecutionSelection::Tiled(tiles) = plan.select_execution(output, policy).unwrap() else {
+        panic!("a 256-byte output exceeds the one-byte threshold");
+    };
+    let grid: TileGrid = tiles.grid();
+    let coords: TileIter = grid.tiles();
+    let windows: &[TileWindow] = tiles.windows();
+    let passes: &[TilePass] = tiles.tile_passes();
+    let dispatches: &[TileDispatch] = tiles.dispatches();
+    assert_eq!(tiles.output(), output);
+    assert_eq!(passes.len(), 1);
+    assert_eq!(passes[0].pass_index, 0);
+    assert_eq!(passes[0].shader, shader);
+    assert_eq!(
+        passes[0].compatibility,
+        TilePassCompatibility::Pointwise {
+            workgroup_size: [16, 16, 1]
+        }
+    );
+    assert_eq!((windows.len(), dispatches.len()), (9, 9));
+    assert!(coords.eq(windows.iter().map(|window| window.coord)));
+    for (index, dispatch) in dispatches.iter().enumerate() {
+        assert_eq!(dispatch.tile_index(), index);
+        assert_eq!(dispatch.pass_index(), 0);
+        assert_eq!(dispatch.window(), windows[index]);
+        assert_eq!(dispatch.border_policy(), BorderPolicy::Clamp);
+        assert_eq!(dispatch.workgroups(), [1, 1, 1]);
+    }
+    let corner = TileWindow {
+        coord: TileCoord { x: 2, y: 2 },
+        core: Roi::new(6, 6, 2, 2).unwrap(),
+        source: Roi::new(5, 5, 3, 3).unwrap(),
+        padding: [0, 0, 1, 1],
+    };
+    assert_eq!(windows[8], corner);
+    let partial = plan
+        .lower_tiles(output, grid, Roi::new(7, 7, 2, 2).unwrap())
+        .unwrap();
+    assert_eq!(partial.windows(), &[corner]);
+    assert_eq!(partial.dispatches().len(), 1);
+    assert_eq!(partial.dispatches()[0].tile_index(), 0);
+    assert_eq!(partial.dispatches()[0].window(), corner);
 }
 
 #[test]

@@ -2,6 +2,11 @@
 
 use std::{collections::BTreeMap, collections::VecDeque, fmt};
 
+mod scopes;
+pub use scopes::{
+    ScopeConfig, ScopeDomain, ScopeError, Scopes, Vectorscope, scopes_rgba8, scopes_rgba32f,
+};
+
 /// Selects the numeric domain used before histogram binning or brightness measurement.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum HistogramDomain {
@@ -319,6 +324,127 @@ impl fmt::Display for StatisticsError {
 }
 
 impl std::error::Error for StatisticsError {}
+
+/// Absolute byte error between two equal-extent straight RGBA8 rasters.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Rgba8Comparison {
+    /// One maximum absolute RGBA component difference per pixel in row order.
+    pub difference: Vec<u8>,
+    /// Number of pixels with at least one changed component.
+    pub changed_pixels: u64,
+    /// Largest absolute component difference in byte units.
+    pub peak: u8,
+    /// Exact sum of absolute differences across all four channels.
+    pub absolute_sum: u64,
+    /// Absolute sum divided by four times the pixel count, in byte units.
+    pub mean_absolute: f64,
+}
+
+/// Compare two packed RGBA8 previews before any display-channel selection.
+///
+/// Include alpha and hidden RGB. No transfer, weighting or premultiplication
+/// is applied. The output is an unscaled one-byte difference image.
+///
+/// # Errors
+/// Rejects zero dimensions, invalid input lengths or an unrepresentable size
+/// or error sum.
+pub fn compare_rgba8(
+    a: &[u8],
+    b: &[u8],
+    width: u32,
+    height: u32,
+) -> Result<Rgba8Comparison, StatisticsError> {
+    let a = raw_rgba8_pixels(a, width, height)?;
+    let b = raw_rgba8_pixels(b, width, height)?;
+    let mut difference = Vec::new();
+    difference
+        .try_reserve_exact(a.len())
+        .map_err(|_| StatisticsError::ImageTooLarge)?;
+    let mut changed_pixels = 0;
+    let mut peak = 0;
+    let mut absolute_sum = 0_u64;
+    for (left, right) in a.iter().zip(b) {
+        let mut maximum = 0;
+        for (&x, &y) in left.iter().zip(right) {
+            let delta = x.abs_diff(y);
+            maximum = maximum.max(delta);
+            absolute_sum = absolute_sum
+                .checked_add(u64::from(delta))
+                .ok_or(StatisticsError::ImageTooLarge)?;
+        }
+        changed_pixels += u64::from(maximum != 0);
+        peak = peak.max(maximum);
+        difference.push(maximum);
+    }
+    Ok(Rgba8Comparison {
+        difference,
+        changed_pixels,
+        peak,
+        absolute_sum,
+        mean_absolute: absolute_sum as f64 / (a.len() as f64 * 4.),
+    })
+}
+
+/// Borrow a tightly packed RGBA8 raster as top-to-bottom rows of stored pixels.
+///
+/// # Errors
+///
+/// Reject zero dimensions, overflowing byte counts and any length other than
+/// width times height times four.
+pub fn raw_rgba8_pixels(
+    input: &[u8],
+    width: u32,
+    height: u32,
+) -> Result<&[[u8; 4]], StatisticsError> {
+    validate_rgba8(input, width, height)
+}
+
+/// Read the original RGBA bytes at a top-left, zero-based pixel coordinate.
+///
+/// Returns None for an invalid raster or an out-of-bounds coordinate.
+/// No conversion, premultiplication or alpha filtering is performed.
+pub fn raw_rgba8_pixel(input: &[u8], width: u32, height: u32, x: u32, y: u32) -> Option<[u8; 4]> {
+    let pixels = raw_rgba8_pixels(input, width, height).ok()?;
+    if x >= width || y >= height {
+        return None;
+    }
+    pixels
+        .get(y as usize * width as usize + x as usize)
+        .copied()
+}
+
+/// Iterate the requested component in storage order without allocation.
+///
+/// Includes RGB under zero alpha. Alpha is returned as its stored byte.
+pub fn raw_rgba8_channel(
+    pixels: &[[u8; 4]],
+    channel: super::RgbaChannel,
+) -> impl ExactSizeIterator<Item = u8> + '_ {
+    let index = channel.index() as usize;
+    pixels.iter().map(move |pixel| pixel[index])
+}
+
+/// Count exact stored byte values in four 256-bin tables, ordered R, G, B, A.
+///
+/// Each pixel contributes once per channel, including hidden RGB. An empty
+/// slice yields four zero tables. There is no transfer or alpha conversion.
+///
+/// # Errors
+///
+/// Returns [StatisticsError::ImageTooLarge] if the pixel count exceeds
+/// the capacity of a single u32 bin.
+pub fn raw_rgba8_histogram(pixels: &[[u8; 4]]) -> Result<[[u32; 256]; 4], StatisticsError> {
+    if u32::try_from(pixels.len()).is_err() {
+        return Err(StatisticsError::ImageTooLarge);
+    }
+    let mut bins = [[0u32; 256]; 4];
+    for pixel in pixels {
+        for (channel, &value) in bins.iter_mut().zip(pixel) {
+            channel[usize::from(value)] += 1;
+        }
+    }
+    Ok(bins)
+}
 
 /// Computes a Rec. 709 brightness histogram from tightly packed RGBA8 pixels.
 pub fn brightness_histogram_rgba8(

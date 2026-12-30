@@ -14,7 +14,7 @@ pub enum RgbaChannel {
 }
 
 impl RgbaChannel {
-    const fn index(self) -> u32 {
+    pub(super) const fn index(self) -> u32 {
         match self {
             Self::Red => 0,
             Self::Green => 1,

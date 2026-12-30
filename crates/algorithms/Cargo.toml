@@ -12,11 +12,14 @@ path = "lib.rs"
 
 [features]
 internal-candidate-tests = []
+observation-filter = ["dep:wasmi", "dep:wasmparser"]
 
 [dependencies]
 fluxen-core.workspace = true
 fluxen-gpu.workspace = true
 rayon-core.workspace = true
+wasmi = { version = "=1.1.0", default-features = false, features = ["std"], optional = true }
+wasmparser = { version = "=0.239.0", default-features = false, optional = true }
 
 [dev-dependencies]
 naga.workspace = true

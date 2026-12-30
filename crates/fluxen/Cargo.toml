@@ -14,9 +14,11 @@ path = "lib.rs"
 [features]
 default = ["wgpu", "ffmpeg"]
 wgpu = ["dep:fluxen-wgpu"]
+png = ["dep:image", "dep:png"]
 ffmpeg = ["dep:fluxen-io"]
 metal = ["dep:fluxen-metal"]
 scientific = ["dep:fluxen-science"]
+observation-filter = ["fluxen-algorithms/observation-filter"]
 onnx = ["dep:fluxen-onnx"]
 onnx-coreml = ["onnx", "fluxen-onnx/coreml"]
 onnx-cuda = ["onnx", "fluxen-onnx/cuda"]
@@ -36,6 +38,8 @@ fluxen-onnx = { workspace = true, optional = true }
 fluxen-algorithms.workspace = true
 fluxen-fx.workspace = true
 fluxen-gpu.workspace = true
+image = { version = "0.25.10", default-features = false, features = ["png"], optional = true }
+png = { version = "0.18.1", optional = true }
 fluxen-io = { workspace = true, optional = true }
 fluxen-wgpu = { workspace = true, optional = true }
 fluxen-metal = { workspace = true, optional = true }

@@ -14,17 +14,24 @@ use fluxen_gpu::{
     ShaderId, TextureId,
 };
 
+pub mod analysis;
+pub mod animation;
 mod blend;
 mod bloom;
 mod blur;
+pub mod calibration;
 mod classic;
 mod color;
 mod color_management;
+mod dusk;
+pub mod expression;
 mod flare;
 mod flare_tracking;
+mod float_image;
 mod glow;
 mod gpu_statistics;
 mod gpu_watershed;
+mod matte;
 mod morphology;
 mod multifocus;
 mod object_contour_page;
@@ -39,10 +46,16 @@ mod object_watershed_tile_local;
 #[cfg(feature = "internal-candidate-tests")]
 mod object_watershed_worklist;
 mod panorama;
+mod planar;
+mod projective;
+mod raster_mapping;
+pub mod scene;
 mod scratch_io;
 mod shuffle;
 mod similarity_registration;
 mod statistics;
+pub mod tracking;
+pub mod viewer;
 
 pub use blend::*;
 pub use bloom::{Bloom, BloomError};
@@ -50,11 +63,17 @@ pub use blur::*;
 pub use classic::*;
 pub use color::*;
 pub use color_management::*;
+pub use dusk::dusk_rgba8_v1;
 pub use flare::*;
 pub use flare_tracking::*;
+pub use float_image::{
+    FloatExposure, FloatGrade, FloatImageError, FloatOver, FloatPlanarPin,
+    rgba32f_branch_payload_bytes,
+};
 pub use glow::{Glow, GlowError, GlowMode};
 pub use gpu_statistics::*;
 pub use gpu_watershed::*;
+pub use matte::{Keyer, MatteError, Roto};
 pub use morphology::*;
 pub use multifocus::*;
 pub use object_contour_page::*;
@@ -100,6 +119,11 @@ pub use object_watershed_worklist::{
     add_object_watershed_worklist_to_graph_until_converged_with_submission_group,
 };
 pub use panorama::*;
+pub use planar::{
+    CenterFitError, PlanarCenters, PlanarDirection, PlanarFit, PlanarFitError, PlanarPair,
+    PlanarResidual,
+};
+pub use raster_mapping::RasterMapping;
 pub use scratch_io::{CountedScratchIo, ScratchIoByteCounts};
 pub use shuffle::{ChannelShuffle, RgbaChannel, ShuffleError, ShuffleSource};
 pub use similarity_registration::*;
