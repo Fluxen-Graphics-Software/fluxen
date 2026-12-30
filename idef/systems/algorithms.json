@@ -1,0 +1,11 @@
+{
+  "kind": "system",
+  "name": "Algorithms",
+  "scope": "Reusable graph operations, host-side animation, track repair, scene inspection, float grading, scopes and CPU references for image processing.",
+  "evidence": {
+    "source": "crates/algorithms/panorama.rs",
+    "symbol": "stitch_panorama_rgba8"
+  },
+  "subsystems": [],
+  "contracts": []
+}

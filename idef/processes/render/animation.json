@@ -1,0 +1,67 @@
+{
+  "kind": "process",
+  "name": "Evaluate and edit scalar animation",
+  "scope": "Stateless evaluation and transactional key edits before host graph submission.",
+  "inputs": [
+    "Authored scalar keys, absolute sample frame or frozen selections and caller-provided limits"
+  ],
+  "controls": [
+    "docs/public-api.md",
+    "docs/numerical-validation.md"
+  ],
+  "outputs": [
+    "A finite scalar sample, complete edited sequences in channel order, or an explicit failure"
+  ],
+  "steps": [
+    {
+      "action": "Validate ordered finite keys and all outgoing modes, including the terminal key.",
+      "system": "systems/algorithms.json",
+      "evidence": {
+        "source": "crates/algorithms/animation/curve.rs",
+        "symbol": "new"
+      }
+    },
+    {
+      "action": "Sample the validated view at the requested absolute frame, preserving exact key bits.",
+      "system": "systems/algorithms.json",
+      "evidence": {
+        "source": "crates/algorithms/animation/curve.rs",
+        "symbol": "sample"
+      }
+    },
+    {
+      "action": "Compute the common allowed time range and reject crossings before returning edited channels.",
+      "system": "systems/algorithms.json",
+      "evidence": {
+        "source": "crates/algorithms/animation/edit.rs",
+        "symbol": "move_keys"
+      }
+    },
+    {
+      "action": "Intersect the channel limits, constrain the shared scalar offset and return new sequences. The host owns publication and undo.",
+      "system": "systems/algorithms.json",
+      "evidence": {
+        "source": "crates/algorithms/animation/edit.rs",
+        "symbol": "shift_values"
+      }
+    }
+  ],
+  "checks": [
+    {
+      "source": "crates/fluxen/tests/animation_curves.rs",
+      "symbol": "smooth_uses_nonuniform_tangents_and_stops_at_turns_and_plateaus"
+    },
+    {
+      "source": "crates/fluxen/tests/animation_curves.rs",
+      "symbol": "bezier_inverts_time_and_uses_signed_value_delta"
+    },
+    {
+      "source": "crates/fluxen/tests/animation_editing.rs",
+      "symbol": "disjoint_runs_and_channels_share_one_offset"
+    },
+    {
+      "source": "crates/fluxen/tests/animation_editing.rs",
+      "symbol": "invalid_later_channel_rejects_the_whole_batch_even_at_zero_offset"
+    }
+  ]
+}

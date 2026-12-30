@@ -1,0 +1,15 @@
+{
+  "kind": "contract",
+  "source": "crates/cli/headless_progress.rs",
+  "entrypoint": "label",
+  "check": "scripts/architecture_map.py",
+  "controls": [],
+  "routes": {
+    "Preparing": "Preparing",
+    "Rendering": "Rendering",
+    "Draining": "Draining",
+    "Publishing": "Publishing",
+    "Complete": "Complete"
+  },
+  "unknown": "exhaustive"
+}

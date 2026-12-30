@@ -1,0 +1,11 @@
+{
+  "kind": "system",
+  "name": "Inference",
+  "scope": "Optional model and named tensor bindings for external graph execution.",
+  "evidence": {
+    "source": "crates/onnx/inference.rs",
+    "symbol": "OnnxModel"
+  },
+  "subsystems": [],
+  "contracts": []
+}

@@ -1,0 +1,11 @@
+{
+  "kind": "system",
+  "name": "wgpu",
+  "scope": "Device execution, bounded slots, history and asynchronous readback.",
+  "evidence": {
+    "source": "crates/wgpu/backend.rs",
+    "symbol": "GpuTemporalSession"
+  },
+  "subsystems": [],
+  "contracts": []
+}

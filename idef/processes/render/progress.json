@@ -1,0 +1,48 @@
+{
+  "kind": "process",
+  "name": "Report headless progress",
+  "scope": "Quiet, terminal and JSON Lines reporting on stderr.",
+  "inputs": [
+    "Progress options and phase snapshots"
+  ],
+  "controls": [
+    "crates/cli/main.rs"
+  ],
+  "outputs": [
+    "Progress event or suppressed update"
+  ],
+  "steps": [
+    {
+      "action": "Resolve explicit reporting or terminal detection.",
+      "system": "systems/cli.json",
+      "evidence": {
+        "source": "crates/cli/headless_progress.rs",
+        "symbol": "new"
+      }
+    },
+    {
+      "action": "Resolve the final phase label in human mode.",
+      "system": "systems/cli.json",
+      "contract": "systems/cli/progress-phases.json",
+      "message": "Complete"
+    },
+    {
+      "action": "Suppress duplicates and emit the selected format.",
+      "system": "systems/cli.json",
+      "evidence": {
+        "source": "crates/cli/headless_progress.rs",
+        "symbol": "emit"
+      }
+    }
+  ],
+  "checks": [
+    {
+      "source": "crates/cli/tests/render_diagnostics_contract.rs",
+      "symbol": "headless_progress_json_emits_one_final_complete_after_still_publication"
+    },
+    {
+      "source": "crates/cli/tests/render_diagnostics_contract.rs",
+      "symbol": "headless_progress_json_conflicts_with_quiet_before_rendering"
+    }
+  ]
+}

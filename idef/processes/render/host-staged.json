@@ -1,0 +1,97 @@
+{
+  "kind": "process",
+  "name": "Run a host-staged graph through an external provider",
+  "scope": "Synchronous frame processing across GPU segments and host tensor boundaries.",
+  "inputs": [
+    "Host-staged graph with input and output textures",
+    "Frame descriptor, pixels and external pass executor"
+  ],
+  "controls": [
+    "docs/architecture.md",
+    "docs/public-api.md"
+  ],
+  "outputs": [
+    "Processed frame and execution report",
+    "Processing error or segmented failure with progress up to the failed operation"
+  ],
+  "steps": [
+    {
+      "action": "Validate the host-staged plan and prepare the session for synchronous execution.",
+      "system": "systems/session.json",
+      "evidence": {
+        "source": "crates/fluxen/session.rs",
+        "symbol": "new_host_staged"
+      }
+    },
+    {
+      "action": "Let the segmented executor own encoding, submission and completion of each GPU segment.",
+      "system": "systems/graph.json",
+      "evidence": {
+        "source": "crates/gpu/segmented.rs",
+        "symbol": "execute_host_staged_with_bridge"
+      }
+    },
+    {
+      "action": "Encode tensor readback before submitting the producer segment.",
+      "system": "systems/wgpu.json",
+      "evidence": {
+        "source": "crates/wgpu/backend.rs",
+        "symbol": "prepare_read_tensor"
+      }
+    },
+    {
+      "action": "Collect the staged payload after completion for the external pass.",
+      "system": "systems/wgpu.json",
+      "evidence": {
+        "source": "crates/wgpu/backend.rs",
+        "symbol": "poll_read_tensor"
+      }
+    },
+    {
+      "action": "Invoke the provider with host inputs and a scoped resource lease. On provider failure retire the lease and return the partial report without executing the suffix.",
+      "system": "systems/graph.json",
+      "evidence": {
+        "source": "crates/gpu/segmented.rs",
+        "symbol": "ExternalPassExecutor"
+      }
+    },
+    {
+      "action": "On success record the staging upload event and retire the lease before encoding the next segment.",
+      "system": "systems/graph.json",
+      "evidence": {
+        "source": "crates/gpu/segmented.rs",
+        "symbol": "ExternalResourceLease"
+      }
+    },
+    {
+      "action": "Encode returned tensor data for the consuming GPU segment.",
+      "system": "systems/wgpu.json",
+      "evidence": {
+        "source": "crates/wgpu/backend.rs",
+        "symbol": "write_tensor"
+      }
+    },
+    {
+      "action": "Select the final host tensor by ID, check its byte length and preserve frame color, timestamp and index.",
+      "system": "systems/session.json",
+      "evidence": {
+        "source": "crates/fluxen/session.rs",
+        "symbol": "process_host_staged"
+      }
+    }
+  ],
+  "checks": [
+    {
+      "source": "crates/fluxen/tests/segmented_execution.rs",
+      "symbol": "provider_failure_retires_the_lease_and_retry_executes_the_suffix"
+    },
+    {
+      "source": "crates/wgpu/backend_tests.rs",
+      "symbol": "host_staged_wgpu_bridge_round_trips_rgba32f_with_two_submissions"
+    },
+    {
+      "source": "crates/fluxen/tests/graph_session.rs",
+      "symbol": "graph_session_executes_host_staged_external_graph_through_facade"
+    }
+  ]
+}

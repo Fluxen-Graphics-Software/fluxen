@@ -1,0 +1,14 @@
+{
+  "kind": "contract",
+  "source": "crates/cli/quick_commands.rs",
+  "entrypoint": "run",
+  "check": "scripts/architecture_map.py",
+  "controls": ["crates/cli/args.rs"],
+  "routes": {
+    "Process": "process",
+    "Blend": "blend",
+    "Multifocus": "multifocus",
+    "Panorama": "panorama"
+  },
+  "unknown": "unreachable"
+}

@@ -1,0 +1,11 @@
+{
+  "kind": "system",
+  "name": "Metal bridge",
+  "scope": "Native device handles and command buffer ownership.",
+  "evidence": {
+    "source": "crates/metal-sys/lib.rs",
+    "symbol": "mf_command_buffer_commit"
+  },
+  "subsystems": [],
+  "contracts": []
+}

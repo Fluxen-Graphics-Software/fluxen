@@ -1,0 +1,11 @@
+{
+  "kind": "system",
+  "name": "Graph session",
+  "scope": "Owned frame submission, output bindings, resource budgets and ordered readbacks.",
+  "evidence": {
+    "source": "crates/fluxen/session.rs",
+    "symbol": "GraphSession"
+  },
+  "subsystems": [],
+  "contracts": []
+}

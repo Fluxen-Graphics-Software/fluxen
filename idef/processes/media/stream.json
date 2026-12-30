@@ -1,0 +1,59 @@
+{
+  "kind": "process",
+  "name": "Transport packed frames",
+  "scope": "Cancellation between reads, frame order, packed payloads and writer completion.",
+  "inputs": [
+    "Media stream and destination"
+  ],
+  "controls": [
+    "crates/io/decoder.rs",
+    "crates/io/packet_writer.rs"
+  ],
+  "outputs": [
+    "Encoded frames or transport error"
+  ],
+  "steps": [
+    {
+      "action": "Read the next envelope with cancellation and progress.",
+      "system": "systems/io.json",
+      "evidence": {
+        "source": "crates/io/stream.rs",
+        "symbol": "next_envelope_controlled"
+      }
+    },
+    {
+      "action": "Write a supported packed payload.",
+      "system": "systems/io.json",
+      "evidence": {
+        "source": "crates/io/writer.rs",
+        "symbol": "write_envelope"
+      }
+    },
+    {
+      "action": "Finish the stream and surface encoder errors.",
+      "system": "systems/io.json",
+      "evidence": {
+        "source": "crates/io/writer.rs",
+        "symbol": "finish"
+      }
+    }
+  ],
+  "checks": [
+    {
+      "source": "crates/io/stream.rs",
+      "symbol": "controlled_reads_report_progress_and_stop_before_decode"
+    },
+    {
+      "source": "crates/cli/tests/cli_contract.rs",
+      "symbol": "tui_publishes_a_decodable_video_after_finishing_the_encoder"
+    },
+    {
+      "source": "crates/io/tests/cache_stream.rs",
+      "symbol": "cache_roundtrip_preserves_stream_order_and_pixels"
+    },
+    {
+      "source": "crates/io/tests/cache_stream.rs",
+      "symbol": "packed_cache_rejects_document_envelopes_without_flattening"
+    }
+  ]
+}

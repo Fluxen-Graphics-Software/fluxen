@@ -26,6 +26,39 @@ composition API and `GraphSession` is the high-level execution/session API.
 The historical flat re-exports remain as a pre-1.0 compatibility layer; they are not the preferred
 shape for new examples or applications.
 
+## Host-side scene and animation inputs
+
+The public algorithms namespace includes stateless frame sampling and
+calibrated camera reconstruction. Callers own authored keys, observations
+and temporal state. The library evaluates the requested frame and returns
+parameter values or a pose for graph inputs. Scene geometry preparation
+and CPU rasterization share an explicit camera and metric depth convention.
+They use borrowed textures and caller-owned buffers. These contracts require
+no GPU session or editor state. GPU work continues through RenderGraph.
+
+Point review preserves the measured evidence separately from manual
+corrections. Interval repair partitions frames around protected anchors,
+checks the loader's fingerprints and returns a complete batch. The caller
+controls cancellation, verifies that the result still belongs to the same
+source and project revision and publishes the replacement in one edit.
+Scene inspection uses the same card basis and projection convention as
+rendering. Reprojection evaluates supplied poses without fitting them again.
+The Viewer owns a separate inspection camera. Placing a card requires an
+explicit graph edit using the proposed transform.
+
+The animation module borrows validated scalar keys for repeated evaluation.
+An edit consumes an immutable snapshot and returns a candidate key sequence
+for each participating channel. The library bounds shared time and value
+offsets and owns all segment evaluation and Bézier control constraints.
+Hosts map channels to producer IDs, supply compatible parameter ranges,
+check project storage limits and publish the complete edit in one transaction.
+The Inspector, plot, preview and export can use the same sample at the
+source frame after retiming.
+
+For an authored orbit, the scene algorithms return a new camera preserving
+the camera-space position of world zero. The caller decides whether to
+commit the pose and owns history, selection and animation policy.
+
 ## Architectural principles
 
 1. Core crates contain no wgpu, FFmpeg, window-system, or platform-specific types.
@@ -173,14 +206,38 @@ give hosts a bounded allocation and buffering contract before execution begins. 
 separate composition or execution path.
 
 Spatial resampling progresses from integer translation through bilinear affine transforms to
-`ProjectiveWarp`, which uses an output-to-input 3x3 homography and transparent borders. The
-projective coefficients are validated before host execution, while near-zero per-pixel
-denominators resolve to transparent output in both CPU and WGSL paths.
+`ProjectiveWarp`, which maps integer output pixel centers to input coordinates through a
+row-major 3x3 homography. `ProjectiveWarp::new` and the host sampler validate the matrix.
+Graph callers should use the checked constructor before attaching the warp.
+CPU and WGSL return transparent black when the absolute per-pixel denominator is at most
+`f32::EPSILON` (2⁻²³). This absolute cutoff applies to the supplied coefficients, so rescaling
+a matrix can change which pixels pass the guard. Each out-of-bounds bilinear tap contributes zero.
+The host bilinear translation, affine and projective samplers discard fully exterior footprints
+before computing neighboring indices. A base index of −1 can still contribute through the
+next tap. Bounds always refer to the source image, including when the output extent differs.
 
-Stream continuity is tracked separately from pixel storage. `FrameTimeline` consumes only
-`FrameDesc` metadata, checks decode-order increments and either fixed-rate or monotonic timestamp
-progress, and exposes a reset generation. IO users can wrap any `FrameStream` in `TimelineStream`
-to observe the same classification while preserving streaming memory behavior.
+`ProjectiveWarp::from_quads` fits two clockwise sets of corresponding pixel centers in f64.
+It composes the input square-to-quad matrix with the inverse output frame and normalizes at
+the origin. It checks the stored f32 transform before returning it. The denominator is affine,
+so a positive lower bound at the four raster corners excludes a pole inside the rectangle.
+The result carries no extent. Refit if the output size changes. The existing node still samples
+the whole image and preserves the input extent.
+
+`PlanarFit` estimates a single homography on the host from 4 to 32 eligible observations.
+It sorts by stable ID, evaluates every well-conditioned four-point subset and returns
+bidirectional residuals for all observations. The unordered fit allows interior points.
+It shares signed projective frame construction with the clockwise four-pin path.
+The application owns observation selection and the minimum support for accepting motion.
+Each call to `PlanarFit::warp` checks one sampling direction and extent using the same
+raster checks as `from_quads`. Only the resulting `ProjectiveWarp` enters the graph.
+The executor retains submission and resource ownership.
+
+Stream continuity is tracked separately from pixel storage. `FrameTimeline` checks that the
+decode index advances by exactly one and that timestamps follow the fixed or variable rate
+contract. The index can advance from `u64::MAX - 1` to `u64::MAX`. No index can directly
+follow `u64::MAX` without a gap. A reset starts a new generation. A `TimelineStream` reports
+the same classification for packed frames. Its one-based progress count saturates at
+`u64::MAX` independently of continuity.
 
 Persistent GPU history is deliberately separate from transient frame slots. `GpuHistory` owns a
 bounded ring of physical textures, tracks the newest slot and reset generation, and exposes only
@@ -218,7 +275,13 @@ existing `ImageDesc` keeps its kind and channel roles while receiving the conver
 metadata. This prevents an effect chain from silently mixing encoded and linear values.
 
 Layer compositing is modeled as one two-input graph operation with a typed `BlendMode`, validated
-opacity, explicit alpha mode, and an optional same-extent RGBA8 alpha matte. The current RGBA8 blend node
+opacity, explicit alpha mode, and an optional RGBA8 alpha matte with its own fit.
+Named color sources may have distinct upload sizes when an explicit affine warp
+aligns their extents before each Blend. For mixed sizes the session traces
+the selected plan once in execution order and then follows the connected
+Blend layers back to their uploads. Only colors establish a connection
+to the primary during the forward pass. The reverse pass includes the
+full matte subtree, including nested Blends and unary transforms. The current RGBA8 blend node
 operates on the channel representation supplied by its inputs; callers can place the existing
 color-conversion node before it when linear-light equations are required. A metadata-aware blend
 overload will enforce that policy at graph construction time. This keeps Photoshop-style layer
@@ -326,17 +389,22 @@ capability negotiation, synchronization tokens, leases, and binding reports; it 
 shared-external tensor metadata but cannot execute it. A required request fails on any missing
 proof, while a preferred request reports an explicit host-staging fallback. Symbolic shapes,
 provider-owned memory, native handles, and physical zero-copy remain provider-specific lowerings.
-`RenderPlan::segments` splits ordinary passes at external barriers, and
-`SegmentedExecutor<B, E>` composes statically selected backend and external executor types. Its
-explicit boundary order is GPU submission, staging readback, external invocation, staging upload,
-lease retirement, then the GPU suffix. `ExternalResourceLease` keeps all bound tensor IDs active
-until the external call and upload boundary have completed. `Executor<B>` remains the one-submit
-fast path when no external pass exists. G2 adds `HostTensorPayload` and the optional
-`SegmentedExecutor::execute_host_staged` boundary. The CPU ONNX adapter implements this contract,
-keeps `ort` private, performs real `Session::run`, and returns typed output payloads. This is
-explicitly host staging: it does not claim physical wgpu readback/upload, zero-copy, device
-interop, or shared GPU ownership. Those remain provider-specific lowerings with their own
-synchronization decisions.
+
+[`RenderPlan::segments`](../crates/gpu/segmented.rs) splits ordinary passes at external
+barriers. `SegmentedExecutor<B, E>` coordinates the backend and external provider.
+`ExternalResourceLease` retains the bound tensor IDs during the provider call.
+On success the executor records `StagingUpload`, retires the lease and continues.
+On [provider failure](../crates/fluxen/tests/segmented_execution.rs) it retires the
+lease and returns a partial report without submitting the remaining GPU work.
+
+`execute_host_staged` accepts typed `HostTensorPayload` values directly. The CPU
+ONNX adapter keeps `ort` private and returns host payloads from `Session::run`.
+With `execute_host_staged_with_bridge`, the bridge prepares readback on the current
+encoder before submission and polls for the bytes after completion. The
+`StagingUpload` event marks the handoff of host results. For a tensor-to-image
+conversion, the bridge encodes the upload on the next GPU segment. The executor
+owns submission throughout. Plans without an external operation can use
+`Executor::execute` for one ordinary submission.
 
 Effects build a graph in two stages:
 
@@ -427,6 +495,18 @@ compiled graph. Backend-specific `Executor` APIs remain available under the adva
 custom runtimes. No compatibility composition layer is retained: a linear effect chain is simply
 a graph segment, and multi-input operations are explicit graph nodes.
 
+Each session owns either a local executor or a single out-of-core Object Marker
+worker. The worker manages its own backend. Its session exposes no local adapter
+or idle pool, even after the caller receives the terminal result. Paged Object
+Marker processing uses a local executor and retains its separate phase state.
+
+A paged buffer stream owns the page size, a weak reference to the caller's
+current page and the ordered terminal events. Each pending frame has its own
+byte cursor and cancellation flag. A live page blocks the next delivery.
+The last copy releases the GPU slot, while the unread completion still
+occupies session capacity. Cancellation preserves that completion and marks
+only frames that are still pending.
+
 The optimized plan retains the selected texture IDs. A fused dispatch can discard an
 intermediate write only if its sole reader is the next operation and the intermediate is
 private to that pair. The check covers named outputs, additional readers, history, tensor
@@ -441,8 +521,11 @@ declared color metadata or inherit the input color for a plain texture.
 Frame-oriented sessions may bind an ordered `GraphInputs` set of dynamic 2D textures. One
 `GraphSessionInput` payload is submitted for each binding in that exact order, with one shared frame
 descriptor. The host synchronizes source streams before submission; the session validates the full
-batch before replacing any upload and keeps its existing bounded FIFO behavior. This is a general
-multi-input execution boundary for graph nodes such as Shuffle, not a node-specific renderer.
+batch before replacing any upload and keeps its existing bounded FIFO behavior.
+`new_with_inputs` checks alignment across inputs, including the recognized Blend paths.
+`new_with_independent_inputs` shares the same preparation and delegates coordinate mapping
+to the graph. Every submitted payload still has to match its own declared texture.
+The two constructors share the executor, resource accounting and retirement path.
 
 Selected-output regional readback is also a `GraphSession` concern. The session validates named
 source-pixel ROIs and the backend copies only those rectangles into bounded staging buffers; the
@@ -521,6 +604,13 @@ Metal backend is an optional macOS implementation that validates the same execut
 resource lifetimes while the bridge owns Metal objects. WGSL is translated to MSL through Naga by
 default, while explicit native MSL registration remains an escape hatch for tuned kernels.
 
+The observation filter operates on a single measured frame before fitting.
+It is a CPU analysis input, independent of render passes. The codec owns
+the v1 layout and validates results against the immutable original rows.
+The optional interpreter executes one supplied module in a fresh instance.
+The host owns package identity, authorization, graph reachability, frame
+evidence, revocation and publication. No module can mutate a graph.
+
 ## Extension levels
 
 ### Portable effect
@@ -562,8 +652,12 @@ The stock wgpu backend may expose a wgpu-specific custom-pass adapter. This is a
 not a requirement imposed on CPU or future backends.
 
 The initial wgpu backend also supports registering custom compute WGSL by logical shader ID.
-Registered sources use the initial three-binding contract (sampled input texture, write-only
-storage output matching the resource format, uniform parameter buffer). Uniform payloads are
+A texture-only `ComputePass` uses slots 0, 1 and 2 for the first sampled input, write-only
+storage output and uniform buffer. Additional sampled inputs start at slot 3. The 2D
+layout cache includes one to four RGBA8 reads with an R32Float write and one R32Float
+read with an RGBA8 write. A custom shader declares the matching storage format.
+The cache key includes input and output formats and the ordered extra dimensions.
+Uniform payloads are
 rounded to the device's 16-byte binding alignment. Replacing a source invalidates its cached
 pipeline. Broader binding schemas and fully native pass recording remain explicit future
 extensions rather than hidden conventions.
@@ -655,9 +749,8 @@ interpolation should build on this contract rather than introduce backend-specif
 bilinear sampling with transparent-black out-of-bounds taps, so stabilization and interpolation
 can share a predictable border policy across CPU references and GPU backends.
 `AffineWarp` generalizes the same contract to a 2x3 output-to-input transform and is the intended
-building block for rotation, scale, shear, and crop/scale compensation. Perspective warps remain
-a separate future primitive because they require projective-coordinate validation and a different
-parameter singularity policy.
+building block for rotation, scale, shear, and crop/scale compensation. Use `ProjectiveWarp`
+for perspective transforms with a position-dependent denominator.
 
 Shaders are identified by stable logical IDs and source/version hashes. Pipeline compilation is
 lazy. Shader source replacement invalidates dependent pipeline entries.
@@ -668,6 +761,22 @@ lazy. Shader source replacement invalidates dependent pipeline entries.
 optional scientific adapters convert OME metadata and scalar payloads into `ScientificDatasetFile`
 without introducing a GPU handle. It does not know how a GPU pass works. Upload is represented as
 an explicit graph operation so the runtime can batch and overlap transfers.
+
+For [local FFV1 decoding](public-api.md#local-ffv1-decoding), the adapter
+opens a regular file and supplies its handle to the Matroska demuxer through
+custom AVIO. No path is passed to the demuxer. Its secondary-open callback
+returns an error. The input owns the file until the format context closes.
+This path skips stream probing and ordinal seek setup. It takes dimensions
+from the track header and color from each decoded frame.
+
+Flat EXR admission runs after header validation and before the first pixel
+is decoded on the open reader. The caller checks retained inputs and staged
+planes alongside the graph payload. A shared Read counts once. A second
+channel mapping of the same file has its own packed input. Grade consumes
+straight RGBA32Float with no display conversion. A reviewed template
+replaces selected RGB samples only after validating every destination.
+A depth export carries its own linear R32Float plane in meters. Display
+statistics, preview comparisons and display transforms do not feed Write.
 
 Professional EXR IO shares the temporal envelope with `FrameStream` but not the packed payload.
 The public shape is a single `FrameEnvelope` abstraction with specialized payloads:

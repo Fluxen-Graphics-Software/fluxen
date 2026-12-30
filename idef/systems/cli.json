@@ -1,0 +1,14 @@
+{
+  "kind": "system",
+  "name": "CLI",
+  "scope": "Argument parsing, graph lowering, previews, progress and artifact publication.",
+  "evidence": {
+    "source": "crates/cli/main.rs",
+    "symbol": "main"
+  },
+  "subsystems": [],
+  "contracts": [
+    "systems/cli/quick-commands.json",
+    "systems/cli/progress-phases.json"
+  ]
+}

@@ -1,0 +1,13 @@
+{
+  "kind": "system",
+  "name": "Media IO",
+  "scope": "Frame envelopes, streams, packed writers, flat EXR admission and editing, metric depth and scientific adapters.",
+  "evidence": {
+    "source": "crates/io/frame.rs",
+    "symbol": "FrameEnvelope"
+  },
+  "subsystems": [
+    "systems/exr.json"
+  ],
+  "contracts": []
+}

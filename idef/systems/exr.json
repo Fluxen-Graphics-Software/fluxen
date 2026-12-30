@@ -1,0 +1,11 @@
+{
+  "kind": "system",
+  "name": "EXR bridge",
+  "scope": "Native multipart image exchange through the optional bridge.",
+  "evidence": {
+    "source": "crates/exr-sys/lib.rs",
+    "symbol": "read"
+  },
+  "subsystems": [],
+  "contracts": []
+}

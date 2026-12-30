@@ -1,0 +1,62 @@
+{
+  "kind": "process",
+  "watch": [
+    "examples",
+    "crates/algorithms",
+    "crates/cli",
+    "crates/core",
+    "crates/exr-sys",
+    "crates/fluxen",
+    "crates/fx",
+    "crates/gpu",
+    "crates/io",
+    "crates/metal",
+    "crates/metal-sys",
+    "crates/onnx",
+    "crates/science",
+    "crates/wgpu"
+  ],
+  "name": "Review affected visual effects",
+  "scope": "Semantic example verification followed by visual inspection for each affected effect.",
+  "inputs": [
+    "Changed effect or shared dependency",
+    "Representative fixtures and output artifacts"
+  ],
+  "controls": [
+    "AGENTS.md",
+    "docs/numerical-validation.md",
+    "Makefile",
+    ".agents/skills/motionforge-visual-oracle/SKILL.md"
+  ],
+  "outputs": [
+    "Semantic results and recorded visual observations"
+  ],
+  "steps": [
+    {
+      "action": "Identify the relevant effect and reference checks.",
+      "system": "systems/effects.json",
+      "evidence": {
+        "source": "crates/fx/lib.rs",
+        "symbol": "EffectNode"
+      }
+    },
+    {
+      "action": "Verify decoded example outputs and review representative frames under the visual oracle policy.",
+      "system": "systems/examples.json",
+      "evidence": {
+        "source": "examples/verify.rs",
+        "symbol": "main"
+      }
+    }
+  ],
+  "checks": [
+    {
+      "source": "examples/verify.rs",
+      "symbol": "verify_glow"
+    },
+    {
+      "source": "examples/verify.rs",
+      "symbol": "verify_panorama"
+    }
+  ]
+}

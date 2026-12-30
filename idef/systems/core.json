@@ -1,0 +1,11 @@
+{
+  "kind": "system",
+  "name": "Core",
+  "scope": "Resource descriptors, temporal continuity, cancellation and bounded frame history.",
+  "evidence": {
+    "source": "crates/core/lib.rs",
+    "symbol": "FrameTimeline"
+  },
+  "subsystems": [],
+  "contracts": []
+}

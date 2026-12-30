@@ -1,0 +1,65 @@
+{
+  "kind": "process",
+  "name": "Preview a selected graph output",
+  "scope": "Interactive branch selection, geometry, cached results and terminal presentation.",
+  "inputs": [
+    "Graph specification",
+    "Selected output, frame and region"
+  ],
+  "controls": [
+    "crates/cli/preview_roi.rs",
+    "crates/cli/preview_proxy.rs",
+    "crates/fluxen/preview_cache.rs"
+  ],
+  "outputs": [
+    "Preview pixels or diagnostic"
+  ],
+  "steps": [
+    {
+      "action": "Resolve the preview request and cached result.",
+      "system": "systems/cli.json",
+      "evidence": {
+        "source": "crates/cli/main.rs",
+        "symbol": "run_tui_preview_request_with_result_cache"
+      }
+    },
+    {
+      "action": "Select the preview branch.",
+      "system": "systems/cli.json",
+      "evidence": {
+        "source": "crates/cli/main.rs",
+        "symbol": "project_preview_branch"
+      }
+    },
+    {
+      "action": "Prepare a preview session for the requested geometry.",
+      "system": "systems/session.json",
+      "evidence": {
+        "source": "crates/fluxen/session.rs",
+        "symbol": "new_for_preview"
+      }
+    },
+    {
+      "action": "Draw the committed preview in the terminal.",
+      "system": "systems/cli.json",
+      "evidence": {
+        "source": "crates/cli/preview_renderer.rs",
+        "symbol": "draw_committed"
+      }
+    }
+  ],
+  "checks": [
+    {
+      "source": "crates/cli/tests/cli_contract.rs",
+      "symbol": "tui_previews_the_selected_unsaved_node_and_returns_to_editable_canvas"
+    },
+    {
+      "source": "crates/fluxen/tests/graph_preview_session.rs",
+      "symbol": "full_preview_executes_only_the_selected_branch"
+    },
+    {
+      "source": "crates/fluxen/tests/graph_preview_session.rs",
+      "symbol": "regional_preview_translates_original_pixels_to_the_host_prepared_texture"
+    }
+  ]
+}

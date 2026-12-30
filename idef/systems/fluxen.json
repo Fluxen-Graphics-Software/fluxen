@@ -1,0 +1,24 @@
+{
+  "kind": "system",
+  "name": "Fluxen",
+  "scope": "Public graph composition, session execution, media adapters and host workflows.",
+  "evidence": {
+    "source": "crates/fluxen/lib.rs",
+    "symbol": "graph"
+  },
+  "subsystems": [
+    "systems/cli.json",
+    "systems/core.json",
+    "systems/graph.json",
+    "systems/session.json",
+    "systems/effects.json",
+    "systems/algorithms.json",
+    "systems/io.json",
+    "systems/science.json",
+    "systems/onnx.json",
+    "systems/wgpu.json",
+    "systems/metal.json",
+    "systems/examples.json"
+  ],
+  "contracts": []
+}

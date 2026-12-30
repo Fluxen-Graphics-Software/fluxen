@@ -1,0 +1,81 @@
+{
+  "kind": "process",
+  "name": "Admit a single-texture plan within a payload budget",
+  "scope": "Preflight and construction share a known payload estimate. The limit excludes unmodeled backend costs.",
+  "inputs": [
+    "Render graph, input and selected output textures",
+    "Byte limit and queue capacity for in-flight estimates or construction"
+  ],
+  "controls": [
+    "docs/architecture.md",
+    "docs/public-api.md"
+  ],
+  "outputs": [
+    "Selected output for preflight or a session holding the accepted plan",
+    "Typed capacity, graph, estimate, overflow, budget or backend error"
+  ],
+  "steps": [
+    {
+      "action": "Reject zero queue capacity before compiling a session. Per-plan preflight needs no capacity.",
+      "system": "systems/session.json",
+      "evidence": {
+        "source": "crates/fluxen/session.rs",
+        "symbol": "new_with_plan_payload_budget"
+      }
+    },
+    {
+      "action": "Validate the full and pruned plans, require an input upload and fuse eligible pointwise passes.",
+      "system": "systems/session.json",
+      "evidence": {
+        "source": "crates/fluxen/session.rs",
+        "symbol": "compile_plan"
+      }
+    },
+    {
+      "action": "Estimate the known execution payload with the selected output pinned.",
+      "system": "systems/graph.json",
+      "evidence": {
+        "source": "crates/gpu/allocation.rs",
+        "symbol": "known_execution_payload_estimate"
+      }
+    },
+    {
+      "action": "For a per-plan limit, reject only estimates strictly above the limit.",
+      "system": "systems/session.json",
+      "evidence": {
+        "source": "crates/fluxen/session.rs",
+        "symbol": "compile_with_plan_payload_budget"
+      }
+    },
+    {
+      "action": "For an in-flight limit, check capacity before compilation. Multiply non-history bytes by capacity and add history once. Report arithmetic overflow separately from exceeding the limit.",
+      "system": "systems/session.json",
+      "evidence": {
+        "source": "crates/fluxen/session.rs",
+        "symbol": "compile_with_in_flight_plan_payload_budget"
+      }
+    },
+    {
+      "action": "Return the selected descriptor for preflight. Only construction creates the backend and initializes the queue with the accepted plan.",
+      "system": "systems/session.json",
+      "evidence": {
+        "source": "crates/fluxen/session.rs",
+        "symbol": "from_budgeted_plan"
+      }
+    }
+  ],
+  "checks": [
+    {
+      "source": "crates/fluxen/tests/graph_session.rs",
+      "symbol": "plan_payload_limits_preserve_ordered_frames_at_exact_capacity_two_budgets"
+    },
+    {
+      "source": "crates/fluxen/tests/graph_session.rs",
+      "symbol": "plan_payload_admission_preserves_distinct_limits_and_error_priority"
+    },
+    {
+      "source": "crates/fluxen/tests/graph_session.rs",
+      "symbol": "in_flight_plan_payload_preflight_reports_capacity_multiplication_overflow"
+    }
+  ]
+}

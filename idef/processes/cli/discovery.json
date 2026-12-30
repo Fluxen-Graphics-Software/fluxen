@@ -1,0 +1,46 @@
+{
+  "kind": "process",
+  "name": "Discover available filters",
+  "scope": "Filter catalogue, unavailable workflows, defaults and output formats.",
+  "inputs": [
+    "Filter name and format options"
+  ],
+  "controls": [
+    "crates/cli/args.rs"
+  ],
+  "outputs": [
+    "Catalogue or diagnostic"
+  ],
+  "steps": [
+    {
+      "action": "Generate the catalogue for the requested scope.",
+      "system": "systems/cli.json",
+      "evidence": {
+        "source": "crates/cli/filter_catalogue.rs",
+        "symbol": "print_catalogue"
+      }
+    },
+    {
+      "action": "Resolve unavailable filter diagnostics.",
+      "system": "systems/cli.json",
+      "evidence": {
+        "source": "crates/cli/filter_catalogue.rs",
+        "symbol": "unavailable_filter"
+      }
+    }
+  ],
+  "checks": [
+    {
+      "source": "crates/cli/tests/catalogue_color_contract.rs",
+      "symbol": "catalogue_color_details_report_actual_defaults_ranges_and_executable_examples"
+    },
+    {
+      "source": "crates/cli/tests/catalogue_unavailable_contract.rs",
+      "symbol": "all_catalogue_separates_executable_filters_from_typed_unavailable_workflows"
+    },
+    {
+      "source": "crates/cli/tests/cli_contract.rs",
+      "symbol": "filters_rejects_unknown_names_and_output_formats_without_gpu_startup"
+    }
+  ]
+}

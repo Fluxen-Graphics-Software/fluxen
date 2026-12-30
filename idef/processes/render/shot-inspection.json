@@ -1,0 +1,101 @@
+{
+  "kind": "process",
+  "name": "Review tracked points and inspect a camera solution",
+  "scope": "Independent CPU operations for measured shots, projected geometry and read-only Viewer navigation.",
+  "inputs": [
+    "Authored track evidence, an optional repair interval, a frame loader and cancellation check",
+    "Solved camera poses, identified world points, raster measurements, geometry and viewport"
+  ],
+  "controls": [
+    "docs/public-api.md",
+    "docs/numerical-validation.md"
+  ],
+  "outputs": [
+    "An ordered review, complete candidate track or explicit failure",
+    "Diagnostics, world-space geometry, optional card transform and clipped screen coordinates"
+  ],
+  "steps": [
+    {
+      "action": "Read observations and corrections in frame and ID order, retaining missing rows.",
+      "system": "systems/algorithms.json",
+      "evidence": {
+        "source": "crates/algorithms/analysis/review.rs",
+        "symbol": "review_tracks"
+      }
+    },
+    {
+      "action": "Reanalyze the requested interval against each anchor, verify evidence and return a complete batch or an error.",
+      "system": "systems/algorithms.json",
+      "evidence": {
+        "source": "crates/algorithms/analysis/repair.rs",
+        "symbol": "repair"
+      }
+    },
+    {
+      "action": "Project measured landmarks with supplied poses and return residuals and unavailable states.",
+      "system": "systems/algorithms.json",
+      "evidence": {
+        "source": "crates/algorithms/scene/diagnostics.rs",
+        "symbol": "diagnose"
+      }
+    },
+    {
+      "action": "Return the camera gate at a given optical depth in world coordinates.",
+      "system": "systems/algorithms.json",
+      "evidence": {
+        "source": "crates/algorithms/scene/inspection.rs",
+        "symbol": "camera_frustum"
+      }
+    },
+    {
+      "action": "Validate ordered inliers and derive a proposed root transform.",
+      "system": "systems/algorithms.json",
+      "evidence": {
+        "source": "crates/algorithms/scene/placement.rs",
+        "symbol": "place_card"
+      }
+    },
+    {
+      "action": "Apply the card transform chain in UV order.",
+      "system": "systems/algorithms.json",
+      "evidence": {
+        "source": "crates/algorithms/scene/inspection.rs",
+        "symbol": "card_corners"
+      }
+    },
+    {
+      "action": "Project the endpoints with the free camera and clip to the viewport.",
+      "system": "systems/algorithms.json",
+      "evidence": {
+        "source": "crates/algorithms/viewer.rs",
+        "symbol": "project_segment"
+      }
+    }
+  ],
+  "checks": [
+    {
+      "source": "crates/fluxen/tests/point_timeline.rs",
+      "symbol": "saved_six_frame_track_retains_evidence_and_gap_endpoints"
+    },
+    {
+      "source": "crates/fluxen/tests/viewer.rs",
+      "symbol": "image_fit_pan_and_resize_preserve_a_normalized_center"
+    },
+    {
+      "source": "crates/fluxen/tests/scene_inspection.rs",
+      "symbol": "frustum_uses_sensor_edges_and_camera_depth_in_world_meters"
+    },
+    {
+      "source": "crates/fluxen/tests/scene_placement.rs",
+      "symbol": "held_out_wall_corners_match_in_world_space_and_two_reference_rasters"
+    },
+    {
+      "source": "crates/fluxen/tests/scene_diagnostics.rs",
+      "symbol": "measured_minus_projected_uses_right_and_down_pixel_axes"
+    },
+    {
+      "source": "crates/fluxen/tests/point_repair.rs",
+      "symbol": "nearest_anchor_partitions_the_interval_and_ties_use_the_earlier_template"
+    }
+  ]
+}

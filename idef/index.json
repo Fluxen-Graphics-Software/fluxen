@@ -1,0 +1,87 @@
+{
+  "system": "systems/fluxen.json",
+  "processes": [
+    "processes/render/quick.json",
+    "processes/render/panorama.json",
+    "processes/preview/step.json",
+    "processes/cli/discovery.json",
+    "processes/media/stream.json",
+    "processes/media/float-composite.json",
+    "processes/render/temporal.json",
+    "processes/render/animation.json",
+    "processes/render/shot-inspection.json",
+    "processes/render/plan-budget.json",
+    "processes/render/host-staged.json",
+    "processes/quality/visual.json"
+  ],
+  "lookup": [
+    {
+      "when": "Convenience command tokens, variant dispatch and argument forwarding.",
+      "record": "systems/cli/quick-commands.json"
+    },
+    {
+      "when": "Render phase names and terminal labels.",
+      "record": "systems/cli/progress-phases.json"
+    },
+    {
+      "when": "Quick process, blend, multifocus and panorama entry points.",
+      "record": "processes/render/quick.json"
+    },
+    {
+      "when": "Filtergraph lowering, session execution, output staging and progress.",
+      "record": "processes/render/graph.json"
+    },
+    {
+      "when": "Single-texture plan payload limits, queue capacity and admission errors.",
+      "record": "processes/render/plan-budget.json"
+    },
+    {
+      "when": "Host-staged external passes, tensor transfers, provider errors and lease retirement.",
+      "record": "processes/render/host-staged.json"
+    },
+    {
+      "when": "Graph plan compilation, resource and frame ownership, session submission and readback.",
+      "record": "processes/render/session.json"
+    },
+    {
+      "when": "Quiet, terminal and JSON Lines reporting on stderr.",
+      "record": "processes/render/progress.json"
+    },
+    {
+      "when": "Ordered captures, fixed canvas, registration and publication.",
+      "record": "processes/render/panorama.json"
+    },
+    {
+      "when": "Interactive branch selection, geometry, cached results and terminal presentation.",
+      "record": "processes/preview/step.json"
+    },
+    {
+      "when": "Filter catalogue, unavailable workflows, defaults and output formats.",
+      "record": "processes/cli/discovery.json"
+    },
+    {
+      "when": "Cancellation between reads, frame order, packed payloads and writer completion.",
+      "record": "processes/media/stream.json"
+    },
+    {
+      "when": "Flat EXR admission, scene-linear grading, RGB replacement, metric Z export, scope statistics and display differences.",
+      "record": "processes/media/float-composite.json"
+    },
+    {
+      "when": "Animation curve validation, fractional sampling, interpolation and grouped key editing.",
+      "record": "processes/render/animation.json"
+    },
+    {
+      "when": "Review and repair of tracked points, camera diagnostics, scene geometry and independent Viewer navigation.",
+      "record": "processes/render/shot-inspection.json"
+    },
+    {
+      "when": "Frame continuity, bounded history, discontinuities and publication after completion.",
+      "record": "processes/render/temporal.json"
+    },
+    {
+      "when": "Semantic example verification followed by visual inspection for each affected effect.",
+      "record": "processes/quality/visual.json"
+    }
+  ]
+}

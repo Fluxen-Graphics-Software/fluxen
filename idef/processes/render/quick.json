@@ -1,0 +1,83 @@
+{
+  "kind": "process",
+  "name": "Run a convenience command",
+  "scope": "Quick process, blend, multifocus and panorama entry points.",
+  "inputs": [
+    "CLI arguments",
+    "Input paths and destination"
+  ],
+  "controls": [
+    "crates/cli/args.rs"
+  ],
+  "outputs": [
+    "Rendered artifact or diagnostic"
+  ],
+  "steps": [
+    {
+      "action": "Recognize a convenience command before general CLI dispatch.",
+      "system": "systems/cli.json",
+      "evidence": {
+        "source": "crates/cli/quick_commands.rs",
+        "symbol": "matches"
+      }
+    },
+    {
+      "action": "Forward parsed Process arguments to the single-stream handler.",
+      "system": "systems/cli.json",
+      "contract": "systems/cli/quick-commands.json",
+      "message": "Process"
+    },
+    {
+      "action": "Forward parsed Blend arguments to the compositing handler.",
+      "system": "systems/cli.json",
+      "contract": "systems/cli/quick-commands.json",
+      "message": "Blend"
+    },
+    {
+      "action": "Forward parsed Multifocus arguments to the still-stack handler.",
+      "system": "systems/cli.json",
+      "contract": "systems/cli/quick-commands.json",
+      "message": "Multifocus"
+    },
+    {
+      "action": "Forward parsed Panorama arguments to the canvas handler.",
+      "system": "systems/cli.json",
+      "contract": "systems/cli/quick-commands.json",
+      "message": "Panorama"
+    },
+    {
+      "action": "Build the filtergraph and prepare output replacement and progress options.",
+      "system": "systems/cli.json",
+      "evidence": {
+        "source": "crates/cli/quick_commands.rs",
+        "symbol": "render"
+      }
+    },
+    {
+      "action": "Run the common graph path.",
+      "process": "processes/render/graph.json"
+    }
+  ],
+  "checks": [
+    {
+      "source": "crates/cli/tests/quick_commands_contract.rs",
+      "symbol": "quick_commands_reject_invalid_invocations_without_publishing"
+    },
+    {
+      "source": "crates/cli/tests/quick_commands_contract.rs",
+      "symbol": "process_matches_the_equivalent_implicit_graph"
+    },
+    {
+      "source": "crates/cli/tests/quick_commands_contract.rs",
+      "symbol": "blend_matches_the_equivalent_graph_with_a_fitted_matte"
+    },
+    {
+      "source": "crates/cli/tests/quick_commands_contract.rs",
+      "symbol": "multifocus_matches_the_equivalent_still_stack_graph"
+    },
+    {
+      "source": "crates/cli/tests/quick_commands_contract.rs",
+      "symbol": "panorama_matches_the_equivalent_single_capture_graph"
+    }
+  ]
+}

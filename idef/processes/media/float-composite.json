@@ -1,0 +1,105 @@
+{
+  "kind": "process",
+  "name": "Admit, grade and inspect a flat float composite",
+  "scope": "Flat named EXR channels, checked memory estimates, graph-owned RGBA32Float operations, preview measurements and explicit layer replacement.",
+  "inputs": [
+    "An openable EXR file, read limits, a branch budget and requested RGB and alpha channels",
+    "Validated linear float input, per-channel grade controls and optional display previews of equal extent"
+  ],
+  "controls": [
+    "docs/public-api.md",
+    "docs/numerical-validation.md"
+  ],
+  "outputs": [
+    "A checked graph result or an explicit rejection before decoding or mutation",
+    "Optional scope statistics, absolute preview differences or an edited document for the caller to write"
+  ],
+  "steps": [
+    {
+      "action": "Validate a flat header on the same open reader and run the caller's admission check before allocating channels or reading samples.",
+      "system": "systems/io.json",
+      "evidence": {
+        "source": "crates/io/exr.rs",
+        "symbol": "read_with_admission"
+      }
+    },
+    {
+      "action": "Count plane storage, padded transfers and uniforms with checked arithmetic. Reject unknown or overflowing domains before dispatch.",
+      "system": "systems/algorithms.json",
+      "evidence": {
+        "source": "crates/algorithms/float_image.rs",
+        "symbol": "rgba32f_branch_payload_bytes"
+      }
+    },
+    {
+      "action": "Attach a scene-linear RGB grade to the graph. Keep signed values, highlights and straight alpha. The executor schedules the pass.",
+      "system": "systems/algorithms.json",
+      "evidence": {
+        "source": "crates/algorithms/float_image.rs",
+        "symbol": "FloatGrade"
+      }
+    },
+    {
+      "action": "Measure float values directly when requested. Keep scope sampling and display conversion separate from Write.",
+      "system": "systems/algorithms.json",
+      "evidence": {
+        "source": "crates/algorithms/statistics/scopes.rs",
+        "symbol": "scopes_rgba32f"
+      }
+    },
+    {
+      "action": "Compare equal display rasters across all four components, including hidden RGB. Return the maximum delta per pixel and aggregate statistics.",
+      "system": "systems/algorithms.json",
+      "evidence": {
+        "source": "crates/algorithms/statistics.rs",
+        "symbol": "compare_rgba8"
+      }
+    },
+    {
+      "action": "Require a finite readback of the expected dimensions and validate all destinations before replacing the selected RGB samples. Leave unselected planes including the original alpha untouched.",
+      "system": "systems/io.json",
+      "evidence": {
+        "source": "crates/io/exr.rs",
+        "symbol": "replace_rgb32f"
+      }
+    },
+    {
+      "action": "Validate dimensions and nonnegative finite meter values. Store the linear R32Float words as a single depth.Z channel with zero for a miss.",
+      "system": "systems/io.json",
+      "evidence": {
+        "source": "crates/io/exr.rs",
+        "symbol": "from_depth_r32f"
+      }
+    }
+  ],
+  "checks": [
+    {
+      "source": "crates/fluxen/tests/exr_admission.rs",
+      "symbol": "validated_header_precedes_chunks_for_scanline_and_tiled_files"
+    },
+    {
+      "source": "crates/fluxen/tests/rgba32f_budget.rs",
+      "symbol": "full_branch_budget_counts_packed_planes_padded_transfers_and_uniforms"
+    },
+    {
+      "source": "crates/fluxen/tests/float_grade.rs",
+      "symbol": "signed_grade_keeps_hidden_rgb_alpha_and_hdr_across_partial_groups"
+    },
+    {
+      "source": "crates/fluxen/tests/image_scopes.rs",
+      "symbol": "linear_outliers_are_counted_without_reencoding_or_saturating"
+    },
+    {
+      "source": "crates/fluxen/tests/rgba8_comparison.rs",
+      "symbol": "hidden_rgb_and_alpha_contribute_to_exact_absolute_errors"
+    },
+    {
+      "source": "crates/fluxen/tests/exr_template.rs",
+      "symbol": "rgb_replacement_keeps_original_alpha_and_other_layers_through_file_io"
+    },
+    {
+      "source": "crates/fluxen/tests/exr_depth_r32f.rs",
+      "symbol": "depth_readback_round_trips_as_one_float_z_channel"
+    }
+  ]
+}

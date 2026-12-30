@@ -1,0 +1,11 @@
+{
+  "kind": "system",
+  "name": "Scientific datasets",
+  "scope": "Axis and shape contracts for scientific payloads.",
+  "evidence": {
+    "source": "crates/science/dataset.rs",
+    "symbol": "DatasetDesc"
+  },
+  "subsystems": [],
+  "contracts": []
+}

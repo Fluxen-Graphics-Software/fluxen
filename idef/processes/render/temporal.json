@@ -1,0 +1,83 @@
+{
+  "kind": "process",
+  "name": "Manage temporal state",
+  "scope": "Frame continuity, bounded history, discontinuities and publication after completion.",
+  "inputs": [
+    "Frame descriptions and history policy"
+  ],
+  "controls": [
+    "docs/architecture.md",
+    "crates/fx/temporal.rs"
+  ],
+  "outputs": [
+    "Accepted timeline and history or error"
+  ],
+  "steps": [
+    {
+      "action": "Require a representable next index and valid timestamp delta. Apply the discontinuity policy on a gap, preserving the accepted position on rejection.",
+      "system": "systems/core.json",
+      "evidence": {
+        "source": "crates/core/lib.rs",
+        "symbol": "observe"
+      }
+    },
+    {
+      "action": "Prepare persistent history for execution.",
+      "system": "systems/wgpu.json",
+      "evidence": {
+        "source": "crates/wgpu/backend.rs",
+        "symbol": "prepare"
+      }
+    },
+    {
+      "action": "For direct encoder use, record the copy to the next history slot.",
+      "system": "systems/wgpu.json",
+      "evidence": {
+        "source": "crates/wgpu/backend.rs",
+        "symbol": "commit_frame"
+      }
+    },
+    {
+      "action": "For GraphSession, seed from the input on start or reset and submit the output copy with readback.",
+      "system": "systems/wgpu.json",
+      "evidence": {
+        "source": "crates/wgpu/backend.rs",
+        "symbol": "execute_temporal_with_readback"
+      }
+    },
+    {
+      "action": "Publish the session history slot only after submission completion and successful readback.",
+      "system": "systems/session.json",
+      "evidence": {
+        "source": "crates/fluxen/session.rs",
+        "symbol": "poll_completed"
+      }
+    }
+  ],
+  "checks": [
+    {
+      "source": "crates/core/core_tests.rs",
+      "symbol": "fixed_rate_timeline_requires_a_representable_successor"
+    },
+    {
+      "source": "crates/io/stream.rs",
+      "symbol": "timeline_stream_reports_repeated_maximum_index_with_saturated_progress"
+    },
+    {
+      "source": "crates/fluxen/tests/session_correctness.rs",
+      "symbol": "named_temporal_blend_resets_published_history_at_repeated_maximum_index"
+    },
+    {
+      "source": "crates/fluxen/tests/session_correctness.rs",
+      "symbol": "named_temporal_denoise_resets_published_history_at_repeated_maximum_index"
+    },
+    {
+      "source": "crates/core/core_tests.rs",
+      "symbol": "temporal_scheduler_applies_discontinuity_policy_and_generation"
+    },
+    {
+      "source": "crates/wgpu/backend_tests.rs",
+      "symbol": "temporal_submission_publishes_history_only_after_completion"
+    }
+  ]
+}

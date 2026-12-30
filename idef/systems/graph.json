@@ -1,0 +1,11 @@
+{
+  "kind": "system",
+  "name": "Neutral graph",
+  "scope": "Logical resource identity, pass validation, plan freezing and execution order.",
+  "evidence": {
+    "source": "crates/gpu/builder.rs",
+    "symbol": "RenderGraph"
+  },
+  "subsystems": [],
+  "contracts": []
+}

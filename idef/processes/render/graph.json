@@ -1,0 +1,68 @@
+{
+  "kind": "process",
+  "name": "Render a CLI graph",
+  "scope": "Filtergraph lowering, session execution, output staging and progress.",
+  "inputs": [
+    "Filtergraph and source descriptions",
+    "Output policy"
+  ],
+  "controls": [
+    "docs/architecture.md",
+    "crates/cli/output_replacement.rs"
+  ],
+  "outputs": [
+    "Published output or typed failure"
+  ],
+  "steps": [
+    {
+      "action": "Select the runner using source and output properties.",
+      "system": "systems/cli.json",
+      "evidence": {
+        "source": "crates/cli/main.rs",
+        "symbol": "run_graph_with_control"
+      }
+    },
+    {
+      "action": "Lower operations and bind named graph resources.",
+      "system": "systems/cli.json",
+      "evidence": {
+        "source": "crates/cli/graph_build.rs",
+        "symbol": "build_render_graph_with_options"
+      }
+    },
+    {
+      "action": "Read the next media envelope on the streaming path.",
+      "system": "systems/io.json",
+      "evidence": {
+        "source": "crates/io/stream.rs",
+        "symbol": "next_envelope_controlled"
+      }
+    },
+    {
+      "action": "Submit graph inputs and collect ordered output batches.",
+      "process": "processes/render/session.json"
+    },
+    {
+      "action": "Finish writers before publication.",
+      "system": "systems/cli.json",
+      "evidence": {
+        "source": "crates/cli/run_output.rs",
+        "symbol": "finish_and_publish"
+      }
+    },
+    {
+      "action": "Report progress throughout execution and publication.",
+      "process": "processes/render/progress.json"
+    }
+  ],
+  "checks": [
+    {
+      "source": "crates/cli/tests/render_diagnostics_contract.rs",
+      "symbol": "headless_progress_json_keeps_output_failure_without_complete"
+    },
+    {
+      "source": "crates/cli/tests/cli_contract.rs",
+      "symbol": "tui_cancels_cooperatively_and_removes_staged_sequence_output"
+    }
+  ]
+}

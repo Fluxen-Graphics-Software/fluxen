@@ -1,0 +1,59 @@
+{
+  "kind": "process",
+  "name": "Assemble a still panorama",
+  "scope": "Ordered captures, fixed canvas, registration and publication.",
+  "inputs": [
+    "Still sources",
+    "Canvas and feather options"
+  ],
+  "controls": [
+    "docs/numerical-validation.md"
+  ],
+  "outputs": [
+    "Panorama image or diagnostic"
+  ],
+  "steps": [
+    {
+      "action": "Build the ordered panorama expression.",
+      "system": "systems/cli.json",
+      "evidence": {
+        "source": "crates/cli/quick_commands.rs",
+        "symbol": "panorama"
+      }
+    },
+    {
+      "action": "Parse canvas and placement parameters.",
+      "system": "systems/cli.json",
+      "evidence": {
+        "source": "crates/cli/filtergraph.rs",
+        "symbol": "parse_panorama"
+      }
+    },
+    {
+      "action": "Declare registration and compositing passes for the registered path.",
+      "system": "systems/algorithms.json",
+      "evidence": {
+        "source": "crates/algorithms/panorama.rs",
+        "symbol": "add_registered_sources_to_graph"
+      }
+    },
+    {
+      "action": "Render the graph and publish only completed work.",
+      "process": "processes/render/graph.json"
+    }
+  ],
+  "checks": [
+    {
+      "source": "crates/cli/tests/panorama_contract.rs",
+      "symbol": "all_still_panorama_composes_with_sobel_and_publishes_one_image"
+    },
+    {
+      "source": "crates/cli/tests/panorama_contract.rs",
+      "symbol": "failed_panorama_layout_does_not_publish_an_image"
+    },
+    {
+      "source": "examples/verify.rs",
+      "symbol": "verify_panorama"
+    }
+  ]
+}

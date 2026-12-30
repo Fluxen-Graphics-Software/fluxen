@@ -1,0 +1,93 @@
+{
+  "kind": "process",
+  "name": "Process a graph output batch",
+  "scope": "Graph plan compilation, resource and frame ownership, session submission and readback.",
+  "inputs": [
+    "Graph and bindings",
+    "Frame metadata and inputs"
+  ],
+  "controls": [
+    "crates/fluxen/lib.rs",
+    "crates/gpu/schedule.rs",
+    "crates/fluxen/Cargo.toml"
+  ],
+  "outputs": [
+    "Ordered output batches or processing error"
+  ],
+  "steps": [
+    {
+      "action": "For a single frame input and output, prepare the dynamic upload before binding the output.",
+      "system": "systems/session.json",
+      "evidence": {
+        "source": "crates/fluxen/session.rs",
+        "symbol": "for_frames"
+      }
+    },
+    {
+      "action": "Prepare a session with named output bindings.",
+      "system": "systems/session.json",
+      "evidence": {
+        "source": "crates/fluxen/session.rs",
+        "symbol": "new_outputs"
+      }
+    },
+    {
+      "action": "Freeze the graph into a validated render plan.",
+      "system": "systems/graph.json",
+      "evidence": {
+        "source": "crates/gpu/builder/compile.rs",
+        "symbol": "finish"
+      }
+    },
+    {
+      "action": "Submit the input batch through the session.",
+      "system": "systems/session.json",
+      "evidence": {
+        "source": "crates/fluxen/session.rs",
+        "symbol": "submit_outputs"
+      }
+    },
+    {
+      "action": "Encode and submit the selected work with bounded readback resources.",
+      "system": "systems/wgpu.json",
+      "evidence": {
+        "source": "crates/wgpu/backend.rs",
+        "symbol": "execute_with_output_readbacks"
+      }
+    },
+    {
+      "action": "Poll completed output batches.",
+      "system": "systems/session.json",
+      "evidence": {
+        "source": "crates/fluxen/session.rs",
+        "symbol": "poll_outputs_completed"
+      }
+    }
+  ],
+  "checks": [
+    {
+      "source": "crates/fluxen/tests/frame_session.rs",
+      "symbol": "sobel_accepts_real_frames_without_an_initial_upload"
+    },
+    {
+      "source": "crates/gpu/gpu_tests.rs",
+      "symbol": "freezes_a_valid_compute_plan"
+    },
+    {
+      "source": "crates/gpu/gpu_tests.rs",
+      "symbol": "executor_submits_a_complete_plan_once"
+    },
+    {
+      "source": "crates/fluxen/tests/graph_session_multi_input.rs",
+      "symbol": "capacity_two_submissions_complete_fifo_with_per_submission_frame_metadata"
+    },
+    {
+      "source": "crates/fluxen/tests/graph_session.rs",
+      "symbol": "graph_session_reads_texture_and_buffer_outputs_in_one_ordered_batch"
+    },
+    {
+      "source": "crates/wgpu/backend_tests.rs",
+      "symbol": "executes_a_graph_plan_and_reads_back_the_result"
+    }
+  ]
+}

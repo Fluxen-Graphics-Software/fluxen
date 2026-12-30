@@ -1,0 +1,13 @@
+{
+  "kind": "system",
+  "name": "Metal",
+  "scope": "Native execution and resource lifetime through the macOS bridge.",
+  "evidence": {
+    "source": "crates/metal/backend.rs",
+    "symbol": "MetalBackend"
+  },
+  "subsystems": [
+    "systems/metal-sys.json"
+  ],
+  "contracts": []
+}

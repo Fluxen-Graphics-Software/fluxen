@@ -36,6 +36,296 @@ Use the focused namespaces below when a pipeline grows beyond a small example:
 - `wgpu` / `metal` — concrete backend construction;
 - `testing` — deterministic trace backend for graph and effect contract tests.
 - `frame` — media-independent CPU-owned buffers for callers that supply their own pixels.
+- `advanced` — custom runtime integrations, including `HostTensorBridge` and the segmented execution result
+  `HostStagedExecutionWithBridge`.
+
+In the development version, use `graph::{AllocationAliasDecision, AllocationAliasError}`
+to name the result of `AllocationPlan::logical_alias_decision`. Import `ScalarType` and
+`TensorLayout` from `graph` when constructing a `TensorDescriptor`. All six names are
+available with default features disabled. Existing import paths still work.
+
+## Animation and calibrated perspective
+
+`fluxen::algorithms::animation::validate_keys` checks a curve without selecting
+a frame. Use `MAX_KEYS` for the key count limit and check parameter-specific
+ranges separately. `animation::sample` evaluates 1–4096 strictly ordered,
+finite scalar keys at an absolute frame. It holds the endpoints and uses
+linear interpolation in the caller's units. `remap` applies a signed rational
+rate, floors the result and adds the offset. Both return `None` on invalid
+input or a frame outside 0–999999. See the [consumer tests](../crates/fluxen/tests/animation.rs).
+
+For mixed modes, use `fluxen::algorithms::animation::Curve::new` with a
+borrowed slice of `CurveKey`. The view validates all keys once and samples
+absolute integer or fractional frames in any order. Each key owns the
+outgoing segment. Exact keys preserve their value bits. The last mode
+survives for later extension. Linear is the default. Hold steps at the
+next key. EaseIn and EaseOut are quadratic. EaseInOut uses cubic smoothstep.
+Smooth estimates monotone Hermite tangents from the adjacent keys, including
+neighbors with other modes. Bézier controls use normalized time and signed
+value coordinates in [0, 1]. The two times must be ordered. See the
+[fractional and mixed-mode cases](../crates/fluxen/tests/animation_curves.rs).
+
+Use `insert_key` for an authored value or `insert_sampled_key` to sample the
+original curve and inherit the preceding mode. Before the first key the
+insertion uses Linear. Splitting an eased or smooth span can reshape it.
+`update_key` replaces a key at the same frame. `bezier_handle_at` maps a
+frame and scalar value to a constrained segment control. `delete_keys` and
+`set_interpolation` take a `KeySelection` with unique ascending indices.
+For multiple channels, use `movement_bounds` and `move_keys` with a shared
+integer offset. Use `shift_values` with one `ValueSelection` per channel
+in compatible units. It clamps the common offset to all supplied limits.
+Publish returned keys in input order only after the entire edit succeeds.
+See the [transactional editor cases](../crates/fluxen/tests/animation_editing.rs).
+
+For a validated clock, `fluxen::algorithms::animation::absolute_pts` returns
+exact unreduced ticks and scale from frame zero. Use `seconds` to obtain
+binary64 seconds. `relative_index` measures distance from the output range
+start. `source_index` checks a mapped source frame against the clip origin
+before returning its decoded ordinal. `frame_count` counts an inclusive
+range. These host functions require no optional backend.
+
+Use `animation::frame_at_fraction` to select a frame within an inclusive
+range. Finite positions clamp to the endpoints. Binary32 offsets round to
+the nearest frame with ties toward the later frame. `rate_in_range` compares
+positive rational rates with inclusive integer fps limits by exact cross
+multiplication. `frame_period` converts the reciprocal rate to a Duration
+using binary64 seconds and the standard nanosecond rounding.
+
+For numbered sequences, use `animation::format_frame_number` and
+`animation::parse_frame_number` for canonical ASCII frame tokens. The
+minimum width is four digits. `first_missing_frame` finds gaps in sorted
+numbers. `default_clip_range` assigns a one-based inclusive range unless
+the full frame domain is needed. These functions perform no file access.
+
+Use `fluxen::algorithms::expression::run` for 1–64 typed postfix instructions.
+Supply resolved scalar operands in frames, stops or ratios. Pass no range for
+unit and stack validation, or an inclusive result range to evaluate the
+program. Binary operations use binary32 in source order. Errors retain the
+instruction index or the caller's operand error. This host API is available
+without default features. See the [facade tests](../crates/fluxen/tests/expression.rs).
+
+Use the `scene` admission predicates to validate authored camera, card,
+transform, depth and raster parameters without rendering. For two-view
+measurements, `Pair::conflicts_with` checks repeated IDs and positions in
+either corresponding frame. See the [admission consumer](../crates/fluxen/tests/scene_admission.rs).
+
+Use `scene::SolveCalibration::new` to validate a measured raster, a focal
+length in pixels and optional lens evidence. The caller distinguishes a raw
+calibrated file from an actively undistorted raster. Convert a solved pose
+to a render camera with `SolveCalibration::camera`. See the [calibration consumer](../crates/fluxen/tests/scene_calibration.rs).
+
+Use `fluxen::algorithms::scene::solve` with 8–12 distinct pixel pairs, a
+centered undistorted raster, known focal length in pixels and camera baseline
+in meters. The first view sets the origin. Inspect inliers, residuals and
+untriangulated IDs. Use `locate` for another view with 6–12 noncoplanar
+landmarks. Both return a signed world-space camera center and XYZ angles in
+degrees. The camera looks down local −Z. Insufficient support or ambiguity
+returns an error.
+
+Use `Solution::cloud_bounds` to fit the two camera centers and accepted
+landmarks. A `scene::CloudView` projects these points in units of the fitted
+radius and rotates with a logical pointer delta. The caller maps the
+projected coordinates to screen space. See the [diagnostic cloud consumer](../crates/fluxen/tests/scene_cloud.rs).
+
+Use `fluxen::algorithms::scene::orbit_camera` with an authored `Camera` and
+absolute pitch and yaw in degrees. The new pose preserves the camera-space
+position of world zero, roll, optics and clipping. Invalid input or output
+returns `scene::Error::Camera`. See the [orbit consumer](../crates/fluxen/tests/scene_orbit.rs).
+
+The CPU `prepare` and `shade` operations accept one to four textured cards
+and produce straight RGBA8 color and positive metric depth. The caller owns
+the texture and output buffers. See the [three-view consumer](../crates/fluxen/tests/scene_camera.rs)
+for a held-out projection and depth check.
+
+For GPU rendering, use `scene::add_scene_to_graph` with the camera,
+render settings, ordered cards and texture IDs. Request color, depth or
+both. The graph returns optional texture IDs for RGBA8 and metric R32Float.
+Use `scene::add_depth_display_to_graph` to map a depth plane to a grayscale
+image. See the [GPU consumer](../crates/fluxen/tests/scene_projection.rs).
+
+Use `scene::validate_projected_scene_projection` to validate a view, cards and
+projectors before allocating graph resources.
+
+For camera projection, supply one optional projector camera per card to
+`scene::prepare_projected` on CPU or `scene::add_projected_scene_to_graph`
+on GPU. A card without a projector uses its local UV coordinates. A projector
+samples the texture at the view ray's intersection with the card. The view
+camera still determines visibility and depth. See the [CPU projection fixture](../crates/fluxen/tests/scene_projector.rs)
+and [GPU readback](../crates/fluxen/tests/scene_projected_graph.rs).
+
+### Inspect and repair a shot
+
+Use `fluxen::algorithms::analysis::review::review_tracks` to inspect one to
+twelve tracks over an inclusive interval of up to 4096 frames. A correction
+takes precedence over the stored observation. The original center, confidence
+and reason for a loss remain available. Omitted samples are missing. Navigate
+issues in frame and ID order without decoding images. The caller supplies
+a single source, raster and clock. See the [timeline cases](../crates/fluxen/tests/point_timeline.rs).
+
+Use `analysis::repair` for a bounded reanalysis of an existing batch. Keep the
+original request and include every protected anchor inside the interval.
+A manual center can replace an unprotected sample. Each frame uses the nearest
+anchor, with the earlier anchor winning a tie. The loader supplies pixels and
+the same source fingerprint used in the original run. The library checks the
+extent and fingerprint of each requested frame before accepting a result.
+A successful batch covers the full original range and leaves other frames
+unchanged. On cancellation, a changed source or a failed read, discard the
+candidate. Recheck the job identity before publishing. See
+[interval and cancellation tests](../crates/fluxen/tests/point_repair.rs).
+
+The `viewer` module operates on logical screen coordinates in
+`[left, top, right, bottom]` order. Use `ImageView` to pan and zoom around a
+cursor position. Use `SceneSeed` and `FreeCamera` for an orthographic inspection
+view with independent orbit, pan and magnification. These operations leave the
+render camera unchanged. See the [navigation tests](../crates/fluxen/tests/viewer.rs).
+
+Use `scene::inspection::card_corners` for the transformed UV corners and
+`camera_frustum` for the four outer sensor edges at a specified optical depth.
+Use `scene::diagnostics::diagnose` to compare a supplied pose with measured
+pixels. Residuals are measured minus projected in raster coordinates, with
+positive X to the right and positive Y down. Missing poses and observations
+remain visible. A comparison point can be independent of the fit. See the
+[geometry](../crates/fluxen/tests/scene_inspection.rs) and
+[reprojection](../crates/fluxen/tests/scene_diagnostics.rs) cases.
+
+For a proposed placement, pass three distinct accepted IDs to `scene::place_card`
+in center, right and up-hint order. The resulting metric transform has unit
+scale. The caller decides whether to apply it. Inconsistent facing, unstable
+landmarks or a transform outside the supported range produce an error. See
+the [two-view placement cases](../crates/fluxen/tests/scene_placement.rs).
+
+## Compositing and image geometry
+
+`fluxen::algorithms::dusk_rgba8_v1` generates the fixed 960 × 540 opaque
+sRGB plate with revision-one noise and color. See the [Dusk fixture](../crates/fluxen/tests/dusk_v1.rs).
+
+Under `fluxen::algorithms`, use `Keyer` and `Roto` for RGBA8 keys and polygon
+mattes. Use `FloatExposure`, `FloatGrade`, `FloatOver` and `FloatPlanarPin` for scene-linear
+straight RGBA32Float inputs. Construct each operation with `new` and attach it
+with `add_to_graph`. The caller supplies finite samples and alpha in [0, 1]
+for float compositing. See the [matte](../crates/fluxen/tests/matte_facade.rs)
+and [float](../crates/fluxen/tests/float_image_facade.rs) consumers.
+
+Construct `FloatGrade::new(offset, gain, gamma)` with three RGB triples.
+Each channel computes a signed power of `(value + offset) * gain` using the
+reciprocal gamma. Zero stays zero after the linear step. The pass leaves
+alpha untouched and keeps hidden color and highlights. Use zero offset,
+unit gain and unit gamma for identity. See [grade tests](../crates/fluxen/tests/float_grade.rs).
+
+Use `scopes_rgba8` on stored bytes and `scopes_rgba32f` on straight linear
+samples. Both take a `ScopeConfig` and an optional crop. Read per-channel
+histograms, luminance columns and chroma density separately. The mask for
+transparent pixels and the handling of nonfinite values are documented in
+[scope tests](../crates/fluxen/tests/image_scopes.rs).
+`compare_rgba8` reports the maximum component difference at each pixel,
+the changed pixel count, peak, sum and mean across all four components.
+
+`AffineWarp::from_centered_transform` builds a centered inverse transform.
+`AffineWarp::reformat` aligns the first and last pixel centers independently
+on each axis. For lens correction, use `calibration::warp_rgba8_radial` or
+`calibration::RadialWarp::add_to_graph` with a calibrated extent and direction.
+See the [affine](../crates/fluxen/tests/affine_centers.rs) and [radial](../crates/fluxen/tests/radial_warp_graph.rs)
+fixtures. The `raw_rgba8_pixels`, `raw_rgba8_pixel`, `raw_rgba8_channel` and
+`raw_rgba8_histogram` helpers preserve stored bytes, including hidden RGB.
+
+For an explicit display conversion, `fluxen::algorithms::linear_srgb_to_rgba8`
+takes straight linear sRGB pixels in storage order. It clips RGB before
+sRGB encoding, clips alpha independently and rounds to the nearest byte
+with half steps up. Hidden RGB is preserved. Non-finite samples fail the
+entire conversion. Keep the source float pixels for HDR output. See the
+[CPU display fixture](../crates/fluxen/tests/linear_display.rs).
+
+Use `ProjectiveWarp::sample_center` for a single destination pixel center,
+`AffineWarp::from_translation` for forward offsets and `AffineWarp::crop`
+for a source origin. `tracking::point_shift` takes accepted centers and
+returns the requested displacement. See the [sampling fixtures](../crates/fluxen/tests/point_sampling.rs).
+
+Use `fluxen::algorithms::RasterMapping` to map display points and drags
+to source pixels. Supply the full image rectangle in display units, even
+when a smaller clip is visible. `pixel_at` returns a pixel index for
+`raw_rgba8_pixel`. `source_bounds` converts a clipped drag to the half-open
+bounds accepted by `analysis::propose_region`. Use `project` for raster
+centers and edges. See the [mapping fixture](../crates/fluxen/tests/raster_mapping.rs).
+
+## Point motion and analysis
+
+`fluxen::algorithms::calibration` maps ideal and measured pixel centers
+using a known radial lens model. Validate the lens over the full raster.
+`measured_center` applies the forward model and `ideal_center` inverts
+the central branch. These functions operate on point coordinates.
+See the [calibration tests](../crates/fluxen/tests/lens_calibration.rs).
+
+Use `fluxen::algorithms::tracking::track` on two equal scalar planes to
+measure one point. `fluxen::algorithms::analysis` accepts straight sRGB
+RGBA8 frames through a caller-supplied loader. Use `propose_region` for
+initial centers, `analyze` for one point, `analyze_set` for a shared frame
+interval and `reacquire` to propose a recovery after loss. Coordinates use
+top-left origin, Y down and first center (0.5, 0.5). The caller owns media,
+publication, corrections and stale-result rejection. Cancellation returns
+an error without a partial batch. See the [motion](../crates/fluxen/tests/point_motion.rs)
+and [recovery](../crates/fluxen/tests/point_recovery.rs) examples.
+
+Use `analysis::template_fits` for continuous centers, with a 1 × 1 footprint
+for manual corrections. Use `valid_region`, `region_contains` and
+`valid_tracker_centers` for source-space region proposals. A recovery
+`Candidate::reviewable` checks support and confidence independently of
+the host's stale-result checks. See the [review consumer](../crates/fluxen/tests/point_review.rs).
+
+Use `valid_region_proposal` for region review with the original settings.
+It checks the same template and search margins as `propose_region`.
+
+Use `PlanarFit::estimate_centers` with pixel-center observations.
+`calibration::planar_diagnostics` evaluates a calibrated fit and reports
+both ideal and measured residuals. See the [center fixtures](../crates/fluxen/tests/planar_centers.rs).
+
+Use `fluxen::io::ImageDocument::select_rgba32f` for a named EXR layer and
+channel selection. Empty alpha selects opaque coverage. Use `from_rgba32f`
+to construct a new float layer. See the [round trip](../crates/fluxen/tests/exr_rgba32f.rs).
+
+For graph transport use `fluxen::io::pack_rgba32f` and `unpack_rgba32f`
+with dimensions and tightly packed RGBA values. These functions validate
+all four finite components and preserve native-endian binary32 words.
+See the [transport consumer](../crates/fluxen/tests/rgba32f_transport.rs).
+
+Use `ImageDocument::read_with_admission` to inspect the checked extent,
+layer count, channels and samples on the open reader before pixel decoding.
+Call `ExrReadHeader::staged_payload_bytes` for packed staging or
+`fluxen::io::exr_template_payload_bytes` for a retained document. For
+equal-sized branches with image passes, use the checked estimate from
+`fluxen::algorithms::rgba32f_branch_payload_bytes`. These are logical
+payload estimates. Budget codec scratch, cached images, backend storage
+and other allocations separately.
+
+To grade an existing flat document, select one named layer, read its
+channels, run the graph and call `ImageDocument::replace_rgb32f` with the
+same extent and three destination names. Unselected channels keep their
+samples and precision, including alpha. Only metadata represented by
+`ImageMetadata` can be retained. See [template tests](../crates/fluxen/tests/exr_template.rs).
+For a separate depth pass use `ImageDocument::from_depth_r32f` with
+tightly packed little-endian float words. It writes one Float channel
+`Z` on the `depth` layer. Positive samples are camera-space depth in meters
+and zero indicates a miss. See the [depth round trip](../crates/fluxen/tests/exr_depth_r32f.rs).
+
+### Observation filters
+
+Use `fluxen::algorithms::analysis::filter` for a v1 single-frame exclusion
+request. The codec needs no optional features. `Parameters::decode` accepts
+a nonzero little-endian u64 target ID and an absolute u32 frame through
+999999. `Batch::from_replay` preserves raw observations, corrections and
+prior exclusions. For legacy records with no measurement, use
+`Sample::Missing` with the optional correction. Encode the ordered 1–12
+rows with `Batch::encode`. Decode the exact returned ID bytes against the
+original batch with `Batch::decode_exclusions`.
+
+Enable `observation-filter` for `Filter::compile` and `Filter::filter`.
+Supply only approved module bytes. Pass a borrowed batch or a `BatchView`
+for an existing slice of point rows. Each call has fresh memory, a bounded
+fuel budget, a cooperative deadline and cancellation. Results contain
+only additional exclusions. The caller owns approval, identity, replay
+edits and publication. See the [facade consumer](../crates/fluxen/tests/observation_filter.rs).
+
+Use `ProjectiveWarp::from_center_quads` for measured source and destination
+points with the first pixel center at (0.5, 0.5). See the [quad fixtures](../crates/fluxen/tests/projective_center_quads.rs).
 
 ## Standalone Bloom
 
@@ -54,6 +344,21 @@ single-layer sRGB RGBA8 with straight or opaque alpha. The node interprets a pla
 as straight-alpha sRGB and validates semantic metadata when present. The graph retains linear
 float emission through the blur and preserves source alpha and hidden RGB. A zero intensity retains
 the input texture identity. See [the Glow example](../examples/glow/README.md).
+
+## Bounded PNG streams
+
+Enable the optional `png` feature independently of FFmpeg.
+`fluxen::png::decode_rgba8` accepts a buffered, seekable stream and a
+`DecodeLimits` value with width, height and decoder allocation limits.
+It returns a packed straight RGBA8 `ImageBuffer` under the caller's sRGB
+interpretation, without profile conversion. The allocation limit is not
+a process-wide memory ceiling. Bound the encoded source separately.
+
+`fluxen::png::encode_rgba8` validates a tightly packed raster before
+writing one PNG with perceptual sRGB metadata. It preserves hidden
+RGB and alpha. The caller owns the stream, path, synchronization,
+cancellation and publication. Discard a partially written stream if
+encoding fails. See the [standalone PNG fixture](../crates/fluxen/tests/png_codec.rs).
 
 ## Media stream timing
 
@@ -85,6 +390,49 @@ per accepted frame, including a nonzero first offset, and never repeats the fina
 extend its duration. Use a codec and container that can represent the chosen clock.
 For an explicit final interval use the timed packet API below.
 
+### Local FFV1 decoding
+
+For a trusted, stable local `.mkv` containing a single FFV1 video track,
+use the `ffmpeg` feature and pass inclusive width and height limits.
+
+```rust
+use fluxen::io::{FrameDecoder, FrameStream};
+
+let mut decoder = FrameDecoder::open_local_ffv1("clip.mkv", 4096, 4096)?;
+while let Some(frame) = decoder.next_envelope()? {
+    let image = frame.packed()?;
+    println!("{} {}×{}", frame.index, image.width, image.height);
+}
+```
+
+The decoder reads sequentially into packed RGBA8 and preserves presentation
+timestamps. It rejects additional tracks, including audio. It checks declared
+dimensions before opening the codec and rejects any size change before RGBA
+conversion. A separate native pixel limit allows storage padding to multiples
+of 64 columns and 32 rows. The caller controls file size, duration and the
+number of frames read. Use this path only with trusted files. It provides
+neither process isolation nor a total memory limit.
+
+For a bounded scan, use `fluxen::io::LocalFfv1Reader::open(path, limits)` with
+`LocalFfv1Limits` specifying positive inclusive file bytes, width, height and
+frame count. The reader checks the length and EBML signature on the same handle
+passed to the demuxer. It requires a trusted, stable source. Inspect the optional
+nominal rate with `frame_rate()` before consuming a fresh reader with
+`probe(cancelled)`. The probe counts decoded frames through EOF and returns
+fixed dimensions and the count. It checks cancellation before each read and
+after EOF, returning no partial metadata. The nominal rate does not imply
+constant spacing. Use `next_frame()` for individual envelopes and `next_index()`
+for the expected ordinal. The first read at the frame limit checks for EOF and
+rejects an additional frame. Reopen after a failed read.
+
+For constant-rate output, call `rate.timed_ffv1_interval(index)` with a zero-based
+ordinal. It returns the start and exclusive end in seconds. Start at ordinal zero
+for a new clip. Each boundary rounds independently to the nearest millisecond, with
+ties rounded up. At 16 fps the first two intervals are [0, 63) and [63, 125) ms.
+The helper rejects rates above 1000 fps and rounded ends above 2^42 ms.
+Use `rate.reduced()` for the equivalent rate in lowest terms. The original
+`FrameRate` retains the declared components.
+
 ### Exact variable-rate video output
 
 Use `fluxen::io::VideoPacketWriter::open_timed_ffv1(path, nominal_frame_rate)` for a
@@ -93,9 +441,27 @@ For each packed RGBA8 envelope, pass the absolute end of its presentation interv
 `write_envelope_with_end(&envelope, end_seconds)`. Starts and ends must be on the
 nonnegative millisecond grid, up to two binary floating-point units of representation
 error. Every span has a positive duration and starts at or after the preceding span's end.
-The nominal frame rate supplies the Matroska track's default duration and must have an
-integral millisecond period. Each frame uses the supplied interval. The final frame's end
-sets the video's presentation bound.
+The nominal frame rate can be up to 1000 fps. When its period includes a fraction of
+a millisecond, adjacent intervals must share a boundary. Round each absolute boundary
+once to avoid cumulative drift. For example, three frames at 24000/1001 fps use
+0, 42, 83 and 125 ms. Matroska readers may report a rounded default packet duration.
+Use successive presentation timestamps and the final video bound to recover each span.
+
+With the `ffmpeg` feature, given three packed RGBA8 envelopes starting at 0, 0.042 and
+0.083 seconds, write the clip as follows.
+
+```rust
+use fluxen::io::{FrameEnvelope, FrameRate, VideoPacketWriter};
+
+fn write_clip(frames: &[FrameEnvelope; 3]) -> Result<(), fluxen::io::Error> {
+    let rate = FrameRate::new(24000, 1001)?;
+    let mut writer = VideoPacketWriter::open_timed_ffv1("clip.mkv", rate)?;
+    for (frame, end) in frames.iter().zip([0.042, 0.083, 0.125]) {
+        writer.write_envelope_with_end(frame, end)?;
+    }
+    writer.finish()
+}
+```
 
 The writer borrows each envelope, copies its packed rows into encoder-owned frames, and
 retains at most 64 pending packet timings. Call `finish()` to flush packets and write the
@@ -207,6 +573,28 @@ lower-level `FrameWriter` users own their destination-path policy.
 
 ### EXR edits and scientific calibration
 
+Use `ImageDocument::read_with_limits` to check a flat EXR before allocating
+channel sample arrays. Enable the `ffmpeg` feature for the media facade.
+
+```rust
+use fluxen::io::{ExrReadLimits, ImageDocument};
+
+let limits = ExrReadLimits::new(8_388_608, 8).with_max_samples(32_000_000);
+let image = ImageDocument::read_with_limits("frame.exr", limits)?;
+```
+
+The two required limits count pixels on the shared display canvas and
+channels across all layers. Use `with_max_samples` to limit their product.
+Use `with_max_dimensions(width, height)` to limit each display axis before
+decoding any channel samples. The default imposes no additional axis limits.
+Each Half or Float value counts once. Limits are inclusive. Exceeding one
+returns `fluxen::io::Error::InvalidArgument`. Header parsing, compressed file
+size and decoder scratch space fall outside these limits.
+
+The reader accepts flat scanline or tiled layers whose full-resolution data
+windows match the zero-origin display window. Ordinary `ImageDocument::read`
+retains its existing behavior. See the [round-trip tests](../crates/fluxen/tests/exr_scalar_planes.rs).
+
 Flat `ImageDocument` channels must remain finite at their declared precision. A finite f32
 that overflows to infinity in binary16 is rejected for a Half channel. Use a Float channel
 to preserve the value. `replace_plane` validates every destination before applying any edits.
@@ -252,6 +640,40 @@ graph.add_indirect_buffer_compute_pass(IndirectBufferComputePass {
 ```
 
 ## Spatial graph effects
+
+For four-point tracking, use `fluxen::algorithms::ProjectiveWarp::from_quads(current,
+reference, [width, height])` and pass the result to `fluxen::graph::ProjectiveWarpNode`.
+Each argument of type `[[f64; 2]; 4]` lists matching pins in clockwise order with Y increasing
+downward. Keep the same starting pin in both arrays. Use integer pixel centers, subtracting
+0.5 once from coordinates measured from pixel edges. The warp samples from the reference
+at each current output position. It does not mask the area outside the pins.
+
+The fit checks the full output raster, including positions beyond the pins. Use the checked
+size for execution. Empty extents, coordinates or last pixel indices beyond magnitude 2²⁴,
+nonfinite, reversed, concave or poorly conditioned quads, unsafe projections and inaccurate
+fits return `MotionError::InvalidTransform`. See the [numerical limits](numerical-validation.md).
+For an existing output-to-input matrix, use `ProjectiveWarp::new`.
+
+For redundant tracks, pass 4 to 32 eligible `fluxen::algorithms::PlanarPair` values to
+`PlanarFit::estimate(&pairs, threshold_px)`. Use unique `u64` IDs, finite pixel-center
+coordinates of magnitude at most 2²⁴ and a positive finite threshold in pixels. Two
+observations can share one endpoint. Repeating a complete correspondence under another
+ID returns `PlanarFitError::InvalidPoint`, including when only the sign of zero differs.
+
+Each usable four-pair subset defines a candidate. A point supports it when both forward
+and inverse Euclidean distances are within the inclusive threshold. All four defining
+points must support their candidate. The largest support wins. Different ID sets tied for
+first return `PlanarFitError::Ambiguous`. Within one set the smallest worst inlier distance
+wins, with defining IDs in lexicographic order breaking exact ties. There is no further
+refit. The search evaluates up to 35,960 candidates. Cache the result for playback.
+
+`fit.residuals()` returns every ID in ascending order, both f64 distances and its inlier flag.
+An undefined projection has infinite error and cannot vote. Decide whether
+`fit.inlier_count()` suffices for your application. To stabilize, call
+`fit.warp(PlanarDirection::ReferenceToCurrent, [width, height])` on the reference grid.
+For a corner pin use `CurrentToReference` on the current grid. Check each direction and
+output size you need. A successful fit can still yield `MotionError::InvalidTransform`
+if the stored f32 warp fails the four-pin precision or raster safety checks.
 
 Spatial image effects attach to `RenderGraph` with a graph-local input texture and a typed
 operation config. The graph derives input format and extent from that texture; blur, Sobel, sharpen,
@@ -595,9 +1017,18 @@ session-owned scratch, and writes labels in row-major order regardless of source
 The `fluxen::graph::ObjectMarkerOutOfCoreResultSink` receives final `u32` label pages and
 owned contour rings inside one transaction. The caller can call
 `poll_object_marker_out_of_core()` for coalesced progress and the terminal result,
-or `cancel_object_marker_out_of_core()` for cooperative cancellation. Source and sink calls must
-return in bounded time and honor the provided cancellation token; dropping the session cancels and
-joins its worker. Sink `begin` starts one unpublished transaction, every failure after a successful
+or `cancel_object_marker_out_of_core()` for cooperative cancellation.
+
+The worker owns one job. `pending_len()` stays at one until a poll delivers
+`Complete` or the terminal error, including cancellation. It then returns zero
+and subsequent worker polls return `Ok(None)`. A real channel disconnect before
+delivery produces `WorkerDisconnected` once. Callers that previously waited for
+a second error should stop at the first terminal result. Start a new session
+for another job. The retired worker cannot submit texture frames.
+
+Source and sink calls must return in bounded time and honor the provided
+cancellation token. Dropping the session cancels and joins its worker.
+Sink `begin` starts one unpublished transaction, every failure after a successful
 begin invokes `abort` once, and only a successful `commit` publishes results. A worker panic is
 reported as a typed error when panic unwinding is enabled; abort callbacks must not unwind.
 Paged watershed failures are preserved as `ObjectMarkerOutOfCoreSessionError::Watershed` with
@@ -987,10 +1418,29 @@ Allocation evidence has three distinct levels and must not be collapsed into one
   aliasing. This is a stronger claim than handle reuse and requires backend-specific allocation,
   synchronization, and lifetime evidence.
 
-`Executor::allocation_capabilities()` reports which backend capabilities are proven, and
-`Executor::allocation_report()` returns the observed counts. `ReportValue::Unavailable` is used
-when a metric is not supported or has not been observed, so an unavailable value is never
-mistaken for an observed zero. For the current `WgpuBackend`:
+Use `executor.allocation_capabilities()` to check backend support and
+`executor.allocation_report()` to inspect the most recent execution. Both use
+types from `fluxen::graph`. A handle pool can report `NotExecuted` before the
+first frame, `Available(0)` on its first allocation and a positive count after
+resources return to the pool.
+
+```rust
+use fluxen::graph::{AllocationCapability, AllocationReport, ReportValue};
+
+fn show_reuse(report: &AllocationReport) {
+    match report.physical_resource_reuse {
+        ReportValue::Available(count) => println!("{count} handles reused"),
+        ReportValue::Unavailable(reason) => println!("Handle count unavailable ({reason:?})"),
+    }
+
+    if let AllocationCapability::Unavailable(reason) = report.capabilities.physical_memory_aliasing {
+        println!("Memory aliasing unavailable ({reason:?})");
+    }
+}
+```
+
+Pass `&executor.allocation_report()` to `show_reuse`. The current `WgpuBackend`
+reports these levels separately.
 
 - logical slot reuse is reported from the compiled neutral allocation plan;
 - resource-handle reuse is available and includes planned transient texture-slot reuse for
@@ -1012,11 +1462,43 @@ This API does not claim native heap/suballocation control or cross-API allocatio
 
 ### Executable tile ABI
 
-`RenderPlan::lower_tiles_with_border` is the graph-first tile lowering API. It returns a validated
-`TileExecutionPlan` with deterministic pass-major/row-major `TileDispatch` records. A dispatch
-contains the logical pass index, tile index, core ROI, source ROI and halo, image extent, border
-policy, compatibility class, and workgroup dimensions. `TileExecutionPlan::validate` checks these
-fields against the immutable render plan before execution.
+Use `fluxen::graph` for the whole schedule, from the region of interest to the
+borrowed `&[TileWindow]`, `&[TilePass]` and `&[TileDispatch]` views. For a tileable
+pointwise plan with a 3840 × 2160 RGBA8 output, this limits the full-frame path
+to an 8 MiB packed output. The threshold applies only to that output. Other graph
+allocations and staging buffers can use additional memory.
+
+```rust
+use fluxen::graph::{AutoTilePolicy, BorderPolicy, ExecutionSelection, Roi, TileShape};
+
+let region = Roi::new(0, 0, 3840, 2160)?;
+let shape = TileShape::new(256, 256, 0)?;
+let policy = AutoTilePolicy::new(8 * 1024 * 1024, shape, region, BorderPolicy::Clamp)?;
+
+if let ExecutionSelection::Tiled(tiles) = plan.select_execution(output, policy)? {
+    println!("{} windows, {} dispatches", tiles.windows().len(), tiles.dispatches().len());
+}
+```
+
+This one-pass example selects 135 windows and 135 dispatches. A smaller output
+that fits the threshold uses `ExecutionSelection::FullFrame`.
+
+Build the tile shape with `TileShape::new`. If a literal or a later edit sets either
+tile dimension to zero, `TileGrid::new` and window lookup return
+`TileGridError::InvalidExtent`. The affected axis has zero tiles and the grid
+iterator is empty. Automatic selection checks the grid only when the output
+exceeds the full-frame threshold. At the exact limit it still selects `FullFrame`.
+
+For explicit control, pass a grid, region and border policy to
+`RenderPlan::lower_tiles_with_border`. The resulting `TileExecutionPlan` lists dispatches
+in pass order, then row-major window order within each pass. Each dispatch carries
+the pass and tile indices, core and source regions, padding, border policy,
+compatibility class and workgroup dimensions. Read the image extent from `tiles.grid().extent`.
+
+Both explicit lowering and automatic selection can produce a schedule with too little
+halo for a neighborhood operation. Call `tiles.validate(&plan)?` to detect
+`TilePlanError::InsufficientHalo` before execution. The executor also performs this
+check before opening a frame.
 
 `Executor::execute_tiles` is the advanced backend escape hatch for this ABI. It validates the
 schedule, gives the backend the explicit tile dispatches, and submits only if the backend accepts
@@ -1237,6 +1719,47 @@ barriers. `Backend::execute_tensor_conversion` receives the validated
 host-staged adapter owns the RGBA32Float readback and upload boundary for
 `SegmentedExecutor`. Unsupported formats and layouts return typed errors.
 
+### Single-texture preflight
+
+Use `GraphSession::preflight(graph, input, output)` to check the graph for
+`GraphSession::new` without creating a device. Both require an explicit input
+upload. Both finish the graph, estimate its full payload and validate the output
+binding before pruning unrelated passes. They then check session capabilities
+on the selected plan. The constructor also checks queue capacity and sets up
+the backend. Preflight cannot predict device availability.
+
+**Breaking change before 1.0.** Ordinary preflight previously applied session
+capability restrictions to the full graph. An unused buffer upload can now be
+discarded. If a detached conversion or external operation disappears but its
+tensor declaration remains, expect `SessionCapability::Tensors`. Match errors
+for the selected plan and check other required outputs separately.
+
+For `new_with_plan_payload_budget` or `new_with_in_flight_plan_payload_budget`,
+use the matching budget preflight. Those paths still check session capabilities
+on both the full and selected plans before applying the byte limit.
+
+### Buffer readback admission
+
+`GraphSession::preflight_buffer_output`, `new_buffer_output` and both public
+stream constructors check the selected range before creating a backend. The
+buffer needs `COPY_SRC` and a size divisible by four. A range can start at any
+four-byte boundary and must contain a positive multiple of four bytes. Paged
+reads preserve absolute offsets and may end with a shorter page.
+
+**Breaking change before 1.0.** Preflight previously reported a generic
+`UnsupportedCapability` for alignment errors and could accept a four-byte range
+in a buffer with an unaligned size. Construction could report a backend error
+before checking the range. Update matches on `ProcessingSessionError` in this order.
+
+| Condition | Error |
+| --- | --- |
+| Missing copy-source usage or unaligned buffer size | `UnsupportedCapability { capability: SessionCapability::BufferReadback }` |
+| Range end overflows or exceeds the buffer, even if misaligned | `BufferRange` with `Overflow` or `OutOfBounds` |
+| In-bounds range is empty or its offset or size is misaligned | `BufferReadbackAlignment { offset, size }` |
+
+Stream constructors check the page size first. A zero or misaligned page
+returns `BufferReadbackAlignment` with offset zero and the requested page size.
+
 ### Named graph inputs and outputs
 
 Named `GraphInputs` and `GraphOutputs` store typed bindings in insertion order and reject empty or
@@ -1281,14 +1804,54 @@ alpha before applying the selected blend equation. `with_mask_fit` chooses `Nati
 moving right and positive Y moving down. The GPU samples matte alpha bilinearly at output pixel
 centers; positions outside the fitted matte contribute zero alpha. RGB is ignored. The default
 `Native` fit at zero offset preserves one-to-one same-size behavior. Base and foreground must have
-matching extents; matte extent may differ. `GraphSession::new_with_inputs` validates each input
-payload against its declared descriptor and accepts a differing extent only when that input is the
-third sampled matte of a `motionforge.blend` pass whose first two inputs share the primary extent.
-A single extent-preserving `ShuffleNode` may prepare that matte by routing one of its channels
-to alpha before the Blend.
-Other synchronized inputs retain the primary extent requirement. Matte sampling and compositing
-execute in one GPU Blend pass; the shader preserves the former RGBA8 masked-alpha quantization
-before applying the blend equation.
+matching extents at the Blend pass. The matte can have a different extent.
+
+`GraphSession::new_with_inputs` checks each upload against its own descriptor.
+For two RGBA8 sources with different dimensions, attach an `AffineWarpNode`
+with `with_output_extent` to bring the color branches to a common extent before
+`BlendNode`. The transform maps output pixels to input coordinates. Selecting
+a larger canvas alone does not stretch the image. Either source may be primary.
+Pass its original descriptor with the frame. The batch keeps that metadata,
+and the returned texture describes the blended extent.
+
+For stacked Blends, choose any color source as primary. Each pair of colors
+must agree in size where they meet. Each matte may have its own dimensions.
+For example, blend two layers on a 5×3 canvas, then use that result as the
+background for another layer warped to 5×3. Supply the original bytes for
+all named sources, including the matte. Color and matte paths may include
+extent-preserving unary compute passes such as Exposure, Shuffle or a custom
+`ShaderNode`, and explicit affine warps. A matte can itself be another Blend. For example, combine two
+textures on a 3×1 canvas and pass that result to `with_mask` on a 5×1
+Blend. The default native fit centers the three mask pixels. Choose the
+primary from an outer color path. A source used only to build the mask
+cannot establish that connection. Selecting an unrelated Blend or warp as an additional
+output does not qualify its differently sized inputs. Matte sampling and compositing execute in one GPU
+Blend pass and preserve RGBA8 masked-alpha quantization.
+
+### Independent input sizes in custom passes
+
+With the `wgpu` feature, use `fluxen::graph::GraphSession::new_with_independent_inputs`
+when your graph maps each input to its own texel coordinates. It takes the same
+arguments as `new_with_inputs`. Only the check for alignment between input sizes
+changes. Existing callers can keep the default constructor.
+
+For example, the [custom pass fixture](../crates/fluxen/tests/graph_session_multi_input.rs)
+reads a 1×1 background and the second pixel of a 2×1 card. A second branch reads
+both textures plus a 1×2 matte and a 3×1 depth source. All four uploads are RGBA8.
+The primary frame descriptor still describes the background. Supply every binding
+in order with its exact packed length. The session performs no resizing. Each
+pass must respect its operation's size requirements and guard out-of-bounds
+invocations. The format and single-mip, single-layer 2D restrictions still apply.
+
+For a registered WGSL `ComputePass`, bind the first sampled texture at 0, the
+storage output at 1 and optional uniform data at 2. Additional reads start at 3
+in declaration order. On a device supporting the required usages, a 2D pass
+with one to four RGBA8 reads can write an `r32float` texture. A subsequent pass
+can sample that texture and write `rgba8unorm`. Declare the matching storage
+format explicitly. For [direct scalar readback](../crates/fluxen/tests/frame_session.rs)
+with one source, pass the depth output to `GraphSession::for_frames`, submit the
+input and call `finish()`. Each result carries the output descriptor and tightly
+packed little-endian binary32 bytes.
 
 ### RGBA channel Shuffle
 
@@ -1492,12 +2055,24 @@ analysis remain separate reference contracts, not disguised GPU nodes.
 `EffectChainNode` is a public graph-level adapter for a linear effect chain; it avoids exposing
 `EffectChain::build` as the required application composition mechanism.
 
+For one input and one output, start with the [first-frame example](../crates/fluxen/README.md#process-a-frame).
+With `wgpu`, the development version provides `GraphSession::for_frames`. Import the first
+frame's image descriptor, attach nodes, then pass the unfinished graph to the session.
+Use capacity one for synchronous processing. Reuse the session for matching frames.
+The session inserts a frame-sized upload when missing, keeps a single existing upload
+in place and rejects duplicates. Its host storage counts towards retained upload capacity.
+Other uploads stay static.
+
 For `GraphSession::new` and `GraphSession::new_temporal`, declare an upload for the dynamic
 texture with `graph.add_upload` before passing the unfinished graph to the constructor.
 Importing the texture alone results in `GraphError::MissingUpload`.
 `new_with_selectable_outputs` and `new_with_inputs` insert a missing upload for each dynamic
-texture and reject duplicate uploads. A declared upload still needs fresh pixels for every
-submission. See the [complete first frame](../crates/fluxen/README.md#process-a-frame).
+texture and reject duplicate uploads. As with `for_frames`, insertion requires
+`TextureUsage::COPY_DST`. A missing flag returns `GraphError::MissingTextureUsage`
+before the session reserves pixel storage. If reservation of the upload fails,
+the session returns `GraphError::UploadTooLarge`. Both errors carry the texture ID
+inside `ProcessingSessionError::Graph`. A declared upload still needs fresh pixels
+for every submission. The following example uses explicit placement.
 
 ```rust,no_run
 graph.add_upload(input, vec![0; pixels.len()])?;

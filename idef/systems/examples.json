@@ -1,0 +1,11 @@
+{
+  "kind": "system",
+  "name": "Example verification",
+  "scope": "Semantic checks over generated artifacts.",
+  "evidence": {
+    "source": "examples/verify.rs",
+    "symbol": "main"
+  },
+  "subsystems": [],
+  "contracts": []
+}

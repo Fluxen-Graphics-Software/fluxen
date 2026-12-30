@@ -1,0 +1,11 @@
+{
+  "kind": "system",
+  "name": "Effects",
+  "scope": "Declare shader and history dependencies through effect nodes.",
+  "evidence": {
+    "source": "crates/fx/lib.rs",
+    "symbol": "EffectNode"
+  },
+  "subsystems": [],
+  "contracts": []
+}
