@@ -16,6 +16,7 @@ mod error;
 mod exr;
 mod frame;
 mod input;
+mod local_ffv1;
 mod output;
 mod packet_writer;
 #[cfg(any(feature = "ome-tiff", feature = "ome-zarr"))]
@@ -31,12 +32,14 @@ pub use cache::{CachePaths, CacheReader, CachingFrameStream, FrameSequence};
 pub use decoder::{FrameDecoder, read_still_rgba8};
 pub use error::{Error, Result};
 pub use exr::{
-    DeepImageChannel, DeepImageLayer, ExrBlock, ExrCapabilities, ExrFeaturePolicy, ExrLayout,
-    ExrPartSpec, ExrSampleType, ExrScalarPlane, ImageChannel, ImageDocument, ImageLayer,
-    ImageMetadata, ImagePart, ImagePlane, MultipartImageDocument, PlaneSelection,
+    DeepImageChannel, DeepImageLayer, ExrAdmissionError, ExrBlock, ExrCapabilities,
+    ExrFeaturePolicy, ExrLayout, ExrPartSpec, ExrReadHeader, ExrReadLimits, ExrSampleType,
+    ExrScalarPlane, ImageChannel, ImageDocument, ImageLayer, ImageMetadata, ImagePart, ImagePlane,
+    MultipartImageDocument, PlaneSelection, pack_rgba32f, unpack_rgba32f,
 };
 pub use frame::{CorePixelFormat as PixelFormat, FrameEnvelope, FramePayload, PackedImage};
 pub use input::{FrameRate, FrameRateSpec, Input};
+pub use local_ffv1::{LocalFfv1Info, LocalFfv1Limits, LocalFfv1Reader};
 pub use output::{Output, SequenceFormat, StillImageFormat, TimeBase, VideoCodec};
 pub use packet_writer::VideoPacketWriter;
 #[cfg(feature = "ome-zarr")]

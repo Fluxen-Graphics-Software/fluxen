@@ -155,6 +155,86 @@ impl PlaneSelection {
     }
 }
 
+fn rgba32f_len(width: u32, height: u32) -> Result<usize> {
+    let count = (width as usize)
+        .checked_mul(height as usize)
+        .ok_or_else(|| Error::InvalidArgument("plane dimensions overflow sample count".into()))?;
+    count
+        .checked_mul(16)
+        .ok_or_else(|| Error::InvalidArgument("plane byte length overflow".into()))
+}
+
+fn check_rgba32f_length(bytes: &[u8], expected: usize) -> Result<()> {
+    if bytes.len() != expected {
+        return Err(Error::InvalidArgument(format!(
+            "plane byte length is {}, expected {expected}",
+            bytes.len()
+        )));
+    }
+    Ok(())
+}
+
+fn decode_rgba32f_pixel(pixel: &[u8; 16]) -> [f32; 4] {
+    let words = pixel.as_chunks::<4>().0;
+    std::array::from_fn(|i| f32::from_ne_bytes(words[i]))
+}
+
+fn append_rgba32f_pixel(bytes: &mut Vec<u8>, pixel: [f32; 4]) {
+    for value in pixel {
+        bytes.extend_from_slice(&value.to_ne_bytes());
+    }
+}
+
+/// Pack a full RGBA32Float raster into native-endian graph upload bytes.
+///
+/// Each row follows the previous one without padding. One pixel contains four
+/// f32 words in RGBA order. Preserve signed values, alpha and hidden color.
+///
+/// # Errors
+///
+/// Reject empty or overflowing extents, mismatched pixel counts and any
+/// nonfinite component. No partial payload is returned.
+pub fn pack_rgba32f(width: u32, height: u32, pixels: &[[f32; 4]]) -> Result<Vec<u8>> {
+    let expected = rgba32f_len(width, height)?;
+    if expected == 0 || pixels.len() != expected / 16 {
+        return Err(Error::InvalidArgument("Invalid RGBA32F raster size".into()));
+    }
+    let mut bytes = Vec::with_capacity(expected);
+    for &pixel in pixels {
+        if !pixel.iter().all(|v| v.is_finite()) {
+            return Err(Error::InvalidArgument("Non-finite RGBA32F sample".into()));
+        }
+        append_rgba32f_pixel(&mut bytes, pixel);
+    }
+    Ok(bytes)
+}
+
+/// Unpack native-endian graph readback into row-major RGBA32Float pixels.
+///
+/// The input must be tightly packed. All four components are retained.
+/// This function does not select channels, clamp values or change encoding.
+///
+/// # Errors
+///
+/// Reject empty or overflowing extents, mismatched byte counts and any
+/// nonfinite component. No partial raster is returned.
+pub fn unpack_rgba32f(width: u32, height: u32, bytes: &[u8]) -> Result<Vec<[f32; 4]>> {
+    let expected = rgba32f_len(width, height)?;
+    if expected == 0 {
+        return Err(Error::InvalidArgument("Invalid RGBA32F raster size".into()));
+    }
+    check_rgba32f_length(bytes, expected)?;
+    let mut pixels = Vec::with_capacity(expected / 16);
+    for pixel in bytes.as_chunks::<16>().0 {
+        let values = decode_rgba32f_pixel(pixel);
+        if !values.iter().all(|v| v.is_finite()) {
+            return Err(Error::InvalidArgument("Non-finite RGBA32F sample".into()));
+        }
+        pixels.push(values);
+    }
+    Ok(pixels)
+}
+
 /// A validated channel selection ready for an explicit RGBA32Float graph upload.
 #[derive(Clone, Debug, PartialEq)]
 pub struct ImagePlane {
@@ -191,20 +271,9 @@ impl ImagePlane {
                 "a plane must contain one to four channels".into(),
             ));
         }
-        let pixel_count = (width as usize)
-            .checked_mul(height as usize)
-            .ok_or_else(|| {
-                Error::InvalidArgument("plane dimensions overflow sample count".into())
-            })?;
-        let expected = pixel_count
-            .checked_mul(16)
-            .ok_or_else(|| Error::InvalidArgument("plane byte length overflow".into()))?;
-        if bytes.len() != expected {
-            return Err(Error::InvalidArgument(format!(
-                "plane byte length is {}, expected {expected}",
-                bytes.len()
-            )));
-        }
+        let expected = rgba32f_len(width, height)?;
+        let pixel_count = expected / 16;
+        check_rgba32f_length(bytes, expected)?;
         if channel_names.iter().enumerate().any(|(index, name)| {
             name.is_empty()
                 || channel_names[..index]
@@ -216,14 +285,9 @@ impl ImagePlane {
             ));
         }
         let mut samples = vec![Vec::with_capacity(pixel_count); channel_names.len()];
-        for pixel in 0..pixel_count {
-            for (channel, channel_samples) in samples.iter_mut().enumerate() {
-                let offset = (pixel * 4 + channel) * 4;
-                let value = f32::from_ne_bytes(
-                    bytes[offset..offset + 4]
-                        .try_into()
-                        .expect("validated float sample width"),
-                );
+        for pixel in bytes.as_chunks::<16>().0 {
+            let values = decode_rgba32f_pixel(pixel);
+            for (channel_samples, value) in samples.iter_mut().zip(values) {
                 if !value.is_finite() {
                     return Err(Error::InvalidArgument(
                         "plane contains a non-finite sample".into(),
@@ -258,15 +322,14 @@ impl ImagePlane {
         let pixel_count = self.width as usize * self.height as usize;
         let mut bytes = Vec::with_capacity(pixel_count * 16);
         for pixel in 0..pixel_count {
-            for channel in 0..4 {
-                let value = self
-                    .samples
+            let values = std::array::from_fn(|channel| {
+                self.samples
                     .get(channel)
                     .and_then(|samples| samples.get(pixel))
                     .copied()
-                    .unwrap_or(if channel == 3 { 1.0 } else { 0.0 });
-                bytes.extend_from_slice(&value.to_ne_bytes());
-            }
+                    .unwrap_or(if channel == 3 { 1.0 } else { 0.0 })
+            });
+            append_rgba32f_pixel(&mut bytes, values);
         }
         bytes
     }
@@ -394,6 +457,223 @@ impl ImageLayer {
     }
 }
 
+/// Validated flat EXR header totals supplied to [ImageDocument::read_with_admission].
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct ExrReadHeader {
+    /// Shared display width in pixels.
+    pub width: u32,
+    /// Shared display height in pixels.
+    pub height: u32,
+    /// Number of flat layers validated on the open input.
+    pub layers: usize,
+    /// Total number of full-resolution channels across all layers.
+    pub channels: usize,
+    /// Total scalar samples across all layers, irrespective of storage precision.
+    pub samples: u64,
+}
+
+impl ExrReadHeader {
+    /// Estimate the simultaneous logical payload during selection of one RGBA32F
+    /// source. Include previously retained packed inputs, all decoded samples as
+    /// f32 and one packed output plane. Excludes codec scratch, compressed data,
+    /// metadata and allocation overhead. Returns `None` on overflow.
+    pub fn staged_payload_bytes(self, retained_bytes: u64) -> Option<u64> {
+        let samples = self.samples.checked_mul(size_of::<f32>() as u64)?;
+        let pixels = u64::from(self.width).checked_mul(u64::from(self.height))?;
+        let packed = pixels.checked_mul(PixelFormat::Rgba32Float.bytes_per_pixel() as u64)?;
+        retained_bytes.checked_add(samples)?.checked_add(packed)
+    }
+}
+
+/// Failure during a bounded flat read with caller admission.
+#[derive(Debug, thiserror::Error)]
+pub enum ExrAdmissionError<E> {
+    /// Opening the file, validating headers, decoding or validating samples failed.
+    #[error(transparent)]
+    Read(#[from] Error),
+    /// The caller rejected the checked header before decoding channel samples.
+    #[error("EXR admission rejected: {0}")]
+    Rejected(E),
+}
+
+/// Inclusive limits for the full-resolution flat image read by [`ImageDocument::read_with_limits`].
+///
+/// A pixel is one position on the shared display canvas. Channels are counted across
+/// all layers. Each channel contributes one sample per pixel, regardless of precision.
+/// These limits exclude header metadata, compressed data and codec scratch memory.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct ExrReadLimits {
+    max_pixels: u64,
+    max_channels: usize,
+    max_samples: u64,
+    max_dimensions: Option<[u32; 2]>,
+}
+
+impl ExrReadLimits {
+    /// Limits canvas area and total channels. A zero limit rejects every nonempty image.
+    #[must_use]
+    pub const fn new(max_pixels: u64, max_channels: usize) -> Self {
+        Self {
+            max_pixels,
+            max_channels,
+            max_samples: u64::MAX,
+            max_dimensions: None,
+        }
+    }
+
+    /// Also limit the display width and height independently, in pixels.
+    ///
+    /// Both limits are inclusive. A zero limit rejects any nonempty image.
+    /// Without this option the existing pixel, channel and sample limits apply.
+    /// The reader checks the display window before decoding any channel samples.
+    #[must_use]
+    pub const fn with_max_dimensions(mut self, max_width: u32, max_height: u32) -> Self {
+        self.max_dimensions = Some([max_width, max_height]);
+        self
+    }
+
+    /// Also limits the combined number of decoded channel values across all layers.
+    #[must_use]
+    pub const fn with_max_samples(mut self, max_samples: u64) -> Self {
+        self.max_samples = max_samples;
+        self
+    }
+
+    fn check_headers(self, headers: &[exr::meta::header::Header]) -> Result<ExrReadHeader> {
+        let first = headers
+            .first()
+            .ok_or_else(|| Error::Exr("missing EXR header".into()))?;
+        let display = first.shared_attributes.display_window;
+        if display.position != prelude::Vec2(0, 0) {
+            return Err(Error::UnsupportedExrFeature(
+                "nonzero EXR display-window origins are not supported by ImageDocument".into(),
+            ));
+        }
+        if let Some([max_width, max_height]) = self.max_dimensions {
+            if display.size.0 > max_width as usize {
+                return Err(Error::InvalidArgument(format!(
+                    "EXR width {} exceeds limit {max_width}",
+                    display.size.0
+                )));
+            }
+            if display.size.1 > max_height as usize {
+                return Err(Error::InvalidArgument(format!(
+                    "EXR height {} exceeds limit {max_height}",
+                    display.size.1
+                )));
+            }
+        }
+        let pixels = display
+            .size
+            .0
+            .checked_mul(display.size.1)
+            .filter(|&count| count <= isize::MAX as usize / size_of::<f32>())
+            .ok_or_else(|| {
+                Error::InvalidArgument("EXR pixel count exceeds addressable channel size".into())
+            })? as u64;
+        if pixels > self.max_pixels {
+            return Err(Error::InvalidArgument(format!(
+                "EXR pixel count {pixels} exceeds limit {}",
+                self.max_pixels
+            )));
+        }
+        let mut channels = 0_usize;
+        let mut layer_names = std::collections::HashSet::new();
+        for header in headers {
+            if header.deep {
+                return Err(Error::UnsupportedExrFeature(
+                    "deep EXR data is not supported by ImageDocument".into(),
+                ));
+            }
+            if header.shared_attributes.display_window != display
+                || header.own_attributes.layer_position != display.position
+                || header.layer_size != display.size
+            {
+                return Err(Error::UnsupportedExrFeature(
+                    "EXR layer data windows must match the zero-origin display window".into(),
+                ));
+            }
+            channels = channels
+                .checked_add(header.channels.list.len())
+                .ok_or_else(|| Error::InvalidArgument("EXR channel count overflow".into()))?;
+            if channels > self.max_channels {
+                return Err(Error::InvalidArgument(format!(
+                    "EXR channel count exceeds limit {}",
+                    self.max_channels
+                )));
+            }
+            if headers.len() > 1 {
+                let name = header
+                    .own_attributes
+                    .layer_name
+                    .as_ref()
+                    .filter(|name| !name.as_slice().is_empty())
+                    .ok_or_else(|| {
+                        Error::InvalidArgument(
+                            "multi-layer EXR documents require non-empty layer names".into(),
+                        )
+                    })?;
+                if !layer_names.insert(name) {
+                    return Err(Error::InvalidArgument(format!(
+                        "EXR layer name {name} is duplicated"
+                    )));
+                }
+            }
+            let mut channel_names = std::collections::HashSet::new();
+            for channel in &header.channels.list {
+                if channel.name.as_slice().is_empty() {
+                    return Err(Error::InvalidArgument(
+                        "EXR channel names must not be empty".into(),
+                    ));
+                }
+                if !channel_names.insert(&channel.name) {
+                    return Err(Error::InvalidArgument(format!(
+                        "EXR channel {} is duplicated in one layer",
+                        channel.name
+                    )));
+                }
+                if channel.sample_type == prelude::SampleType::U32 {
+                    return Err(Error::UnsupportedExrFeature(
+                        "integer channels are not supported".into(),
+                    ));
+                }
+                if channel.sampling != prelude::Vec2(1, 1) {
+                    return Err(Error::UnsupportedExrFeature(
+                        "subsampled EXR channels are not supported".into(),
+                    ));
+                }
+            }
+        }
+        let samples = pixels
+            .checked_mul(channels as u64)
+            .ok_or_else(|| Error::InvalidArgument("EXR sample count overflow".into()))?;
+        if samples > self.max_samples {
+            return Err(Error::InvalidArgument(format!(
+                "EXR sample count {samples} exceeds limit {}",
+                self.max_samples
+            )));
+        }
+        Ok(ExrReadHeader {
+            layers: headers.len(),
+            width: u32::try_from(display.size.0)
+                .map_err(|_| Error::InvalidArgument("EXR width exceeds u32".into()))?,
+            height: u32::try_from(display.size.1)
+                .map_err(|_| Error::InvalidArgument("EXR height exceeds u32".into()))?,
+            channels,
+            samples,
+        })
+    }
+}
+
+fn flat_read_error(error: prelude::Error) -> Error {
+    let message = error.to_string();
+    if message.to_ascii_lowercase().contains("deep") {
+        Error::UnsupportedExrFeature("deep EXR data is not supported by ImageDocument".into())
+    } else {
+        Error::Exr(message)
+    }
+}
+
 /// A flat OpenEXR document containing one or more named layers.
 #[derive(Clone, Debug, PartialEq)]
 pub struct ImageDocument {
@@ -451,6 +731,53 @@ impl ImageDocument {
         Self::read_with_policy(path, ExrFeaturePolicy::FlatOnly)
     }
 
+    /// Reads flat, full-resolution Half or Float layers after checking the file headers.
+    ///
+    /// The data windows must match a shared zero-origin display window. The same
+    /// reader decodes the admitted headers. A limit violation returns [`Error::InvalidArgument`]
+    /// before allocating channel sample arrays. See [`ExrReadLimits`] for what is counted.
+    pub fn read_with_limits(path: impl AsRef<Path>, limits: ExrReadLimits) -> Result<Self> {
+        match Self::read_with_admission(path, limits, |_| Ok::<(), std::convert::Infallible>(())) {
+            Ok(image) => Ok(image),
+            Err(ExrAdmissionError::Read(error)) => Err(error),
+            Err(ExrAdmissionError::Rejected(never)) => match never {},
+        }
+    }
+
+    /// Read a bounded flat EXR only after the caller approves its checked headers.
+    ///
+    /// The callback runs once after the same checks as [Self::read_with_limits]
+    /// and before channel sample arrays are allocated. Approval continues on the
+    /// original reader. Replacing the path during admission cannot substitute a
+    /// second file. The caller must prevent concurrent writes to the open file.
+    /// Header parsing and reader buffering may already have read some chunk bytes.
+    ///
+    /// # Errors
+    /// A file, header, limit or decode failure returns [ExrAdmissionError::Read].
+    /// A callback error returns [ExrAdmissionError::Rejected] without decoding.
+    pub fn read_with_admission<E>(
+        path: impl AsRef<Path>,
+        limits: ExrReadLimits,
+        admit: impl FnOnce(ExrReadHeader) -> std::result::Result<(), E>,
+    ) -> std::result::Result<Self, ExrAdmissionError<E>> {
+        use exr::prelude::{ReadChannels, ReadLayers};
+
+        let file = std::fs::File::open(path).map_err(|error| flat_read_error(error.into()))?;
+        let reader =
+            exr::block::read(std::io::BufReader::new(file), false).map_err(flat_read_error)?;
+        let header = limits.check_headers(reader.headers())?;
+        admit(header).map_err(ExrAdmissionError::Rejected)?;
+        let image = prelude::read()
+            .no_deep_data()
+            .largest_resolution_level()
+            .all_channels()
+            .all_layers()
+            .all_attributes()
+            .from_chunks(reader)
+            .map_err(flat_read_error)?;
+        Self::from_flat_image(image).map_err(ExrAdmissionError::Read)
+    }
+
     /// Reads an EXR document under an explicit layout policy.
     pub fn read_with_policy(path: impl AsRef<Path>, policy: ExrFeaturePolicy) -> Result<Self> {
         match policy {
@@ -462,16 +789,11 @@ impl ImageDocument {
     }
 
     fn read_flat(path: impl AsRef<Path>) -> Result<Self> {
-        let image = prelude::read_all_flat_layers_from_file(path).map_err(|error| {
-            let message = error.to_string();
-            if message.to_ascii_lowercase().contains("deep") {
-                Error::UnsupportedExrFeature(
-                    "deep EXR data is not supported by ImageDocument".into(),
-                )
-            } else {
-                Error::Exr(message)
-            }
-        })?;
+        let image = prelude::read_all_flat_layers_from_file(path).map_err(flat_read_error)?;
+        Self::from_flat_image(image)
+    }
+
+    fn from_flat_image(image: prelude::FlatImage) -> Result<Self> {
         let display_window = image.attributes.display_window;
         if display_window.position != exr::prelude::Vec2(0, 0) {
             return Err(Error::UnsupportedExrFeature(
@@ -555,6 +877,7 @@ impl ImageDocument {
             path,
             Encoding {
                 blocks: Blocks::ScanLines,
+                line_order: prelude::LineOrder::Increasing,
                 ..Encoding::default()
             },
         )
@@ -631,6 +954,127 @@ impl ImageDocument {
         .write()
         .to_file(path)
         .map_err(|error| Error::Exr(error.to_string()))
+    }
+
+    /// Interleave one flat layer into row-major RGBA32F pixels.
+    ///
+    /// An empty layer name selects the first layer in document order. Otherwise
+    /// match the exact name. Supply four channel names in RGBA order. Repeated
+    /// names are allowed. An empty alpha name supplies 1.0. Preserve stored
+    /// values without a transfer conversion, alpha conversion or clipping.
+    ///
+    /// # Errors
+    ///
+    /// Reject invalid documents, missing layers, unnamed RGB channels and
+    /// missing named channels. No partial pixel array is returned.
+    pub fn select_rgba32f(&self, layer: &str, channels: [&str; 4]) -> Result<Vec<[f32; 4]>> {
+        self.validate()?;
+        let selected = self
+            .layers
+            .iter()
+            .find(|candidate| layer.is_empty() || candidate.name == layer)
+            .ok_or_else(|| Error::InvalidArgument(format!("Missing EXR layer {layer:?}")))?;
+        let mut planes = [None; 4];
+        for (index, name) in channels.into_iter().enumerate() {
+            if index == 3 && name.is_empty() {
+                continue;
+            }
+            let channel = selected
+                .channels
+                .iter()
+                .find(|channel| channel.name == name)
+                .ok_or_else(|| {
+                    Error::InvalidArgument(format!(
+                        "Missing EXR channel {name:?} in layer {:?}",
+                        selected.name
+                    ))
+                })?;
+            planes[index] = Some(channel.samples.as_slice());
+        }
+        let mut pixels = vec![[1.; 4]; selected.channels[0].samples.len()];
+        for (index, samples) in planes.into_iter().enumerate() {
+            if let Some(samples) = samples {
+                for (pixel, &sample) in pixels.iter_mut().zip(samples) {
+                    pixel[index] = sample;
+                }
+            }
+        }
+        Ok(pixels)
+    }
+
+    /// Split row-major RGBA32F pixels into one flat layer with Float channels.
+    ///
+    /// Use R, G, B and A names with default document metadata. Preserve signed
+    /// and HDR values, including RGB under zero alpha. No file is created.
+    ///
+    /// # Errors
+    ///
+    /// Reject empty or overflowing dimensions, a mismatched pixel count or a
+    /// nonfinite component.
+    pub fn from_rgba32f(layer: &str, width: u32, height: u32, pixels: &[[f32; 4]]) -> Result<Self> {
+        let count = (width as usize).checked_mul(height as usize);
+        if width == 0 || height == 0 || count != Some(pixels.len()) {
+            return Err(Error::InvalidArgument(
+                "Expected one RGBA32F pixel per EXR position".into(),
+            ));
+        }
+        if !pixels.iter().flatten().all(|value| value.is_finite()) {
+            return Err(Error::InvalidArgument("Non-finite EXR sample".into()));
+        }
+        let channels = ["R", "G", "B", "A"]
+            .into_iter()
+            .enumerate()
+            .map(|(i, name)| {
+                ImageChannel::new(
+                    name,
+                    ExrSampleType::Float,
+                    pixels.iter().map(|pixel| pixel[i]).collect(),
+                )
+            })
+            .collect();
+        Self::new(
+            width,
+            height,
+            vec![ImageLayer::new(layer, width, height, channels)],
+        )
+    }
+
+    /// Build a flat `depth` layer with one Float `Z` channel from R32Float readback.
+    ///
+    /// Supply tightly packed, row-major, little-endian binary32 samples. Positive
+    /// values are linear camera depth in meters. Zero denotes no hit. The samples
+    /// retain their original bits without clipping or display conversion.
+    ///
+    /// # Errors
+    ///
+    /// Reject zero dimensions, overflowing or mismatched byte counts, negative
+    /// depths and nonfinite samples.
+    pub fn from_depth_r32f(width: u32, height: u32, bytes: &[u8]) -> Result<Self> {
+        let expected = (width as usize)
+            .checked_mul(height as usize)
+            .and_then(|count| count.checked_mul(size_of::<f32>()));
+        if width == 0 || height == 0 || expected != Some(bytes.len()) {
+            return Err(Error::InvalidArgument(
+                "Expected one R32Float depth sample per EXR position".into(),
+            ));
+        }
+
+        let mut samples = Vec::with_capacity(bytes.len() / size_of::<f32>());
+        for word in bytes.as_chunks::<4>().0 {
+            let depth = f32::from_le_bytes(*word);
+            if !depth.is_finite() || depth < 0.0 {
+                return Err(Error::InvalidArgument(
+                    "EXR depth must be finite and nonnegative".into(),
+                ));
+            }
+            samples.push(depth);
+        }
+        let channel = ImageChannel::new("Z", ExrSampleType::Float, samples);
+        Self::new(
+            width,
+            height,
+            vec![ImageLayer::new("depth", width, height, vec![channel])],
+        )
     }
 
     /// Selects named channels without flattening the rest of the document.
@@ -818,6 +1262,39 @@ impl ImageDocument {
         }
         self.layers[layer_index].channels[channel_index].samples = samples;
         Ok(())
+    }
+
+    /// Replace three distinct RGB destinations in an exact layer from native-endian
+    /// RGBA32Float readback. Preserve the stored alpha and all other channels.
+    ///
+    /// # Errors
+    /// Rejects a mismatched extent, invalid byte count, any nonfinite component
+    /// (including readback alpha), invalid channel names or unrepresentable Half
+    /// samples. The original document remains untouched on failure.
+    pub fn replace_rgb32f(
+        &mut self,
+        layer: &str,
+        channels: [&str; 3],
+        width: u32,
+        height: u32,
+        bytes: &[u8],
+    ) -> Result<()> {
+        if [width, height] != [self.width, self.height] || width == 0 || height == 0 {
+            return Err(Error::InvalidArgument(
+                "EXR RGB replacement extent mismatch".into(),
+            ));
+        }
+        check_rgba32f_length(bytes, rgba32f_len(width, height)?)?;
+        if bytes
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .any(|word| !f32::from_ne_bytes(*word).is_finite())
+        {
+            return Err(Error::InvalidArgument("Non-finite EXR readback".into()));
+        }
+        let plane = ImagePlane::from_rgba32_float_bytes(width, height, channels, bytes)?;
+        self.replace_plane(&PlaneSelection::new(layer, channels), &plane)
     }
 
     /// Replaces only the selected channels with samples from a processed plane.
@@ -1433,6 +1910,38 @@ mod tests {
     }
 
     #[test]
+    fn rejects_ambiguous_names_before_flat_admission() {
+        let mut source = document();
+        source.layers[0].name = "color".into();
+        let path =
+            std::env::temp_dir().join(format!("fluxen-ambiguous-names-{}.exr", std::process::id()));
+        source.write(&path).unwrap();
+        let original = std::fs::read(&path).unwrap();
+        let limits = ExrReadLimits::new(2, 3);
+        for (needle, replacement) in [
+            (&b"depth"[..], &b"color"[..]),
+            (&b"G\0\x02\0\0\0"[..], &b"R\0\x02\0\0\0"[..]),
+        ] {
+            let mut bytes = original.clone();
+            let offset = bytes
+                .windows(needle.len())
+                .position(|w| w == needle)
+                .unwrap();
+            bytes[offset..offset + needle.len()].copy_from_slice(replacement);
+            std::fs::write(&path, bytes).unwrap();
+            let result = ImageDocument::read_with_admission(&path, limits, |_| Err("admitted"));
+            assert!(
+                matches!(
+                    result,
+                    Err(ExrAdmissionError::Read(Error::InvalidArgument(_)))
+                ),
+                "ambiguous header must fail before the admission callback"
+            );
+        }
+        std::fs::remove_file(path).unwrap();
+    }
+
+    #[test]
     fn capabilities_make_unsupported_exr_layouts_explicit() {
         let capabilities = ImageDocument::capabilities();
         assert!(capabilities.flat_layers);
@@ -1464,6 +1973,102 @@ mod tests {
             ExrLayout::Flat
         );
         let _ = std::fs::remove_file(path);
+    }
+
+    #[test]
+    fn bounded_flat_read_accepts_scanline_layers() {
+        let path = std::env::temp_dir().join(format!("fluxen-lines-{}.exr", std::process::id()));
+        let source = document();
+        source
+            .write_with_encoding(&path, Encoding::SMALL_LOSSLESS)
+            .unwrap();
+        let result = ImageDocument::read_with_limits(&path, ExrReadLimits::new(2, 3));
+        std::fs::remove_file(path).unwrap();
+        assert_eq!(result.unwrap(), source);
+    }
+
+    #[test]
+    fn writes_increasing_rle_scanlines_for_every_flat_layer() {
+        use exr::block::chunk::CompressedBlock;
+        use exr::meta::BlockDescription;
+        use exr::prelude::{Compression, LineOrder};
+
+        let source = ImageDocument::new(
+            2,
+            3,
+            vec![
+                ImageLayer::new(
+                    "beauty",
+                    2,
+                    3,
+                    vec![ImageChannel::new(
+                        "R",
+                        ExrSampleType::Half,
+                        vec![1.0, 2.0, 3.0, 4.0, 5.0, 6.0],
+                    )],
+                ),
+                ImageLayer::new(
+                    "depth",
+                    2,
+                    3,
+                    vec![ImageChannel::new(
+                        "Z",
+                        ExrSampleType::Float,
+                        vec![-0.25, 0.5, 1.25, 2.5, 4.0, 8.0],
+                    )],
+                ),
+            ],
+        )
+        .unwrap()
+        .with_metadata(ImageMetadata {
+            owner: Some("Fluxen".into()),
+            comments: Some("Scanline fixture".into()),
+            pixel_aspect: 1.25,
+        });
+        let path =
+            std::env::temp_dir().join(format!("fluxen-scanlines-{}.exr", std::process::id()));
+        source.write_scanlines(&path).unwrap();
+
+        let file = std::fs::File::open(&path).unwrap();
+        let reader = exr::block::read(std::io::BufReader::new(file), false).unwrap();
+        assert_eq!(reader.headers().len(), 2);
+        for header in reader.headers() {
+            assert_eq!(header.blocks, BlockDescription::ScanLines);
+            assert_eq!(header.line_order, LineOrder::Increasing);
+            assert_eq!(header.compression, Compression::RLE);
+            assert_eq!(header.chunk_count, 3);
+        }
+        let mut rows = [Vec::new(), Vec::new()];
+        for chunk in reader.all_chunks(false).unwrap() {
+            let chunk = chunk.unwrap();
+            let CompressedBlock::ScanLine(block) = chunk.compressed_block else {
+                panic!("expected a flat scanline block");
+            };
+            rows[chunk.layer_index].push(block.y_coordinate);
+        }
+        let loaded = ImageDocument::read(&path);
+        std::fs::remove_file(path).unwrap();
+        assert_eq!(rows, [vec![0, 1, 2], vec![0, 1, 2]]);
+        assert_eq!(loaded.unwrap(), source);
+    }
+
+    #[test]
+    fn bounded_flat_read_rejects_integer_channels() {
+        let path = std::env::temp_dir().join(format!("fluxen-integer-{}.exr", std::process::id()));
+        let channel = AnyChannel::new("id", FlatSamples::U32(vec![7]));
+        let layer = Layer::new(
+            (1, 1),
+            LayerAttributes::default(),
+            Encoding::default(),
+            AnyChannels::sort(vec![channel].into()),
+        );
+        prelude::Image::from_layers(prelude::ImageAttributes::with_size((1, 1)), vec![layer])
+            .write()
+            .to_file(&path)
+            .unwrap();
+        let result = ImageDocument::read_with_limits(&path, ExrReadLimits::new(1, 1));
+        std::fs::remove_file(path).unwrap();
+        assert!(matches!(result, Err(Error::UnsupportedExrFeature(_))));
     }
 
     #[test]
@@ -1554,6 +2159,10 @@ mod tests {
         let loaded = MultipartImageDocument::read(&path).unwrap();
         assert_eq!(loaded, source);
         assert_eq!(loaded.layout(), ExrLayout::Deep);
+        assert!(matches!(
+            ImageDocument::read_with_limits(&path, ExrReadLimits::new(100, 100)),
+            Err(Error::UnsupportedExrFeature(_))
+        ));
         assert!(matches!(
             ImageDocument::read_with_policy(&path, ExrFeaturePolicy::FlatOnly),
             Err(Error::UnsupportedExrFeature(_))
@@ -1748,6 +2357,10 @@ mod tests {
             (2, 2),
         );
 
+        assert!(matches!(
+            ImageDocument::read_with_limits(&path, ExrReadLimits::new(4, 1)),
+            Err(Error::UnsupportedExrFeature(_))
+        ));
         let result = ImageDocument::read(&path);
         let _ = std::fs::remove_file(path);
         assert!(
@@ -1770,6 +2383,10 @@ mod tests {
             (2, 2),
         );
 
+        assert!(matches!(
+            ImageDocument::read_with_limits(&path, ExrReadLimits::new(4, 1)),
+            Err(Error::UnsupportedExrFeature(_))
+        ));
         let result = ImageDocument::read(&path);
         let _ = std::fs::remove_file(path);
         assert!(
@@ -1792,6 +2409,10 @@ mod tests {
             (1, 2),
         );
 
+        assert!(matches!(
+            ImageDocument::read_with_limits(&path, ExrReadLimits::new(4, 1)),
+            Err(Error::UnsupportedExrFeature(_))
+        ));
         let result = ImageDocument::read(&path);
         let _ = std::fs::remove_file(path);
         assert!(

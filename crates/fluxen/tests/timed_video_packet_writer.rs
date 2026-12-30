@@ -16,6 +16,80 @@ use fluxen::{
     prelude::{AlphaMode, ColorMetadata, ColorSpace},
 };
 
+#[test]
+fn reduced_frame_rate_preserves_declared_components() {
+    for ((num, den), (expected_num, expected_den)) in [
+        ((2_400_000, 100_100), (24_000, 1_001)),
+        ((24_000, 1_001), (24_000, 1_001)),
+        ((1, 1_000_001), (1, 1_000_001)),
+        ((i32::MAX as u32, i32::MAX as u32), (1, 1)),
+    ] {
+        let original = FrameRate::new(num, den).unwrap();
+        let reduced = original.reduced();
+        assert_eq!((original.numerator(), original.denominator()), (num, den));
+        assert_eq!(reduced, FrameRate::new(expected_num, expected_den).unwrap());
+        assert_eq!(reduced.reduced(), reduced);
+    }
+    assert_ne!(
+        FrameRate::new(50, 2).unwrap(),
+        FrameRate::new(25, 1).unwrap()
+    );
+}
+
+#[test]
+fn timed_ffv1_cfr_intervals_round_each_boundary_once() {
+    for (num, den, boundaries_ms) in [
+        (25, 1, [0, 40, 80, 120, 160]),
+        (24_000, 1_001, [0, 42, 83, 125, 167]),
+        (2_400_000, 100_100, [0, 42, 83, 125, 167]),
+        (16, 1, [0, 63, 125, 188, 250]),
+        (240, 1, [0, 4, 8, 13, 17]),
+    ] {
+        let rate = FrameRate::new(num, den).unwrap();
+        let mut previous_end = 0.0;
+        for (index, pair) in boundaries_ms.windows(2).enumerate() {
+            let (start, end) = rate.timed_ffv1_interval(index as u64).unwrap();
+            assert_eq!(start, previous_end, "{num}/{den} frame {index}");
+            assert_eq!(
+                (start, end),
+                (f64::from(pair[0]) / 1000.0, f64::from(pair[1]) / 1000.0),
+                "{num}/{den} frame {index}"
+            );
+            previous_end = end;
+        }
+    }
+    let rate = FrameRate::new(1, 1).unwrap();
+    assert_eq!(
+        rate.timed_ffv1_interval(999_999).unwrap(),
+        (999_999.0, 1_000_000.0)
+    );
+}
+
+#[test]
+fn timed_ffv1_cfr_intervals_enforce_writer_limits_before_conversion() {
+    let rate = FrameRate::new(1_000, 1).unwrap();
+    let limit = 1_u64 << 42;
+    assert_eq!(
+        rate.timed_ffv1_interval(limit - 1).unwrap(),
+        ((limit - 1) as f64 / 1000.0, limit as f64 / 1000.0)
+    );
+    for index in [limit, u64::MAX] {
+        assert!(rate.timed_ffv1_interval(index).is_err());
+    }
+    assert!(
+        FrameRate::new(1, i32::MAX as u32)
+            .unwrap()
+            .timed_ffv1_interval(u64::MAX)
+            .is_err()
+    );
+    assert!(
+        FrameRate::new(1_001, 1)
+            .unwrap()
+            .timed_ffv1_interval(0)
+            .is_err()
+    );
+}
+
 struct TestDirectory(PathBuf);
 
 impl TestDirectory {
@@ -190,4 +264,130 @@ fn timed_ffv1_rejects_unsupported_container_and_invalid_intervals() {
             .is_err(),
         "a duplicate presentation timestamp must be rejected"
     );
+}
+
+#[test]
+fn timed_ffv1_nominal_rates_preserve_rounded_frame_boundaries() {
+    use fluxen::io::{FrameDecoder, FrameStream};
+
+    let directory = TestDirectory::new();
+    let path = directory.file("nominal.mkv");
+    assert!(VideoPacketWriter::open_timed_ffv1(&path, FrameRate::new(1000, 1).unwrap()).is_ok());
+    assert!(VideoPacketWriter::open_timed_ffv1(&path, FrameRate::new(1001, 1).unwrap()).is_err());
+    assert!(!path.exists());
+    for (numerator, denominator, ticks, durations, end) in [
+        (25, 1, [0, 40, 80, 120], [40, 40, 40], "0.120000"),
+        (24000, 1001, [0, 42, 83, 125], [42, 41, 42], "0.125000"),
+    ] {
+        let rate = FrameRate::new(numerator, denominator).unwrap();
+        let path = directory.file(&format!("rate-{numerator}.mkv"));
+        let mut writer = VideoPacketWriter::open_timed_ffv1(&path, rate).unwrap();
+        let mut expected = Vec::new();
+        for (index, interval) in ticks.windows(2).enumerate() {
+            let (start, end_seconds) = rate.timed_ffv1_interval(index as u64).unwrap();
+            assert_eq!(start, f64::from(interval[0]) / 1000.0);
+            assert_eq!(end_seconds, f64::from(interval[1]) / 1000.0);
+            let item = FrameEnvelope::new(
+                index as u64,
+                start,
+                FramePayload::Packed(PackedImage {
+                    width: 3,
+                    height: 2,
+                    pixel_format: PixelFormat::Rgba8,
+                    color: ColorMetadata {
+                        color_space: ColorSpace::Srgb,
+                        alpha_mode: AlphaMode::Straight,
+                    },
+                    pixels: [19 + index as u8, 41, 83, [0, 127, 255][index]].repeat(6),
+                }),
+            )
+            .unwrap();
+            writer.write_envelope_with_end(&item, end_seconds).unwrap();
+            expected.push(item);
+        }
+        writer.finish().unwrap();
+        let avg = probe(&path, "stream=avg_frame_rate", "default=nw=1:nk=1");
+        let packets = probe(&path, "packet=pts,duration", "compact=p=0");
+        let duration = probe(&path, "format=duration", "default=nw=1:nk=1");
+        let mut readers = [
+            FrameDecoder::open(Input::video(&path)).unwrap(),
+            FrameDecoder::open_local_ffv1(&path, 3, 2).unwrap(),
+        ];
+        assert_eq!(avg.trim(), format!("{numerator}/{denominator}"));
+        assert_eq!(
+            probe(&path, "stream=time_base", "default=nw=1:nk=1").trim(),
+            "1/1000"
+        );
+        assert_eq!(duration.trim(), end);
+        let starts = probe(&path, "packet=pts", "default=nw=1:nk=1");
+        let mut boundaries: Vec<i32> = starts.lines().map(|pts| pts.parse().unwrap()).collect();
+        boundaries.push(ticks[3]);
+        assert_eq!(boundaries, ticks);
+        assert_eq!(
+            boundaries
+                .windows(2)
+                .map(|w| w[1] - w[0])
+                .collect::<Vec<_>>(),
+            durations
+        );
+        if numerator == 25 {
+            assert_eq!(
+                packets.lines().collect::<Vec<_>>(),
+                [
+                    "pts=0|duration=40",
+                    "pts=40|duration=40",
+                    "pts=80|duration=40"
+                ]
+            );
+        }
+        for reader in &mut readers {
+            assert_eq!(reader.frame_rate(), Some(rate));
+            assert_eq!(
+                reader.source_end_pts_seconds(),
+                Some(f64::from(ticks[3]) / 1000.0)
+            );
+            for item in &expected {
+                let actual = reader.next_envelope().unwrap().unwrap();
+                assert_eq!(actual.index, item.index);
+                assert!(
+                    actual
+                        .pts_seconds
+                        .to_bits()
+                        .abs_diff(item.pts_seconds.to_bits())
+                        <= 2
+                );
+                let packed = actual.packed().unwrap();
+                assert_eq!((packed.width, packed.height), (3, 2));
+                assert_eq!(packed.pixels, item.packed().unwrap().pixels);
+            }
+            assert!(reader.next_envelope().unwrap().is_none());
+        }
+    }
+}
+
+#[test]
+fn timed_ffv1_requires_contiguous_intervals_only_for_submillisecond_remainders() {
+    let directory = TestDirectory::new();
+    for (fps, contiguous) in [(25, false), (30, true)] {
+        let path = directory.file(&format!("gap-{fps}.mkv"));
+        let mut writer =
+            VideoPacketWriter::open_timed_ffv1(&path, FrameRate::new(fps, 1).unwrap()).unwrap();
+        writer
+            .write_envelope_with_end(&frame(0, 0.010), 0.043)
+            .unwrap();
+        let gap = writer.write_envelope_with_end(&frame(1, 0.044), 0.077);
+        if contiguous {
+            assert!(matches!(gap, Err(fluxen::io::Error::InvalidArgument(_))));
+            writer
+                .write_envelope_with_end(&frame(1, 0.043), 0.077)
+                .unwrap();
+        } else {
+            gap.unwrap();
+        }
+        writer.finish().unwrap();
+        assert_eq!(
+            probe(&path, "format=duration", "default=nw=1:nk=1").trim(),
+            "0.077000"
+        );
+    }
 }

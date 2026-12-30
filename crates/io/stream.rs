@@ -9,7 +9,16 @@ pub trait FrameStream {
     /// Returns the next temporal envelope, or `None` after the stream has been exhausted.
     fn next_envelope(&mut self) -> Result<Option<FrameEnvelope>>;
 
-    /// Returns the next envelope while honoring cancellation and reporting completed frame count.
+    /// Reads one envelope and reports its position in the source.
+    ///
+    /// The default implementation checks cancellation once before calling
+    /// [`Self::next_envelope`]. Cancellation during that call cannot interrupt it.
+    /// Each returned frame reports its zero-based index plus one, capped at
+    /// `u64::MAX`, with no known total. EOF and errors produce no progress report.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`crate::Error::Cancelled`] if already cancelled and propagates read errors.
     fn next_envelope_controlled(
         &mut self,
         cancellation: &CancellationToken,
@@ -39,7 +48,10 @@ pub trait FrameStream {
     }
 }
 
-/// Decorates a frame stream with deterministic index/timestamp continuity tracking.
+/// Tracks index and timestamp continuity while reading packed frames.
+///
+/// Reading a document consumes that envelope and returns
+/// [`crate::Error::PackedFrameRequired`] without updating the timeline.
 pub struct TimelineStream<S> {
     source: S,
     timeline: FrameTimeline,
@@ -47,7 +59,18 @@ pub struct TimelineStream<S> {
 }
 
 impl<S> TimelineStream<S> {
-    /// Creates a timeline-aware stream.
+    /// Tracks continuity using a frame duration and timestamp tolerance in seconds.
+    ///
+    /// Use `Some(seconds_per_frame)` for a fixed rate. A positive finite timestamp
+    /// delta may differ from the duration by at most `timestamp_tolerance`.
+    /// With `None` for variable rate, any positive finite delta passes the timing
+    /// check. Both modes also check frame indices.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`TimelineError::InvalidConfiguration`] if a supplied duration is
+    /// nonpositive or nonfinite, or if the tolerance is negative or nonfinite.
+    /// The tolerance must be valid even for variable-rate input.
     pub fn new(
         source: S,
         frame_duration: Option<f64>,
@@ -60,7 +83,8 @@ impl<S> TimelineStream<S> {
         })
     }
 
-    /// Returns the continuity classification of the most recently decoded frame.
+    /// Returns the last packed frame's classification, or `None` before the first
+    /// frame, after a reset or at EOF. A read error leaves this value unchanged.
     pub const fn last_continuity(&self) -> Option<FrameContinuity> {
         self.last_continuity
     }
@@ -168,29 +192,34 @@ mod tests {
         assert_eq!(envelope.packed().unwrap().pixels, vec![0; 4]);
     }
 
+    fn packed_frame(index: u64, pts_seconds: f64, pixels: [u8; 4]) -> FrameEnvelope {
+        FrameEnvelope::new(
+            index,
+            pts_seconds,
+            crate::FramePayload::Packed(
+                crate::PackedImage::rgba8(
+                    1,
+                    1,
+                    pixels.to_vec(),
+                    ColorMetadata {
+                        color_space: ColorSpace::Srgb,
+                        alpha_mode: AlphaMode::Opaque,
+                    },
+                )
+                .unwrap(),
+            ),
+        )
+        .unwrap()
+    }
+
     #[test]
     fn timeline_stream_reports_discontinuities_without_retaining_pixels() {
-        let frame = |index, pts_seconds| {
-            FrameEnvelope::new(
-                index,
-                pts_seconds,
-                crate::FramePayload::Packed(
-                    crate::PackedImage::rgba8(
-                        1,
-                        1,
-                        vec![0; 4],
-                        ColorMetadata {
-                            color_space: ColorSpace::Srgb,
-                            alpha_mode: AlphaMode::Opaque,
-                        },
-                    )
-                    .unwrap(),
-                ),
-            )
-            .unwrap()
-        };
         let source = Frames {
-            frames: vec![frame(4, 0.2), frame(1, 1.0 / 24.0), frame(0, 0.0)],
+            frames: vec![
+                packed_frame(4, 0.2, [0; 4]),
+                packed_frame(1, 1.0 / 24.0, [0; 4]),
+                packed_frame(0, 0.0, [0; 4]),
+            ],
         };
         let mut stream = TimelineStream::new(source, Some(1.0 / 24.0), 0.0001).unwrap();
         assert_eq!(stream.next_envelope().unwrap().unwrap().index, 0);
@@ -202,6 +231,55 @@ mod tests {
             stream.last_continuity(),
             Some(FrameContinuity::Discontinuity { .. })
         ));
+    }
+
+    #[test]
+    fn timeline_stream_reports_repeated_maximum_index_with_saturated_progress() {
+        let gap = FrameContinuity::Discontinuity {
+            previous_index: u64::MAX,
+            current_index: u64::MAX,
+            previous_timestamp: 1.0,
+            current_timestamp: 2.0,
+        };
+        let expected = [
+            (
+                packed_frame(u64::MAX - 1, 0.0, [24, 0, 0, 255]),
+                FrameContinuity::Start,
+            ),
+            (
+                packed_frame(u64::MAX, 1.0, [56, 0, 0, 255]),
+                FrameContinuity::Continuous,
+            ),
+            (packed_frame(u64::MAX, 2.0, [80, 0, 0, 255]), gap),
+        ];
+        let source = Frames {
+            frames: expected
+                .iter()
+                .rev()
+                .map(|(frame, _)| frame.clone())
+                .collect(),
+        };
+        let mut stream = TimelineStream::new(source, Some(1.0), 0.0).unwrap();
+        let token = CancellationToken::new();
+        let mut reports = Vec::new();
+        let mut report = |progress| reports.push(progress);
+        for (frame, continuity) in expected {
+            let actual = stream
+                .next_envelope_controlled(&token, &mut report)
+                .unwrap();
+            assert_eq!(actual, Some(frame));
+            assert_eq!(stream.last_continuity(), Some(continuity));
+            assert_eq!(stream.generation(), 0);
+        }
+        assert_eq!(
+            stream
+                .next_envelope_controlled(&token, &mut report)
+                .unwrap(),
+            None
+        );
+        assert_eq!(stream.last_continuity(), None);
+        assert_eq!(stream.generation(), 0);
+        assert_eq!(reports, [Progress::indeterminate(u64::MAX); 3]);
     }
 
     #[test]

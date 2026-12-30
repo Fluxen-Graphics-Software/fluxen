@@ -2,12 +2,13 @@ use std::{
     collections::VecDeque,
     ffi::{CStr, CString},
     hash::{DefaultHasher, Hasher},
+    io::{Read, Seek},
     path::Path,
     ptr,
 };
 
 use ffmpeg_next::{
-    Dictionary, Packet, Rational, codec, format, frame, media,
+    Dictionary, Packet, Rational, codec, ffi, format, frame, media,
     software::scaling::{context::Context as ScalingContext, flag::Flags},
     util::{color, error::EAGAIN},
 };
@@ -34,6 +35,7 @@ pub struct FrameDecoder {
     source_end_pts_seconds: Option<f64>,
     next_index: u64,
     sent_eof: bool,
+    local_bounds: Option<LocalFrameSize>,
     seek_candidate: bool,
     seek_invalid: bool,
     ordinal_index: Option<OrdinalIndex>,
@@ -233,7 +235,7 @@ fn open_png_without_stream_info(path: &CStr) -> Option<FrameDecoder> {
     if parameters.medium() != media::Type::Video || parameters.id() != codec::Id::PNG {
         return None;
     }
-    FrameDecoder::from_input(input, Some(PixelFormat::Rgba8), None, false, false).ok()
+    FrameDecoder::from_input(input, Some(PixelFormat::Rgba8), None, false, false, None).ok()
 }
 
 fn color_metadata(
@@ -254,7 +256,159 @@ fn color_metadata(
     }
 }
 
+#[derive(Clone, Copy)]
+struct LocalFrameSize {
+    width: u32,
+    height: u32,
+}
+
+impl LocalFrameSize {
+    fn check(self, width: u32, height: u32) -> Result<()> {
+        if (width, height) != (self.width, self.height) {
+            return Err(Error::InvalidArgument(format!(
+                "FFV1 frame size changed from {}x{} to {width}x{height}",
+                self.width, self.height
+            )));
+        }
+        Ok(())
+    }
+}
+
+unsafe extern "C" fn deny_secondary_open(
+    _format: *mut ffi::AVFormatContext,
+    _io: *mut *mut ffi::AVIOContext,
+    _url: *const std::ffi::c_char,
+    _flags: std::ffi::c_int,
+    _options: *mut *mut ffi::AVDictionary,
+) -> std::ffi::c_int {
+    ffi::AVERROR(ffmpeg_next::util::error::EACCES)
+}
+
+fn local_matroska_input(
+    path: &Path,
+    max_file_bytes: Option<u64>,
+) -> Result<format::context::Input> {
+    if !path
+        .extension()
+        .is_some_and(|ext| ext.eq_ignore_ascii_case("mkv"))
+    {
+        return Err(Error::InvalidArgument("expected a local .mkv file".into()));
+    }
+    if !path.metadata()?.is_file() {
+        return Err(Error::InvalidArgument("expected a regular file".into()));
+    }
+    let mut file = std::fs::File::open(path)?;
+    let metadata = file.metadata()?;
+    if !metadata.is_file() {
+        return Err(Error::InvalidArgument("expected a regular file".into()));
+    }
+    if let Some(limit) = max_file_bytes {
+        if metadata.len() > limit {
+            let bound = if limit.is_multiple_of(1 << 30) {
+                format!("{} GiB", limit >> 30)
+            } else {
+                format!("{limit} bytes")
+            };
+            return Err(Error::InvalidArgument(format!(
+                "expected a Matroska file up to {bound}"
+            )));
+        }
+        let mut header = [0; 4];
+        file.read_exact(&mut header)?;
+        if header != [0x1a, 0x45, 0xdf, 0xa3] {
+            return Err(Error::InvalidArgument(
+                "expected a Matroska EBML header".into(),
+            ));
+        }
+        file.rewind()?;
+    }
+    let mut stream = format::context::StreamIo::from_read_seek(file).map_err(decode_error)?;
+    let mut options = Dictionary::new();
+    options.set("protocol_whitelist", "file");
+
+    // SAFETY: The static demuxer name is NUL-terminated. Both native pointers are
+    // checked before use. CUSTOM_IO leaves the borrowed AVIOContext with stream.
+    // Failed open frees the format context. On success the wrapper closes the
+    // input before dropping stream. Reclaim any unused dictionary on both paths.
+    unsafe {
+        let demuxer = ffi::av_find_input_format(c"matroska".as_ptr());
+        if demuxer.is_null() {
+            return Err(decode_error("Matroska demuxer unavailable"));
+        }
+        let mut input = ffi::avformat_alloc_context();
+        if input.is_null() {
+            return Err(decode_error("cannot allocate Matroska input"));
+        }
+        (*input).pb = stream.as_mut_ptr();
+        (*input).flags |= ffi::AVFMT_FLAG_CUSTOM_IO;
+        (*input).io_open = Some(deny_secondary_open);
+        let mut options = options.disown();
+        let status = ffi::avformat_open_input(&mut input, ptr::null(), demuxer, &mut options);
+        drop(Dictionary::own(options));
+        if status < 0 {
+            return Err(decode_error(ffmpeg_next::Error::from(status)));
+        }
+        if input.is_null() {
+            return Err(decode_error("missing Matroska input context"));
+        }
+        Ok(format::context::Input::wrap_with_custom_io(input, stream))
+    }
+}
+
 impl FrameDecoder {
+    /// Opens a trusted local `.mkv` containing a single FFV1 video track for sequential RGBA8 reads.
+    ///
+    /// The caller selects a stable regular file. Only that file is provided to the Matroska
+    /// demuxer and secondary opens are denied. Width and height limits are inclusive and
+    /// must be positive. The decoder rejects a change in frame size before RGBA conversion.
+    /// The native pixel budget allows padded storage rounded up to 64 by 32 boundaries.
+    /// These limits do not bound file size, duration, decoder overhead or processing time.
+    pub fn open_local_ffv1(
+        path: impl AsRef<Path>,
+        max_width: u32,
+        max_height: u32,
+    ) -> Result<Self> {
+        Self::open_local_ffv1_with_limit(path.as_ref(), max_width, max_height, None)
+    }
+
+    pub(super) fn open_local_ffv1_with_limit(
+        path: &Path,
+        max_width: u32,
+        max_height: u32,
+        max_file_bytes: Option<u64>,
+    ) -> Result<Self> {
+        if max_width == 0
+            || max_height == 0
+            || max_height > i32::MAX as u32
+            || max_width > i32::MAX as u32 / 4
+            || u64::from(max_width) * u64::from(max_height) > isize::MAX as u64 / 4
+        {
+            return Err(Error::InvalidArgument(
+                "invalid FFV1 dimension limits".into(),
+            ));
+        }
+        crate::init_ffmpeg().map_err(decode_error)?;
+        let input = local_matroska_input(path, max_file_bytes)?;
+        if input.streams().count() != 1
+            || !input.stream(0).is_some_and(|stream| {
+                let parameters = stream.parameters();
+                parameters.medium() == media::Type::Video && parameters.id() == codec::Id::FFV1
+            })
+        {
+            return Err(Error::InvalidArgument(
+                "expected one FFV1 video track".into(),
+            ));
+        }
+        Self::from_input(
+            input,
+            Some(PixelFormat::Rgba8),
+            None,
+            false,
+            false,
+            Some((max_width, max_height)),
+        )
+    }
+
     /// Opens a MotionForge input for sequential decoding.
     pub fn open(source: Input) -> Result<Self> {
         Self::open_with_format(source, PixelFormat::Rgba8)
@@ -301,6 +455,7 @@ impl FrameDecoder {
             sequence_frame_rate,
             local_regular_file,
             true,
+            None,
         )
     }
 
@@ -310,6 +465,7 @@ impl FrameDecoder {
         sequence_frame_rate: Option<FrameRate>,
         local_regular_file: bool,
         has_stream_info: bool,
+        local_limits: Option<(u32, u32)>,
     ) -> Result<Self> {
         let stream = input
             .streams()
@@ -326,11 +482,31 @@ impl FrameDecoder {
             input.duration(),
             input.streams().count() == 1,
         );
-        let decoder = codec::context::Context::from_parameters(stream.parameters())
-            .map_err(decode_error)?
-            .decoder()
-            .video()
-            .map_err(decode_error)?;
+        let mut context =
+            codec::context::Context::from_parameters(stream.parameters()).map_err(decode_error)?;
+        let local_bounds = if let Some((max_width, max_height)) = local_limits {
+            // SAFETY: The unopened codec context is exclusively owned here. Its dimensions
+            // come from the selected track. Set max_pixels before handing it to the decoder.
+            let (width, height) = unsafe {
+                let native = &mut *context.as_mut_ptr();
+                // FFV1 checks padded storage too. Visible dimensions are checked separately.
+                native.max_pixels = i64::from(max_width.next_multiple_of(64))
+                    * i64::from(max_height.next_multiple_of(32));
+                (native.width, native.height)
+            };
+            if width <= 0 || height <= 0 || width as u32 > max_width || height as u32 > max_height {
+                return Err(Error::InvalidArgument(format!(
+                    "FFV1 size {width}x{height} is outside 1..={max_width} by 1..={max_height}"
+                )));
+            }
+            Some(LocalFrameSize {
+                width: width as u32,
+                height: height as u32,
+            })
+        } else {
+            None
+        };
+        let decoder = context.decoder().video().map_err(decode_error)?;
         let pixel_format =
             requested_pixel_format.unwrap_or_else(|| choose_auto_format(decoder.format()));
         let seek_candidate = local_regular_file
@@ -365,6 +541,7 @@ impl FrameDecoder {
             source_end_pts_seconds,
             next_index: 0,
             sent_eof: false,
+            local_bounds,
             seek_candidate,
             seek_invalid: false,
             ordinal_index: None,
@@ -500,7 +677,12 @@ impl FrameDecoder {
             match self.decoder.receive_frame(&mut self.decoded) {
                 Ok(()) => {
                     self.awaiting_packet_frame = false;
-                    if self.probed_color.is_none() && self.decoded.is_corrupt() {
+                    if let Some(size) = self.local_bounds {
+                        size.check(self.decoded.width(), self.decoded.height())?;
+                        if self.decoded.is_corrupt() {
+                            return Err(decode_error("FFV1 frame is marked corrupt"));
+                        }
+                    } else if self.probed_color.is_none() && self.decoded.is_corrupt() {
                         return Err(decode_error("PNG frame is marked corrupt"));
                     }
                     let packet = self.packet_identity.take().filter(|packet| {
@@ -793,6 +975,54 @@ fn convert_pixels(pixels: Vec<u8>, pixel_format: PixelFormat) -> Vec<u8> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn local_ffv1_caps_native_pixels_and_rejects_secondary_io() {
+        let path = std::env::temp_dir().join(format!("fluxen-limits-{}.mkv", std::process::id()));
+        let status = std::process::Command::new("ffmpeg")
+            .args([
+                "-nostdin",
+                "-v",
+                "error",
+                "-y",
+                "-f",
+                "lavfi",
+                "-i",
+                "color=size=16x16:rate=25",
+                "-frames:v",
+                "1",
+                "-c:v",
+                "ffv1",
+            ])
+            .arg(&path)
+            .status()
+            .unwrap();
+        assert!(status.success());
+        let mut decoder = FrameDecoder::open_local_ffv1(&path, 64, 32).unwrap();
+        assert!(!decoder.enable_video_ordinal_index());
+        // SAFETY: Both contexts remain owned by the live decoder. The installed
+        // callback is the local denial handler and does not dereference arguments.
+        unsafe {
+            assert_eq!((*decoder.decoder.as_ptr()).max_pixels, 64 * 32);
+            let input = decoder.input.as_mut_ptr();
+            let deny = (*input).io_open.expect("secondary IO is forbidden");
+            assert!(std::ptr::fn_addr_eq(
+                deny,
+                deny_secondary_open as unsafe extern "C" fn(_, _, _, _, _) -> _
+            ));
+            let mut context = ptr::null_mut();
+            assert!(deny(input, &mut context, c"unused".as_ptr(), 0, ptr::null_mut()) < 0);
+            assert!(context.is_null());
+        }
+        let bounds = decoder.local_bounds.unwrap();
+        assert!(bounds.check(65, 1).is_err());
+        assert!(bounds.check(1, 33).is_err());
+        assert!(bounds.check(0, 1).is_err());
+        assert!(decoder.next_envelope().unwrap().is_some());
+        assert!(decoder.next_envelope().unwrap().is_none());
+        drop(decoder);
+        std::fs::remove_file(path).unwrap();
+    }
 
     #[test]
     fn preserves_native_float_sample_bytes() {

@@ -10,7 +10,14 @@ pub struct FrameRate {
 }
 
 impl FrameRate {
-    /// Creates a frame rate represented as `numerator / denominator` frames per second.
+    /// Creates a rate of `numerator / denominator` frames per second.
+    ///
+    /// Both components must be in `1..=i32::MAX` before any reduction.
+    /// For example, pass `24000` and `1001` to preserve that exact rate.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::InvalidArgument`] if either component is outside this range.
     pub fn new(numerator: u32, denominator: u32) -> Result<Self> {
         if numerator == 0
             || denominator == 0
@@ -25,6 +32,21 @@ impl FrameRate {
             numerator,
             denominator,
         })
+    }
+
+    /// Returns the equivalent frame rate in lowest terms.
+    ///
+    /// The original numerator and denominator remain available on the supplied rate.
+    #[must_use]
+    pub fn reduced(self) -> Self {
+        let (mut a, mut b) = (self.numerator, self.denominator);
+        while b != 0 {
+            (a, b) = (b, a % b);
+        }
+        Self {
+            numerator: self.numerator / a,
+            denominator: self.denominator / a,
+        }
     }
 
     /// Returns the frame-rate numerator.

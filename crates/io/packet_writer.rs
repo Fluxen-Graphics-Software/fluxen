@@ -28,12 +28,51 @@ pub struct VideoPacketWriter {
 
 struct TimedMatroska {
     nominal_frame_rate: Rational,
+    require_contiguous: bool,
     last_end: Option<i64>,
     pending_durations: HashMap<i64, i64>,
 }
 
 const MAX_PENDING_TIMED_PACKETS: usize = 64;
 const MAX_TIMED_TICK: i64 = 1 << 42;
+
+impl FrameRate {
+    fn validate_timed_ffv1(self) -> Result<()> {
+        if u64::from(self.numerator()) > u64::from(self.denominator()) * 1000 {
+            return Err(Error::InvalidArgument(
+                "timed FFV1 nominal frame rate exceeds 1000 fps".into(),
+            ));
+        }
+        Ok(())
+    }
+
+    /// Returns the start and exclusive end in seconds for a constant-rate FFV1 frame.
+    ///
+    /// Index zero starts at zero seconds. Each boundary is rounded independently
+    /// to the nearest millisecond, with ties rounded up. Adjacent intervals share
+    /// the same boundary. Use the start in the envelope and supply the end to
+    /// [`VideoPacketWriter::write_envelope_with_end`].
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::InvalidArgument`] for rates above 1000 fps or intervals
+    /// whose rounded end exceeds 2^42 milliseconds.
+    pub fn timed_ffv1_interval(self, index: u64) -> Result<(f64, f64)> {
+        self.validate_timed_ffv1()?;
+        let numerator = u128::from(self.numerator());
+        let period_ms = u128::from(self.denominator()) * 1000;
+        // Widen before taking the successor or multiplying by the period.
+        let boundary = |ordinal: u128| (ordinal * period_ms + numerator / 2) / numerator;
+        let index = u128::from(index);
+        let end = boundary(index + 1);
+        if end > MAX_TIMED_TICK as u128 {
+            return Err(Error::InvalidArgument(
+                "timed FFV1 interval end exceeds the supported millisecond range".into(),
+            ));
+        }
+        Ok((boundary(index) as f64 / 1000.0, end as f64 / 1000.0))
+    }
+}
 
 impl VideoPacketWriter {
     /// Creates a lazy packet writer. The codec and output stream are opened on the first frame.
@@ -57,9 +96,17 @@ impl VideoPacketWriter {
 
     /// Creates a lazy FFV1 Matroska writer with exact millisecond presentation intervals.
     ///
-    /// The nominal rate supplies container metadata and must have an integral millisecond
-    /// period. It does not control frame cadence. Use
+    /// The nominal rate supplies container metadata and may be fractional, up to 1000 fps.
+    /// Supply each frame boundary on the absolute millisecond clock. Use
     /// [`Self::write_envelope_with_end`] to submit every packed RGBA8 frame.
+    /// For a nonintegral millisecond period, round each absolute boundary once and
+    /// reuse it as the next start. Matroska readers may report a rounded default
+    /// packet duration. Recover intervals from successive starts and the final bound.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error for a destination without a `.mkv` extension, a nominal rate
+    /// above 1000 frames per second, or an unavailable FFmpeg or FFV1 encoder.
     pub fn open_timed_ffv1(
         path: impl Into<PathBuf>,
         nominal_frame_rate: FrameRate,
@@ -74,20 +121,14 @@ impl VideoPacketWriter {
                 "timed FFV1 output requires a Matroska (.mkv) destination".into(),
             ));
         }
+        nominal_frame_rate.validate_timed_ffv1()?;
         let numerator = nominal_frame_rate.numerator();
         let denominator = nominal_frame_rate.denominator();
-        if !(u64::from(denominator) * 1000).is_multiple_of(u64::from(numerator))
-            || numerator > i32::MAX as u32
-            || denominator > i32::MAX as u32
-        {
-            return Err(Error::InvalidArgument(
-                "timed FFV1 output requires a nominal rate with an integral millisecond period"
-                    .into(),
-            ));
-        }
         let mut writer = Self::open(path, VideoCodec::Ffv1, TimeBase::new(1, 1000)?)?;
         writer.timed = Some(TimedMatroska {
             nominal_frame_rate: Rational::new(numerator as i32, denominator as i32),
+            require_contiguous: !(1000 * u64::from(denominator))
+                .is_multiple_of(u64::from(numerator)),
             last_end: None,
             pending_durations: HashMap::new(),
         });
@@ -107,9 +148,17 @@ impl VideoPacketWriter {
 
     /// Writes the half-open presentation interval `[envelope.pts_seconds, end_seconds)`.
     ///
-    /// Both endpoints use the same absolute, nonnegative millisecond clock. Intervals
-    /// must be positive and ordered without overlap. The final interval end defines the
+    /// Both timestamps are absolute seconds on the nonnegative millisecond grid
+    /// (for example, `0.042` for 42 ms). The final interval end defines the
     /// last frame's presentation bound. Complete the stream with [`Self::finish`].
+    ///
+    /// # Errors
+    ///
+    /// Rejects timestamp-only writers, invalid frames, nonfinite or off-grid timestamps,
+    /// timestamps outside 0 through 2^42 ms, nonpositive spans and overlaps. Gaps are
+    /// also invalid when the nominal period has a fractional millisecond part.
+    /// Correct an invalid frame or interval and retry. Startup, encoder or mux failures
+    /// and overflow of the 64 pending packet slots permanently invalidate the writer.
     pub fn write_envelope_with_end(
         &mut self,
         envelope: &FrameEnvelope,
@@ -123,6 +172,12 @@ impl VideoPacketWriter {
         if end <= pts || timed.last_end.is_some_and(|last_end| pts < last_end) {
             return Err(Error::InvalidArgument(
                 "timed FFV1 frame intervals must be positive and must not overlap".into(),
+            ));
+        }
+        if timed.require_contiguous && timed.last_end.is_some_and(|last_end| pts != last_end) {
+            return Err(Error::InvalidArgument(
+                "timed FFV1 frame intervals must be contiguous for fractional millisecond periods"
+                    .into(),
             ));
         }
         if timed.pending_durations.len() >= MAX_PENDING_TIMED_PACKETS {
