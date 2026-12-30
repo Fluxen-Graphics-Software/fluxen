@@ -2,19 +2,18 @@
 
 ## Task contract and risk tier
 
-For T2/T3, isolated worktrees, resumable multi-stage work, or when explicitly requested, the
+For delegation, T2/T3, isolated worktrees, resumable multi-stage work, or when explicitly requested, the
 coordinator creates `.planning/<task-key>/<pipeline>/task.json` from
-`.agents/task-contract.template.json` before delegating work. T0/T1 work may use a concise
-inline or single-file record instead, including when delegated. The coordinator owns any formal
+`.agents/task-contract.template.json` before delegating work. Solo T0/T1 work may use a concise
+inline or single-file record instead. The coordinator owns any formal
 contract; delegated agents return evidence in scoped handoffs, and the coordinator integrates it
 to avoid concurrent edits. The contract is the index for goal,
 non-goals, scope, acceptance criteria, risk flags, required gates, and evidence. It does not replace
 detailed plans, research reports, benchmark logs, visual reports, or role handoffs.
 
 Follow the [agent handoff protocol](skills/agent-handoffs/SKILL.md) for delegated work.
-For lightweight T0/T1 shared-checkout work, a concise result with ownership, evidence and
-remaining risks is enough; formal report, JSON and indexed handoff are for T2/T3, isolated
-worktrees and resumable multi-stage work.
+Record every transfer in the active route, including Fast bug fixes. Keep solo
+T0/T1 shared-checkout work concise when the route permits it.
 
 Use the risk tiers defined in `.agents/agent-workflow.md`; choose the highest applicable tier and
 escalate when scope expands. Tiers scale coordination effort, never correctness: they do not waive
@@ -31,8 +30,8 @@ create a formal task contract only when the formal path above applies.
 Apply the following MotionForge delivery requirements within the selected GSD route. Every
 non-trivial task follows them at the depth selected by its risk
 tier. A task is not complete because the code compiles or because one implementer reports success.
-The coordinator owns handoffs. Keep a formal route evidence trail for T2/T3 or resumable work;
-T1 changes may use a concise inline or single-file record.
+The coordinator owns handoffs. Keep a formal route evidence trail for delegation, T2/T3 or resumable work.
+Solo T1 changes may use a concise inline or single-file record.
 
 ```text
 brief
@@ -70,10 +69,10 @@ The analysis pass may use an economical model. It should produce evidence, code 
 dependency impact, candidate tests, and questions rather than making irreversible architectural
 decisions. Cheap parallel analysis is encouraged when file scopes do not overlap.
 
-T0/T1 tasks may combine analysis, plan and verification in one concise record and may stay
+Where the route allows solo work, T0/T1 tasks may combine analysis, plan and verification in one concise record and may stay
 single-agent. T2/T3 tasks use the full pipeline and every applicable quality gate. If risk flags
-change, update the formal contract and revalidate it. Delegate only when it is useful or the user
-requests it; parallel read-only reviews can share a brief. Keep write scopes disjoint.
+change, update the formal contract and revalidate it. Delegate when required by the route, useful or requested.
+Parallel read-only reviews can share a brief. Keep write scopes disjoint.
 
 For every algorithmic or performance task, the analyst identifies the measured local hotspot,
 workload, baseline, and phase share, then produces a ranked opportunity slate. Reuse evidence in

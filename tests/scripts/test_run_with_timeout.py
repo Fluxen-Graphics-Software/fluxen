@@ -60,6 +60,26 @@ class RunWithTimeoutTests(unittest.TestCase):
             self.assertEqual(result.returncode, 124, result.stderr)
             self.assertFalse(marker.exists(), "timed-out command left its descendant running")
 
+    @unittest.skipUnless(os.name == "posix", "process group cleanup requires POSIX")
+    def test_nested_supervisor_stops_grandchild_before_release(self):
+        for timeout in ("0.3", "6"):
+            with self.subTest(inner_timeout=timeout):
+                self.check_nested_timeout(timeout)
+
+    def check_nested_timeout(self, timeout):
+        with tempfile.TemporaryDirectory() as temp_dir:
+            marker = Path(temp_dir) / "survived"
+            child = ("import pathlib,signal,time; signal.signal(signal.SIGTERM, signal.SIG_IGN); "
+                     f"time.sleep(0.9); pathlib.Path({str(marker)!r}).touch()")
+            inner = [sys.executable, str(RUNNER), "--timeout-seconds", timeout, "--",
+                     sys.executable, "-c", child]
+            parent = f"import subprocess; subprocess.run({inner!r}, timeout=8)"
+            result = self.run_runner("--timeout-seconds", "0.5", "--termination-grace-seconds",
+                                     "0.2", "--", sys.executable, "-c", parent)
+            self.assertEqual(result.returncode, 124, result.stderr)
+            time.sleep(0.7)
+            self.assertFalse(marker.exists())
+
     def test_rejects_non_positive_timeout(self):
         result = self.run_runner("--timeout-seconds", "0", "--", sys.executable, "-c", "pass")
         self.assertEqual(result.returncode, 2)

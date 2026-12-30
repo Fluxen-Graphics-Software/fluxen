@@ -20,3 +20,28 @@ For isolated work, use [worktree](../worktree/SKILL.md).
   established by the task or repository configuration.
 - After a checkout, shelf restore, or history change, verify the working
   revision and inspect affected paths before resuming.
+
+## Local checkpoint and outgoing revisions
+
+Keep checkout, commit, push and merge authorization separate. Do not squash
+or rewrite unrelated history. Use the issue explicitly assigned to this work
+or a single lowercase scope. Follow the [commit format](../../../AGENTS.md#commit-policy).
+Keep the original base and continue outstanding gates after a local checkpoint.
+
+For a requested push verify the actual destination node and each outgoing tip.
+Inspect a clean checkout of the exact reviewed revision. Run
+`TEST_BASE=<destination-node> make test-affected` through the launch owner.
+If the base cannot be established use full applicable [test tiers](../../test-tiers.md).
+Include the [boundary checks](../../boundary-audit.md) for scanned inputs and
+release assets. Record native interaction scenarios separately from automated
+checks. Reuse evidence only for identical source, features and environment.
+
+In a Git-backed checkout verify the hook location and install the
+[IDEF gate](../../../docs/architecture-map.md#outgoing-revisions) with
+`python3 -B scripts/architecture_pre_push.py install`. Preserve the existing
+hook chain. Check each trusted outgoing tip explicitly when using a transport
+that may skip local hooks. Use the bounded runner with
+`python3 -B scripts/architecture_pre_push.py check FULL_NODE`.
+A working-copy correction cannot repair a committed snapshot. Stop on failure,
+resolve the cause and check the new revision. Recheck destination and outgoing
+identity before push and confirm the resulting destination afterwards.

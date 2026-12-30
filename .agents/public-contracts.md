@@ -31,6 +31,11 @@ The following routing is mandatory:
 
 API design rules:
 
+- Start with the smallest realistic caller and keep the common path easy to read.
+  For frame processing, use the [first-frame example](../crates/fluxen/README.md#process-a-frame)
+  as the reference. Callers should supply real pixels once and reuse the session.
+  Keep placeholder buffers and backend setup out of application code. Show the caller
+  benefit of any new entry point and preserve access to explicit controls.
 - Every application-facing type, trait bound, error, and example import must be reachable from
   `fluxen`; implementation crate paths may be re-exported by the facade but must not leak
   into consumer manifests or public signatures.

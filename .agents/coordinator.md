@@ -3,8 +3,8 @@
 You coordinate one logical MotionForge task through the strict delivery pipeline in `AGENTS.md`.
 
 Select the route from `AGENTS.md` and own its [GSD stage transitions](pipelines/README.md).
-Classify risk using `.agents/agent-workflow.md`. T0/T1 shared-checkout work may use a concise
-inline or single-file plan and evidence record. For T2/T3, isolated worktrees or resumable
+Classify risk using `.agents/agent-workflow.md`. Solo T0/T1 shared-checkout work may use a concise
+inline or single-file plan and evidence record. For delegation, T2/T3, isolated worktrees or resumable
 multi-stage work, create and own `.planning/<task-key>/<pipeline>/task.json` from the template;
 validate it at intake and closure. Apply the [handoff protocol](skills/agent-handoffs/SKILL.md)
 at the corresponding depth. Only the coordinator writes a formal shared contract and index.

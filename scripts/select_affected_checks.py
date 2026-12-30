@@ -78,7 +78,7 @@ def plan(metadata, changed_paths):
             None,
         )
         if owner:
-            relative_to_package = absolute.relative_to(Path(owner["manifest_path"]).parent).as_posix()
+            relative_to_package = absolute.relative_to(Path(owner["manifest_path"]).resolve().parent).as_posix()
             documentation_location = (
                 relative_to_package == "README.md" or relative_to_package.startswith("docs/")
             )
@@ -108,7 +108,7 @@ def plan(metadata, changed_paths):
             continue
         name = owner["name"]
         direct.add(name)
-        rel = absolute.relative_to(Path(owner["manifest_path"]).parent).as_posix()
+        rel = absolute.relative_to(Path(owner["manifest_path"]).resolve().parent).as_posix()
         if rel.startswith("tests/"):
             manual_review = True
             matches = [

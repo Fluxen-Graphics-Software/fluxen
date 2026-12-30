@@ -28,8 +28,8 @@ for tolerances and device evidence.
 
 ## Batch and reuse
 
-For shared work, use the [check queue](QUEUE.md) to submit requests without waiting for
-Cargo or GPU resources. The coordinator batches compatible checks and distributes results.
+For shared work use the [session launcher](../../coordination.md#launching-checks) for standard recipes
+and the [explicit queue](QUEUE.md) for other bounded commands. The coordinator batches compatible checks and distributes results.
 
 Wait until the coherent change wave is integrated, then select one minimal test batch for each
 distinct risk. Do not run formatting, examples, screenshots or visual checks after each small edit.
@@ -61,9 +61,8 @@ tests and examples for those paths. Identify plausible regressions and distingui
 facts; choose the smallest checks that can detect them, and expand when impact is uncertain.
 
 The impact selector can supplement that analysis with direct Cargo packages and potential reverse
-dependencies. It is not a semantic analyzer, does not inspect the change's logic, and does not use a
-Buck graph. It may miss affected tests and overestimate package impact. Never treat its output as a
-closed list: add tests based on code reasoning even if omitted, and omit returned candidates only
+dependencies. It cannot infer semantic impact. It may miss affected tests and overestimate package impact.
+Treat the output as a starting point. Add tests based on code reasoning even if omitted, and omit returned candidates only
 when their behavior is demonstrably unaffected. If the selector is unavailable, use repository
 search and Cargo metadata; do not block or assume no impact. Record a concise reason for the selected
 checks and material exclusions, not a report for every unaffected file.
@@ -89,3 +88,16 @@ not runtime tests. For Cargo manifests, workspace configuration, build scripts, 
 shared shaders or native code, inspect feature/target boundaries and expand coverage as needed.
 The selector cannot discover all dynamic, generated, fixture or GPU/IO/visual dependencies and
 never replaces independent oracles, required-resource checks, or explicit release gates.
+
+## Selecting integrated gates
+
+Preview [affected tests and timing tiers](../../test-tiers.md) with
+`make test-plan`. Supply the actual `TEST_BASE` for outgoing revisions.
+Inspect commands, changed paths and [IDEF callers](../../../docs/architecture-map.md)
+before execution. Use [test recovery](../../test-revival.md) for missing suites.
+Run `make ci-wiring` for recipe or role changes and `make architecture-check`
+for map changes. Use the [boundary audit](../../boundary-audit.md) for package
+and identity checks. Run `make review-lint` before independent source review.
+For paired scientific measurements use [artifact replay](../../pipelines/optimization/replay.md).
+Keep all applicable visual and numerical gates in the plan even when a package
+selector misses their inputs.

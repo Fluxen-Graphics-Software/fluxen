@@ -17,9 +17,12 @@ concrete GPU backend. Effects must not submit GPU work independently of the exec
 
 ## Select a GSD pipeline
 
-Choose by the requested outcome. T0/T1 can use a concise inline analysis and plan; do not
-create a planning directory or dispatch agents solely to satisfy a process. For T2/T3 or
-resumable work, read the selected route and [common GSD stages](.agents/pipelines/README.md).
+Read the selected workflow and its local coordinator before research.
+Choose by outcome, independently of a ticket number. Use the current checkout
+unless the user selects isolation. Apply the [common stages](.agents/pipelines/README.md)
+and [session coordination](.agents/coordination.md). Choose Fast, Standard or Deep
+at intake. Keep low-risk solo T0/T1 work concise. Never waive a route's required
+independence, regression or evidence because the task is small.
 
 | Outcome | Route |
 | --- | --- |
@@ -28,9 +31,47 @@ resumable work, read the selected route and [common GSD stages](.agents/pipeline
 | Add or intentionally change behavior | [Feature](.agents/pipelines/feature/workflow.md) |
 | Investigate, document, maintain, or refactor while preserving behavior | [General](.agents/pipelines/general/workflow.md) |
 
-For mixed work, address independently testable outcomes in dependency order. Use bug fix for
-changes needed to restore an existing contract. Record T2/T3 or resumable route evidence in
+Keep the primary outcome through completion. Fix failures introduced by a
+feature within that feature. Investigate uncertain origins first. Route a
+pre-existing prerequisite defect through bugfix and resume the feature after
+verification. Split other independent outcomes in dependency order. Record
+the evidence, reason and dependency for each transition. Keep unrelated
+defects separate. Continue authorized work while resolving scope questions.
+
+The running root owns one route at a time, dispatch, integration and reporting.
+Read the active `roles/coordinator.md` and `models.json` in that route.
+Dispatch required independent roles automatically when the host permits.
+Delegates follow the local role with the assigned Fluxen specialist contract.
+They never reroute, spawn agents, advance stages or publish changes. For every
+transfer use a Markdown report and `handoff.json`. The root validates and indexes
+it before dependent work. Keep route records under
 `.planning/<task-key>/<pipeline>/` in the original checkout.
+
+Each independent session coordinator uses `python3 -B scripts/agent_coord.py sync TASK`
+at intake, resume, before editing or launching and at handoff. Claim exact paths,
+inspect conflicts and use one local launch owner across checkouts. Follow the
+[check procedure](.agents/coordination.md#launching-checks). At closeout review
+the integrated diff and status, refresh affected architecture and numerical
+records, report verified results and limitations, then finish the session.
+
+## IDEF architecture map
+
+At planning time use the most specific lookup in the [IDEF index](idef/index.json).
+Follow the relevant systems, processes, contracts and their callers. Confirm the
+actual boundary in source and tests. During work record changes in ownership,
+inputs, outputs, ordering and failures with source and test paths in handoffs.
+At [closeout](docs/architecture-map.md#closeout) reconcile those notes with the
+integrated diff. Update affected records, add newly discovered durable boundaries
+and check their callers. Leave unrelated records alone. Run `make architecture-check`
+for map or mapped contract changes. Use the [outgoing revision gate](docs/architecture-map.md#outgoing-revisions)
+before pushing.
+
+Use the [environment guide](AI-ENVIRONMENT.md) to check host capabilities.
+Select [test tiers](.agents/test-tiers.md) by impact. Use the
+[test recovery registry](.agents/test-revival.md) for multi-module test restoration,
+the [boundary audit](.agents/boundary-audit.md) for dependencies and product identity,
+and [paired replay](.agents/pipelines/optimization/replay.md) for scientific measurement regressions.
+Run `make ci-wiring` after changing the launcher recipes, roles or skill links.
 
 ## Repository skills
 
@@ -44,6 +85,16 @@ changes needed to restore an existing contract. Record T2/T3 or resumable route 
 | [Implementation review](.agents/skills/implementation-review/SKILL.md) | For independent post-change review |
 | [Issue evidence](.agents/skills/issue-evidence/SKILL.md) | When reproducing a defect from an issue, QA report, or CI output |
 | [Interactive validation](.agents/skills/interactive-validation/SKILL.md) | When verifying or diagnosing CLI, TUI, or preview interactions |
+| [Rust policy](.agents/skills/rust-policy/SKILL.md) | Rust, shader, ABI, platform, packaging and public documentation changes |
+| [External services](.agents/skills/external-services/SKILL.md) | Authenticated issue, CI, service or account evidence |
+| [Visual oracle](.agents/skills/motionforge-visual-oracle/SKILL.md) | After semantic checks for every affected visual effect |
+| [Branding policy](.agents/skills/branding-policy/SKILL.md) | Product identity, package metadata and distribution assets |
+| [Build system](.agents/skills/build-system/SKILL.md) | Cargo, Make, platform builds, Nix and packaging |
+| [Code safety](.agents/skills/code-safety/SKILL.md) | Resource ownership, threading, persistence, logging and failure handling |
+| [Python compatibility](.agents/skills/python-compatibility/SKILL.md) | Python tools, serialized plans, evidence and migration |
+| [Fluxen launch](.agents/skills/fluxen-launch/SKILL.md) | Launching the local CLI, TUI or preview |
+| [macOS UI troubleshooting](.agents/skills/macos-ui-troubleshoot/SKILL.md) | Native automation, window, focus or permissions failures |
+| [Rust documentation](.agents/skills/rust-docs/SKILL.md) | Writing or reviewing Rust and Markdown documentation |
 
 ## Documentation ownership
 
@@ -70,6 +121,48 @@ surfaces such as `fluxen::graph` and `fluxen::wgpu`. Moving an implementation to
 different internal crate must not require changing application imports. Add or update a public
 facade test when exposing a new application-facing capability. Do not add direct internal-crate
 dependencies to consumers to avoid a re-export.
+
+## Mandatory Fluxen Studio boundary
+
+Every computational capability of Fluxen Studio belongs in the library and
+must be independently usable through the public `fluxen` crate. This covers
+all CPU and GPU implementations, shaders, media processing, image and color
+operations, compositing, tracking, camera solving, 3D geometry, projection,
+depth, rendering, animation evaluation and temporal sampling. The rule applies
+to every node, tool, preview, export, CLI path, extension and fallback.
+
+Before Studio implementation, identify the public contract and a standalone
+consumer test. If the contract is missing, implement and verify it here first.
+Provide the public symbol, feature set, tested source identity and evidence to
+the Studio coordinator. No private crate dependency, duplicated implementation,
+temporary app fallback or generic shader wrapper around Studio-owned math
+qualifies. Test-only independent references are allowed.
+
+Studio owns editing, project persistence, graph authoring, node bindings,
+interaction, scheduling, presentation and host policy. Keep these outside
+the library. Migrate every existing Studio-only computation to the facade,
+verify downstream parity and remove the duplicate before extending it.
+Integration, acceptance and release require matching library and Studio
+evidence for every capability. This rule overrides earlier assignments.
+
+### Required compute parity check
+
+For every new, changed or migrated computation, keep a reproducible fixture
+that runs both a standalone public `fluxen` call and the actual Studio binding
+on the same inputs. Match parameters, defaults, units, channel and color
+conventions, frame times, execution features and source revisions. Exercise
+each applicable path, including Viewer, Write and headless execution. Compare
+at the same processing stage, before display mapping or file quantization,
+and check any explicit conversion separately.
+
+Assert matching values, metadata, temporal behavior and failure semantics.
+Compare discrete results exactly. Justify any floating-point tolerance per
+operation in Fluxen's numerical validation register. Retain an independent
+reference for numerical correctness. Record the public symbol, Studio call
+site, fixture, commands and results in the handoff. A missing library path,
+an untested binding, a Studio-only implementation or an unexplained mismatch
+blocks integration, acceptance and release. Fix shared behavior in Fluxen
+and adapter errors in Studio, then rerun the affected parity checks.
 
 ## Test-first quality gate
 
@@ -235,5 +328,5 @@ re-exports are a pre-1.0 compatibility layer. Examples and CLI code must depend 
   [public and visual contracts](.agents/public-contracts.md).
 - For T2/T3, architecture, cross-crate, security, GPU, IO, numerical, temporal,
   performance or release work, read the [detailed delivery policy](.agents/delivery-policy.md).
-- For T0/T1, use the selection matrix above and a concise inline record. Use the detailed
+- For solo T0/T1, use the selection matrix above and a concise inline record. Use the detailed
   policy only for the relevant risks. User instructions always take precedence.

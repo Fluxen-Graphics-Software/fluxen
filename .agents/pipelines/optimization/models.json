@@ -1,0 +1,12 @@
+{
+  "coordinator": "judgment",
+  "scout": "scout",
+  "deep-analyst": "critical",
+  "reviewer": "judgment",
+  "implementer": "engineering",
+  "profiler": "engineering",
+  "macos-ui-profiler": "engineering",
+  "validator": "engineering",
+  "segmentation-visual-validator": "visual",
+  "visual-validator": "visual"
+}

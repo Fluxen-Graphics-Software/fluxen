@@ -5,14 +5,11 @@ description: Record, accept, and resume delegated MotionForge work through role 
 
 # Agent handoffs
 
-For T0/T1 work in a shared checkout, a concise message or single task record is enough:
-state ownership, findings or changes, source state, checks and unresolved risks. The coordinator
-reviews it; no per-role JSON, index, model record or planning directory is required. Batch
-independent read-only findings when useful. This applies unless the user requests formal records.
-
-Use the formal protocol below for T2/T3, isolated worktrees, resumable multi-stage work or an
-explicit request. It covers role transfers, retries and resumed work. Applicable quality gates
-remain based on the actual change.
+Every transfer, including read-only review, skill missions, retries and resume,
+uses a report, manifest and index. Inline work without transfers keeps its normal
+stage records. Before dispatch use [agent models](../agent-models/SKILL.md).
+The root records effective settings in MODELS.md. Keep stable work IDs and
+a single task_id matching task.json. Use distinct route IDs for mixed work.
 
 ## Assign
 
@@ -62,7 +59,7 @@ decisions and checks task gates before advancing.
       "status": "answered",
       "decision": null,
       "decisionFile": null,
-      "evidence": ["handoffs/analyst/w01/r01/REPORT.md"]
+      "evidence": ["handoffs/investigator/w01/r01/REPORT.md"]
     }
   ]
 }
@@ -73,12 +70,35 @@ report and JSON in the response so the coordinator can save both verbatim. Prese
 tool-native outputs and capture their actual results when the tool has its own output protocol.
 Submit corrections in a new round and preserve previous submissions.
 
+## Managed checks
+
+For one managed check, the [launcher](../../coordination.md#launching-checks)
+can create a draft with `export HANDLE ROUND_DIRECTORY --id WORK_ID`.
+Inspect the command, log, inputs, skips and status. Complete REPORT.md, attach
+sanitized artifacts and replace `needs-review` with the actual route status.
+Verify task_id, candidate references and decisions. The draft cannot be indexed
+until reviewed. For several checks attach separate receipt files to one report.
+Preserve incomplete evidence and open a fresh round for corrections.
+
+## Follow-up review
+
+Give the reviewer a bounded question, source snapshot, affected files, checks,
+risks and expected decision. For long work report supported decisions and
+blockers at the agreed checkpoint, then continue independent work. On return
+send the verified delta and adjacent code to the same eligible reviewer.
+Reuse unaffected findings only while their base, contracts and dependencies
+match. Reopen review for changed ownership, threading, feature flags, inputs
+or scope. Keep every accepted submission immutable.
+
 ## Accept and resume
 
 1. Compare the submission against the assignment. Verify the source state, work IDs, claims,
    commands, results, and required artifacts. The coordinator owns `task.json` and `INDEX.json`.
    An indexed result records acceptance as evidence. Task gates still require their own results.
-2. Record the submission before dependent work starts. Serialize index writes. Replaying the
+2. Record the submission before dependent work starts. Serialize index writes.
+   For independent submissions repeat `--record` in acceptance order. The
+   helper rechecks history and publishes the entire wave only after every
+   manifest and expectation passes. Replaying the
    same submission is safe, and the last accepted entry for an ID represents its current state.
    Record coordinator transitions with the same format under `handoffs/coordinator/<wave>/<round>/`.
 3. Verify the index both on resume and at closure. Pass repeatable `--expect WORK_ID=STATUS`
@@ -91,7 +111,7 @@ Run from the original checkout and substitute the actual audit and handoff paths
 
 ```sh
 audit=.planning/example/general
-python3 scripts/run_with_timeout.py --timeout-seconds 60 -- python3 scripts/index_handoffs.py "$audit" --record handoffs/analyst/w01/r01/handoff.json
+python3 scripts/run_with_timeout.py --timeout-seconds 60 -- python3 scripts/index_handoffs.py "$audit" --record handoffs/investigator/w01/r01/handoff.json
 python3 scripts/run_with_timeout.py --timeout-seconds 60 -- python3 scripts/index_handoffs.py "$audit" --expect w01-analysis=answered
 make workflow-contract-check CONTRACT="$audit/task.json" COMMAND_TIMEOUT_SECONDS=60
 ```

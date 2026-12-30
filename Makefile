@@ -12,8 +12,49 @@ BOUNDED_COMMAND = $(PYTHON) scripts/run_with_timeout.py --timeout-seconds $(COMM
 
 .PHONY: help build release release-cli run test test-gpu-required test-workflow-tools bench bench-shuffle bench-blend-mask-fit bench-graph-parameters bench-exposure bench-scientific-distance bench-object-marker bench-object-marker-stages bench-panorama-scaling examples-quality check-external-consumer workflow-contract-check fmt fmt-check lint doc clean ci
 
+.PHONY: architecture-check boundary-check review-lint ci-wiring test-plan test-affected test-fast test-full test-inventory test-budget test-timings test-probe test-ci
+
+architecture-check: ## Validate IDEF records, source anchors and scoped contract checks
+	$(BOUNDED_COMMAND) $(PYTHON) -B scripts/architecture_map.py
+
+boundary-check: ## Check dependency boundaries and the identity baseline
+	$(BOUNDED_COMMAND) $(PYTHON) -B scripts/boundary_audit.py --check
+
+review-lint: ## Screen changed Rust and shader files or specify REVIEW_FILES
+	$(BOUNDED_COMMAND) $(PYTHON) -B scripts/review_lint.py $(REVIEW_FLAGS) $(if $(REVIEW_FILES),$(REVIEW_FILES),$(if $(filter --files-from=-,$(REVIEW_FLAGS)),,--working-copy))
+
+ci-wiring: ## Verify the sequential CI recipe and agent entry points
+	$(BOUNDED_COMMAND) $(PYTHON) -B scripts/ci_check.py
+
+test-plan: ## Show affected checks without running them
+	$(BOUNDED_COMMAND) $(PYTHON) -B scripts/test_plan.py
+
+test-affected: ## Execute the affected plan, optionally against TEST_BASE
+	$(BOUNDED_COMMAND) $(PYTHON) -B scripts/test_plan.py --run
+
+test-fast: ## Run the fast development tier
+	$(BOUNDED_COMMAND) $(PYTHON) -B scripts/test_plan.py --run --fast
+
+test-full: ## Run the full test plan
+	$(BOUNDED_COMMAND) $(PYTHON) -B scripts/test_plan.py --run --full
+
+test-inventory: ## List test ownership and coverage
+	$(BOUNDED_COMMAND) $(PYTHON) -B scripts/test_inventory.py
+
+test-budget: ## Measure prebuilt tests with TEST_RUNS and TEST_SECONDS
+	$(BOUNDED_COMMAND) $(PYTHON) -B scripts/test_budget.py
+
+test-timings: ## Show retained test timings
+	$(BOUNDED_COMMAND) $(PYTHON) -B scripts/test_budget.py --timings
+
+test-probe: ## Diagnose the last failed tests
+	$(BOUNDED_COMMAND) $(PYTHON) -B scripts/test_budget.py --last-failures
+
+test-ci: ## Execute the serialized CI gates
+	$(MAKE) ci
+
 help: ## Show this help
-	@grep -hE '^[a-z-]+:.*?## ' $(MAKEFILE_LIST) | awk -F':.*?## ' '{printf "  \033[36m%-12s\033[0m %s\n", $$1, $$2}'
+	@rg --no-filename '^[a-z-]+:.*?## ' $(MAKEFILE_LIST) | awk -F':.*?## ' '{printf "  \033[36m%-12s\033[0m %s\n", $$1, $$2}'
 
 build: ## Build the whole workspace in debug mode
 	$(BOUNDED_COMMAND) $(CARGO) build --workspace --all-targets
@@ -30,13 +71,13 @@ run: ## Run the CLI (make run ARGS="input.mp4 -o out.mp4")
 	$(BOUNDED_COMMAND) $(CARGO) run -p fluxen-cli -- $(ARGS)
 
 test: ## Run workspace tests; executable examples are verified by examples-quality
-	$(PYTHON) scripts/run_with_timeout.py --timeout-seconds $(TEST_TIMEOUT_SECONDS) -- $(CARGO) test --workspace --all-targets --exclude fluxen-examples
+	$(PYTHON) scripts/run_with_timeout.py --timeout-seconds $(TEST_TIMEOUT_SECONDS) -- $(CARGO) test --workspace --all-targets --exclude fluxen-examples -- --show-output
 
 test-gpu-required: ## Run wgpu and facade tests with an adapter required
-	MOTIONFORGE_REQUIRE_GPU=1 $(PYTHON) scripts/run_with_timeout.py --timeout-seconds $(TEST_TIMEOUT_SECONDS) -- $(CARGO) test -p fluxen-wgpu -p fluxen --all-targets -- --test-threads=1
+	MOTIONFORGE_REQUIRE_GPU=1 $(PYTHON) scripts/run_with_timeout.py --timeout-seconds $(TEST_TIMEOUT_SECONDS) -- $(PYTHON) -B scripts/test_diagnostics.py --require-complete $(CARGO) test -p fluxen-wgpu -p fluxen --all-targets -- --test-threads=1 --show-output
 
 test-workflow-tools: ## Run bounded workflow helper tests
-	$(BOUNDED_COMMAND) $(PYTHON) -m unittest discover -s tests/scripts -p 'test_*.py'
+	$(BOUNDED_COMMAND) $(PYTHON) -B -m unittest discover -s tests/scripts -p 'test_*.py'
 
 bench: ## Run the reproducible wgpu processing benchmark
 	$(BOUNDED_COMMAND) $(CARGO) run -p fluxen-benchmarks --release
@@ -111,6 +152,9 @@ clean: ## Remove build artifacts
 	$(BOUNDED_COMMAND) $(CARGO) clean
 
 ci: ## Run CI gates sequentially so Cargo and GPU work does not contend
+	$(MAKE) ci-wiring
+	$(MAKE) architecture-check
+	$(MAKE) boundary-check
 	$(MAKE) fmt-check
 	$(MAKE) lint
 	$(MAKE) test

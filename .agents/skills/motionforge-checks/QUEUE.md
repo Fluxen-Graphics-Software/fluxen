@@ -1,6 +1,6 @@
 # Shared check queue
 
-Use [check_queue.py](../../../scripts/check_queue.py) from the original POSIX checkout for a wave of related work. Cargo, GPU, examples and any other queued checks share one dispatcher lock. Only the coordinator dispatches. Direct commands outside this queue cannot see the lock.
+Use [check_queue.py](../../../scripts/check_queue.py) from the original POSIX checkout for a wave of related work. Cargo, GPU, examples and any other queued checks share the [session launcher](../../coordination.md#launching-checks) lock across local checkouts. Only the coordinator dispatches. Direct commands outside this queue cannot see the lock.
 
 ## Prepare and submit
 

@@ -1,14 +1,38 @@
 # GSD stages
 
-Select a route from [AGENTS.md](../../AGENTS.md). Use the current checkout by default.
-For T0/T1 shared-checkout work, a concise inline or single-file record may cover outcome,
-scope, findings, plan, ownership and checks. Do not require a formal contract, separate
-stage files, independent reviewer, or indexed handoffs solely because work was delegated.
-The coordinator reviews results and keeps source state and check evidence clear.
+Select the [route](../../AGENTS.md#select-a-gsd-pipeline), read its workflow,
+local coordinator and [session procedure](../coordination.md). Use a concise
+inline plan or WORK.md for bounded solo T0/T1 work. Formal work includes
+T2/T3, every delegation, isolated or resumable work and explicit requests.
+Read the [shared coordinator contract](../coordinator.md), [delivery policy](../delivery-policy.md)
+and [worktree skill](../skills/worktree/SKILL.md) for isolation.
 
-For T2/T3, isolated worktrees, resumable multi-stage work, or an explicit request, use
-the formal stages below. Read the [coordinator role](../coordinator.md) and selected route;
-when using an isolated checkout, follow [Worktree](../skills/worktree/SKILL.md).
+## Dispatch
+
+Resolve only roles in the active route's `roles/` directory using its `models.json`.
+Supply the role file, scope, source state, exact input and output paths, acceptance IDs,
+ownership, required evidence and accepted prerequisite states. Use disjoint writes.
+Delegates do not spawn agents or choose a route. The root integrates decisions.
+Shared Fluxen instructions supplement the local assignment. Include the relevant ones.
+
+| Responsibility | Shared instructions |
+| --- | --- |
+| Investigation and plan challenge | [Analyst](../analyst.md), [challenger](../challenger.md), [architect](../architect.md) |
+| Regression and fixture design | [Test implementer](../test-implementer.md) |
+| Implementation by ownership | [Core](../core-implementer.md), [algorithms](../algorithm-implementer.md), [effects](../effects-implementer.md), [GPU](../wgpu-implementer.md), [IO and CLI](../io-cli-implementer.md) |
+| Performance and scientific work | [Research](../performance-researcher.md), [literature](../scientific-paper-search.md), [profiler](../profiler.md) |
+| Review and validation | [Review](../skills/implementation-review/SKILL.md), [verifier](../verifier.md), [visual oracle](../skills/motionforge-visual-oracle/SKILL.md) |
+
+Keep test ownership separate where required. Assign plan challenge and
+architecture decisions under the matching investigation or review role.
+For T2/T3 keep independent plan and final review, plus all applicable
+[Fluxen gates](../agent-workflow.md). Combine compatible read-only missions.
+At intake, use the [IDEF index](../../idef/index.json) and trace affected contracts through [architecture](../../docs/architecture.md)
+and the [numerical register](../../docs/numerical-validation.md). At closeout
+follow the [map update procedure](../../docs/architecture-map.md#closeout).
+Include contract and caller changes with source and test paths in handoffs.
+
+## Stage records
 
 Use `.planning/<task-key>/<pipeline>/` in the original checkout. Use the
 ticket ID or a stable kebab-case label for the task key. The coordinator owns

@@ -25,7 +25,7 @@ class CheckQueueTests(unittest.TestCase):
 
     def cli(self, *args, expected=0):
         result = subprocess.run(
-            [sys.executable, "scripts/check_queue.py", *args], cwd=self.root, timeout=8,
+            [sys.executable, "scripts/check_queue.py", *args], cwd=self.root, env=dict(os.environ, HOME=str(self.root)), timeout=8,
             capture_output=True, text=True,
         )
         self.assertEqual(result.returncode, expected, result.stderr)
@@ -88,7 +88,7 @@ time.sleep(10)
         second = self.job("second")
         self.cli("submit", "--subscriber", "a", *first)
         with subprocess.Popen([sys.executable, "scripts/check_queue.py", "run", *first],
-                              cwd=self.root, stdout=subprocess.PIPE, text=True) as worker:
+                              cwd=self.root, env=dict(os.environ, HOME=str(self.root)), stdout=subprocess.PIPE, text=True) as worker:
             try:
                 self.wait_for_marker("ready")
                 self.cli("submit", "--subscriber", "b", *first)
@@ -115,7 +115,7 @@ while not pathlib.Path("release").exists():
         for request in (job, successor):
             self.cli("submit", "--subscriber", "a", *request)
         with subprocess.Popen([sys.executable, "scripts/check_queue.py", "run", *job],
-                              cwd=self.root, stdout=subprocess.PIPE) as worker:
+                              cwd=self.root, env=dict(os.environ, HOME=str(self.root)), stdout=subprocess.PIPE) as worker:
             try:
                 self.wait_for_marker("ready")
             finally:
@@ -129,7 +129,7 @@ while not pathlib.Path("release").exists():
         while time.monotonic() < deadline:
             result = subprocess.run(
                 [sys.executable, "scripts/check_queue.py", "run", *successor],
-                cwd=self.root, timeout=5, capture_output=True,
+                cwd=self.root, env=dict(os.environ, HOME=str(self.root)), timeout=5, capture_output=True,
             )
             if result.returncode != 75:
                 break

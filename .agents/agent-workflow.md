@@ -68,10 +68,10 @@ verifier treats a missing or stale applicable row as a handoff blocker.
 
 ### Task contract and risk tier
 
-For T2/T3, isolated worktrees, resumable multi-stage work or explicit request, the coordinator
+For delegated work, T2/T3, isolated worktrees, resumable multi-stage work or explicit request, the coordinator
 creates `.planning/<task-key>/<pipeline>/task.json` from `.agents/task-contract.template.json`,
 owns its integration, and validates it with `make workflow-contract-check CONTRACT=<path>`.
-T0/T1 shared-checkout work may use one concise inline or local record instead. Delegated agents
+Solo T0/T1 shared-checkout work may use one concise inline or local record instead. Delegated agents
 do not edit a shared formal contract. Specialized evidence remains separate when needed.
 
 Use the highest applicable tier: T0 for documentation/maintenance without behavior change; T1 for
@@ -253,9 +253,8 @@ nodes for descriptors, errors, decoders, or other support types that do not perf
 
 ## Evidence protocol
 
-For delegated work use the [agent handoff protocol](skills/agent-handoffs/SKILL.md). T0/T1
-shared-checkout handoffs may be concise messages or one task record; formal work uses a Markdown
-report, JSON manifest and index. Keep ownership and evidence explicit in both cases.
+For every transfer use the [agent handoff protocol](skills/agent-handoffs/SKILL.md).
+Keep a Markdown report, JSON manifest and coordinator-owned index.
 
 An agent handoff must include:
 

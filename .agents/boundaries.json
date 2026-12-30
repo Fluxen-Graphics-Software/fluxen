@@ -1,0 +1,46 @@
+{
+  "executables": [
+    "mforge",
+    "mforge-png"
+  ],
+  "limits": {
+    "edges": 30,
+    "legacy:fluxen": 337,
+    "legacy:fluxen-algorithms": 238,
+    "legacy:fluxen-benchmarks": 246,
+    "legacy:fluxen-cli": 241,
+    "legacy:fluxen-core": 1,
+    "legacy:fluxen-examples": 9,
+    "legacy:fluxen-exr-sys": 2,
+    "legacy:fluxen-fx": 53,
+    "legacy:fluxen-gpu": 58,
+    "legacy:fluxen-io": 45,
+    "legacy:fluxen-metal": 11,
+    "legacy:fluxen-metal-sys": 1,
+    "legacy:fluxen-onnx": 47,
+    "legacy:fluxen-science": 0,
+    "legacy:fluxen-wgpu": 70,
+    "logo_bytes": 432383,
+    "max_cost": 48,
+    "max_depth": 5
+  },
+  "packages": {
+    "fluxen": "facade",
+    "fluxen-algorithms": "neutral",
+    "fluxen-benchmarks": "application",
+    "fluxen-cli": "application",
+    "fluxen-core": "neutral",
+    "fluxen-examples": "application",
+    "fluxen-exr-sys": "adapter",
+    "fluxen-fx": "neutral",
+    "fluxen-gpu": "neutral",
+    "fluxen-io": "adapter",
+    "fluxen-metal": "backend",
+    "fluxen-metal-sys": "backend",
+    "fluxen-onnx": "adapter",
+    "fluxen-science": "neutral",
+    "fluxen-wgpu": "backend"
+  },
+  "repository": "https://github.com/Fluxen-Graphics-Software/fluxen",
+  "version": 1
+}

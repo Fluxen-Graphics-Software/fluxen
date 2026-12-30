@@ -74,6 +74,24 @@ class HandoffIndexTests(unittest.TestCase):
                 self.assertIn(".planning/<task-key>/<pipeline>", result.stderr)
                 self.assertFalse(self.index.exists())
 
+    def test_accepts_a_wave_in_order_or_publishes_nothing(self):
+        first = self.submit(status="answered", role="investigator")
+        second = self.submit(status="reviewed", role="independent-reviewer")
+        wrong = self.submit(status="verified", task_id="other", role="validator")
+        failed = self.run_index("--record", wrong, "--record", first)
+        self.assertEqual(failed.returncode, 1, failed.stderr)
+        self.assertFalse(self.index.exists())
+        accepted = self.run_index("--record", first, "--record", second, "--record", first,
+                                  "--expect", "w01-analysis=reviewed")
+        self.assertEqual(accepted.returncode, 0, accepted.stderr)
+        entries = json.loads(self.index.read_text())["entries"]
+        self.assertEqual([item["handoff"] for item in entries], [first, second])
+        before = self.index.read_bytes()
+        last = self.submit(status="verified", role="coordinator")
+        failed = self.run_index("--record", last, "--record", wrong)
+        self.assertEqual(failed.returncode, 1, failed.stderr)
+        self.assertEqual(self.index.read_bytes(), before)
+
     def test_records_retry_in_order_and_replay_is_idempotent(self):
         first = self.submit(status="blocked")
         self.accept(first)

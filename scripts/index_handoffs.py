@@ -155,7 +155,7 @@ def check_latest_statuses(entries, expectations, pipeline):
 
 
 def verify(audit, record=None, expectations=()):
-    """Revalidate accepted manifests and optionally append a submission atomically."""
+    """Revalidate history and append a submission or an ordered wave atomically."""
     root = Path(audit).absolute()
     require(root.parent.parent.name == ".planning" and root.name in PIPELINE_STATUSES
             and root.resolve() == root and root.is_dir(),
@@ -177,13 +177,14 @@ def verify(audit, record=None, expectations=()):
         for entry in submission_entries(root, task_id, name)
     ]
     require(entries == expected, "Index differs from accepted handoffs")
-    new_submission = record is not None and record not in accepted
-    if new_submission:
-        entries.extend(submission_entries(root, task_id, record))
+    records = [record] if isinstance(record, str) else record or []
+    new_submissions = [name for name in dict.fromkeys(records) if name not in accepted]
+    for name in new_submissions:
+        entries.extend(submission_entries(root, task_id, name))
 
     check_latest_statuses(entries, expectations, root.name)
     require(entries, "No accepted handoffs")
-    if new_submission:
+    if new_submissions:
         replace_index(index, task_id, entries)
     return len(entries)
 
@@ -191,7 +192,7 @@ def verify(audit, record=None, expectations=()):
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("audit", type=Path)
-    parser.add_argument("--record", help="Handoff path relative to the task audit")
+    parser.add_argument("--record", action="append", help="Relative handoff path in acceptance order (repeatable)")
     parser.add_argument("--expect", action="append", default=[], metavar="WORK_ID=STATUS",
                         help="Require a latest accepted work status (repeatable)")
     args = parser.parse_args()

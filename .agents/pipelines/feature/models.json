@@ -1,0 +1,11 @@
+{
+  "coordinator": "judgment",
+  "implementer": "engineering",
+  "validator": "evidence",
+  "macos-ui-profiler": "engineering",
+  "segmentation-visual-validator": "visual",
+  "visual-validator": "visual",
+  "independent-reviewer": "judgment",
+  "investigator": "judgment",
+  "test-implementer": "engineering"
+}
