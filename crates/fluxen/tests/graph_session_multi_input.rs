@@ -742,3 +742,209 @@ fn legacy_single_input_submit_wrapper_uses_stable_internal_input_name() {
     let batch = next_batch(&mut session);
     assert_eq!(batch.descriptor.index, 22);
 }
+
+fn independent_graph() -> (RenderGraph, GraphInputs, fluxen::graph::GraphOutputs) {
+    use fluxen::graph::{ComputePass, GraphOutputs, ShaderId};
+    use fluxen::prelude::PixelFormat;
+
+    let mut graph = RenderGraph::new();
+    let [base, card, matte, depth] = [(1, 1), (2, 1), (1, 2), (3, 1)]
+        .map(|(width, height)| graph.import_texture(desc(width, height)).unwrap());
+    let inputs = GraphInputs::try_new(
+        [
+            ("base", base),
+            ("card", card),
+            ("matte", matte),
+            ("depth", depth),
+        ]
+        .map(|(name, id)| InputBinding::new(name, InputResource::Texture(id)))
+        .into(),
+    )
+    .unwrap();
+    let mut pass = |name: &str, reads, format, source: &str| {
+        let target = graph
+            .create_texture(TextureDesc {
+                format,
+                ..TextureDesc::rgba8_2d(
+                    1,
+                    1,
+                    TextureUsage::STORAGE | TextureUsage::SAMPLED | TextureUsage::COPY_SRC,
+                )
+            })
+            .unwrap();
+        let shader = ShaderId::new(name);
+        graph.register_wgsl(shader.clone(), source).unwrap();
+        graph
+            .add_compute_pass(ComputePass {
+                label: name.into(),
+                shader,
+                reads,
+                writes: vec![target],
+                workgroups: [1, 1, 1],
+                parameters: Vec::new(),
+            })
+            .unwrap();
+        target
+    };
+    let composite = pass(
+        "test.card",
+        vec![base, card],
+        PixelFormat::Rgba8,
+        r#"
+        @group(0) @binding(0) var base: texture_2d<f32>;
+        @group(0) @binding(3) var card: texture_2d<f32>;
+        @group(0) @binding(1) var result: texture_storage_2d<rgba8unorm, write>;
+        @compute @workgroup_size(16, 16, 1)
+        fn main(@builtin(global_invocation_id) id: vec3<u32>) {
+            if any(id.xy >= textureDimensions(result)) { return; }
+            let front = textureLoad(card, vec2<i32>(1, 0), 0);
+            let back = textureLoad(base, vec2<i32>(0), 0);
+            textureStore(result, vec2<i32>(id.xy), vec4<f32>(front.rg, back.b, front.a));
+        }
+    "#,
+    );
+    let scalar = pass(
+        "test.depth",
+        vec![base, card, matte, depth],
+        PixelFormat::R32Float,
+        r#"
+        @group(0) @binding(0) var base: texture_2d<f32>;
+        @group(0) @binding(3) var card: texture_2d<f32>;
+        @group(0) @binding(4) var matte: texture_2d<f32>;
+        @group(0) @binding(5) var depth: texture_2d<f32>;
+        @group(0) @binding(1) var result: texture_storage_2d<r32float, write>;
+        @compute @workgroup_size(16, 16, 1)
+        fn main(@builtin(global_invocation_id) id: vec3<u32>) {
+            if any(id.xy >= textureDimensions(result)) { return; }
+            let visible = textureLoad(base, vec2<i32>(0), 0).b * textureLoad(card, vec2<i32>(1, 0), 0).r;
+            let mask = textureLoad(matte, vec2<i32>(0, 1), 0).a;
+            let z = textureLoad(depth, vec2<i32>(2, 0), 0).g;
+            textureStore(result, vec2<i32>(id.xy), vec4<f32>(visible * mask * z));
+        }
+    "#,
+    );
+    let display = pass(
+        "test.display",
+        vec![scalar],
+        PixelFormat::Rgba8,
+        r#"
+        @group(0) @binding(0) var depth: texture_2d<f32>;
+        @group(0) @binding(1) var result: texture_storage_2d<rgba8unorm, write>;
+        @compute @workgroup_size(16, 16, 1)
+        fn main(@builtin(global_invocation_id) id: vec3<u32>) {
+            if any(id.xy >= textureDimensions(result)) { return; }
+            let z = textureLoad(depth, vec2<i32>(id.xy), 0).r;
+            textureStore(result, vec2<i32>(id.xy), vec4<f32>(z, z, z, 1.0));
+        }
+    "#,
+    );
+    let outputs = GraphOutputs::try_new(vec![
+        OutputBinding::new("card", OutputResource::Texture(composite)),
+        OutputBinding::new("depth", OutputResource::Texture(display)),
+    ])
+    .unwrap();
+    (graph, inputs, outputs)
+}
+
+#[test]
+fn independent_inputs_preserve_default_alignment_and_format_checks() {
+    let (graph, inputs, outputs) = independent_graph();
+    assert!(matches!(
+        GraphSession::new_with_inputs(graph, inputs, "base", outputs, 1),
+        Err(ProcessingSessionError::InputDescriptorMismatch { expected, actual })
+            if expected == desc(1, 1) && actual == desc(2, 1)
+    ));
+    let mut graph = RenderGraph::new();
+    let base = graph.import_texture(desc(1, 1)).unwrap();
+    let scalar = graph
+        .import_texture(TextureDesc {
+            format: fluxen::prelude::PixelFormat::R32Float,
+            ..desc(1, 1)
+        })
+        .unwrap();
+    let inputs = GraphInputs::try_new(vec![
+        InputBinding::new("base", InputResource::Texture(base)),
+        InputBinding::new("scalar", InputResource::Texture(scalar)),
+    ])
+    .unwrap();
+    let outputs = fluxen::graph::GraphOutputs::try_new(vec![OutputBinding::new(
+        "base",
+        OutputResource::Texture(base),
+    )])
+    .unwrap();
+    assert!(matches!(
+        GraphSession::new_with_independent_inputs(graph, inputs, "base", outputs, 1),
+        Err(ProcessingSessionError::InputDescriptorMismatch { .. })
+    ));
+}
+
+#[test]
+fn independent_inputs_validate_before_upload_and_preserve_shader_coordinates() {
+    let (graph, inputs, outputs) = independent_graph();
+    let Some(mut session) = session_or_skip(
+        GraphSession::new_with_independent_inputs(graph, inputs, "base", outputs, 1),
+        "independent input extents",
+    ) else {
+        return;
+    };
+    eprintln!(
+        "Independent input adapter: {:?}",
+        session.adapter_identity()
+    );
+    let descriptor = frame(1, 1, color(ColorSpace::Linear), 9);
+    let inputs = [
+        binding("base", &[0, 0, 255, 255]),
+        binding("card", &[0, 255, 0, 0, 255, 0, 0, 127]),
+        binding("matte", &[0, 0, 0, 0, 0, 0, 0, 255]),
+        binding("depth", &[0, 0, 0, 0, 0, 0, 0, 0, 0, 85, 0, 255]),
+    ];
+    let mut wrong = inputs;
+    wrong.swap(1, 2);
+    assert!(matches!(
+        session.submit_inputs(descriptor, &wrong),
+        Err(ProcessingSessionError::NamedInputMismatch { index: 1, .. })
+    ));
+    let mut short = inputs;
+    short[3].pixels = &[0; 4];
+    assert!(matches!(
+        session.submit_inputs(descriptor, &short),
+        Err(ProcessingSessionError::InputLength {
+            expected: 12,
+            actual: 4
+        })
+    ));
+    let mut wider = inputs;
+    wider[0].pixels = &[0; 8];
+    assert!(matches!(
+        session.submit_inputs(
+            FrameDesc {
+                image: desc(2, 1),
+                ..descriptor
+            },
+            &wider
+        ),
+        Err(ProcessingSessionError::InputDescriptorMismatch { .. })
+    ));
+    assert_eq!(session.pending_len(), 0);
+    session.submit_inputs(descriptor, &inputs).unwrap();
+    let batch = next_batch(&mut session);
+    assert_eq!(batch.descriptor, descriptor);
+    assert_eq!(batch.report.host_input_bytes, ReportValue::Available(32));
+    assert_eq!(batch.outputs.len(), 2);
+    for (output, (name, expected)) in batch
+        .outputs
+        .iter()
+        .zip([("card", [255, 0, 255, 127]), ("depth", [85, 85, 85, 255])])
+    {
+        assert_eq!(output.name, name);
+        let GraphOutputValue::Texture { descriptor, pixels } = &output.value else {
+            panic!("expected texture for {name}");
+        };
+        assert_eq!(descriptor.extent, desc(1, 1).extent);
+        assert_eq!(descriptor.format, fluxen::prelude::PixelFormat::Rgba8);
+        assert_eq!(
+            pixels, &expected,
+            "{name} sampled the wrong input coordinates"
+        );
+    }
+}

@@ -4,8 +4,8 @@ mod support;
 use support::session_or_skip;
 
 use fluxen::graph::{
-    BlurNode, GraphOutputs, KnownPayloadBudget, KnownPayloadBudgetCategory, OutputBinding,
-    OutputResource, SobelNode,
+    BlurNode, GraphError, GraphOutputs, KnownPayloadBudget, KnownPayloadBudgetCategory,
+    OutputBinding, OutputResource, SobelNode, TextureId,
 };
 use fluxen::{
     ColorMetadata, ColorSpace, FrameDesc, GaussianBlur, GraphOutputValue, GraphSession,
@@ -47,7 +47,7 @@ fn pixels(seed: u8) -> Vec<u8> {
         .collect()
 }
 
-fn outputs(name: &str, texture: fluxen::TextureId) -> GraphOutputs {
+fn outputs(name: &str, texture: TextureId) -> GraphOutputs {
     GraphOutputs::try_new(vec![OutputBinding::new(
         name,
         OutputResource::Texture(texture),
@@ -72,6 +72,77 @@ fn assert_pixels(actual: &[u8], expected: &[u8], tolerance: u8, label: &str) {
             "{label} byte {index}: GPU={actual}, CPU={expected}, tolerance={tolerance}"
         );
     }
+}
+
+fn unallocatable_upload(usage: TextureUsage) -> TextureDesc {
+    #[cfg(target_pointer_width = "64")]
+    let image = TextureDesc::rgba8_2d(1 << 31, 1 << 30, usage);
+    #[cfg(target_pointer_width = "32")]
+    let image = TextureDesc::rgba8_2d(1 << 14, 1 << 15, usage);
+    assert_eq!(image.byte_size(), Some(isize::MAX as usize + 1));
+    image
+}
+
+fn selectable_upload_error(
+    image: TextureDesc,
+    capacity: usize,
+) -> (TextureId, ProcessingSessionError) {
+    let mut graph = RenderGraph::new();
+    let input = graph.import_texture(image).unwrap();
+    let result =
+        GraphSession::new_with_selectable_outputs(graph, input, outputs("input", input), capacity);
+    let Err(error) = result else {
+        panic!("unexpected session for {image:?} with capacity {capacity}");
+    };
+    (input, error)
+}
+
+#[test]
+fn selectable_upload_rejects_unallocatable_capacity() {
+    let image = unallocatable_upload(TextureUsage::SAMPLED | TextureUsage::COPY_DST);
+    let (input, error) = selectable_upload_error(image, 1);
+    assert!(
+        matches!(
+            error,
+            ProcessingSessionError::Graph(GraphError::UploadTooLarge { texture }) if texture == input
+        ),
+        "{error:?}"
+    );
+}
+
+#[test]
+fn selectable_upload_checks_copy_dst_before_reserving() {
+    let image = unallocatable_upload(TextureUsage::SAMPLED);
+    let (input, error) = selectable_upload_error(image, 1);
+    assert!(
+        matches!(
+            error,
+            ProcessingSessionError::Graph(GraphError::MissingTextureUsage {
+                texture,
+                required: TextureUsage::COPY_DST,
+            }) if texture == input
+        ),
+        "{error:?}"
+    );
+}
+
+#[test]
+fn selectable_upload_preserves_queue_and_byte_overflow_errors() {
+    let image = TextureDesc::rgba8_2d(u32::MAX, u32::MAX, descriptor().usage);
+    assert_eq!(image.byte_size(), None);
+    let (_, error) = selectable_upload_error(image, 0);
+    assert!(
+        matches!(error, ProcessingSessionError::QueueFull { capacity: 0 }),
+        "{error:?}"
+    );
+    let (input, error) = selectable_upload_error(image, 1);
+    assert!(
+        matches!(
+            error,
+            ProcessingSessionError::Graph(GraphError::UploadTooLarge { texture }) if texture == input
+        ),
+        "{error:?}"
+    );
 }
 
 #[test]

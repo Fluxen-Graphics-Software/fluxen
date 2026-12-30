@@ -12,7 +12,8 @@ use fluxen::graph::{
     ObjectMarkerOutOfCorePageSource, ObjectMarkerOutOfCorePayloadEstimate,
     ObjectMarkerOutOfCorePhase, ObjectMarkerOutOfCoreResourceBudget,
     ObjectMarkerOutOfCoreResultSink, ObjectMarkerOutOfCoreSessionError, ObjectMarkerPagedOptions,
-    ObjectMarkerWatershedPageShape, OutputBinding, OutputResource, RenderGraph,
+    ObjectMarkerWatershedPageShape, OutputBinding, OutputResource, ProcessingSessionError,
+    RenderGraph, SessionCapability,
 };
 use fluxen::prelude::{
     AlphaMode, ColorMetadata, ColorSpace, Extent, FrameDesc, PixelFormat, ResourceDimension,
@@ -1003,6 +1004,50 @@ fn fragmented_cell_pattern_paged_watershed_matches_whole_node() {
     );
 }
 
+fn worker_outputs(session: &GraphSession) -> GraphOutputs {
+    GraphOutputs::try_new(vec![OutputBinding::new(
+        "output",
+        OutputResource::Texture(session.output_texture()),
+    )])
+    .unwrap()
+}
+
+fn assert_worker_retirement(mut session: GraphSession, scratch: PathBuf) {
+    let pending = session.pending_len();
+    let repeated = [
+        session.poll_object_marker_out_of_core(),
+        session.poll_object_marker_out_of_core(),
+    ];
+    let selection = session.select_outputs(worker_outputs(&session));
+    let regions = session.set_output_readback_regions(&[]);
+    let extent = session.output_descriptor().extent;
+    let frame = descriptor(PixelFormat::Rgba8, extent.width, extent.height);
+    let submit = session.submit(frame, vec![255; frame.image.byte_size().unwrap()]);
+    let poll = session.poll_completed();
+    let finish = session.finish();
+    drop(session);
+    let _ = std::fs::remove_dir_all(scratch);
+
+    assert!(
+        pending == 0 && repeated.iter().all(|result| matches!(result, Ok(None))),
+        "after terminal delivery: pending={pending}, repeat polls={repeated:?}"
+    );
+    assert!(matches!(
+        selection,
+        Err(ProcessingSessionError::UnsupportedCapability {
+            capability: SessionCapability::SelectableOutputs
+        })
+    ));
+    for result in [submit, poll.map(drop), finish.map(drop), regions] {
+        assert!(matches!(
+            result,
+            Err(ProcessingSessionError::UnsupportedCapability {
+                capability: SessionCapability::OutOfCoreObjectMarker
+            })
+        ));
+    }
+}
+
 #[test]
 fn single_foreground_pixel_matches_independent_label_and_cell_ring_reference() {
     let format = PixelFormat::Rgba8;
@@ -1024,16 +1069,57 @@ fn single_foreground_pixel_matches_independent_label_and_cell_ring_reference() {
     )
     .expect("one foreground pixel is a valid Object Marker input");
 
+    assert_eq!(session.adapter_identity(), None);
+    assert_eq!(session.known_idle_pool_payload_bytes(), 0);
+    for result in [
+        session.set_idle_pool_budget_bytes(Some(0)),
+        session.known_payload_estimate().map(drop),
+    ] {
+        assert!(matches!(
+            result,
+            Err(ProcessingSessionError::UnsupportedCapability {
+                capability: SessionCapability::OutOfCoreObjectMarker
+            })
+        ));
+    }
+    assert_eq!(session.pending_len(), 1);
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+    while sink_state.lock().unwrap().commits == 0 {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "timed out waiting for commit"
+        );
+        std::thread::yield_now();
+    }
+    assert_eq!(
+        session.pending_len(),
+        1,
+        "unread completion occupies capacity"
+    );
+    for result in [
+        session.select_outputs(worker_outputs(&session)),
+        session.set_output_readback_regions(&[]),
+    ] {
+        assert!(matches!(
+            result,
+            Err(ProcessingSessionError::SessionBusy { pending: 1 })
+        ));
+    }
     loop {
-        if matches!(
-            session.poll_object_marker_out_of_core().unwrap(),
-            Some(ObjectMarkerOutOfCoreEvent::Complete { .. })
-        ) {
+        if let Some(ObjectMarkerOutOfCoreEvent::Complete {
+            label_pages,
+            contour_rings,
+        }) = session.poll_object_marker_out_of_core().unwrap()
+        {
+            assert_eq!((label_pages, contour_rings), (1, 1));
             break;
         }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "timed out waiting for completion"
+        );
+        std::thread::yield_now();
     }
-    drop(session);
-    let _ = std::fs::remove_dir_all(scratch);
     let sink = sink_state.lock().unwrap().clone();
 
     // Independent 1x1 reference: clamped 3x3 opening preserves the only foreground sample;
@@ -1067,6 +1153,7 @@ fn single_foreground_pixel_matches_independent_label_and_cell_ring_reference() {
         sink.ring_write_calls, 1,
         "the ring is delivered once to the sink"
     );
+    assert_worker_retirement(session, scratch);
 }
 
 #[test]
@@ -3264,6 +3351,8 @@ fn source_failure_aborts_the_single_final_transaction_without_publishing_partial
     )
     .unwrap();
 
+    assert_eq!(session.pending_len(), 1);
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
     let error = loop {
         match session.poll_object_marker_out_of_core() {
             Ok(Some(ObjectMarkerOutOfCoreEvent::Complete { .. })) => {
@@ -3272,8 +3361,18 @@ fn source_failure_aborts_the_single_final_transaction_without_publishing_partial
             Ok(_) => {}
             Err(error) => break error,
         }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "timed out waiting for source failure"
+        );
+        std::thread::yield_now();
     };
     assert!(error.to_string().contains("source"));
+    assert!(matches!(
+        error,
+        ObjectMarkerOutOfCoreSessionError::SourceIo { page_index: 1, source }
+            if source.to_string() == "injected source page failure"
+    ));
     assert_eq!(source_state.lock().unwrap().reads, vec![0, 1]);
     let state = sink_state.lock().unwrap();
     assert_eq!(state.commits, 0);
@@ -3282,7 +3381,7 @@ fn source_failure_aborts_the_single_final_transaction_without_publishing_partial
     assert!(state.labels.is_none());
     assert!(state.rings.is_empty());
     drop(state);
-    let _ = std::fs::remove_dir_all(scratch);
+    assert_worker_retirement(session, scratch);
 }
 
 #[test]
@@ -3388,26 +3487,29 @@ fn cancellation_after_a_label_page_aborts_without_publishing_partial_output() {
     )
     .unwrap();
 
-    let mut emitted_page = false;
-    for _ in 0..100_000 {
+    assert_eq!(session.pending_len(), 1);
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+    loop {
         match session.poll_object_marker_out_of_core().unwrap() {
             Some(ObjectMarkerOutOfCoreEvent::Progress {
                 phase: ObjectMarkerOutOfCorePhase::LabelOutput,
                 completed_pages: 1,
                 ..
-            }) => {
-                emitted_page = true;
-                break;
-            }
+            }) => break,
             Some(ObjectMarkerOutOfCoreEvent::Complete { .. }) => {
                 panic!("the fixture must be cancelled before transaction completion")
             }
             _ => std::thread::yield_now(),
         }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "the session must report one completed label page"
+        );
     }
-    assert!(
-        emitted_page,
-        "the session must report one completed label page"
+    assert_eq!(
+        session.pending_len(),
+        1,
+        "progress must not retire the worker"
     );
     session.cancel_object_marker_out_of_core().unwrap();
     let error = loop {
@@ -3418,16 +3520,24 @@ fn cancellation_after_a_label_page_aborts_without_publishing_partial_output() {
             Ok(_) => {}
             Err(error) => break error,
         }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "timed out waiting for cancellation"
+        );
+        std::thread::yield_now();
     };
     assert!(error.to_string().contains("cancel"));
+    assert!(matches!(
+        error,
+        ObjectMarkerOutOfCoreSessionError::Cancelled
+    ));
     let state = sink_state.lock().unwrap();
     assert_eq!(state.commits, 0);
     assert_eq!(state.aborts, 1);
     assert!(state.labels.is_none());
     assert!(state.rings.is_empty());
     drop(state);
-    drop(session);
-    let _ = std::fs::remove_dir_all(scratch);
+    assert_worker_retirement(session, scratch);
 }
 
 #[test]

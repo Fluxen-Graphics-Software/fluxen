@@ -566,7 +566,6 @@ pub(crate) struct ObjectMarkerOutOfCoreWorker {
     progress: Arc<WorkerProgress>,
     result_receiver: Option<Receiver<Result<(u64, u64), ObjectMarkerOutOfCoreSessionError>>>,
     worker: Option<JoinHandle<()>>,
-    terminal: Option<Result<(u64, u64), ObjectMarkerOutOfCoreSessionError>>,
 }
 
 pub(crate) struct ObjectMarkerOutOfCoreJob {
@@ -1265,7 +1264,6 @@ impl ObjectMarkerOutOfCoreWorker {
             progress,
             result_receiver: Some(result_receiver),
             worker: Some(worker),
-            terminal: None,
         })
     }
 
@@ -1273,21 +1271,16 @@ impl ObjectMarkerOutOfCoreWorker {
         self.cancellation.cancel();
     }
 
+    pub(crate) fn is_pending(&self) -> bool {
+        self.result_receiver.is_some()
+    }
+
     pub(crate) fn poll(
         &mut self,
     ) -> Result<Option<ObjectMarkerOutOfCoreEvent>, ObjectMarkerOutOfCoreSessionError> {
-        if let Some(terminal) = self.terminal.take() {
-            return terminal.map(|(label_pages, contour_rings)| {
-                Some(ObjectMarkerOutOfCoreEvent::Complete {
-                    label_pages,
-                    contour_rings,
-                })
-            });
-        }
-        let receiver = self
-            .result_receiver
-            .as_ref()
-            .ok_or(ObjectMarkerOutOfCoreSessionError::WorkerDisconnected)?;
+        let Some(receiver) = self.result_receiver.as_ref() else {
+            return Ok(None);
+        };
         match receiver.try_recv() {
             Ok(terminal) => {
                 self.join_worker();
@@ -3643,6 +3636,33 @@ fn contour_output_memory_bounds(
 mod progress_tests {
     use super::*;
     use std::sync::mpsc;
+
+    #[test]
+    fn worker_retirement_reports_disconnect_once() {
+        let (sender, receiver) = sync_channel(1);
+        let mut worker = ObjectMarkerOutOfCoreWorker {
+            cancellation: CancellationToken::new(),
+            progress: Arc::new(WorkerProgress {
+                snapshot: Mutex::new(ObjectMarkerOutOfCoreEvent::Progress {
+                    phase: ObjectMarkerOutOfCorePhase::ThresholdAndOpening,
+                    completed_pages: 0,
+                    total_pages: 1,
+                }),
+            }),
+            result_receiver: Some(receiver),
+            worker: None,
+        };
+        drop(sender);
+        assert!(matches!(
+            worker.poll(),
+            Err(ObjectMarkerOutOfCoreSessionError::WorkerDisconnected)
+        ));
+        let repeated = [worker.poll(), worker.poll()];
+        assert!(
+            repeated.iter().all(|result| matches!(result, Ok(None))),
+            "disconnection must be delivered once: {repeated:?}"
+        );
+    }
 
     #[test]
     fn resident_solver_selector_covers_measured_large_workload_families() {

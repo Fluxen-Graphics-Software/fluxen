@@ -1,16 +1,19 @@
-use fluxen::graph::{
-    GraphError, ImageToTensorNode, Pass, PlanStep, TensorConversionKind, TensorId,
-};
 use fluxen::{
-    AlphaMode, ColorMetadata, ColorSpace, ComputePass, Extent, ExternalInferencePass,
-    ExternalOperationIdentity, ExternalTensorBinding, InferencePlacement, PixelFormat,
-    ProviderKind, ProviderPolicy, RenderGraph, SegmentedEvent, SegmentedExecutor, ShaderId,
-    TensorDescriptor, TensorLayout, TensorMemory, TensorResource, TensorShape, TextureDesc,
-    TextureUsage, Timestamp,
+    graph::{
+        ComputePass, ExternalExecutionState, ExternalInferencePass, ExternalOperationIdentity,
+        ExternalTensorBinding, GraphError, ImageToTensorNode, InferencePlacement, Pass, PlanStep,
+        ProviderKind, ProviderPolicy, RenderGraph, ScalarType, SegmentedEvent,
+        SegmentedExecutionError, SegmentedExecutor, ShaderId, TensorConversionKind,
+        TensorDescriptor, TensorId, TensorLayout, TensorMemory, TensorResource, TensorShape,
+    },
+    prelude::{
+        AlphaMode, ColorMetadata, ColorSpace, FrameDesc, TextureDesc, TextureUsage, Timestamp,
+    },
+    testing::{TraceBackend, TraceEvent, TraceExternalExecutor},
 };
 
-fn frame() -> fluxen::FrameDesc {
-    fluxen::FrameDesc {
+fn frame() -> FrameDesc {
+    FrameDesc {
         image: TextureDesc::rgba8_2d(1, 1, TextureUsage::STORAGE | TextureUsage::SAMPLED),
         color: ColorMetadata {
             color_space: ColorSpace::Srgb,
@@ -53,22 +56,9 @@ fn inference(graph: &mut RenderGraph, input: TensorId, label: &str) -> TensorId 
 }
 
 #[test]
-fn facade_exposes_segmented_execution_without_internal_crate_imports() {
+fn provider_failure_retires_the_lease_and_retry_executes_the_suffix() {
     let mut graph = RenderGraph::new();
-    let texture = graph
-        .create_texture(TextureDesc {
-            dimension: fluxen::ResourceDimension::D2,
-            extent: Extent {
-                width: 1,
-                height: 1,
-                depth: 1,
-            },
-            format: PixelFormat::Rgba8,
-            usage: TextureUsage::STORAGE | TextureUsage::SAMPLED,
-            mip_levels: 1,
-            array_layers: 1,
-        })
-        .unwrap();
+    let texture = graph.create_texture(frame().image).unwrap();
     graph
         .add_compute_pass(ComputePass {
             label: "prefix".into(),
@@ -81,7 +71,7 @@ fn facade_exposes_segmented_execution_without_internal_crate_imports() {
         .unwrap();
 
     let descriptor = TensorDescriptor {
-        scalar: fluxen::ScalarType::F32,
+        scalar: ScalarType::F32,
         shape: TensorShape::Static(vec![1, 1, 1, 1]),
         layout: TensorLayout::NHWC,
         strides: vec![4, 4, 4, 4],
@@ -93,25 +83,92 @@ fn facade_exposes_segmented_execution_without_internal_crate_imports() {
         .unwrap();
     inference(&mut graph, input, "inference");
 
+    graph
+        .add_compute_pass(ComputePass {
+            label: "suffix".into(),
+            shader: ShaderId::new("test.suffix"),
+            reads: vec![texture],
+            writes: vec![],
+            workgroups: [1, 1, 1],
+            parameters: vec![],
+        })
+        .unwrap();
     let plan = graph.finish().unwrap();
-    let mut executor = SegmentedExecutor::new(
-        fluxen::testing::TraceBackend::new(),
-        fluxen::testing::TraceExternalExecutor::new(),
-    );
-    let execution = executor.execute(&frame(), &plan).unwrap();
+    let mut backend = TraceBackend::new();
+    let mut provider = TraceExternalExecutor::new();
+    provider.fail_next();
+    let mut executor = SegmentedExecutor::new(&mut backend, &mut provider);
 
-    assert_eq!(execution.external_invocations(), 1);
+    let prefix = SegmentedEvent::GpuSubmitted { segment: 0 };
+    let read = SegmentedEvent::StagingReadback {
+        label: "inference".into(),
+    };
+    let invoke = SegmentedEvent::ExternalInvoked {
+        label: "inference".into(),
+    };
+    let retire = SegmentedEvent::ResourcesRetired {
+        label: "inference".into(),
+    };
+    let Err(SegmentedExecutionError::External { report, .. }) = executor.execute(&frame(), &plan)
+    else {
+        panic!("expected the injected provider failure");
+    };
+    assert_eq!(report.state(), ExternalExecutionState::Failed);
+    assert_eq!(report.gpu_submissions(), 1);
+    assert_eq!(report.external_invocations(), 1);
+    assert_eq!(report.retired_leases(), 1);
     assert_eq!(
-        execution.events()[1],
-        SegmentedEvent::StagingReadback {
-            label: "inference".into(),
-        }
+        report.events(),
+        &[prefix.clone(), read.clone(), invoke.clone(), retire.clone()]
+    );
+    let encoded = |label: &str| TraceEvent::EncodePass {
+        kind: "compute",
+        label: label.into(),
+    };
+    assert_eq!(
+        executor.backend().events(),
+        &[
+            TraceEvent::BeginFrame { index: 0 },
+            encoded("prefix"),
+            TraceEvent::Submit { index: 0 },
+        ]
+    );
+
+    executor.backend_mut().clear_events();
+    let retry = executor.execute(&frame(), &plan).unwrap();
+    assert_eq!(retry.state(), ExternalExecutionState::Completed);
+    assert_eq!(retry.gpu_submissions(), 2);
+    assert_eq!(retry.external_invocations(), 1);
+    assert_eq!(retry.retired_leases(), 1);
+    assert_eq!(
+        retry.events(),
+        &[
+            prefix,
+            read,
+            invoke,
+            SegmentedEvent::StagingUpload {
+                label: "inference".into()
+            },
+            retire,
+            SegmentedEvent::GpuSubmitted { segment: 2 },
+        ]
+    );
+    assert_eq!(
+        backend.events(),
+        &[
+            TraceEvent::BeginFrame { index: 1 },
+            encoded("prefix"),
+            TraceEvent::Submit { index: 1 },
+            TraceEvent::BeginFrame { index: 2 },
+            encoded("suffix"),
+            TraceEvent::Submit { index: 2 },
+        ]
     );
 }
 
 fn rgba_tensor() -> TensorDescriptor {
     TensorDescriptor {
-        scalar: fluxen::ScalarType::F32,
+        scalar: ScalarType::F32,
         shape: TensorShape::Static(vec![1, 1, 1, 4]),
         layout: TensorLayout::NHWC,
         strides: vec![16, 16, 16, 4],
@@ -146,10 +203,7 @@ fn tensor_pruning_executes_only_the_selected_dependency_chain() {
     assert_eq!(last.outputs[0].tensor, output);
     assert_eq!(last.outputs[0].descriptor, rgba_tensor());
 
-    let mut executor = SegmentedExecutor::new(
-        fluxen::testing::TraceBackend::new(),
-        fluxen::testing::TraceExternalExecutor::new(),
-    );
+    let mut executor = SegmentedExecutor::new(TraceBackend::new(), TraceExternalExecutor::new());
     let execution = executor.execute(&frame(), &selected).unwrap();
     let invoked: Vec<_> = execution
         .events()

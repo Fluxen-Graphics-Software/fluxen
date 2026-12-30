@@ -54,6 +54,41 @@ fn assert_busy<T>(result: Result<T, ProcessingSessionError>) {
 }
 
 #[test]
+fn session_owner_rejects_worker_operations_without_losing_a_submitted_frame() {
+    use fluxen::graph::ObjectMarkerOutOfCoreSessionError;
+
+    let expected = frame(17, [17, 91, 203, 255]);
+    let (graph, input) = source(&expected);
+    let Some(mut session) = session_or_skip(GraphSession::new(graph, input, input, 1)) else {
+        return;
+    };
+    let adapter = session
+        .adapter_identity()
+        .expect("local executor owns an adapter");
+    session.set_idle_pool_budget_bytes(Some(0)).unwrap();
+    session
+        .submit(expected.descriptor(), expected.image.pixels.clone())
+        .unwrap();
+    for result in [
+        session.poll_object_marker_out_of_core().map(drop),
+        session.cancel_object_marker_out_of_core(),
+    ] {
+        assert!(matches!(
+            result,
+            Err(ObjectMarkerOutOfCoreSessionError::UnsupportedSessionOperation)
+        ));
+    }
+    assert_eq!(session.pending_len(), 1);
+    let frames = session.finish().unwrap();
+    assert_eq!(frames.len(), 1);
+    assert_eq!(frames[0].descriptor, expected.descriptor());
+    assert_eq!(frames[0].pixels, expected.image.pixels);
+    assert_eq!(session.pending_len(), 0);
+    assert_eq!(session.adapter_identity(), Some(adapter));
+    assert_eq!(session.known_idle_pool_payload_bytes(), 0);
+}
+
+#[test]
 fn synchronous_helpers_leave_async_frames_and_new_iterators_untouched() {
     let red = frame(10, [255, 0, 0, 255]);
     let mut blue = frame(11, [0, 0, 255, 255]);
@@ -330,7 +365,16 @@ fn owned_frames_describe_converted_pixels_while_raw_batches_keep_input_metadata(
 }
 
 #[test]
-fn named_temporal_nodes_accept_copy_compatible_usages_and_reset_published_history() {
+fn named_temporal_blend_resets_published_history_at_repeated_maximum_index() {
+    check_named_temporal_history(false);
+}
+
+#[test]
+fn named_temporal_denoise_resets_published_history_at_repeated_maximum_index() {
+    check_named_temporal_history(true);
+}
+
+fn check_named_temporal_history(denoise: bool) {
     use TemporalFrameAction::{Continue, ResetHistory, Start};
     let sample = |red| [red, 80, 120, 255].repeat(17 * 13);
     let color = ColorMetadata {
@@ -340,61 +384,70 @@ fn named_temporal_nodes_accept_copy_compatible_usages_and_reset_published_histor
     let owned = ImageBuffer::rgba8(17, 13, sample(0), color).unwrap();
     let mut explicit = owned.as_frame_desc().image;
     explicit.usage |= TextureUsage::COPY_SRC | TextureUsage::STORAGE;
-    for denoise in [false, true] {
-        for image in [owned.as_frame_desc().image, explicit] {
-            let mut graph = RenderGraph::new();
-            let input = graph.import_texture(image).unwrap();
-            let history = graph
-                .import_history_texture(owned.as_frame_desc().image)
-                .unwrap();
-            graph.add_upload(input, sample(0)).unwrap();
-            let output = if denoise {
-                let filter = TemporalDenoise::new(0.5, 0.2).unwrap();
-                graph
-                    .attach(TemporalDenoiseNode::new(input, filter).with_history(history))
-                    .unwrap()
-            } else {
-                let filter = TemporalBlend::new(0.5).unwrap();
-                graph
-                    .attach(TemporalBlendNode::new(input, filter).with_history(history))
-                    .unwrap()
-            };
-            assert_ne!(graph.texture_desc(output).unwrap().usage, image.usage);
-            let Some(mut session) = session_or_skip(GraphSession::new_temporal(
-                graph,
-                input,
-                output,
-                1,
-                Some(0.04),
-                0.0001,
-                TemporalRequirements::new(1, 0, 0, DiscontinuityPolicy::ResetHistory),
-            )) else {
-                return;
-            };
-            // A jump from published 40 to 136 exceeds the denoiser's 51-byte threshold.
-            for (index, current, expected, action, generation) in [
-                (0, 24, 24, Start, 0),
-                (1, 56, 40, Continue, 0),
-                (2, 136, if denoise { 136 } else { 88 }, Continue, 0),
-                (5, 60, 60, ResetHistory, 1),
-                (6, 100, 80, Continue, 1),
-            ] {
-                let mut descriptor = owned.as_frame_desc();
-                descriptor.image = image;
-                descriptor.index = index;
-                descriptor.timestamp = Timestamp(index as f64 / 25.0);
-                let result = session.process(descriptor, sample(current)).unwrap();
-                let report = result.temporal.unwrap();
-                assert_eq!((report.action, report.generation), (action, generation));
-                assert_eq!(result.descriptor.index, index);
-                assert_eq!(result.descriptor.timestamp, descriptor.timestamp);
-                assert_eq!(
-                    result.pixels,
-                    sample(expected),
-                    "temporal frame {index}, denoise={denoise}, usage={:?}",
-                    image.usage
-                );
-            }
+    for image in [owned.as_frame_desc().image, explicit] {
+        let mut graph = RenderGraph::new();
+        let input = graph.import_texture(image).unwrap();
+        let history = graph
+            .import_history_texture(owned.as_frame_desc().image)
+            .unwrap();
+        graph.add_upload(input, sample(0)).unwrap();
+        let output = if denoise {
+            let filter = TemporalDenoise::new(0.5, 0.2).unwrap();
+            graph
+                .attach(TemporalDenoiseNode::new(input, filter).with_history(history))
+                .unwrap()
+        } else {
+            let filter = TemporalBlend::new(0.5).unwrap();
+            graph
+                .attach(TemporalBlendNode::new(input, filter).with_history(history))
+                .unwrap()
+        };
+        let output_image = graph.texture_desc(output).unwrap();
+        assert_ne!(output_image.usage, image.usage);
+        let Some(mut session) = session_or_skip(GraphSession::new_temporal(
+            graph,
+            input,
+            output,
+            1,
+            Some(0.04),
+            0.0001,
+            TemporalRequirements::new(1, 0, 0, DiscontinuityPolicy::ResetHistory),
+        )) else {
+            return;
+        };
+        // A jump from published 40 to 136 exceeds the denoiser's 51-byte threshold.
+        for (index, seconds, current, expected, action, generation) in [
+            (0, 0.0, 24, 24, Start, 0),
+            (1, 0.04, 56, 40, Continue, 0),
+            (2, 0.08, 136, if denoise { 136 } else { 88 }, Continue, 0),
+            (5, 0.2, 60, 60, ResetHistory, 1),
+            (6, 0.24, 100, 80, Continue, 1),
+            (u64::MAX - 1, 1.0, 24, 24, ResetHistory, 2),
+            (u64::MAX, 1.04, 56, 40, Continue, 2),
+            (u64::MAX, 1.08, 80, 80, ResetHistory, 3),
+        ] {
+            let mut descriptor = owned.as_frame_desc();
+            descriptor.image = image;
+            descriptor.index = index;
+            descriptor.timestamp = Timestamp(seconds);
+            let result = session.process(descriptor, sample(current)).unwrap();
+            let report = result.temporal.unwrap();
+            assert_eq!(result.descriptor.image, output_image);
+            assert_eq!(result.descriptor.color, color);
+            assert_eq!(result.descriptor.index, index);
+            assert_eq!(result.descriptor.timestamp, descriptor.timestamp);
+            assert_eq!(
+                (report.action, report.generation),
+                (action, generation),
+                "temporal frame {index} at {seconds}s, usage={:?}",
+                image.usage
+            );
+            assert_eq!(
+                result.pixels,
+                sample(expected),
+                "temporal frame {index} at {seconds}s, usage={:?}",
+                image.usage
+            );
         }
     }
 }

@@ -871,6 +871,29 @@ impl WgpuBackend {
             }
         }
 
+        for (input_format, output_format, max_reads) in [
+            (PixelFormat::Rgba8, PixelFormat::R32Float, 4),
+            (PixelFormat::R32Float, PixelFormat::Rgba8, 1),
+        ] {
+            for extra_count in 0..max_reads {
+                let extras = vec![wgpu::TextureViewDimension::D2; extra_count];
+                bind_group_layouts.insert(
+                    BindGroupLayoutKey {
+                        dimension: ResourceDimension::D2,
+                        input_format,
+                        output_format,
+                        extra_dimensions: vec![ResourceDimension::D2; extra_count],
+                    },
+                    create_bind_group_layout(
+                        input_format,
+                        output_format,
+                        wgpu::TextureViewDimension::D2,
+                        &extras,
+                    ),
+                );
+            }
+        }
+
         Ok(Self {
             context,
             bind_group_layouts,

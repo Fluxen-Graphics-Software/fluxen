@@ -144,9 +144,51 @@ struct BufferOutputSelection {
     range: BufferRange,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-struct BufferOutputStreamConfig {
+struct BufferOutputStream {
     page_bytes: u64,
+    page_lease: Option<Weak<()>>,
+    terminal_events: VecDeque<BufferOutputStreamEvent>,
+}
+
+impl BufferOutputStream {
+    fn new(page_bytes: u64) -> Self {
+        Self {
+            page_bytes,
+            page_lease: None,
+            terminal_events: VecDeque::new(),
+        }
+    }
+
+    fn has_live_page(&mut self) -> bool {
+        if self.page_lease.as_ref().and_then(Weak::upgrade).is_some() {
+            return true;
+        }
+        self.page_lease = None;
+        false
+    }
+
+    fn issue_page(
+        &mut self,
+        descriptor: FrameDesc,
+        readback: BufferReadback,
+    ) -> BufferOutputStreamEvent {
+        let offset = readback.offset();
+        let bytes = readback.into_bytes();
+        let range = BufferRange::new(offset, bytes.len() as u64);
+        let lease = Arc::new(());
+        self.page_lease = Some(Arc::downgrade(&lease));
+        BufferOutputStreamEvent::Page(BufferOutputPage {
+            descriptor,
+            range,
+            bytes,
+            _lease: lease,
+        })
+    }
+}
+
+struct BufferStreamOptions {
+    page_bytes: u64,
+    budget: Option<KnownPayloadBudget>,
 }
 
 struct CompiledPlan {
@@ -795,7 +837,7 @@ pub enum ProcessingSessionError {
     },
     /// A selected buffer range is invalid for its logical descriptor.
     BufferRange(BufferRangeError),
-    /// A buffer readback range is not aligned to the backend's four-byte copy granularity.
+    /// A readback range or page is empty or violates four-byte copy alignment.
     BufferReadbackAlignment {
         /// Requested byte offset within the logical buffer.
         offset: u64,
@@ -1081,7 +1123,7 @@ impl From<fluxen_wgpu::TemporalSessionError> for ProcessingSessionError {
 /// in-flight submissions, asynchronous readback, and completion ordering. The graph input must
 /// have an upload pass so its payload can be replaced for each submitted frame.
 pub struct GraphSession {
-    executor: Option<Executor<WgpuBackend>>,
+    runtime: SessionRuntime,
     compiled_plan: CompiledPlan,
     pending: VecDeque<PendingFrame>,
     pending_output_batches: VecDeque<PendingOutputBatch>,
@@ -1090,17 +1132,43 @@ pub struct GraphSession {
     capacity: usize,
     temporal: Option<TemporalRuntime>,
     buffer_output: Option<BufferOutputSelection>,
-    buffer_output_stream: Option<BufferOutputStreamConfig>,
-    buffer_page_lease: Option<Weak<()>>,
-    completed_buffer_stream_events: VecDeque<BufferOutputStreamEvent>,
+    buffer_output_stream: Option<BufferOutputStream>,
     output_bindings: GraphOutputs,
     output_ranges: Vec<Option<BufferRange>>,
     output_readback_regions: HashMap<String, Roi>,
     host_staged: bool,
     known_payload_budget: Option<KnownPayloadBudget>,
     object_marker_paged: Option<Box<ObjectMarkerPagedPipeline>>,
-    object_marker_out_of_core: Option<ObjectMarkerOutOfCoreWorker>,
     selectable_output_source: Option<SelectableOutputSource>,
+}
+
+#[allow(
+    clippy::large_enum_variant,
+    reason = "Keep the executor inline without a heap allocation per local session"
+)]
+enum SessionRuntime {
+    Local(Executor<WgpuBackend>),
+    OutOfCore(ObjectMarkerOutOfCoreWorker),
+}
+
+impl SessionRuntime {
+    fn executor(&self) -> Result<&Executor<WgpuBackend>, ProcessingSessionError> {
+        match self {
+            Self::Local(executor) => Ok(executor),
+            Self::OutOfCore(_) => Err(ProcessingSessionError::UnsupportedCapability {
+                capability: SessionCapability::OutOfCoreObjectMarker,
+            }),
+        }
+    }
+
+    fn executor_mut(&mut self) -> Result<&mut Executor<WgpuBackend>, ProcessingSessionError> {
+        match self {
+            Self::Local(executor) => Ok(executor),
+            Self::OutOfCore(_) => Err(ProcessingSessionError::UnsupportedCapability {
+                capability: SessionCapability::OutOfCoreObjectMarker,
+            }),
+        }
+    }
 }
 
 struct SelectableOutputSource {
@@ -1113,12 +1181,17 @@ struct TemporalRuntime {
     history_texture: fluxen_gpu::TextureId,
 }
 
+enum InputExtentPolicy {
+    Aligned,
+    Independent,
+}
+
 impl GraphSession {
     /// Returns the current adapter's diagnostic identity without requesting another device.
     ///
     /// Sessions without an owned local executor return no identity.
     pub fn adapter_identity(&self) -> Option<GraphAdapterIdentity> {
-        let info = self.executor.as_ref()?.backend().adapter().get_info();
+        let info = self.runtime.executor().ok()?.backend().adapter().get_info();
         Some(GraphAdapterIdentity {
             backend: format!("{:?}", info.backend),
             device: info.name,
@@ -1150,11 +1223,7 @@ impl GraphSession {
     }
 
     fn require_standard_executor(&self) -> Result<(), ProcessingSessionError> {
-        if self.executor.is_none() {
-            return Err(ProcessingSessionError::UnsupportedCapability {
-                capability: SessionCapability::OutOfCoreObjectMarker,
-            });
-        }
+        self.runtime.executor()?;
         Ok(())
     }
 
@@ -1207,12 +1276,6 @@ impl GraphSession {
         self.require_texture_readback()?;
         self.require_idle()?;
         self.require_single_input()
-    }
-
-    fn executor(&self) -> &Executor<WgpuBackend> {
-        self.executor
-            .as_ref()
-            .expect("executor operation is guarded against out-of-core mode")
     }
 
     fn plan_upload_capacity(plan: &fluxen_gpu::RenderPlan) -> Result<u64, ProcessingSessionError> {
@@ -1308,7 +1371,9 @@ impl GraphSession {
             &self.output_bindings,
             &self.output_ranges,
             &self.output_readback_regions,
-            self.buffer_output_stream.map(|stream| stream.page_bytes),
+            self.buffer_output_stream
+                .as_ref()
+                .map(|stream| stream.page_bytes),
         )
     }
 
@@ -1749,8 +1814,9 @@ impl GraphSession {
                         Self::checked_payload_add(total, Self::checked_capacity_bytes(bytes)?)
                     })
                 })?;
-        self.completed_buffer_stream_events
+        self.buffer_output_stream
             .iter()
+            .flat_map(|stream| &stream.terminal_events)
             .try_fold(batch_bytes, |total, event| {
                 let bytes = match event {
                     BufferOutputStreamEvent::Page(page) => page.bytes.capacity(),
@@ -1761,12 +1827,15 @@ impl GraphSession {
             })
     }
 
-    fn check_payload_budget(
-        plan: &fluxen_gpu::RenderPlan,
+    fn compile_with_plan_payload_budget(
+        graph: RenderGraph,
+        input: fluxen_gpu::TextureId,
         output: fluxen_gpu::TextureId,
         limit_bytes: u64,
-    ) -> Result<(), ProcessingSessionError> {
-        let estimate = plan
+    ) -> Result<(CompiledPlan, GraphSessionOutput), ProcessingSessionError> {
+        let (compiled, selected) = Self::compile_plan(graph, input, output, false)?;
+        let estimate = compiled
+            .plan
             .known_execution_payload_estimate(&[output])
             .map_err(ProcessingSessionError::PayloadEstimate)?;
         if estimate.total_bytes > limit_bytes {
@@ -1775,16 +1844,22 @@ impl GraphSession {
                 estimated_bytes: estimate.total_bytes,
             });
         }
-        Ok(())
+        Ok((compiled, selected))
     }
 
-    fn check_in_flight_plan_payload_budget(
-        plan: &fluxen_gpu::RenderPlan,
+    fn compile_with_in_flight_plan_payload_budget(
+        graph: RenderGraph,
+        input: fluxen_gpu::TextureId,
         output: fluxen_gpu::TextureId,
         capacity: usize,
         limit_bytes: u64,
-    ) -> Result<(), ProcessingSessionError> {
-        let estimate = plan
+    ) -> Result<(CompiledPlan, GraphSessionOutput), ProcessingSessionError> {
+        if capacity == 0 {
+            return Err(ProcessingSessionError::QueueFull { capacity });
+        }
+        let (compiled, selected) = Self::compile_plan(graph, input, output, false)?;
+        let estimate = compiled
+            .plan
             .known_execution_payload_estimate(&[output])
             .map_err(ProcessingSessionError::PayloadEstimate)?;
         let per_frame_bytes = estimate
@@ -1818,7 +1893,7 @@ impl GraphSession {
                 capacity,
             });
         }
-        Ok(())
+        Ok((compiled, selected))
     }
 
     fn compile_plan(
@@ -2033,26 +2108,7 @@ impl GraphSession {
                         .find(|resource| resource.id == buffer)
                         .expect("validated output buffer")
                         .desc;
-                    if !descriptor.usage.contains(BufferUsage::COPY_SRC)
-                        || descriptor.size == 0
-                        || !descriptor.size.is_multiple_of(4)
-                    {
-                        return Err(ProcessingSessionError::UnsupportedCapability {
-                            capability: SessionCapability::BufferReadback,
-                        });
-                    }
-                    if let Some(range) = binding.buffer_range {
-                        range.validate(descriptor)?;
-                        if range.size == 0
-                            || !range.offset.is_multiple_of(4)
-                            || !range.size.is_multiple_of(4)
-                        {
-                            return Err(ProcessingSessionError::BufferReadbackAlignment {
-                                offset: range.offset,
-                                size: range.size,
-                            });
-                        }
-                    }
+                    Self::validate_buffer_readback(descriptor, binding.buffer_range)?;
                 }
                 OutputResource::Tensor(_) => {
                     return Err(ProcessingSessionError::UnsupportedCapability {
@@ -2177,6 +2233,35 @@ impl GraphSession {
         Ok(())
     }
 
+    fn validate_readback_alignment(range: BufferRange) -> Result<(), ProcessingSessionError> {
+        if range.size == 0 || !range.offset.is_multiple_of(4) || !range.size.is_multiple_of(4) {
+            return Err(ProcessingSessionError::BufferReadbackAlignment {
+                offset: range.offset,
+                size: range.size,
+            });
+        }
+        Ok(())
+    }
+
+    fn validate_buffer_readback(
+        descriptor: BufferDesc,
+        range: Option<BufferRange>,
+    ) -> Result<(), ProcessingSessionError> {
+        if !descriptor.usage.contains(BufferUsage::COPY_SRC)
+            || descriptor.size == 0
+            || !descriptor.size.is_multiple_of(4)
+        {
+            return Err(ProcessingSessionError::UnsupportedCapability {
+                capability: SessionCapability::BufferReadback,
+            });
+        }
+        if let Some(range) = range {
+            range.validate(descriptor)?;
+            Self::validate_readback_alignment(range)?;
+        }
+        Ok(())
+    }
+
     fn preflight_buffer_plan(
         plan: &fluxen_gpu::RenderPlan,
         input: fluxen_gpu::TextureId,
@@ -2207,16 +2292,7 @@ impl GraphSession {
             .iter()
             .find(|resource| resource.id == output)
             .ok_or(GraphError::UnknownBuffer { buffer: output })?;
-        if !output_resource.desc.usage.contains(BufferUsage::COPY_SRC)
-            || range.size == 0
-            || !range.offset.is_multiple_of(4)
-            || !range.size.is_multiple_of(4)
-        {
-            return Err(ProcessingSessionError::UnsupportedCapability {
-                capability: SessionCapability::BufferReadback,
-            });
-        }
-        range.validate(output_resource.desc)?;
+        Self::validate_buffer_readback(output_resource.desc, Some(range))?;
         if !plan.history_textures().is_empty() {
             return Err(ProcessingSessionError::UnsupportedCapability {
                 capability: SessionCapability::TemporalHistory,
@@ -2476,14 +2552,34 @@ impl GraphSession {
         Ok(())
     }
 
-    /// Validates a graph without creating a backend or allocating GPU resources.
+    fn single_texture_output(output: fluxen_gpu::TextureId) -> GraphOutputs {
+        GraphOutputs::try_new(vec![OutputBinding::new(
+            "output",
+            OutputResource::Texture(output),
+        )])
+        .expect("single output binding has a valid name")
+    }
+
+    /// Validates the selected texture using the graph checks of [`Self::new`].
+    ///
+    /// Declare the input upload explicitly. Session capability checks apply after
+    /// pruning unrelated passes. This does not check queue capacity, create a backend
+    /// or guarantee device support. For a plan budget use [`Self::preflight_with_plan_payload_budget`].
     pub fn preflight(
         graph: RenderGraph,
         input: fluxen_gpu::TextureId,
         output: fluxen_gpu::TextureId,
     ) -> Result<GraphSessionOutput, ProcessingSessionError> {
-        let (_, selected) = Self::compile_plan(graph, input, output, false)?;
-        Ok(selected)
+        graph
+            .texture_desc(input)
+            .ok_or(GraphError::UnknownTexture { texture: input })?;
+        let outputs = Self::single_texture_output(output);
+        let (compiled, _) = Self::compile_outputs_plan(graph, input, &outputs)
+            .map_err(map_legacy_output_binding_error)?;
+        Ok(GraphSessionOutput {
+            texture: compiled.output,
+            descriptor: compiled.output_desc,
+        })
     }
 
     /// Validates that a graph's known packed allocation payload fits an explicit byte budget.
@@ -2497,8 +2593,8 @@ impl GraphSession {
         output: fluxen_gpu::TextureId,
         limit_bytes: u64,
     ) -> Result<GraphSessionOutput, ProcessingSessionError> {
-        let (compiled, selected) = Self::compile_plan(graph, input, output, false)?;
-        Self::check_payload_budget(&compiled.plan, output, limit_bytes)?;
+        let (_, selected) =
+            Self::compile_with_plan_payload_budget(graph, input, output, limit_bytes)?;
         Ok(selected)
     }
 
@@ -2515,11 +2611,13 @@ impl GraphSession {
         capacity: usize,
         limit_bytes: u64,
     ) -> Result<GraphSessionOutput, ProcessingSessionError> {
-        if capacity == 0 {
-            return Err(ProcessingSessionError::QueueFull { capacity });
-        }
-        let (compiled, selected) = Self::compile_plan(graph, input, output, false)?;
-        Self::check_in_flight_plan_payload_budget(&compiled.plan, output, capacity, limit_bytes)?;
+        let (_, selected) = Self::compile_with_in_flight_plan_payload_budget(
+            graph,
+            input,
+            output,
+            capacity,
+            limit_bytes,
+        )?;
         Ok(selected)
     }
 
@@ -2573,9 +2671,10 @@ impl GraphSession {
 
     /// Validates a graph that reads a texture input and returns a storage-buffer result.
     ///
-    /// The selected range must be non-empty and four-byte aligned because the current wgpu
-    /// readback implementation uses `copy_buffer_to_buffer` into an asynchronously mapped
-    /// staging buffer. The graph must remain GPU-only apart from that final readback.
+    /// The buffer needs `COPY_SRC` and a size divisible by four. For a supported buffer,
+    /// overflow and bounds errors return [`ProcessingSessionError::BufferRange`] before
+    /// checking for an empty or misaligned range ([`ProcessingSessionError::BufferReadbackAlignment`]).
+    /// The graph must remain GPU-only apart from that final readback.
     pub fn preflight_buffer_output(
         graph: RenderGraph,
         input: fluxen_gpu::TextureId,
@@ -2624,6 +2723,8 @@ impl GraphSession {
     /// rebuild output variants. Dynamic input upload bytes are removed from that retained source;
     /// the active plan and its bounded reusable input pool own frame-sized upload storage. Static
     /// upload payloads remain in both plans and are cloned temporarily while building a variant.
+    /// Adding a missing upload requires [`TextureUsage::COPY_DST`]. If the frame-sized
+    /// upload reservation fails, the session reports [`GraphError::UploadTooLarge`].
     pub fn new_with_selectable_outputs(
         mut graph: RenderGraph,
         input: fluxen_gpu::TextureId,
@@ -2648,13 +2749,14 @@ impl GraphSession {
         let input_byte_len = input_desc
             .byte_size()
             .ok_or(GraphError::UploadTooLarge { texture: input })?;
-        if graph.upload_count(input) > 1 {
+        let upload_count = graph.upload_count(input);
+        if upload_count > 1 {
             return Err(ProcessingSessionError::UnsupportedCapability {
                 capability: SessionCapability::MultipleDynamicInputUploads,
             });
         }
-        if graph.upload_count(input) == 0 {
-            graph.add_upload(input, vec![0; input_byte_len])?;
+        if upload_count == 0 {
+            Self::add_frame_upload(&mut graph, input, input_desc.usage, input_byte_len)?;
         }
         let mut source = graph.finish()?;
         let input_payload = source.take_upload(input)?;
@@ -2667,14 +2769,14 @@ impl GraphSession {
             .into());
         }
         let mut initial_source = source.clone();
-        initial_source.replace_upload(input, vec![0; input_byte_len])?;
+        initial_source.replace_upload(input, Self::zeroed_upload(input, input_byte_len)?)?;
         let (mut compiled_plan, output_ranges, _) =
             Self::compile_outputs_plan_from_full(initial_source, input, &outputs)?;
         compiled_plan.plan.replace_upload(input, input_payload)?;
         let backend = WgpuBackend::new()?.with_max_in_flight(capacity)?;
         backend.preflight_plan_capabilities(&compiled_plan.plan)?;
         let session = Self {
-            executor: Some(Executor::new(backend)),
+            runtime: SessionRuntime::Local(Executor::new(backend)),
             compiled_plan,
             pending: VecDeque::new(),
             pending_output_batches: VecDeque::new(),
@@ -2684,15 +2786,12 @@ impl GraphSession {
             temporal: None,
             buffer_output: None,
             buffer_output_stream: None,
-            buffer_page_lease: None,
-            completed_buffer_stream_events: VecDeque::new(),
             output_bindings: outputs,
             output_ranges,
             output_readback_regions: HashMap::new(),
             host_staged: false,
             known_payload_budget: None,
             object_marker_paged: None,
-            object_marker_out_of_core: None,
             selectable_output_source: Some(SelectableOutputSource {
                 plan: source,
                 input_byte_len,
@@ -2726,9 +2825,10 @@ impl GraphSession {
                 capability: SessionCapability::Buffers,
             });
         }
+        let input = self.compiled_plan.input;
         let mut candidate_source = source.plan.clone();
         candidate_source
-            .replace_upload(self.compiled_plan.input, vec![0; source.input_byte_len])?;
+            .replace_upload(input, Self::zeroed_upload(input, source.input_byte_len)?)?;
         let (candidate, ranges, _) = Self::compile_outputs_plan_from_full(
             candidate_source,
             self.compiled_plan.input,
@@ -2745,7 +2845,8 @@ impl GraphSession {
                 budget,
             )?;
         }
-        self.executor()
+        self.runtime
+            .executor()?
             .backend()
             .preflight_plan_capabilities(&candidate.plan)?;
         self.compiled_plan = candidate;
@@ -2771,11 +2872,7 @@ impl GraphSession {
         if pending != 0 {
             return Err(ProcessingSessionError::SessionBusy { pending });
         }
-        if self.executor.is_none() {
-            return Err(ProcessingSessionError::UnsupportedCapability {
-                capability: SessionCapability::OutOfCoreObjectMarker,
-            });
-        }
+        self.runtime.executor()?;
         if self.temporal.is_some() {
             return Err(ProcessingSessionError::UnsupportedCapability {
                 capability: SessionCapability::TemporalHistory,
@@ -2906,23 +3003,162 @@ impl GraphSession {
         Ok(session)
     }
 
+    fn zeroed_upload(
+        texture: fluxen_gpu::TextureId,
+        byte_len: usize,
+    ) -> Result<Vec<u8>, GraphError> {
+        let mut pixels = Vec::new();
+        pixels
+            .try_reserve_exact(byte_len)
+            .map_err(|_| GraphError::UploadTooLarge { texture })?;
+        pixels.resize(byte_len, 0);
+        Ok(pixels)
+    }
+
+    fn add_frame_upload(
+        graph: &mut RenderGraph,
+        texture: fluxen_gpu::TextureId,
+        usage: TextureUsage,
+        byte_len: usize,
+    ) -> Result<(), GraphError> {
+        if !usage.contains(TextureUsage::COPY_DST) {
+            return Err(GraphError::MissingTextureUsage {
+                texture,
+                required: TextureUsage::COPY_DST,
+            });
+        }
+        graph.add_upload(texture, Self::zeroed_upload(texture, byte_len)?)?;
+        Ok(())
+    }
+
+    fn prepare_frame_input(
+        graph: &mut RenderGraph,
+        texture: fluxen_gpu::TextureId,
+    ) -> Result<TextureDesc, ProcessingSessionError> {
+        let upload_count = graph.upload_count(texture);
+        if upload_count > 1 {
+            return Err(ProcessingSessionError::UnsupportedCapability {
+                capability: SessionCapability::MultipleDynamicInputUploads,
+            });
+        }
+        let descriptor = graph
+            .texture_desc(texture)
+            .ok_or(GraphError::UnknownTexture { texture })?;
+        if descriptor.dimension != ResourceDimension::D2 || descriptor.extent.depth != 1 {
+            return Err(ProcessingSessionError::UnsupportedCapability {
+                capability: SessionCapability::InputDimension,
+            });
+        }
+        if descriptor.mip_levels != 1 || descriptor.array_layers != 1 {
+            return Err(ProcessingSessionError::UnsupportedCapability {
+                capability: SessionCapability::InputTopology,
+            });
+        }
+        if !supports_graph_session_format(descriptor.format) {
+            return Err(ProcessingSessionError::UnsupportedCapability {
+                capability: SessionCapability::InputFormat,
+            });
+        }
+        let byte_len = descriptor
+            .byte_size()
+            .ok_or(ProcessingSessionError::InputLength {
+                expected: usize::MAX,
+                actual: 0,
+            })?;
+        if upload_count == 0 {
+            Self::add_frame_upload(graph, texture, descriptor.usage, byte_len)?;
+        }
+        Ok(descriptor)
+    }
+
     /// Creates a bounded session for an ordered set of dynamic texture inputs.
     ///
     /// Each submission supplies one synchronized pixel payload per binding in `inputs`; the
     /// `primary_input` binding supplies frame metadata and its descriptor must match
     /// [`FrameDesc::image`]. Inputs must be single-mip, single-layer 2D textures. Payloads are
-    /// validated against their declared descriptors. Input extents must match the primary input,
-    /// except for the third sampled resource of a Blend pass, whose matte may have a different
-    /// extent while its background and foreground match. A single extent-preserving Shuffle
-    /// may prepare the matte's alpha channel. Scalar `R16Float` and `R32Float` inputs
+    /// validated against their declared descriptors. Inputs normally share the primary extent.
+    /// Blend color inputs may start at different sizes when explicit affine warps bring them
+    /// to matching extents at each Blend. Any color source in the stack can be primary.
+    /// A matte may have its own extent and may itself be a Blend. A source used only
+    /// as a matte cannot establish the primary color path. Both color and matte paths can use
+    /// extent-preserving unary compute passes and explicit affine warps. The session never
+    /// resizes an upload. Scalar `R16Float` and `R32Float` inputs
     /// may be mixed in one batch. Buffer and tensor inputs are not accepted by this frame-oriented
-    /// session API.
+    /// session API. For custom passes that map each source independently, use
+    /// [`Self::new_with_independent_inputs`].
+    ///
+    /// # Errors
+    ///
+    /// Returns an error for incompatible bindings, formats or extents, a missing primary,
+    /// zero capacity, an invalid graph or a backend initialization failure.
     pub fn new_with_inputs(
+        graph: RenderGraph,
+        inputs: GraphInputs,
+        primary_input: &str,
+        outputs: GraphOutputs,
+        capacity: usize,
+    ) -> Result<Self, ProcessingSessionError> {
+        Self::with_input_extents(
+            graph,
+            inputs,
+            primary_input,
+            outputs,
+            capacity,
+            InputExtentPolicy::Aligned,
+        )
+    }
+
+    /// Creates a bounded wgpu session whose named textures may have independent sizes.
+    ///
+    /// Use this when each pass maps its own input coordinates and handles bounds. The
+    /// session uploads each texture at its declared size without resizing or padding it
+    /// to the primary extent. Each graph operation still requires compatible resources.
+    ///
+    /// As in [`Self::new_with_inputs`], supply one synchronized payload per binding in
+    /// order to [`Self::submit_inputs`]. The primary texture must match [`FrameDesc::image`].
+    /// The other textures keep their own byte lengths. Dynamic textures must share a
+    /// format or use only `R16Float` and `R32Float`. Capacity counts in-flight frames.
+    ///
+    /// # Example
+    ///
+    /// ```no_run
+    /// use fluxen::graph::{GraphInputs, GraphOutputs, GraphSession, ProcessingSessionError, RenderGraph};
+    ///
+    /// fn scene(graph: RenderGraph, inputs: GraphInputs, outputs: GraphOutputs)
+    ///     -> Result<GraphSession, ProcessingSessionError>
+    /// {
+    ///     GraphSession::new_with_independent_inputs(graph, inputs, "background", outputs, 2)
+    /// }
+    /// ```
+    ///
+    /// # Errors
+    ///
+    /// Returns an error for missing or aliased bindings, incompatible texture formats
+    /// or layouts, zero capacity, an invalid graph or a backend initialization failure.
+    pub fn new_with_independent_inputs(
+        graph: RenderGraph,
+        inputs: GraphInputs,
+        primary_input: &str,
+        outputs: GraphOutputs,
+        capacity: usize,
+    ) -> Result<Self, ProcessingSessionError> {
+        Self::with_input_extents(
+            graph,
+            inputs,
+            primary_input,
+            outputs,
+            capacity,
+            InputExtentPolicy::Independent,
+        )
+    }
+
+    fn with_input_extents(
         mut graph: RenderGraph,
         inputs: GraphInputs,
         primary_input: &str,
         outputs: GraphOutputs,
         capacity: usize,
+        extent_policy: InputExtentPolicy,
     ) -> Result<Self, ProcessingSessionError> {
         let mut dynamic_inputs = Vec::with_capacity(inputs.bindings().len());
         let mut input_descriptors = Vec::with_capacity(inputs.bindings().len());
@@ -2940,47 +3176,10 @@ impl GraphSession {
                     capability: SessionCapability::AliasedDynamicInputs,
                 });
             }
-            let upload_count = graph.upload_count(texture);
-            if upload_count > 1 {
-                return Err(ProcessingSessionError::UnsupportedCapability {
-                    capability: SessionCapability::MultipleDynamicInputUploads,
-                });
-            }
-            let descriptor = graph
-                .texture_desc(texture)
-                .ok_or(GraphError::UnknownTexture { texture })?;
-            if descriptor.dimension != ResourceDimension::D2 {
-                return Err(ProcessingSessionError::UnsupportedCapability {
-                    capability: SessionCapability::InputDimension,
-                });
-            }
-            if descriptor.extent.depth != 1 {
-                return Err(ProcessingSessionError::UnsupportedCapability {
-                    capability: SessionCapability::InputDimension,
-                });
-            }
-            if descriptor.mip_levels != 1 || descriptor.array_layers != 1 {
-                return Err(ProcessingSessionError::UnsupportedCapability {
-                    capability: SessionCapability::InputTopology,
-                });
-            }
-            if !supports_graph_session_format(descriptor.format) {
-                return Err(ProcessingSessionError::UnsupportedCapability {
-                    capability: SessionCapability::InputFormat,
-                });
-            }
+            let descriptor = Self::prepare_frame_input(&mut graph, texture)?;
             if binding.name == primary_input {
                 primary_texture = Some(texture);
                 primary_descriptor = Some(descriptor);
-            }
-            let byte_len = descriptor
-                .byte_size()
-                .ok_or(ProcessingSessionError::InputLength {
-                    expected: usize::MAX,
-                    actual: 0,
-                })?;
-            if upload_count == 0 {
-                graph.add_upload(texture, vec![0; byte_len])?;
             }
             input_descriptors.push(descriptor);
             dynamic_inputs.push((binding.name.clone(), texture));
@@ -2992,13 +3191,17 @@ impl GraphSession {
                 actual: None,
             })?;
         let primary_descriptor = primary_descriptor.expect("primary binding set its descriptor");
-        let differing_extent_inputs = dynamic_inputs
-            .iter()
-            .zip(&input_descriptors)
-            .filter_map(|((_, texture), descriptor)| {
-                (descriptor.extent != primary_descriptor.extent).then_some((*texture, *descriptor))
-            })
-            .collect();
+        let differing_extent_inputs = match extent_policy {
+            InputExtentPolicy::Independent => Vec::new(),
+            InputExtentPolicy::Aligned => dynamic_inputs
+                .iter()
+                .zip(&input_descriptors)
+                .filter_map(|((_, texture), descriptor)| {
+                    (descriptor.extent != primary_descriptor.extent)
+                        .then_some((*texture, *descriptor))
+                })
+                .collect(),
+        };
         let all_scalar_planes = input_descriptors.iter().all(|descriptor| {
             matches!(
                 descriptor.format,
@@ -3016,7 +3219,7 @@ impl GraphSession {
                 });
             }
         }
-        let mut session = Self::new_outputs_internal_with_matte_extents(
+        let mut session = Self::new_outputs_internal_with_input_extents(
             graph,
             primary_texture,
             outputs,
@@ -3215,7 +3418,7 @@ impl GraphSession {
         let mut backend = WgpuBackend::new()?.with_max_in_flight(1)?;
         backend.set_idle_pool_budget_bytes(Some(0));
         Ok(Self {
-            executor: Some(Executor::new(backend)),
+            runtime: SessionRuntime::Local(Executor::new(backend)),
             compiled_plan,
             pending: VecDeque::new(),
             pending_output_batches: VecDeque::new(),
@@ -3225,8 +3428,6 @@ impl GraphSession {
             temporal: None,
             buffer_output: None,
             buffer_output_stream: None,
-            buffer_page_lease: None,
-            completed_buffer_stream_events: VecDeque::new(),
             output_bindings: upstream_outputs,
             output_ranges,
             output_readback_regions: HashMap::new(),
@@ -3242,7 +3443,6 @@ impl GraphSession {
                 #[cfg(all(test, feature = "internal-candidate-tests"))]
                 inject_page_readback_failure_for_test: false,
             })),
-            object_marker_out_of_core: None,
             selectable_output_source: None,
         })
     }
@@ -4114,7 +4314,7 @@ impl GraphSession {
             shared_reservation,
         )?;
         Ok(Self {
-            executor: None,
+            runtime: SessionRuntime::OutOfCore(worker),
             compiled_plan,
             pending: VecDeque::new(),
             pending_output_batches: VecDeque::new(),
@@ -4124,38 +4324,43 @@ impl GraphSession {
             temporal: None,
             buffer_output: None,
             buffer_output_stream: None,
-            buffer_page_lease: None,
-            completed_buffer_stream_events: VecDeque::new(),
             output_bindings: bindings,
             output_ranges: vec![None],
             output_readback_regions: HashMap::new(),
             host_staged: false,
             known_payload_budget: None,
             object_marker_paged: None,
-            object_marker_out_of_core: Some(worker),
             selectable_output_source: None,
         })
     }
 
     /// Polls the out-of-core worker's coalesced progress or terminal transaction result.
+    ///
+    /// The terminal result or error is delivered once. Later polls return `Ok(None)`.
     pub fn poll_object_marker_out_of_core(
         &mut self,
     ) -> Result<Option<ObjectMarkerOutOfCoreEvent>, ObjectMarkerOutOfCoreSessionError> {
-        self.object_marker_out_of_core
-            .as_mut()
-            .ok_or(ObjectMarkerOutOfCoreSessionError::UnsupportedSessionOperation)?
-            .poll()
+        match &mut self.runtime {
+            SessionRuntime::OutOfCore(worker) => worker.poll(),
+            SessionRuntime::Local(_) => {
+                Err(ObjectMarkerOutOfCoreSessionError::UnsupportedSessionOperation)
+            }
+        }
     }
 
     /// Requests cooperative cancellation of the out-of-core worker.
     pub fn cancel_object_marker_out_of_core(
         &mut self,
     ) -> Result<(), ObjectMarkerOutOfCoreSessionError> {
-        self.object_marker_out_of_core
-            .as_ref()
-            .ok_or(ObjectMarkerOutOfCoreSessionError::UnsupportedSessionOperation)?
-            .cancel();
-        Ok(())
+        match &self.runtime {
+            SessionRuntime::OutOfCore(worker) => {
+                worker.cancel();
+                Ok(())
+            }
+            SessionRuntime::Local(_) => {
+                Err(ObjectMarkerOutOfCoreSessionError::UnsupportedSessionOperation)
+            }
+        }
     }
 
     fn new_outputs_internal(
@@ -4170,7 +4375,7 @@ impl GraphSession {
         let primary_descriptor = graph
             .texture_desc(input)
             .ok_or(GraphError::UnknownTexture { texture: input })?;
-        Self::new_outputs_internal_with_matte_extents(
+        Self::new_outputs_internal_with_input_extents(
             graph,
             input,
             outputs,
@@ -4184,7 +4389,7 @@ impl GraphSession {
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn new_outputs_internal_with_matte_extents(
+    fn new_outputs_internal_with_input_extents(
         graph: RenderGraph,
         input: fluxen_gpu::TextureId,
         outputs: GraphOutputs,
@@ -4199,8 +4404,12 @@ impl GraphSession {
             return Err(ProcessingSessionError::QueueFull { capacity });
         }
         let (compiled_plan, output_ranges) = Self::compile_outputs_plan(graph, input, &outputs)?;
-        for (matte, actual) in differing_extent_inputs {
-            if !graph_declares_blend_matte(&compiled_plan.plan, input, matte) {
+        if !differing_extent_inputs.is_empty() {
+            let aligned = aligned_blend_inputs(&compiled_plan.plan, input);
+            if let Some((_, actual)) = differing_extent_inputs
+                .into_iter()
+                .find(|(texture, _)| !aligned.contains(texture))
+            {
                 return Err(ProcessingSessionError::InputDescriptorMismatch {
                     expected: primary_descriptor,
                     actual,
@@ -4226,7 +4435,7 @@ impl GraphSession {
             backend.set_idle_pool_budget_bytes(Some(budget.max_idle_backend_pool_payload_bytes));
         }
         Ok(Self {
-            executor: Some(Executor::new(backend)),
+            runtime: SessionRuntime::Local(Executor::new(backend)),
             compiled_plan,
             pending: VecDeque::new(),
             pending_output_batches: VecDeque::new(),
@@ -4235,17 +4444,13 @@ impl GraphSession {
             capacity,
             temporal: None,
             buffer_output: None,
-            buffer_output_stream: stream_page_bytes
-                .map(|page_bytes| BufferOutputStreamConfig { page_bytes }),
-            buffer_page_lease: None,
-            completed_buffer_stream_events: VecDeque::new(),
+            buffer_output_stream: stream_page_bytes.map(BufferOutputStream::new),
             output_bindings: outputs,
             output_ranges,
             output_readback_regions: HashMap::new(),
             host_staged: false,
             known_payload_budget: budget,
             object_marker_paged: None,
-            object_marker_out_of_core: None,
             selectable_output_source: None,
         })
     }
@@ -4272,7 +4477,7 @@ impl GraphSession {
         )])
         .expect("single output binding has a valid name");
         Ok(Self {
-            executor: Some(Executor::new(backend)),
+            runtime: SessionRuntime::Local(Executor::new(backend)),
             compiled_plan,
             pending: VecDeque::new(),
             pending_output_batches: VecDeque::new(),
@@ -4282,34 +4487,62 @@ impl GraphSession {
             temporal: None,
             buffer_output: None,
             buffer_output_stream: None,
-            buffer_page_lease: None,
-            completed_buffer_stream_events: VecDeque::new(),
             output_bindings: outputs,
             output_ranges: vec![None],
             output_readback_regions: HashMap::new(),
             host_staged: true,
             known_payload_budget: None,
             object_marker_paged: None,
-            object_marker_out_of_core: None,
             selectable_output_source: None,
         })
+    }
+
+    /// Prepares an unfinished graph for a stream of frames with one input and one output.
+    ///
+    /// Import the input from the first frame's descriptor. The session adds a frame-sized
+    /// upload if needed, reuses a single existing upload and rejects duplicates. Each call
+    /// to [`Self::process_frame`] supplies fresh pixels. Other uploads stay static.
+    ///
+    /// The input must be a single-layer 2D texture with one mip level and
+    /// [`TextureUsage::COPY_DST`]. Choose a positive `capacity` for the maximum number
+    /// of in-flight frames. Use one for synchronous processing.
+    ///
+    /// ```no_run
+    /// use fluxen::graph::{GraphSession, ProcessingSessionError, RenderGraph, SobelNode};
+    /// use fluxen::prelude::Frame;
+    ///
+    /// fn sobel_session(frame: &Frame) -> Result<GraphSession, ProcessingSessionError> {
+    ///     let mut graph = RenderGraph::new();
+    ///     let input = graph.import_texture(frame.descriptor().image)?;
+    ///     let output = graph.attach(SobelNode::new(input))?;
+    ///     GraphSession::for_frames(graph, input, output, 1)
+    /// }
+    /// ```
+    pub fn for_frames(
+        mut graph: RenderGraph,
+        input: fluxen_gpu::TextureId,
+        output: fluxen_gpu::TextureId,
+        capacity: usize,
+    ) -> Result<Self, ProcessingSessionError> {
+        if capacity == 0 {
+            return Err(ProcessingSessionError::QueueFull { capacity });
+        }
+        Self::prepare_frame_input(&mut graph, input)?;
+        Self::new(graph, input, output, capacity)
     }
 
     /// Compiles a neutral graph for the selected input and output resources.
     ///
     /// Declare an upload for the input with [`RenderGraph::add_upload`] before construction.
     /// Its bytes are replaced by each submitted frame. Pass the unfinished graph directly.
+    /// Use [`Self::for_frames`] to have the session prepare the upload for you.
     pub fn new(
         graph: RenderGraph,
         input: fluxen_gpu::TextureId,
         output: fluxen_gpu::TextureId,
         capacity: usize,
     ) -> Result<Self, ProcessingSessionError> {
-        let outputs = GraphOutputs::try_new(vec![OutputBinding::new(
-            "output",
-            OutputResource::Texture(output),
-        )])
-        .expect("single output binding has a valid name");
+        let outputs = Self::single_texture_output(output);
         Self::new_outputs(graph, input, outputs, capacity).map_err(map_legacy_output_binding_error)
     }
 
@@ -4329,36 +4562,9 @@ impl GraphSession {
         if capacity == 0 {
             return Err(ProcessingSessionError::QueueFull { capacity });
         }
-        let (compiled_plan, _) = Self::compile_plan(graph, input, output, false)?;
-        Self::check_payload_budget(&compiled_plan.plan, output, limit_bytes)?;
-        let outputs = GraphOutputs::try_new(vec![OutputBinding::new(
-            "output",
-            OutputResource::Texture(output),
-        )])
-        .expect("single output binding has a valid name");
-        let backend = WgpuBackend::new()?.with_max_in_flight(capacity)?;
-        Ok(Self {
-            executor: Some(Executor::new(backend)),
-            compiled_plan,
-            pending: VecDeque::new(),
-            pending_output_batches: VecDeque::new(),
-            input_pool: Vec::new(),
-            dynamic_inputs: Vec::new(),
-            capacity,
-            temporal: None,
-            buffer_output: None,
-            buffer_output_stream: None,
-            buffer_page_lease: None,
-            completed_buffer_stream_events: VecDeque::new(),
-            output_bindings: outputs,
-            output_ranges: vec![None],
-            output_readback_regions: HashMap::new(),
-            host_staged: false,
-            known_payload_budget: None,
-            object_marker_paged: None,
-            object_marker_out_of_core: None,
-            selectable_output_source: None,
-        })
+        let (compiled, _) =
+            Self::compile_with_plan_payload_budget(graph, input, output, limit_bytes)?;
+        Self::from_budgeted_plan(compiled, capacity)
     }
 
     /// Creates a bounded session only when estimated execution payload fits the capacity budget.
@@ -4373,24 +4579,28 @@ impl GraphSession {
         capacity: usize,
         limit_bytes: u64,
     ) -> Result<Self, ProcessingSessionError> {
-        if capacity == 0 {
-            return Err(ProcessingSessionError::QueueFull { capacity });
-        }
-        let (compiled_plan, _) = Self::compile_plan(graph, input, output, false)?;
-        Self::check_in_flight_plan_payload_budget(
-            &compiled_plan.plan,
+        let (compiled, _) = Self::compile_with_in_flight_plan_payload_budget(
+            graph,
+            input,
             output,
             capacity,
             limit_bytes,
         )?;
+        Self::from_budgeted_plan(compiled, capacity)
+    }
+
+    fn from_budgeted_plan(
+        compiled_plan: CompiledPlan,
+        capacity: usize,
+    ) -> Result<Self, ProcessingSessionError> {
         let outputs = GraphOutputs::try_new(vec![OutputBinding::new(
             "output",
-            OutputResource::Texture(output),
+            OutputResource::Texture(compiled_plan.output),
         )])
         .expect("single output binding has a valid name");
         let backend = WgpuBackend::new()?.with_max_in_flight(capacity)?;
         Ok(Self {
-            executor: Some(Executor::new(backend)),
+            runtime: SessionRuntime::Local(Executor::new(backend)),
             compiled_plan,
             pending: VecDeque::new(),
             pending_output_batches: VecDeque::new(),
@@ -4400,15 +4610,12 @@ impl GraphSession {
             temporal: None,
             buffer_output: None,
             buffer_output_stream: None,
-            buffer_page_lease: None,
-            completed_buffer_stream_events: VecDeque::new(),
             output_bindings: outputs,
             output_ranges: vec![None],
             output_readback_regions: HashMap::new(),
             host_staged: false,
             known_payload_budget: None,
             object_marker_paged: None,
-            object_marker_out_of_core: None,
             selectable_output_source: None,
         })
     }
@@ -4417,7 +4624,8 @@ impl GraphSession {
     ///
     /// This is a single-output session: it accepts one texture upload per submission and returns
     /// one [`BufferReadback`]. The graph is encoded, dispatched, copied to staging, and submitted
-    /// once per call to [`Self::submit_buffer`].
+    /// once per call to [`Self::submit_buffer`]. Range validation follows
+    /// [`Self::preflight_buffer_output`] and runs before backend creation.
     pub fn new_buffer_output(
         graph: RenderGraph,
         input: fluxen_gpu::TextureId,
@@ -4425,7 +4633,7 @@ impl GraphSession {
         range: BufferRange,
         capacity: usize,
     ) -> Result<Self, ProcessingSessionError> {
-        Self::new_buffer_output_with_optional_backend(graph, input, output, range, capacity, None)
+        Self::new_buffer_session(graph, input, output, range, capacity, None, None)
     }
 
     pub(crate) fn new_buffer_output_with_backend(
@@ -4436,31 +4644,32 @@ impl GraphSession {
         capacity: usize,
         backend: WgpuBackend,
     ) -> Result<Self, ProcessingSessionError> {
-        Self::new_buffer_output_with_optional_backend(
-            graph,
-            input,
-            output,
-            range,
-            capacity,
-            Some(backend),
-        )
+        Self::new_buffer_session(graph, input, output, range, capacity, None, Some(backend))
     }
 
-    fn new_buffer_output_with_optional_backend(
+    fn new_buffer_session(
         graph: RenderGraph,
         input: fluxen_gpu::TextureId,
         output: BufferId,
         range: BufferRange,
         capacity: usize,
+        stream: Option<BufferStreamOptions>,
         backend: Option<WgpuBackend>,
     ) -> Result<Self, ProcessingSessionError> {
-        let outputs = GraphOutputs::try_new(vec![OutputBinding::new(
-            "output",
-            OutputResource::Buffer(output),
-        )])
+        let (page_bytes, budget) = match stream {
+            Some(options) => {
+                Self::validate_readback_alignment(BufferRange::new(0, options.page_bytes))?;
+                (Some(options.page_bytes), options.budget)
+            }
+            None => (None, None),
+        };
+        let outputs = GraphOutputs::try_new(vec![
+            OutputBinding::new("output", OutputResource::Buffer(output)).with_buffer_range(range),
+        ])
         .expect("single output binding has a valid name");
-        let mut session =
-            Self::new_outputs_internal(graph, input, outputs, capacity, None, None, backend)?;
+        let mut session = Self::new_outputs_internal(
+            graph, input, outputs, capacity, budget, page_bytes, backend,
+        )?;
         let descriptor = session
             .compiled_plan
             .plan
@@ -4469,14 +4678,6 @@ impl GraphSession {
             .find(|resource| resource.id == output)
             .expect("validated buffer output")
             .desc;
-        range.validate(descriptor)?;
-        if range.size == 0 || !range.offset.is_multiple_of(4) || !range.size.is_multiple_of(4) {
-            return Err(ProcessingSessionError::BufferReadbackAlignment {
-                offset: range.offset,
-                size: range.size,
-            });
-        }
-        session.output_ranges[0] = Some(range);
         session.buffer_output = Some(BufferOutputSelection {
             buffer: output,
             descriptor,
@@ -4498,15 +4699,18 @@ impl GraphSession {
         page_bytes: u64,
         capacity: usize,
     ) -> Result<Self, ProcessingSessionError> {
-        if page_bytes == 0 || !page_bytes.is_multiple_of(4) {
-            return Err(ProcessingSessionError::BufferReadbackAlignment {
-                offset: 0,
-                size: page_bytes,
-            });
-        }
-        let mut session = Self::new_buffer_output(graph, input, output, range, capacity)?;
-        session.buffer_output_stream = Some(BufferOutputStreamConfig { page_bytes });
-        Ok(session)
+        Self::new_buffer_session(
+            graph,
+            input,
+            output,
+            range,
+            capacity,
+            Some(BufferStreamOptions {
+                page_bytes,
+                budget: None,
+            }),
+            None,
+        )
     }
 
     pub(crate) fn new_buffer_output_stream_with_backend(
@@ -4518,47 +4722,18 @@ impl GraphSession {
         capacity: usize,
         backend: WgpuBackend,
     ) -> Result<Self, ProcessingSessionError> {
-        if page_bytes == 0 || !page_bytes.is_multiple_of(4) {
-            return Err(ProcessingSessionError::BufferReadbackAlignment {
-                offset: 0,
-                size: page_bytes,
-            });
-        }
-        let outputs = GraphOutputs::try_new(vec![
-            OutputBinding::new("output", OutputResource::Buffer(output)).with_buffer_range(range),
-        ])
-        .expect("single output binding has a valid name");
-        let mut session = Self::new_outputs_internal(
+        Self::new_buffer_session(
             graph,
             input,
-            outputs,
-            capacity,
-            None,
-            Some(page_bytes),
-            Some(backend),
-        )?;
-        let descriptor = session
-            .compiled_plan
-            .plan
-            .buffers()
-            .iter()
-            .find(|resource| resource.id == output)
-            .expect("validated buffer output")
-            .desc;
-        range.validate(descriptor)?;
-        if range.size == 0 || !range.offset.is_multiple_of(4) || !range.size.is_multiple_of(4) {
-            return Err(ProcessingSessionError::BufferReadbackAlignment {
-                offset: range.offset,
-                size: range.size,
-            });
-        }
-        session.output_ranges[0] = Some(range);
-        session.buffer_output = Some(BufferOutputSelection {
-            buffer: output,
-            descriptor,
+            output,
             range,
-        });
-        Ok(session)
+            capacity,
+            Some(BufferStreamOptions {
+                page_bytes,
+                budget: None,
+            }),
+            Some(backend),
+        )
     }
 
     /// Creates a paged buffer-output session after known payload preflight and before backend
@@ -4572,46 +4747,18 @@ impl GraphSession {
         capacity: usize,
         budget: KnownPayloadBudget,
     ) -> Result<Self, ProcessingSessionError> {
-        if page_bytes == 0 || !page_bytes.is_multiple_of(4) {
-            return Err(ProcessingSessionError::BufferReadbackAlignment {
-                offset: 0,
-                size: page_bytes,
-            });
-        }
-        let outputs = GraphOutputs::try_new(vec![
-            OutputBinding::new("output", OutputResource::Buffer(output)).with_buffer_range(range),
-        ])
-        .expect("single output binding has a valid name");
-        let mut session = Self::new_outputs_internal(
+        Self::new_buffer_session(
             graph,
             input,
-            outputs,
-            capacity,
-            Some(budget),
-            Some(page_bytes),
-            None,
-        )?;
-        let descriptor = session
-            .compiled_plan
-            .plan
-            .buffers()
-            .iter()
-            .find(|resource| resource.id == output)
-            .expect("validated buffer output")
-            .desc;
-        range.validate(descriptor)?;
-        if range.size == 0 || !range.offset.is_multiple_of(4) || !range.size.is_multiple_of(4) {
-            return Err(ProcessingSessionError::BufferReadbackAlignment {
-                offset: range.offset,
-                size: range.size,
-            });
-        }
-        session.buffer_output = Some(BufferOutputSelection {
-            buffer: output,
-            descriptor,
+            output,
             range,
-        });
-        Ok(session)
+            capacity,
+            Some(BufferStreamOptions {
+                page_bytes,
+                budget: Some(budget),
+            }),
+            None,
+        )
     }
 
     /// Creates a bounded temporal graph session with GPU-resident history.
@@ -4744,7 +4891,7 @@ impl GraphSession {
             options.requirements,
         )?;
         Ok(Self {
-            executor: Some(Executor::new(backend)),
+            runtime: SessionRuntime::Local(Executor::new(backend)),
             compiled_plan,
             pending: VecDeque::new(),
             pending_output_batches: VecDeque::new(),
@@ -4757,8 +4904,6 @@ impl GraphSession {
             }),
             buffer_output: None,
             buffer_output_stream: None,
-            buffer_page_lease: None,
-            completed_buffer_stream_events: VecDeque::new(),
             output_bindings: GraphOutputs::try_new(vec![OutputBinding::new(
                 "output",
                 OutputResource::Texture(output),
@@ -4769,7 +4914,6 @@ impl GraphSession {
             host_staged: false,
             known_payload_budget: budget,
             object_marker_paged: None,
-            object_marker_out_of_core: None,
             selectable_output_source: None,
         })
     }
@@ -4796,11 +4940,8 @@ impl GraphSession {
                 }),
             )
         });
-        self.executor
-            .as_mut()
-            .ok_or(ProcessingSessionError::UnsupportedCapability {
-                capability: SessionCapability::OutOfCoreObjectMarker,
-            })?
+        self.runtime
+            .executor_mut()?
             .backend_mut()
             .set_idle_pool_budget_bytes(budget_bytes);
         Ok(())
@@ -4808,7 +4949,7 @@ impl GraphSession {
 
     /// Returns the known payload currently retained by this session's idle wgpu resource pools.
     pub fn known_idle_pool_payload_bytes(&self) -> u64 {
-        let Some(executor) = self.executor.as_ref() else {
+        let Ok(executor) = self.runtime.executor() else {
             return 0;
         };
         let child_pool_bytes =
@@ -4818,9 +4959,12 @@ impl GraphSession {
                     ObjectMarkerPagedPhase::Watershed { pager, .. } => {
                         pager.known_idle_pool_payload_bytes()
                     }
-                    ObjectMarkerPagedPhase::Contours { session, .. } => {
-                        session.executor().backend().known_idle_pool_payload_bytes()
-                    }
+                    ObjectMarkerPagedPhase::Contours { session, .. } => session
+                        .runtime
+                        .executor()
+                        .expect("contours use a local executor")
+                        .backend()
+                        .known_idle_pool_payload_bytes(),
                     ObjectMarkerPagedPhase::Ready | ObjectMarkerPagedPhase::Upstream => 0,
                 });
         executor
@@ -4913,9 +5057,8 @@ impl GraphSession {
         let retained_host_output_capacity_bytes =
             self.known_retained_host_output_capacity_bytes()?;
         let idle_pool_bytes = self
-            .executor
-            .as_ref()
-            .expect("guarded standard session executor")
+            .runtime
+            .executor()?
             .backend()
             .known_idle_pool_payload_bytes();
         let total_bytes = Self::checked_payload_add(
@@ -4990,9 +5133,8 @@ impl GraphSession {
                 budget.max_host_owned_payload_bytes,
             ));
         }
-        self.executor
-            .as_mut()
-            .expect("guarded standard session executor")
+        self.runtime
+            .executor_mut()?
             .backend_mut()
             .set_idle_pool_budget_bytes(Some(budget.max_idle_backend_pool_payload_bytes));
         self.known_payload_budget = Some(budget);
@@ -5002,16 +5144,17 @@ impl GraphSession {
     /// Returns the number of frames occupying session capacity.
     ///
     /// For paged buffer streams, unread terminal events continue to occupy capacity until polled.
+    /// An out-of-core worker occupies one slot until its terminal result or error is consumed.
     pub fn pending_len(&self) -> usize {
-        if self.object_marker_out_of_core.is_some() {
-            return 1;
+        if let SessionRuntime::OutOfCore(worker) = &self.runtime {
+            return usize::from(worker.is_pending());
         }
         let pipeline_pending = self
             .object_marker_paged
             .as_ref()
             .is_some_and(|pipeline| !matches!(&pipeline.phase, ObjectMarkerPagedPhase::Ready));
-        if self.buffer_output_stream.is_some() {
-            (self.pending_output_batches.len() + self.completed_buffer_stream_events.len())
+        if let Some(stream) = &self.buffer_output_stream {
+            (self.pending_output_batches.len() + stream.terminal_events.len())
                 .max(usize::from(pipeline_pending))
         } else {
             (self.pending.len() + self.pending_output_batches.len())
@@ -5420,9 +5563,8 @@ impl GraphSession {
                 })
                 .collect::<Vec<_>>();
             let (submission, ticket) = self
-                .executor
-                .as_mut()
-                .expect("guarded standard session executor")
+                .runtime
+                .executor_mut()?
                 .backend_mut()
                 .execute_runtime_repeat_initial_segment(
                     &descriptor,
@@ -5433,18 +5575,13 @@ impl GraphSession {
             (submission, vec![ticket], true)
         } else if self.buffer_output_stream.is_some() {
             let submission = self
-                .executor
-                .as_mut()
-                .expect("guarded standard session executor")
+                .runtime
+                .executor_mut()?
                 .backend_mut()
                 .execute_for_buffer_output_stream(&descriptor, &self.compiled_plan.plan)?;
             (submission, Vec::new(), false)
         } else {
-            let backend = self
-                .executor
-                .as_mut()
-                .expect("guarded standard session executor")
-                .backend_mut();
+            let backend = self.runtime.executor_mut()?.backend_mut();
             let (submission, tickets) = if parameters.is_empty() {
                 backend.execute_with_output_readbacks(
                     &descriptor,
@@ -5903,9 +6040,8 @@ impl GraphSession {
         };
         if !front.submission_ready {
             match self
-                .executor
-                .as_mut()
-                .expect("guarded standard session executor")
+                .runtime
+                .executor_mut()?
                 .poll_submission(&mut front.submission)
             {
                 Ok(status) => front.submission_ready = status == SubmissionStatus::Ready,
@@ -5929,9 +6065,8 @@ impl GraphSession {
                 PendingOutputReadback::Texture { ticket, .. }
                 | PendingOutputReadback::Buffer { ticket, .. }
                 | PendingOutputReadback::RuntimeStatus { ticket } => self
-                    .executor
-                    .as_mut()
-                    .expect("guarded standard session executor")
+                    .runtime
+                    .executor_mut()?
                     .backend_mut()
                     .poll_output_readback(ticket),
             };
@@ -5982,20 +6117,24 @@ impl GraphSession {
         if !front.submission_ready || front.values.iter().any(Option::is_none) {
             return Ok(None);
         }
-        if front.buffer_stream_cancel_requested {
+        if let Some(stream) = self
+            .buffer_output_stream
+            .as_mut()
+            .filter(|_| front.buffer_stream_cancel_requested)
+        {
             let descriptor = front.descriptor;
             let pages_emitted = front.buffer_stream_page_count;
             let bytes_emitted = front.buffer_stream_cursor;
             if front.runtime_slot_leased {
-                self.executor
-                    .as_mut()
-                    .expect("guarded standard session executor")
+                self.runtime
+                    .executor_mut()?
                     .backend_mut()
                     .release_runtime_slot(&front.submission);
                 front.runtime_slot_leased = false;
             }
             self.pending_output_batches.pop_front();
-            self.completed_buffer_stream_events
+            stream
+                .terminal_events
                 .push_back(BufferOutputStreamEvent::Cancelled {
                     descriptor,
                     pages_emitted,
@@ -6019,9 +6158,8 @@ impl GraphSession {
                 }
             };
             if status > 1 {
-                self.executor
-                    .as_mut()
-                    .expect("guarded standard session executor")
+                self.runtime
+                    .executor_mut()?
                     .backend_mut()
                     .release_runtime_slot(&front.submission);
                 self.pending_output_batches.pop_front();
@@ -6029,9 +6167,8 @@ impl GraphSession {
             }
             if status == 1 {
                 if front.runtime_repeats_remaining == 0 {
-                    self.executor
-                        .as_mut()
-                        .expect("guarded standard session executor")
+                    self.runtime
+                        .executor_mut()?
                         .backend_mut()
                         .release_runtime_slot(&front.submission);
                     self.pending_output_batches.pop_front();
@@ -6041,9 +6178,8 @@ impl GraphSession {
                 let chunks = u64::from(region.chunks_per_submission)
                     .min(front.runtime_repeats_remaining) as u32;
                 let repeat = self
-                    .executor
-                    .as_mut()
-                    .expect("guarded standard session executor")
+                    .runtime
+                    .executor_mut()?
                     .backend_mut()
                     .submit_runtime_repeat_group(
                         &front.descriptor,
@@ -6055,9 +6191,8 @@ impl GraphSession {
                 let (submission, ticket) = match repeat {
                     Ok(repeat) => repeat,
                     Err(error) => {
-                        self.executor
-                            .as_mut()
-                            .expect("guarded standard session executor")
+                        self.runtime
+                            .executor_mut()?
                             .backend_mut()
                             .release_runtime_slot(&front.submission);
                         self.pending_output_batches.pop_front();
@@ -6093,9 +6228,8 @@ impl GraphSession {
                     runtime_requests.as_slice()
                 };
                 let continuation = self
-                    .executor
-                    .as_mut()
-                    .expect("guarded standard session executor")
+                    .runtime
+                    .executor_mut()?
                     .backend_mut()
                     .submit_runtime_repeat_suffix(
                         &front.descriptor,
@@ -6108,9 +6242,8 @@ impl GraphSession {
                 let (submission, tickets) = match continuation {
                     Ok(continuation) => continuation,
                     Err(error) => {
-                        self.executor
-                            .as_mut()
-                            .expect("guarded standard session executor")
+                        self.runtime
+                            .executor_mut()?
                             .backend_mut()
                             .release_runtime_slot(&front.submission);
                         self.pending_output_batches.pop_front();
@@ -6125,9 +6258,8 @@ impl GraphSession {
                             }]
                         }
                         _ => {
-                            self.executor
-                                .as_mut()
-                                .expect("guarded standard session executor")
+                            self.runtime
+                                .executor_mut()?
                                 .backend_mut()
                                 .release_runtime_slot(&submission);
                             self.pending_output_batches.pop_front();
@@ -6147,9 +6279,8 @@ impl GraphSession {
                     ) {
                         Ok(readbacks) => readbacks,
                         Err(error) => {
-                            self.executor
-                                .as_mut()
-                                .expect("guarded standard session executor")
+                            self.runtime
+                                .executor_mut()?
                                 .backend_mut()
                                 .release_runtime_slot(&submission);
                             self.pending_output_batches.pop_front();
@@ -6224,7 +6355,7 @@ impl GraphSession {
                 }
                 return Ok(None);
             }
-        } else if let Some(stream) = self.buffer_output_stream {
+        } else if let Some(stream) = &mut self.buffer_output_stream {
             let selection = self
                 .buffer_output
                 .expect("buffer output streaming requires a selected buffer");
@@ -6234,9 +6365,8 @@ impl GraphSession {
                 let range_start = selection.range.offset + front.buffer_stream_cursor;
                 let range = range_start..range_start + page_size;
                 let readback = self
-                    .executor
-                    .as_mut()
-                    .expect("guarded standard session executor")
+                    .runtime
+                    .executor_mut()?
                     .backend_mut()
                     .submit_buffer_output_range(
                         &front.descriptor,
@@ -6247,9 +6377,8 @@ impl GraphSession {
                 let (submission, ticket) = match readback {
                     Ok(readback) => readback,
                     Err(error) => {
-                        self.executor
-                            .as_mut()
-                            .expect("guarded standard session executor")
+                        self.runtime
+                            .executor_mut()?
                             .backend_mut()
                             .release_runtime_slot(&front.submission);
                         self.pending_output_batches.pop_front();
@@ -6309,14 +6438,13 @@ impl GraphSession {
                     continuation_submissions: front.buffer_stream_continuation_submissions,
                     readback_submissions: front.buffer_stream_readback_submissions,
                 };
-                self.executor
-                    .as_mut()
-                    .expect("guarded standard session executor")
+                self.runtime
+                    .executor_mut()?
                     .backend_mut()
                     .release_runtime_slot(&front.submission);
                 front.runtime_slot_leased = false;
                 self.pending_output_batches.pop_front();
-                self.completed_buffer_stream_events.push_back(complete);
+                stream.terminal_events.push_back(complete);
             } else {
                 front.readbacks.clear();
                 front.values.clear();
@@ -6332,9 +6460,8 @@ impl GraphSession {
                 report,
             }));
         } else if front.runtime_slot_leased {
-            self.executor
-                .as_mut()
-                .expect("guarded standard session executor")
+            self.runtime
+                .executor_mut()?
                 .backend_mut()
                 .release_runtime_slot(&front.submission);
             front.runtime_slot_leased = false;
@@ -6386,20 +6513,17 @@ impl GraphSession {
             ..
         } = batch;
         drop(readbacks);
+        let backend = self
+            .runtime
+            .executor_mut()
+            .expect("only local sessions enqueue output batches")
+            .backend_mut();
         if submission_completed {
             if runtime_slot_leased {
-                self.executor
-                    .as_mut()
-                    .expect("guarded standard session executor")
-                    .backend_mut()
-                    .release_runtime_slot(&submission);
+                backend.release_runtime_slot(&submission);
             }
         } else {
-            self.executor
-                .as_mut()
-                .expect("guarded standard session executor")
-                .backend_mut()
-                .abandon_submission(submission, runtime_slot_leased);
+            backend.abandon_submission(submission, runtime_slot_leased);
         }
     }
 
@@ -6430,6 +6554,14 @@ impl GraphSession {
         self.submit_buffer(descriptor, buffer)
     }
 
+    fn buffer_stream_mut(&mut self) -> Result<&mut BufferOutputStream, ProcessingSessionError> {
+        self.buffer_output_stream
+            .as_mut()
+            .ok_or(ProcessingSessionError::UnsupportedCapability {
+                capability: SessionCapability::BufferReadback,
+            })
+    }
+
     /// Polls one page or completion event from a paged buffer-output session.
     ///
     /// Events are returned in frame order and then increasing byte offset. The next page is not
@@ -6438,24 +6570,17 @@ impl GraphSession {
         &mut self,
     ) -> Result<Option<BufferOutputStreamEvent>, ProcessingSessionError> {
         self.require_standard_executor()?;
-        if self.buffer_output_stream.is_none() {
-            return Err(ProcessingSessionError::UnsupportedCapability {
-                capability: SessionCapability::BufferReadback,
-            });
-        }
-        if self
-            .buffer_page_lease
-            .as_ref()
-            .is_some_and(|lease| lease.upgrade().is_some())
-        {
+        let stream = self.buffer_stream_mut()?;
+        if stream.has_live_page() {
             return Ok(None);
         }
-        self.buffer_page_lease = None;
-        if let Some(event) = self.completed_buffer_stream_events.pop_front() {
+        if let Some(event) = stream.terminal_events.pop_front() {
             return Ok(Some(event));
         }
-        let Some(batch) = self.poll_outputs_completed_inner()? else {
-            return Ok(self.completed_buffer_stream_events.pop_front());
+        let batch = self.poll_outputs_completed_inner()?;
+        let stream = self.buffer_stream_mut()?;
+        let Some(batch) = batch else {
+            return Ok(stream.terminal_events.pop_front());
         };
         let descriptor = batch.descriptor;
         let readback = batch
@@ -6467,17 +6592,7 @@ impl GraphSession {
                 GraphOutputValue::TextureRegion { .. } => None,
             })
             .expect("streamed buffer batch contains one buffer page");
-        let offset = readback.offset();
-        let bytes = readback.into_bytes();
-        let range = BufferRange::new(offset, bytes.len() as u64);
-        let lease = Arc::new(());
-        self.buffer_page_lease = Some(Arc::downgrade(&lease));
-        Ok(Some(BufferOutputStreamEvent::Page(BufferOutputPage {
-            descriptor,
-            range,
-            bytes,
-            _lease: lease,
-        })))
+        Ok(Some(stream.issue_page(descriptor, readback)))
     }
 
     /// Cancels all pending frames in this paged buffer-output session.
@@ -6927,11 +7042,7 @@ impl GraphSession {
             self.temporal.as_mut()
         {
             let history_texture = runtime.history_texture;
-            let backend = self
-                .executor
-                .as_mut()
-                .expect("guarded standard session executor")
-                .backend_mut();
+            let backend = self.runtime.executor_mut()?.backend_mut();
             let (action, bound) = runtime
                 .session
                 .prepare(backend, history_texture, descriptor)?;
@@ -6960,9 +7071,8 @@ impl GraphSession {
             )
         } else {
             let (submission, readback) = self
-                .executor
-                .as_mut()
-                .expect("guarded standard session executor")
+                .runtime
+                .executor_mut()?
                 .backend_mut()
                 .execute_with_readback(
                     &descriptor,
@@ -7026,17 +7136,15 @@ impl GraphSession {
         };
         if !front.submission_ready {
             front.submission_ready = self
-                .executor
-                .as_mut()
-                .expect("guarded standard session executor")
+                .runtime
+                .executor_mut()?
                 .poll_submission(&mut front.submission)?
                 == SubmissionStatus::Ready;
         }
         if front.pixels.is_none() {
             front.pixels = self
-                .executor
-                .as_mut()
-                .expect("guarded standard session executor")
+                .runtime
+                .executor_mut()?
                 .backend_mut()
                 .poll_readback(&mut front.readback)?;
         }
@@ -7145,11 +7253,7 @@ impl GraphSession {
             .expect("host-staged preflight requires a final image-to-tensor conversion");
         let mut bridge = WgpuHostTensorBridge::new();
         let (report, host_outputs) = {
-            let backend = self
-                .executor
-                .as_mut()
-                .expect("guarded standard session executor")
-                .backend_mut();
+            let backend = self.runtime.executor_mut()?.backend_mut();
             let mut segmented = SegmentedExecutor::new(backend, external);
             segmented
                 .execute_host_staged_with_bridge(&descriptor, &self.compiled_plan.plan, &mut bridge)
@@ -7322,62 +7426,104 @@ impl GraphSession {
     }
 }
 
-fn graph_declares_blend_matte(
+fn aligned_blend_inputs(
     plan: &fluxen_gpu::RenderPlan,
     primary: fluxen_gpu::TextureId,
-    matte: fluxen_gpu::TextureId,
-) -> bool {
-    let texture_desc = |texture| {
-        plan.textures()
-            .iter()
-            .find(|resource| resource.id == texture)
-            .map(|resource| resource.desc)
-    };
-    plan.passes().iter().enumerate().any(|(index, pass)| {
-        let Pass::Compute(blend) = pass else {
-            return false;
-        };
-        let [background, foreground, sampled_matte] = blend.reads.as_slice() else {
-            return false;
-        };
-        if blend.shader.as_str() != "motionforge.blend"
-            || *background != primary
-            || !texture_desc(*background)
-                .zip(texture_desc(*foreground))
-                .is_some_and(|(background, foreground)| foreground.extent == background.extent)
-        {
-            return false;
-        }
-        if *sampled_matte == matte {
-            return true;
-        }
-        let same_geometry = texture_desc(matte)
-            .zip(texture_desc(*sampled_matte))
-            .is_some_and(|(source, prepared)| {
-                source
-                    == TextureDesc {
-                        usage: source.usage,
-                        ..prepared
+) -> HashSet<fluxen_gpu::TextureId> {
+    use fluxen_gpu::TextureId;
+
+    #[derive(Clone, Copy)]
+    enum Source {
+        Input(TextureId),
+        Blend(usize),
+    }
+
+    struct Layer {
+        connected: bool,
+        colors: [Option<Source>; 2],
+        matte: Option<Source>,
+    }
+
+    let extents: HashMap<_, _> = plan
+        .textures()
+        .iter()
+        .map(|texture| (texture.id, texture.desc.extent))
+        .collect();
+    let mut sources: HashMap<_, _> = extents.keys().map(|&id| (id, Source::Input(id))).collect();
+    let mut layers: Vec<Layer> = Vec::new();
+    for pass in plan.passes() {
+        let writes = match pass {
+            Pass::Upload { texture, .. } => {
+                sources.insert(*texture, Source::Input(*texture));
+                continue;
+            }
+            Pass::Compute(pass) => {
+                if let [output] = pass.writes.as_slice() {
+                    let source = match pass.reads.as_slice() {
+                        [input]
+                            if extents.get(input) == extents.get(output)
+                                || plan.shader_source(&pass.shader)
+                                    == Some(fluxen_algorithms::WARP_AFFINE_WGSL) =>
+                        {
+                            sources.get(input).copied()
+                        }
+                        [base, foreground, matte]
+                            if extents.get(base) == extents.get(foreground)
+                                && extents.get(base) == extents.get(output)
+                                && plan.shader_source(&pass.shader)
+                                    == Some(fluxen_algorithms::BLEND_WGSL) =>
+                        {
+                            let colors = [base, foreground].map(|id| sources.get(id).copied());
+                            let connected = colors.iter().flatten().any(|source| match *source {
+                                Source::Input(id) => id == primary,
+                                Source::Blend(index) => layers[index].connected,
+                            });
+                            let index = layers.len();
+                            layers.push(Layer {
+                                connected,
+                                colors,
+                                matte: sources.get(matte).copied(),
+                            });
+                            Some(Source::Blend(index))
+                        }
+                        _ => None,
+                    };
+                    if let Some(source) = source {
+                        sources.insert(*output, source);
+                        continue;
                     }
-            });
-        same_geometry
-            && plan.passes()[..index]
-                .iter()
-                .rev()
-                .find(|pass| match pass {
-                    Pass::Upload { texture, .. } => texture == sampled_matte,
-                    Pass::CopyTexture { destination, .. } => destination == sampled_matte,
-                    Pass::Compute(pass) => pass.writes.contains(sampled_matte),
-                    Pass::MixedCompute(pass) => pass.writes.contains(sampled_matte),
-                    _ => false,
-                })
-                .is_some_and(|pass| {
-                    matches!(pass, Pass::Compute(shuffle)
-                        if shuffle.shader.as_str() == "motionforge.shuffle.single"
-                            && shuffle.reads == [matte]
-                            && shuffle.writes == [*sampled_matte])
-                })
-    })
+                }
+                &pass.writes
+            }
+            Pass::MixedCompute(pass) => &pass.writes,
+            Pass::CopyTexture { destination, .. } => {
+                sources.remove(destination);
+                continue;
+            }
+            _ => continue,
+        };
+        for texture in writes {
+            sources.remove(texture);
+        }
+    }
+
+    // Visit each shared layer once, including siblings of the primary color branch.
+    let mut inputs = HashSet::new();
+    for index in (0..layers.len()).rev() {
+        if !layers[index].connected {
+            continue;
+        }
+        let layer = &layers[index];
+        for source in layer.colors.into_iter().chain([layer.matte]).flatten() {
+            match source {
+                Source::Input(id) => {
+                    inputs.insert(id);
+                }
+                Source::Blend(parent) => layers[parent].connected = true,
+            }
+        }
+    }
+    inputs
 }
 
 fn supports_graph_session_format(format: fluxen_core::PixelFormat) -> bool {

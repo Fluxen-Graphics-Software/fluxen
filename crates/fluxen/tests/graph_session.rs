@@ -639,11 +639,124 @@ fn in_flight_budget_graph() -> (RenderGraph, fluxen::TextureId, fluxen::TextureI
     (graph, input, output)
 }
 
+fn budget_copy_graph() -> (
+    RenderGraph,
+    fluxen::graph::TextureId,
+    fluxen::graph::TextureId,
+) {
+    let mut graph = RenderGraph::new();
+    let input = graph.import_texture(descriptor()).unwrap();
+    graph.add_upload(input, vec![0; 4]).unwrap();
+    let output = graph
+        .attach(fluxen::graph::TextureCopyNode::new(input))
+        .unwrap();
+    (graph, input, output)
+}
+
+#[test]
+fn plan_payload_limits_preserve_ordered_frames_at_exact_capacity_two_budgets() {
+    fn check(
+        result: Result<GraphSession, ProcessingSessionError>,
+        output: fluxen::graph::TextureId,
+    ) {
+        let Some(mut session) = session_or_skip(result) else {
+            return;
+        };
+        assert_eq!(session.capacity(), 2);
+        assert_eq!(session.output_texture(), output);
+        assert_eq!(session.output_descriptor(), descriptor());
+        let frames = [(3, [0, 7, 9, 255]), (4, [19, 89, 11, 255])];
+        for (index, pixels) in frames {
+            session
+                .submit(frame(index, descriptor()), pixels.to_vec())
+                .unwrap();
+        }
+        assert_eq!(session.pending_len(), 2);
+        let completed = session.finish().unwrap();
+        assert_eq!(completed.len(), 2);
+        for (actual, (index, pixels)) in completed.iter().zip(frames) {
+            assert_eq!(actual.descriptor, frame(index, descriptor()));
+            assert_eq!(actual.pixels, pixels);
+        }
+        assert_eq!(session.pending_len(), 0);
+    }
+
+    let (graph, input, output) = budget_copy_graph();
+    check(
+        GraphSession::new_with_plan_payload_budget(graph, input, output, 2, 8),
+        output,
+    );
+    let (graph, input, output) = budget_copy_graph();
+    check(
+        GraphSession::new_with_in_flight_plan_payload_budget(graph, input, output, 2, 16),
+        output,
+    );
+}
+
+#[test]
+fn plan_payload_admission_preserves_distinct_limits_and_error_priority() {
+    let (graph, input, output) = budget_copy_graph();
+    let selected =
+        GraphSession::preflight_with_plan_payload_budget(graph, input, output, 8).unwrap();
+    assert_eq!(selected.texture, output);
+    assert_eq!(selected.descriptor, descriptor());
+    let (graph, input, output) = budget_copy_graph();
+    let selected =
+        GraphSession::preflight_with_in_flight_plan_payload_budget(graph, input, output, 2, 16)
+            .unwrap();
+    assert_eq!(selected.texture, output);
+    assert_eq!(selected.descriptor, descriptor());
+
+    let (graph, input, output) = budget_copy_graph();
+    assert!(matches!(
+        GraphSession::new_with_plan_payload_budget(graph, input, output, 2, 7),
+        Err(ProcessingSessionError::PlanPayloadBudgetExceeded {
+            limit_bytes: 7,
+            estimated_bytes: 8
+        })
+    ));
+    let (graph, input, output) = budget_copy_graph();
+    assert!(matches!(
+        GraphSession::new_with_in_flight_plan_payload_budget(graph, input, output, 2, 15),
+        Err(ProcessingSessionError::InFlightPlanPayloadBudgetExceeded {
+            limit_bytes: 15,
+            estimated_bytes: 16,
+            capacity: 2
+        })
+    ));
+
+    let mut invalid = RenderGraph::new();
+    let input = invalid.import_texture(descriptor()).unwrap();
+    assert!(matches!(
+        GraphSession::new_with_plan_payload_budget(invalid, input, input, 0, 0),
+        Err(ProcessingSessionError::QueueFull { capacity: 0 })
+    ));
+    let mut invalid = RenderGraph::new();
+    let input = invalid.import_texture(descriptor()).unwrap();
+    assert!(matches!(
+        GraphSession::new_with_in_flight_plan_payload_budget(invalid, input, input, 0, 0),
+        Err(ProcessingSessionError::QueueFull { capacity: 0 })
+    ));
+}
+
 #[test]
 fn in_flight_plan_payload_preflight_accepts_capacity_one_at_exact_limit() {
     let (graph, input, output) = in_flight_budget_graph();
     GraphSession::preflight_with_in_flight_plan_payload_budget(graph, input, output, 1, 2600)
         .expect("capacity one at the exact execution payload is accepted without backend creation");
+}
+
+#[test]
+fn in_flight_plan_payload_preflight_rejects_one_byte_below_exact_limit() {
+    let (graph, input, output) = in_flight_budget_graph();
+    assert!(matches!(
+        GraphSession::preflight_with_in_flight_plan_payload_budget(graph, input, output, 1, 2599),
+        Err(ProcessingSessionError::InFlightPlanPayloadBudgetExceeded {
+            limit_bytes: 2599,
+            estimated_bytes: 2600,
+            capacity: 1,
+        })
+    ));
 }
 
 #[test]
@@ -1142,8 +1255,7 @@ fn graph_session_preflight_accepts_hdr_float_texture_formats() {
     }
 }
 
-#[test]
-fn graph_session_rejects_buffer_requirements_during_preflight() {
+fn graph_with_unused_buffer() -> (RenderGraph, fluxen::TextureId) {
     let mut graph = RenderGraph::new();
     let input = graph.import_texture(descriptor()).unwrap();
     graph.add_upload(input, vec![0; 4]).unwrap();
@@ -1155,8 +1267,14 @@ fn graph_session_rejects_buffer_requirements_during_preflight() {
         .unwrap();
     graph.add_buffer_upload(buffer, vec![0; 4]).unwrap();
 
-    let error = GraphSession::preflight(graph, input, input).unwrap_err();
+    (graph, input)
+}
 
+#[test]
+fn graph_session_rejects_buffer_requirements_during_budget_preflight() {
+    let (graph, input) = graph_with_unused_buffer();
+    let error = GraphSession::preflight_with_plan_payload_budget(graph, input, input, u64::MAX)
+        .unwrap_err();
     assert!(matches!(
         error,
         ProcessingSessionError::UnsupportedCapability {
@@ -1166,15 +1284,62 @@ fn graph_session_rejects_buffer_requirements_during_preflight() {
 }
 
 #[test]
-fn graph_session_preflight_validates_a_typed_buffer_output_range() {
+fn single_texture_preflight_matches_readback_after_discarding_an_unused_buffer() {
+    let (graph, input) = graph_with_unused_buffer();
+    let selected = GraphSession::preflight(graph, input, input).unwrap();
+    assert_eq!(selected.texture, input);
+    assert_eq!(selected.descriptor, descriptor());
+
+    let (graph, input) = graph_with_unused_buffer();
+    let Some(mut session) = session_or_skip(GraphSession::new(graph, input, input, 1)) else {
+        return;
+    };
+    assert_eq!(session.output_texture(), input);
+    assert_eq!(session.output_descriptor(), selected.descriptor);
+    let submitted = frame(5, descriptor());
+    let result = session.process(submitted, vec![17, 22, 44, 255]).unwrap();
+    assert_eq!(result.pixels, [17, 22, 44, 255]);
+    assert_eq!(result.descriptor, submitted);
+}
+
+#[test]
+fn single_texture_preflight_keeps_graph_identity_and_explicit_upload_errors() {
+    let mut foreign_graph = RenderGraph::new();
+    let foreign = foreign_graph.import_texture(descriptor()).unwrap();
+    for construct in [false, true] {
+        let check = |graph, input, output| {
+            if construct {
+                GraphSession::new(graph, input, output, 1)
+                    .err()
+                    .expect("invalid session")
+            } else {
+                GraphSession::preflight(graph, input, output).unwrap_err()
+            }
+        };
+        let mut graph = RenderGraph::new();
+        let input = graph.import_texture(descriptor()).unwrap();
+        assert!(matches!(check(graph, input, input),
+            ProcessingSessionError::Graph(GraphError::MissingUpload { texture }) if texture == input));
+
+        let (mut graph, input) = graph_with_unused_buffer();
+        let output = graph.create_texture(descriptor()).unwrap();
+        assert!(matches!(check(graph, input, output),
+            ProcessingSessionError::Graph(GraphError::OutputNotProduced { texture }) if texture == output));
+
+        let (graph, input) = graph_with_unused_buffer();
+        assert!(matches!(check(graph, input, foreign),
+            ProcessingSessionError::Graph(GraphError::UnknownTexture { texture }) if texture == foreign));
+
+        let (graph, input) = graph_with_unused_buffer();
+        assert!(matches!(check(graph, foreign, input),
+            ProcessingSessionError::Graph(GraphError::UnknownTexture { texture }) if texture == foreign));
+    }
+}
+
+fn buffer_admission_graph(desc: BufferDesc) -> (RenderGraph, fluxen::TextureId, fluxen::BufferId) {
     let mut graph = RenderGraph::new();
     let input = graph.import_texture(descriptor()).unwrap();
-    let output = graph
-        .create_buffer(BufferDesc::new(
-            16,
-            BufferUsage::STORAGE | BufferUsage::COPY_SRC,
-        ))
-        .unwrap();
+    let output = graph.create_buffer(desc).unwrap();
     graph.add_upload(input, vec![0; 4]).unwrap();
     graph
         .add_mixed_compute_pass(MixedComputePass {
@@ -1190,6 +1355,15 @@ fn graph_session_preflight_validates_a_typed_buffer_output_range() {
         })
         .unwrap();
 
+    (graph, input, output)
+}
+
+#[test]
+fn graph_session_preflight_validates_a_typed_buffer_output_range() {
+    let (graph, input, output) = buffer_admission_graph(BufferDesc::new(
+        16,
+        BufferUsage::STORAGE | BufferUsage::COPY_SRC,
+    ));
     let selected =
         GraphSession::preflight_buffer_output(graph, input, output, BufferRange::new(4, 8))
             .unwrap();
@@ -1199,26 +1373,7 @@ fn graph_session_preflight_validates_a_typed_buffer_output_range() {
 
 #[test]
 fn graph_session_rejects_unreadable_or_misaligned_buffer_output() {
-    let mut graph = RenderGraph::new();
-    let input = graph.import_texture(descriptor()).unwrap();
-    let output = graph
-        .create_buffer(BufferDesc::new(16, BufferUsage::STORAGE))
-        .unwrap();
-    graph.add_upload(input, vec![0; 4]).unwrap();
-    graph
-        .add_mixed_compute_pass(MixedComputePass {
-            label: "buffer output".into(),
-            shader: ShaderId::new("test.buffer-output"),
-            reads: vec![input],
-            writes: vec![],
-            buffer_bindings: vec![BufferBinding::storage(1, output, Access::Write)],
-            buffer_reads: vec![],
-            buffer_writes: vec![output],
-            workgroups: [1, 1, 1],
-            parameters: vec![],
-        })
-        .unwrap();
-
+    let (graph, input, output) = buffer_admission_graph(BufferDesc::storage(16));
     let error = GraphSession::preflight_buffer_output(graph, input, output, BufferRange::new(1, 4))
         .unwrap_err();
 
@@ -1228,6 +1383,176 @@ fn graph_session_rejects_unreadable_or_misaligned_buffer_output() {
             capability: fluxen::SessionCapability::BufferReadback
         }
     ));
+}
+
+fn buffer_admission_errors(size: u64, range: BufferRange) -> [ProcessingSessionError; 4] {
+    let graph_for_range = || {
+        buffer_admission_graph(BufferDesc::new(
+            size,
+            BufferUsage::STORAGE | BufferUsage::COPY_SRC,
+        ))
+    };
+    let (graph, input, output) = graph_for_range();
+    let preflight = GraphSession::preflight_buffer_output(graph, input, output, range).unwrap_err();
+    let (graph, input, output) = graph_for_range();
+    let ordinary = GraphSession::new_buffer_output(graph, input, output, range, 1)
+        .err()
+        .expect("invalid range accepted for ordinary readback");
+    let (graph, input, output) = graph_for_range();
+    let paged = GraphSession::new_buffer_output_stream(graph, input, output, range, 8, 1)
+        .err()
+        .expect("invalid range accepted for paged readback");
+    let (graph, input, output) = graph_for_range();
+    let budgeted = GraphSession::new_buffer_output_stream_with_known_payload_budget(
+        graph,
+        input,
+        output,
+        range,
+        8,
+        1,
+        KnownPayloadBudget {
+            max_active_gpu_payload_bytes: 0,
+            max_transfer_staging_bytes: 0,
+            max_host_owned_payload_bytes: 0,
+            max_idle_backend_pool_payload_bytes: 0,
+        },
+    )
+    .err()
+    .expect("invalid range accepted for budgeted readback");
+    [preflight, ordinary, paged, budgeted]
+}
+
+#[test]
+fn buffer_admission_distinguishes_alignment_from_descriptor_support() {
+    for range in [
+        BufferRange::new(4, 0),
+        BufferRange::new(1, 4),
+        BufferRange::new(4, 6),
+    ] {
+        for error in buffer_admission_errors(16, range) {
+            assert!(
+                matches!(error, ProcessingSessionError::BufferReadbackAlignment { offset, size }
+                if (offset,size) == (range.offset,range.size)),
+                "{range:?}: {error:?}"
+            );
+        }
+    }
+}
+
+#[test]
+fn buffer_admission_checks_descriptor_then_bounds_before_alignment() {
+    use fluxen::BufferRangeError;
+    for (range, expected) in [
+        (
+            BufferRange::new(13, 4),
+            BufferRangeError::OutOfBounds {
+                offset: 13,
+                size: 4,
+                buffer_size: 16,
+            },
+        ),
+        (
+            BufferRange::new(u64::MAX, 4),
+            BufferRangeError::Overflow {
+                offset: u64::MAX,
+                size: 4,
+            },
+        ),
+    ] {
+        for error in buffer_admission_errors(16, range) {
+            assert!(
+                matches!(error, ProcessingSessionError::BufferRange(actual) if actual == expected),
+                "{range:?}: {error:?}"
+            );
+        }
+    }
+}
+
+#[test]
+fn buffer_admission_rejects_unaligned_storage_even_for_a_valid_subrange() {
+    for error in buffer_admission_errors(13, BufferRange::new(0, 4)) {
+        assert!(
+            matches!(
+                error,
+                ProcessingSessionError::UnsupportedCapability {
+                    capability: fluxen::SessionCapability::BufferReadback
+                }
+            ),
+            "{error:?}"
+        );
+    }
+}
+
+#[test]
+fn buffer_admission_rejects_page_size_before_capacity_and_range() {
+    for page_bytes in [0, 6] {
+        let (graph, input, output) = paged_buffer_output_graph();
+        let error = GraphSession::new_buffer_output_stream(
+            graph,
+            input,
+            output,
+            BufferRange::new(1, 4),
+            page_bytes,
+            0,
+        )
+        .err()
+        .expect("invalid page accepted");
+        assert!(
+            matches!(error, ProcessingSessionError::BufferReadbackAlignment { offset: 0, size }
+            if size == page_bytes),
+            "{error:?}"
+        );
+    }
+}
+
+#[test]
+fn buffer_admission_preserves_nonzero_offset_and_short_final_page() {
+    use fluxen::BufferOutputStreamEvent;
+    let range = BufferRange::new(4, 12);
+    let descriptor = frame(17, descriptor());
+    let (graph, input, output) = paged_buffer_output_graph();
+    let Some(mut ordinary) = session_or_skip(GraphSession::new_buffer_output(
+        graph, input, output, range, 1,
+    )) else {
+        return;
+    };
+    assert_eq!(ordinary.buffer_output().unwrap().2, range);
+    let (completed, bytes) = ordinary
+        .process_buffer(descriptor, vec![0, 0, 0, 255])
+        .unwrap();
+    assert_eq!(completed, descriptor);
+    assert_eq!(bytes.into_u32s().unwrap(), [20, 37, 54]);
+
+    let (graph, input, output) = paged_buffer_output_graph();
+    let mut paged =
+        GraphSession::new_buffer_output_stream(graph, input, output, range, 8, 1).unwrap();
+    paged.submit_buffer(descriptor, vec![0, 0, 0, 255]).unwrap();
+    let mut ranges = Vec::new();
+    let mut bytes = Vec::new();
+    loop {
+        match paged.poll_buffer_page().unwrap() {
+            Some(BufferOutputStreamEvent::Page(page)) => {
+                assert_eq!(page.descriptor, descriptor);
+                ranges.push(page.range);
+                bytes.extend_from_slice(&page.bytes);
+            }
+            Some(BufferOutputStreamEvent::Complete {
+                descriptor: completed,
+                total_bytes,
+                page_count,
+                graph_submissions,
+                ..
+            }) => {
+                assert_eq!(completed, descriptor);
+                assert_eq!((total_bytes, page_count, graph_submissions), (12, 2, 1));
+                break;
+            }
+            Some(BufferOutputStreamEvent::Cancelled { .. }) => panic!("unexpected cancellation"),
+            None => std::thread::yield_now(),
+        }
+    }
+    assert_eq!(ranges, [BufferRange::new(4, 8), BufferRange::new(12, 4)]);
+    assert_eq!(bytes, [20_u32, 37, 54].map(u32::to_le_bytes).concat());
 }
 
 #[test]
@@ -1811,6 +2136,97 @@ fn graph_session_streams_only_after_runtime_repeat_and_suffix_converge() {
     );
 }
 
+#[test]
+fn stream_lease_orders_cancellation_and_unread_completion_at_capacity_two() {
+    use fluxen::graph::BufferOutputStreamEvent;
+
+    fn next_event(session: &mut GraphSession) -> BufferOutputStreamEvent {
+        loop {
+            if let Some(event) = session.poll_buffer_page().unwrap() {
+                return event;
+            }
+            std::thread::yield_now();
+        }
+    }
+
+    for size in [4, 8] {
+        let (graph, input, output) = paged_buffer_output_graph();
+        let Some(mut session) = session_or_skip(GraphSession::new_buffer_output_stream(
+            graph,
+            input,
+            output,
+            BufferRange::new(4, size),
+            4,
+            2,
+        )) else {
+            return;
+        };
+        let first = frame(40, descriptor());
+        let second = frame(41, descriptor());
+        let retry = frame(42, descriptor());
+        session.submit_buffer(first, vec![7, 0, 0, 255]).unwrap();
+        session.submit_buffer(second, vec![20, 0, 0, 255]).unwrap();
+        let BufferOutputStreamEvent::Page(held) = next_event(&mut session) else {
+            panic!("expected first page of {size} bytes of selected data");
+        };
+        assert_eq!(held.descriptor, first);
+        assert_eq!(held.range, BufferRange::new(4, 4));
+        session.cancel_buffer_output_stream().unwrap();
+        assert_eq!(session.pending_len(), 2);
+        assert!(session.poll_buffer_page().unwrap().is_none());
+        assert!(matches!(
+            session.submit_buffer(retry, vec![90, 0, 0, 255]),
+            Err(ProcessingSessionError::QueueFull { capacity: 2 })
+        ));
+        assert_eq!(held.bytes, 27_u32.to_ne_bytes());
+        drop(held);
+
+        let terminal = next_event(&mut session);
+        if size == 4 {
+            assert!(matches!(terminal, BufferOutputStreamEvent::Complete {
+                descriptor, total_bytes: 4, page_count: 1, ..
+            } if descriptor == first));
+        } else {
+            assert_eq!(
+                terminal,
+                BufferOutputStreamEvent::Cancelled {
+                    descriptor: first,
+                    pages_emitted: 1,
+                    bytes_emitted: 4,
+                }
+            );
+        }
+        assert_eq!(session.pending_len(), 1);
+        session.submit_buffer(retry, vec![90, 0, 0, 255]).unwrap();
+        assert_eq!(
+            next_event(&mut session),
+            BufferOutputStreamEvent::Cancelled {
+                descriptor: second,
+                pages_emitted: 0,
+                bytes_emitted: 0,
+            }
+        );
+        assert_eq!(session.pending_len(), 1);
+        for (offset, expected) in [(4, 110_u32), (8, 127)] {
+            if offset > size {
+                break;
+            }
+            let BufferOutputStreamEvent::Page(page) = next_event(&mut session) else {
+                panic!("expected retry page at byte {offset}");
+            };
+            assert_eq!(page.descriptor, retry);
+            assert_eq!(page.range, BufferRange::new(offset, 4));
+            assert_eq!(page.bytes, expected.to_ne_bytes());
+        }
+        assert!(
+            matches!(next_event(&mut session), BufferOutputStreamEvent::Complete {
+            descriptor, total_bytes, page_count, ..
+        } if descriptor == retry && total_bytes == size && page_count == size / 4)
+        );
+        assert_eq!(session.pending_len(), 0);
+        assert!(session.poll_buffer_page().unwrap().is_none());
+    }
+}
 #[test]
 fn graph_session_cancels_in_flight_buffer_page_and_reuses_retired_capacity_one_slot() {
     use fluxen::BufferOutputStreamEvent;
@@ -3144,6 +3560,69 @@ fn main(@builtin(global_invocation_id) id: vec3<u32>) {
     );
 }
 
+fn graph_with_detached_tensor(label: &str) -> (RenderGraph, fluxen::TextureId) {
+    let mut graph = RenderGraph::new();
+    let input = graph.import_texture(descriptor()).unwrap();
+    graph.add_upload(input, vec![0; 4]).unwrap();
+    let tensor_descriptor = tensor_descriptor();
+    let tensor = graph
+        .import_tensor(fluxen::TensorResource::new(
+            "tensor",
+            tensor_descriptor.clone(),
+        ))
+        .unwrap();
+
+    match label {
+        "tensor" => {}
+        "conversion" => graph
+            .add_tensor_conversion_pass(fluxen::TensorConversionPass {
+                label: "image-to-tensor".into(),
+                kind: fluxen::TensorConversionKind::ImageToTensor,
+                texture: input,
+                tensor,
+                placement: fluxen::TensorConversionPlacement::HostStaging {
+                    readback_copies: 1,
+                    upload_copies: 0,
+                },
+            })
+            .unwrap(),
+        "external" => {
+            let output_tensor = graph
+                .import_tensor(fluxen::TensorResource::new(
+                    "output",
+                    tensor_descriptor.clone(),
+                ))
+                .unwrap();
+            graph
+                .add_external_inference_pass(fluxen::ExternalInferencePass {
+                    label: "external".into(),
+                    operation: "test".into(),
+                    identity: fluxen::ExternalOperationIdentity {
+                        model_hash: [1; 32],
+                        signature_hash: [2; 32],
+                        runtime_abi: "test".into(),
+                    },
+                    inputs: vec![fluxen::ExternalTensorBinding {
+                        name: "input".into(),
+                        tensor,
+                        descriptor: tensor_descriptor.clone(),
+                    }],
+                    outputs: vec![fluxen::ExternalTensorBinding {
+                        name: "output".into(),
+                        tensor: output_tensor,
+                        descriptor: tensor_descriptor,
+                    }],
+                    provider: fluxen::ProviderPolicy::Auto,
+                    placement: fluxen::InferencePlacement::HostStaging,
+                })
+                .unwrap();
+        }
+        _ => unreachable!(),
+    }
+
+    (graph, input)
+}
+
 #[test]
 fn graph_session_reports_each_unsupported_execution_boundary() {
     let cases = [
@@ -3153,66 +3632,9 @@ fn graph_session_reports_each_unsupported_execution_boundary() {
     ];
 
     for (label, expected) in cases {
-        let mut graph = RenderGraph::new();
-        let input = graph.import_texture(descriptor()).unwrap();
-        graph.add_upload(input, vec![0; 4]).unwrap();
-        let tensor_descriptor = tensor_descriptor();
-        let tensor = graph
-            .import_tensor(fluxen::TensorResource::new(
-                "tensor",
-                tensor_descriptor.clone(),
-            ))
-            .unwrap();
-
-        match label {
-            "tensor" => {}
-            "conversion" => graph
-                .add_tensor_conversion_pass(fluxen::TensorConversionPass {
-                    label: "image-to-tensor".into(),
-                    kind: fluxen::TensorConversionKind::ImageToTensor,
-                    texture: input,
-                    tensor,
-                    placement: fluxen::TensorConversionPlacement::HostStaging {
-                        readback_copies: 1,
-                        upload_copies: 0,
-                    },
-                })
-                .unwrap(),
-            "external" => {
-                let output_tensor = graph
-                    .import_tensor(fluxen::TensorResource::new(
-                        "output",
-                        tensor_descriptor.clone(),
-                    ))
-                    .unwrap();
-                graph
-                    .add_external_inference_pass(fluxen::ExternalInferencePass {
-                        label: "external".into(),
-                        operation: "test".into(),
-                        identity: fluxen::ExternalOperationIdentity {
-                            model_hash: [1; 32],
-                            signature_hash: [2; 32],
-                            runtime_abi: "test".into(),
-                        },
-                        inputs: vec![fluxen::ExternalTensorBinding {
-                            name: "input".into(),
-                            tensor,
-                            descriptor: tensor_descriptor.clone(),
-                        }],
-                        outputs: vec![fluxen::ExternalTensorBinding {
-                            name: "output".into(),
-                            tensor: output_tensor,
-                            descriptor: tensor_descriptor,
-                        }],
-                        provider: fluxen::ProviderPolicy::Auto,
-                        placement: fluxen::InferencePlacement::HostStaging,
-                    })
-                    .unwrap();
-            }
-            _ => unreachable!(),
-        }
-
-        let error = GraphSession::preflight(graph, input, input).unwrap_err();
+        let (graph, input) = graph_with_detached_tensor(label);
+        let error = GraphSession::preflight_with_plan_payload_budget(graph, input, input, u64::MAX)
+            .unwrap_err();
         assert!(
             matches!(
                 error,
@@ -3220,6 +3642,29 @@ fn graph_session_reports_each_unsupported_execution_boundary() {
             ),
             "{label} capability was not reported: {error}"
         );
+    }
+}
+
+#[test]
+fn single_texture_preflight_reports_only_retained_tensor_capabilities() {
+    for label in ["tensor", "conversion", "external"] {
+        let (graph, input) = graph_with_detached_tensor(label);
+        let preflight = GraphSession::preflight(graph, input, input).unwrap_err();
+        let (graph, input) = graph_with_detached_tensor(label);
+        let construction = GraphSession::new(graph, input, input, 1)
+            .err()
+            .expect("retained tensor must prevent construction");
+        for error in [preflight, construction] {
+            assert!(
+                matches!(
+                    error,
+                    ProcessingSessionError::UnsupportedCapability {
+                        capability: fluxen::SessionCapability::Tensors,
+                    }
+                ),
+                "{label}: {error:?}"
+            );
+        }
     }
 }
 
