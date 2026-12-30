@@ -1,5 +1,18 @@
 # Fluxen Implementation Roadmap
 
+For the release sequence and acceptance criteria, start with the
+[Fluxen 1.0 stabilization plan](roadmap-1.0.md). The development version now
+prepares the upload for a [single frame input](../crates/fluxen/README.md#process-a-frame)
+and exposes [tile schedules](public-api.md#executable-tile-abi) through `fluxen::graph`.
+Planning, [frame execution](../crates/gpu/execution.rs) and
+[external operations](../crates/gpu/segmented.rs) now have separate modules.
+The next step is to share validation between session preflight and construction.
+The phases below describe the wider product direction. The scientific S-series
+below is separate from the session milestones in the stabilization plan.
+
+The [Fluxen and Fluxen Studio roadmap](fluxen-studio-roadmap.md) connects engine
+work to editable shots, the Studio redesign, tracking and camera reconstruction.
+
 ## Correctness scope for 0.1.2
 
 The current library work covers graph output retention, RGBA8 intermediate precision, typed
