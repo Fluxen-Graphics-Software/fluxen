@@ -1,5 +1,5 @@
 //! Bounded proposal of textured patches on a single source frame.
-use super::Settings;
+use super::{AutoTrackSpacing, Settings};
 use crate::tracking::{Outcome, Plane};
 use std::ops::RangeInclusive;
 
@@ -90,6 +90,7 @@ pub fn valid_expanded_auto_centers(
         extent,
         bounds,
         settings,
+        AutoTrackSpacing::SearchWindow,
         centers,
         super::MAX_EXPANDED_AUTO_TRACK_POINTS,
     )
@@ -106,10 +107,32 @@ pub fn valid_dense_auto_centers(
     settings: Settings,
     centers: &[[f32; 2]],
 ) -> bool {
+    valid_dense_auto_centers_with_spacing(
+        extent,
+        bounds,
+        settings,
+        AutoTrackSpacing::SearchWindow,
+        centers,
+    )
+}
+
+/// Check dense reference geometry with the spacing used at detection.
+///
+/// The same count, half-pixel centers, full search margins, region and
+/// noncollinearity constraints as [valid_dense_auto_centers] apply. This
+/// checks geometry only. It cannot establish texture quality or source identity.
+pub fn valid_dense_auto_centers_with_spacing(
+    extent: [u32; 2],
+    bounds: [u32; 4],
+    settings: Settings,
+    spacing: AutoTrackSpacing,
+    centers: &[[f32; 2]],
+) -> bool {
     valid_budgeted_centers(
         extent,
         bounds,
         settings,
+        spacing,
         centers,
         super::MAX_DENSE_AUTO_TRACK_POINTS,
     )
@@ -119,6 +142,7 @@ fn valid_budgeted_centers(
     extent: [u32; 2],
     bounds: [u32; 4],
     settings: Settings,
+    policy: AutoTrackSpacing,
     centers: &[[f32; 2]],
     maximum: usize,
 ) -> bool {
@@ -128,13 +152,34 @@ fn valid_budgeted_centers(
         && valid_centers(extent, settings.template_px, centers)
         && proposal_bounds(extent, bounds, settings)
             .is_some_and(|support| region_contains(extent, support, centers))
-        && centers.iter().enumerate().all(|(i, &[x, y])| {
-            let spacing = minimum_spacing(settings) as f32;
-            centers[..i]
-                .iter()
-                .all(|&[a, b]| (x - a).abs().max((y - b).abs()) >= spacing)
-        })
+        && separated(settings, policy, centers)
         && noncollinear(centers)
+}
+
+/// Check the measured anchor spacing of a nonempty automatic track subset.
+///
+/// Up to 384 original pixel centers are allowed, including a single survivor
+/// or a collinear subset after deletion. Pass raw anchors before corrections.
+/// This checks settings, positive half-integer centers and separation only.
+/// Use [valid_dense_auto_centers_with_spacing] for initial publication.
+pub fn valid_auto_track_spacing(
+    settings: Settings,
+    policy: AutoTrackSpacing,
+    centers: &[[f32; 2]],
+) -> bool {
+    (1..=super::MAX_DENSE_AUTO_TRACK_POINTS).contains(&centers.len())
+        && super::valid_settings(settings)
+        && centers.iter().flatten().all(|v| v.fract() == 0.5)
+        && separated(settings, policy, centers)
+}
+
+fn separated(settings: Settings, policy: AutoTrackSpacing, centers: &[[f32; 2]]) -> bool {
+    let spacing = minimum_spacing(settings, policy) as f32;
+    centers.iter().enumerate().all(|(i, &[x, y])| {
+        centers[..i]
+            .iter()
+            .all(|&[a, b]| (x - a).abs().max((y - b).abs()) >= spacing)
+    })
 }
 
 fn noncollinear(centers: &[[f32; 2]]) -> bool {
@@ -148,9 +193,12 @@ fn noncollinear(centers: &[[f32; 2]]) -> bool {
         .any(|&[x, y]| (x - ax) * (by - ay) != (y - ay) * (bx - ax))
 }
 
-fn minimum_spacing(settings: Settings) -> u32 {
+fn minimum_spacing(settings: Settings, policy: AutoTrackSpacing) -> u32 {
     let [w, h] = settings.template_px;
-    (2 * settings.radius_px + 1).max(w).max(h)
+    match policy {
+        AutoTrackSpacing::SearchWindow => (2 * settings.radius_px + 1).max(w).max(h),
+        AutoTrackSpacing::Template => w.max(h),
+    }
 }
 
 // Work in half-open pixel indices. Only the source must hold the full search.
@@ -315,8 +363,11 @@ pub(super) fn propose_on_plane(
         cells,
         &LEGACY_CELL_ORDER,
         count,
-        settings,
-        budget,
+        Selection {
+            settings,
+            policy: AutoTrackSpacing::SearchWindow,
+            budget,
+        },
         cancelled,
     )
 }
@@ -335,8 +386,12 @@ pub(super) fn expanded_max_unique_checks(settings: Settings) -> usize {
 }
 
 /// Upper bound from one permitted center per spacing-sized raster bin.
-pub(super) fn support_capacity([left, top, right, bottom]: [u32; 4], settings: Settings) -> usize {
-    let spacing = minimum_spacing(settings);
+pub(super) fn support_capacity(
+    [left, top, right, bottom]: [u32; 4],
+    settings: Settings,
+    policy: AutoTrackSpacing,
+) -> usize {
+    let spacing = minimum_spacing(settings, policy);
     ((right - left).div_ceil(spacing) * (bottom - top).div_ceil(spacing)) as usize
 }
 
@@ -351,6 +406,7 @@ pub(super) fn propose_dense_on_plane(
     support: [u32; 4],
     count: RangeInclusive<usize>,
     settings: Settings,
+    policy: AutoTrackSpacing,
     cancelled: &mut impl FnMut() -> bool,
 ) -> Result<Vec<[f32; 2]>, RegionError> {
     let cells = shortlist(
@@ -368,8 +424,11 @@ pub(super) fn propose_dense_on_plane(
         cells,
         &order,
         count,
-        settings,
-        dense_max_unique_checks(settings) as u32,
+        Selection {
+            settings,
+            policy,
+            budget: dense_max_unique_checks(settings) as u32,
+        },
         cancelled,
     )
 }
@@ -396,8 +455,11 @@ pub(super) fn propose_expanded_on_plane(
         cells,
         &EXPANDED_CELL_ORDER,
         count,
-        settings,
-        budget,
+        Selection {
+            settings,
+            policy: AutoTrackSpacing::SearchWindow,
+            budget,
+        },
         cancelled,
     )
 }
@@ -494,17 +556,27 @@ fn shortlist<const N: usize>(
     Ok(cells)
 }
 
+struct Selection {
+    settings: Settings,
+    policy: AutoTrackSpacing,
+    budget: u32,
+}
+
 fn select<const N: usize>(
     plane: Plane<'_>,
     cells: Cells<N>,
     cell_order: &[usize; N],
     count: RangeInclusive<usize>,
-    settings: Settings,
-    mut remaining: u32,
+    selection: Selection,
     cancelled: &mut impl FnMut() -> bool,
 ) -> Result<Vec<[f32; 2]>, RegionError> {
     let (minimum, maximum) = count.into_inner();
-    let spacing = minimum_spacing(settings);
+    let Selection {
+        settings,
+        policy,
+        budget: mut remaining,
+    } = selection;
+    let spacing = minimum_spacing(settings, policy);
     let mut accepted: Vec<Feature> = Vec::with_capacity(maximum);
     'candidates: for rank in 0..CELL_CANDIDATES {
         for &cell in cell_order {
@@ -589,8 +661,11 @@ mod tests {
             cells,
             &LEGACY_CELL_ORDER,
             5..=12,
-            settings,
-            5,
+            Selection {
+                settings,
+                policy: AutoTrackSpacing::SearchWindow,
+                budget: 5,
+            },
             &mut || false,
         )
         .unwrap();

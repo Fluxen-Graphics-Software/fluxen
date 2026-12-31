@@ -17,11 +17,27 @@ pub const MAX_EXPANDED_AUTO_TRACK_POINTS: usize = 32;
 /// Maximum anchors accepted by the opt-in dense automatic tracking profile.
 pub const MAX_DENSE_AUTO_TRACK_POINTS: usize = 384;
 
+/// Minimum separation between reference centers in a dense detection pass.
+///
+/// The separation applies along at least one raster axis. It never shortens
+/// the displacement search, reduces the required border or waives a match
+/// or reciprocal check. Use the same policy when validating a stored set.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum AutoTrackSpacing {
+    /// Separate centers by the largest of both template dimensions and
+    /// the search diameter (twice the pixel radius plus one).
+    #[default]
+    SearchWindow,
+    /// Separate centers by the larger template dimension. Search windows
+    /// may overlap. Dense anchors need not be statistically independent.
+    Template,
+}
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Density {
     Legacy,
     Expanded,
-    Dense,
+    Dense(AutoTrackSpacing),
 }
 
 impl Density {
@@ -29,7 +45,7 @@ impl Density {
         match self {
             Self::Legacy => 12,
             Self::Expanded => MAX_EXPANDED_AUTO_TRACK_POINTS,
-            Self::Dense => MAX_DENSE_AUTO_TRACK_POINTS,
+            Self::Dense(_) => MAX_DENSE_AUTO_TRACK_POINTS,
         }
     }
 }
@@ -257,7 +273,36 @@ pub fn analyze_dense_auto_tracks_with_budget<F>(
     load: impl FnMut(i32) -> Result<Frame<F>, String>,
     cancelled: impl FnMut() -> bool,
 ) -> Result<AutoTrackBatch<F>, ExpandedAutoTrackError> {
-    analyze_budgeted(request, budget, Density::Dense, load, cancelled)
+    analyze_dense_auto_tracks_with_spacing(
+        request,
+        budget,
+        AutoTrackSpacing::SearchWindow,
+        load,
+        cancelled,
+    )
+}
+
+/// Run the dense tracker using an explicit reference-center separation.
+///
+/// This uses the same full search support, shared frame traversal, row budget
+/// and work admission as [analyze_dense_auto_tracks_with_budget]. Only the
+/// geometric packing check and selection of distinct anchors change. Pass
+/// the same policy to [super::valid_dense_auto_centers_with_spacing] when
+/// reviewing results before publication.
+///
+/// # Errors
+///
+/// The same errors as [analyze_dense_auto_tracks_with_budget] apply. A
+/// minimum that cannot fit the decoded support fails after the anchor load,
+/// before reading another frame. Cancellation publishes no partial tracks.
+pub fn analyze_dense_auto_tracks_with_spacing<F>(
+    request: AutoTrackRequest,
+    budget: AutoTrackBudget,
+    spacing: AutoTrackSpacing,
+    load: impl FnMut(i32) -> Result<Frame<F>, String>,
+    cancelled: impl FnMut() -> bool,
+) -> Result<AutoTrackBatch<F>, ExpandedAutoTrackError> {
+    analyze_budgeted(request, budget, Density::Dense(spacing), load, cancelled)
 }
 
 fn analyze_budgeted<F>(
@@ -277,7 +322,7 @@ fn analyze_budgeted<F>(
         ));
     }
     let minimum = *request.count.start();
-    let maximum_checks = if density == Density::Dense {
+    let maximum_checks = if matches!(density, Density::Dense(_)) {
         dense_max_unique_checks(request.settings)
     } else {
         expanded_max_unique_checks(request.settings)
@@ -360,8 +405,8 @@ fn run<F>(
             &mut cancelled,
         )?
     };
-    if density == Density::Dense
-        && *request.count.start() > support_capacity(support, request.settings)
+    if let Density::Dense(spacing) = density
+        && *request.count.start() > support_capacity(support, request.settings, spacing)
     {
         return Err(RegionError::InsufficientFeatures.into());
     }
@@ -388,12 +433,13 @@ fn run<F>(
             request.settings,
             &mut cancelled,
         ),
-        Density::Dense => propose_dense_on_plane(
+        Density::Dense(spacing) => propose_dense_on_plane(
             &rgba,
             reference,
             support,
             request.count,
             request.settings,
+            spacing,
             &mut cancelled,
         ),
     }?;

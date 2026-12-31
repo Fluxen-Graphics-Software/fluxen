@@ -15,15 +15,16 @@ mod set;
 
 pub use crate::tracking::{Loss, Settings};
 pub use auto::{
-    AutoTrackBatch, AutoTrackBudget, AutoTrackError, AutoTrackRequest, ExpandedAutoTrackError,
-    MAX_DENSE_AUTO_TRACK_POINTS, MAX_EXPANDED_AUTO_TRACK_POINTS, ReciprocalRejection,
-    analyze_auto_tracks, analyze_auto_tracks_with_budget, analyze_dense_auto_tracks_with_budget,
+    AutoTrackBatch, AutoTrackBudget, AutoTrackError, AutoTrackRequest, AutoTrackSpacing,
+    ExpandedAutoTrackError, MAX_DENSE_AUTO_TRACK_POINTS, MAX_EXPANDED_AUTO_TRACK_POINTS,
+    ReciprocalRejection, analyze_auto_tracks, analyze_auto_tracks_with_budget,
+    analyze_dense_auto_tracks_with_budget, analyze_dense_auto_tracks_with_spacing,
 };
 pub use recovery::{Candidate, RecoveryError, reacquire};
 pub use region::{
     RegionError, propose_region, propose_region_with_limits, region_contains,
-    valid_dense_auto_centers, valid_expanded_auto_centers, valid_region, valid_region_proposal,
-    valid_tracker_centers,
+    valid_auto_track_spacing, valid_dense_auto_centers, valid_dense_auto_centers_with_spacing,
+    valid_expanded_auto_centers, valid_region, valid_region_proposal, valid_tracker_centers,
 };
 pub use repair::{RepairAnchor, RepairError, repair};
 pub use set::{PointEdit, PointRequest, ReplayPoint, SetBatch, SetSample, analyze_set};
