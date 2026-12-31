@@ -347,6 +347,16 @@ caller-provided integral candidate origins. Its readback preserves reference IDs
 and candidate order. The binary32 coefficients are diagnostic. Continue using
 the CPU tracking APIs for refined positions, uniqueness and reciprocal checks.
 
+With the same feature, `fluxen::graph::CoarseMomentsBatch` accepts a
+caller-quantized plane and 11×11 references stored as `u32` samples in
+0–4095. Submit its plan through the executor and decode the complete
+output range. Each ordered row contains the reference ID, candidate
+ordinal, sum, squared sum and reference dot product. The graph supports
+11–640 columns, 11–480 rows, up to 12 references and 1,089 integral
+origins per reference. It computes exact integer moments. The caller
+owns quantization and interpretation. Decoding validates identity and
+upper bounds without certifying match quality.
+
 Use `analysis::analyze_auto_tracks_with_budget` to request up to 32 anchors
 with the expanded spatial grid. Provide an observation limit and a patch
 work limit through `analysis::AutoTrackBudget`. Validation admits the
@@ -359,6 +369,17 @@ frame decoding or transfers. All observations and reciprocal outcomes
 retain their original IDs. Use `analysis::valid_expanded_auto_centers`
 to validate returned geometry at the publishing boundary. Choose any
 camera fit subset separately.
+
+Use `scene::partition_camera_bootstrap` to prepare 24–384 measured
+pairs with unique IDs and distinct positions in each frame. It validates
+every pair against the published count range and geometry requirements.
+Read `scene::CAMERA_BOOTSTRAP_POOL_PAIRS` for the inclusive limits.
+The operation alternates fit, ranking and confirmation assignments
+up to 128 pairs in total. Each group favors 4×3 coverage in both views,
+then separation, with ties resolved by ID. The result preserves pixels,
+reports omitted IDs and sorts each group by ID. Spatial proximity and
+common scene motion can still correlate disjoint groups. Partitioning
+alone provides no evidence that a pose fits.
 
 Use `scene::select_camera_bootstrap` to choose a bounded two-view camera
 subset from independently declared fit, ranking and confirmation groups.
@@ -379,6 +400,20 @@ decoded support is rejected before scanning the frame. Use
 `analysis::valid_dense_auto_centers` to validate returned geometry at the
 publication boundary. The dense API's work and row budgets do not set
 Studio's graph, project-size or publication limits.
+
+For tighter spacing, pass `analysis::AutoTrackSpacing::Template` to
+`analysis::analyze_dense_auto_tracks_with_spacing` and use the same
+policy with `analysis::valid_dense_auto_centers_with_spacing` before
+publication. The minimum Chebyshev distance is the longer template
+side in pixels. The default `SearchWindow` also requires at least
+twice the radius plus one. Search margins, uniqueness and reciprocal
+matching remain identical. Overlapping windows can sample the same
+scene structure. A larger count can renumber tracks because returned
+centers are sorted in raster order. Keep identities with their batch.
+For saved dense or expanded tracks after deletion, pass the original
+centers to `analysis::valid_auto_track_spacing`. A nonempty subset
+may have fewer than five anchors or become collinear. Corrections to
+later measurements never change the original packing geometry.
 
 Use `valid_region_proposal` for region review with the original settings.
 It checks the same template and search margins as `propose_region`.

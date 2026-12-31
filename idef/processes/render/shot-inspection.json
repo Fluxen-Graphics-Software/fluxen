@@ -3,10 +3,11 @@
   "name": "Review tracked points and inspect a camera solution",
   "scope": "Independent CPU operations for measured shots, projected geometry and read-only Viewer navigation.",
   "inputs": [
-    "A decoded source raster, region, candidate count bounds and matching settings",
+    "A decoded source raster, region, candidate count bounds and matching settings, dense spacing policy and work budget",
     "Authored track evidence, an optional repair interval, a frame loader and cancellation check",
     "Solved camera poses, identified world points, raster measurements, geometry and viewport, ordered floor anchors and an optional measured scale",
-    "A supplied metric two-view pose, centered raster calibration, measured pair IDs and an inclusive pixel cutoff"
+    "A supplied metric two-view pose, centered raster calibration, measured pair IDs and an inclusive pixel cutoff",
+    "A pool of 24 through 384 identified measured pairs and the two-view solve settings"
   ],
   "controls": [
     "docs/public-api.md",
@@ -16,7 +17,8 @@
     "Spatially distributed supported point proposals or explicit failure",
     "An ordered review, complete candidate track or explicit failure",
     "Diagnostics, world-space geometry, optional card transform and clipped screen coordinates, and a proposed aligned coordinate frame",
-    "Ordered fixed-pose pair dispositions and endpoint pixel residuals for finite triangulations"
+    "Ordered fixed-pose pair dispositions and endpoint pixel residuals for finite triangulations",
+    "Disjoint fit, ranking and confirmation proposals with omitted IDs, or a typed pool error"
   ],
   "steps": [
     {
@@ -52,6 +54,30 @@
       }
     },
     {
+      "action": "Apply explicit center separation to dense raster packing and selection while retaining complete search support, unique matches and reciprocal validation.",
+      "system": "systems/algorithms.json",
+      "evidence": {
+        "source": "crates/algorithms/analysis/auto.rs",
+        "symbol": "analyze_dense_auto_tracks_with_spacing"
+      }
+    },
+    {
+      "action": "Validate candidate geometry against the spacing used to generate it before publishing.",
+      "system": "systems/algorithms.json",
+      "evidence": {
+        "source": "crates/algorithms/analysis/region.rs",
+        "symbol": "valid_dense_auto_centers_with_spacing"
+      }
+    },
+    {
+      "action": "Check saved nonempty subsets against the original center separation even after tracks were removed or corrected.",
+      "system": "systems/algorithms.json",
+      "evidence": {
+        "source": "crates/algorithms/analysis/region.rs",
+        "symbol": "valid_auto_track_spacing"
+      }
+    },
+    {
       "action": "Read observations and corrections in frame and ID order, retaining missing rows.",
       "system": "systems/algorithms.json",
       "evidence": {
@@ -65,6 +91,14 @@
       "evidence": {
         "source": "crates/algorithms/analysis/repair.rs",
         "symbol": "repair"
+      }
+    },
+    {
+      "action": "Validate all measured pairs, distribute at most 128 by two-view coverage among three distinct roles and report omitted IDs before solving.",
+      "system": "systems/algorithms.json",
+      "evidence": {
+        "source": "crates/algorithms/scene/bootstrap/pool.rs",
+        "symbol": "partition_camera_bootstrap"
       }
     },
     {
@@ -200,6 +234,26 @@
     {
       "source": "crates/fluxen/tests/viewer_gizmo.rs",
       "symbol": "world_y_drag_preserves_authored_basis_and_translates_actual_card_corners"
+    },
+    {
+      "source": "crates/fluxen/tests/point_auto_spacing.rs",
+      "symbol": "dense_spacing_changes_packing_without_changing_frame_order_or_motion"
+    },
+    {
+      "source": "crates/fluxen/tests/point_auto_spacing.rs",
+      "symbol": "dense_spacing_validator_uses_inclusive_chebyshev_separation_for_rectangles"
+    },
+    {
+      "source": "crates/fluxen/tests/scene_camera_pool.rs",
+      "symbol": "partition_composes_with_the_existing_camera_selector"
+    },
+    {
+      "source": "crates/fluxen/tests/scene_camera_pool.rs",
+      "symbol": "whole_pool_validation_precedes_coverage_reduction"
+    },
+    {
+      "source": "crates/fluxen/tests/point_auto_spacing.rs",
+      "symbol": "saved_auto_subset_checks_spacing_after_pruning_down_to_one_anchor"
     }
   ]
 }

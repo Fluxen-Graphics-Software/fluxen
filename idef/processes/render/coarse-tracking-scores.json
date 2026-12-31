@@ -1,18 +1,20 @@
 {
   "kind": "process",
   "name": "Inspect coarse tracking scores on a GPU",
-  "scope": "Experimental feature-gated graph for diagnostic binary32 NCC scores. Track refinement, ambiguity, reciprocity and publication remain in the existing CPU analysis.",
+  "scope": "Experimental feature-gated graph for diagnostic binary32 NCC scores or exact integer moments. Track refinement, ambiguity, reciprocity and publication remain in the existing CPU analysis.",
   "inputs": [
-    "Bounded packed luminance plane",
+    "Bounded packed luminance plane in normalized binary32 or unsigned 12-bit samples",
     "CPU-sampled reference patches",
     "Ordered integral candidates"
   ],
   "controls": [
     "docs/numerical-validation.md",
-    "crates/fluxen/coarse_ncc_shadow.rs"
+    "crates/fluxen/coarse_ncc_shadow.rs",
+    "crates/fluxen/coarse_moments.rs"
   ],
   "outputs": [
     "Ordered diagnostic NCC or textureless dispositions",
+    "Ordered reference and candidate identities, sums, squared sums and reference dot products",
     "Typed batch admission or readback failure"
   ],
   "steps": [
@@ -25,7 +27,15 @@
       }
     },
     {
-      "action": "Submit uploads and the score kernel through the wgpu executor, then read the requested buffer range.",
+      "action": "For exact moments, admit only 12-bit integer samples and freeze a separate kernel with five-word output rows.",
+      "system": "systems/fluxen.json",
+      "evidence": {
+        "source": "crates/fluxen/coarse_moments.rs",
+        "symbol": "CoarseMomentsBatch"
+      }
+    },
+    {
+      "action": "Submit uploads and the selected kernel through the wgpu executor, then read the requested buffer range.",
       "system": "systems/wgpu.json",
       "evidence": {
         "source": "crates/wgpu/storage.rs",
@@ -39,6 +49,14 @@
         "source": "crates/fluxen/coarse_ncc_shadow.rs",
         "symbol": "decode_words"
       }
+    },
+    {
+      "action": "Validate integral readback length, ordered identities and moment upper bounds.",
+      "system": "systems/fluxen.json",
+      "evidence": {
+        "source": "crates/fluxen/coarse_moments.rs",
+        "symbol": "decode_words"
+      }
     }
   ],
   "checks": [
@@ -49,6 +67,14 @@
     {
       "source": "crates/fluxen/tests/point_auto_gpu.rs",
       "symbol": "coarse_gpu_submits_three_uploads_and_reads_ordered_partial_group_scores"
+    },
+    {
+      "source": "crates/fluxen/tests/point_auto_gpu.rs",
+      "symbol": "exact_moments_gpu_returns_33_ordered_rows_with_full_scale_and_checkerboards"
+    },
+    {
+      "source": "crates/fluxen/tests/point_auto_gpu.rs",
+      "symbol": "exact_moments_reject_bad_subjects_budgets_and_readbacks"
     }
   ]
 }

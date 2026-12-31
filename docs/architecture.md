@@ -41,6 +41,16 @@ corrections. Interval repair partitions frames around protected anchors,
 checks the loader's fingerprints and returns a complete batch. The caller
 controls cancellation, verifies that the result still belongs to the same
 source and project revision and publishes the replacement in one edit.
+Dense automatic tracking admits work before decoding. Its explicit spacing
+policy governs detector packing and publication checks. The matcher and
+frame traversal are shared across policies. Experimental coarse diagnostics
+share validated buffer layouts and dispatch. Normalized scores and unsigned
+integer moments have distinct kernels and readback contracts. The executor
+owns submission. These probes leave production point selection on the CPU.
+Camera bootstrap partitions
+validated measured pairs into disjoint fit, ranking and confirmation groups.
+The selector evaluates the chosen pose on confirmation data once. Editors
+own approval of proposed fit IDs and exclusion of stale results.
 Scene inspection uses the same card basis and projection convention as
 rendering. Reprojection evaluates supplied poses without fitting them again.
 The Viewer owns a separate inspection camera. Placing a card requires an
