@@ -28,8 +28,9 @@ mod solve_tests;
 mod tests;
 
 pub use bootstrap::{
-    CameraBootstrap, CameraBootstrapError, CameraBootstrapEvidence, CameraBootstrapRole,
-    CameraBootstrapSettings, MAX_CAMERA_BOOTSTRAP_ATTEMPTS, MAX_CAMERA_BOOTSTRAP_PAIRS,
+    CAMERA_BOOTSTRAP_POOL_PAIRS, CameraBootstrap, CameraBootstrapError, CameraBootstrapEvidence,
+    CameraBootstrapPartition, CameraBootstrapRole, CameraBootstrapSettings, CameraPoolError,
+    MAX_CAMERA_BOOTSTRAP_ATTEMPTS, MAX_CAMERA_BOOTSTRAP_PAIRS, partition_camera_bootstrap,
     select_camera_bootstrap,
 };
 pub use cloud::{CloudBounds, CloudView};

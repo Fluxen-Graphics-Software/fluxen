@@ -6,6 +6,12 @@ use super::{
 };
 use std::{cmp::Ordering, fmt};
 
+mod pool;
+pub use pool::{
+    CAMERA_BOOTSTRAP_POOL_PAIRS, CameraBootstrapPartition, CameraPoolError,
+    partition_camera_bootstrap,
+};
+
 /// Maximum combined number of unique fit, ranking and confirmation pairs.
 pub const MAX_CAMERA_BOOTSTRAP_PAIRS: usize = 128;
 /// Maximum distinct subsets passed to the legacy solver in one request.
@@ -200,6 +206,24 @@ impl Sample {
     }
 }
 
+fn valid_settings(settings: CameraBootstrapSettings) -> bool {
+    valid_extent(settings.extent)
+        && settings.baseline_m.is_normal()
+        && settings.baseline_m > 0.
+        && [settings.focal_px, settings.threshold_px]
+            .iter()
+            .all(|v| v.is_finite() && *v > 0.)
+}
+
+fn pixels_in_bounds(pair: Pair, extent: [u32; 2]) -> bool {
+    [pair.first, pair.second].iter().all(|point| {
+        point
+            .iter()
+            .zip(extent)
+            .all(|(value, side)| (0.0..f64::from(side)).contains(value))
+    })
+}
+
 fn validate_roles(
     roles: [(CameraBootstrapRole, &[Pair]); 3],
     settings: CameraBootstrapSettings,
@@ -211,13 +235,7 @@ fn validate_roles(
     if total.is_none_or(|count| count > MAX_CAMERA_BOOTSTRAP_PAIRS) {
         return Err(Error::PairCount);
     }
-    if !valid_extent(settings.extent)
-        || !settings.baseline_m.is_normal()
-        || settings.baseline_m <= 0.
-        || ![settings.focal_px, settings.threshold_px]
-            .iter()
-            .all(|v| v.is_finite() && *v > 0.)
-    {
+    if !valid_settings(settings) {
         return Err(Error::Calibration);
     }
     let mut ordered = Vec::new();
@@ -232,12 +250,7 @@ fn validate_roles(
     }
     ordered.sort_by_key(|&(role, pair)| (pair.id, role));
     for (index, &(role, pair)) in ordered.iter().enumerate() {
-        if [pair.first, pair.second].iter().any(|point| {
-            point
-                .iter()
-                .zip(settings.extent)
-                .any(|(value, side)| !(0.0..f64::from(side)).contains(value))
-        }) {
+        if !pixels_in_bounds(pair, settings.extent) {
             return Err(Error::Pixel { role, id: pair.id });
         }
         if let Some((_, other)) = ordered[..index]
@@ -263,41 +276,54 @@ fn canonical(pairs: &[Pair], extent: [u32; 2]) -> Vec<Sample> {
     samples
 }
 
+fn next_spread(
+    samples: &[Sample],
+    picked: &[usize],
+    covered: [u16; 2],
+    available: impl Fn(usize) -> bool,
+) -> usize {
+    let key = |index: usize| {
+        let sample = samples[index];
+        let cells = [0, 1].map(|i| (covered[i] | sample.cell_bits[i]).count_ones());
+        let separation = picked.iter().fold(f64::INFINITY, |closest, &other| {
+            sample
+                .normal
+                .iter()
+                .zip(samples[other].normal)
+                .fold(closest, |d, (a, b)| {
+                    let dx = a[0] - b[0];
+                    let dy = a[1] - b[1];
+                    d.min(dx * dx + dy * dy)
+                })
+        });
+        (cells[0].min(cells[1]), cells[0] + cells[1], separation)
+    };
+    (0..samples.len())
+        .filter(|&index| available(index))
+        .max_by(|&a, &b| {
+            let (a_min, a_total, a_sep) = key(a);
+            let (b_min, b_total, b_sep) = key(b);
+            (a_min, a_total)
+                .cmp(&(b_min, b_total))
+                .then_with(|| a_sep.total_cmp(&b_sep))
+                .then_with(|| b.cmp(&a))
+        })
+        .expect("selection count bounded by the available samples")
+}
+
+fn add_coverage(covered: &mut [u16; 2], sample: Sample) {
+    for (cell, bit) in covered.iter_mut().zip(sample.cell_bits) {
+        *cell |= bit;
+    }
+}
+
 fn spread(samples: &[Sample], seed: Option<usize>, count: usize) -> Vec<usize> {
     let mut picked: Vec<usize> = seed.into_iter().collect();
     let mut covered = seed.map_or([0; 2], |index| samples[index].cell_bits);
     while picked.len() < count {
-        let key = |index: usize| {
-            let sample = samples[index];
-            let cells = [0, 1].map(|i| (covered[i] | sample.cell_bits[i]).count_ones());
-            let separation = picked.iter().fold(f64::INFINITY, |closest, &other| {
-                sample
-                    .normal
-                    .iter()
-                    .zip(samples[other].normal)
-                    .fold(closest, |d, (a, b)| {
-                        let dx = a[0] - b[0];
-                        let dy = a[1] - b[1];
-                        d.min(dx * dx + dy * dy)
-                    })
-            });
-            (cells[0].min(cells[1]), cells[0] + cells[1], separation)
-        };
-        let next = (0..samples.len())
-            .filter(|index| !picked.contains(index))
-            .max_by(|&a, &b| {
-                let (a_min, a_total, a_sep) = key(a);
-                let (b_min, b_total, b_sep) = key(b);
-                (a_min, a_total)
-                    .cmp(&(b_min, b_total))
-                    .then_with(|| a_sep.total_cmp(&b_sep))
-                    .then_with(|| b.cmp(&a))
-            })
-            .expect("subset size bounded by the group");
+        let next = next_spread(samples, &picked, covered, |index| !picked.contains(&index));
         picked.push(next);
-        for (cell, bit) in covered.iter_mut().zip(samples[next].cell_bits) {
-            *cell |= bit;
-        }
+        add_coverage(&mut covered, samples[next]);
     }
     picked
 }
