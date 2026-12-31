@@ -44,6 +44,10 @@
       "record": "processes/render/session.json"
     },
     {
+      "when": "Experimental batch of integral tracking candidate scores, storage-buffer dispatch and ordered readback.",
+      "record": "processes/render/coarse-tracking-scores.json"
+    },
+    {
       "when": "Quiet, terminal and JSON Lines reporting on stderr.",
       "record": "processes/render/progress.json"
     },
@@ -72,7 +76,7 @@
       "record": "processes/render/animation.json"
     },
     {
-      "when": "Review and repair of tracked points, camera diagnostics, measured floor alignment, scene geometry and independent Viewer navigation.",
+      "when": "Review and repair of tracked points, fixed-pose pair assessment, camera diagnostics, measured floor alignment, scene geometry and independent Viewer navigation.",
       "record": "processes/render/shot-inspection.json"
     },
     {

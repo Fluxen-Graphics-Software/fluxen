@@ -341,6 +341,45 @@ does not seed the next search. The batch exposes the stable slot IDs and
 original per-frame fingerprints for the caller's publication checks.
 See the [reciprocal fixture](../crates/fluxen/tests/point_region_set.rs).
 
+With `internal-candidate-tests`, `fluxen::graph::CoarseNccBatch` builds an
+experimental storage-buffer score graph for one bounded luminance plane and
+caller-provided integral candidate origins. Its readback preserves reference IDs
+and candidate order. The binary32 coefficients are diagnostic. Continue using
+the CPU tracking APIs for refined positions, uniqueness and reciprocal checks.
+
+Use `analysis::analyze_auto_tracks_with_budget` to request up to 32 anchors
+with the expanded spatial grid. Provide an observation limit and a patch
+work limit through `analysis::AutoTrackBudget`. Validation admits the
+conservative maximum request before the loader runs. A requested minimum
+above the number of possible uniqueness checks is rejected before
+loading as well. Work charges the
+bounded scatter scan and uniqueness search and two matches for every
+non-anchor frame and requested anchor. It does not estimate elapsed time,
+frame decoding or transfers. All observations and reciprocal outcomes
+retain their original IDs. Use `analysis::valid_expanded_auto_centers`
+to validate returned geometry at the publishing boundary. Choose any
+camera fit subset separately.
+
+Use `scene::select_camera_bootstrap` to choose a bounded two-view camera
+subset from independently declared fit, ranking and confirmation groups.
+The fit group supplies all proposed legacy subsets, and a common
+ranking group evaluates their public poses. The confirmation group is
+checked once against the selected pose. Failure in that group rejects
+the request without retrying for a different winner. This CPU operation
+accepts up to 128 combined pairs and tries at most 16 legacy
+8–12-pair subsets. It returns the chosen subset and separate evidence
+for both external groups. It does not select the groups from a shot.
+
+Use `analysis::analyze_dense_auto_tracks_with_budget` to opt into a 24×16
+detector grid with up to 384 requested anchors. It retains the same track
+matcher and reciprocal cycle policy as the expanded entry. A valid
+request still needs sufficient raster support, distinct texture and a
+budgeted number of unique candidates. An impossible minimum for the
+decoded support is rejected before scanning the frame. Use
+`analysis::valid_dense_auto_centers` to validate returned geometry at the
+publication boundary. The dense API's work and row budgets do not set
+Studio's graph, project-size or publication limits.
+
 Use `valid_region_proposal` for region review with the original settings.
 It checks the same template and search margins as `propose_region`.
 

@@ -1,0 +1,54 @@
+{
+  "kind": "process",
+  "name": "Inspect coarse tracking scores on a GPU",
+  "scope": "Experimental feature-gated graph for diagnostic binary32 NCC scores. Track refinement, ambiguity, reciprocity and publication remain in the existing CPU analysis.",
+  "inputs": [
+    "Bounded packed luminance plane",
+    "CPU-sampled reference patches",
+    "Ordered integral candidates"
+  ],
+  "controls": [
+    "docs/numerical-validation.md",
+    "crates/fluxen/coarse_ncc_shadow.rs"
+  ],
+  "outputs": [
+    "Ordered diagnostic NCC or textureless dispositions",
+    "Typed batch admission or readback failure"
+  ],
+  "steps": [
+    {
+      "action": "Validate candidate shapes and identities, then freeze a buffer-only graph.",
+      "system": "systems/fluxen.json",
+      "evidence": {
+        "source": "crates/fluxen/coarse_ncc_shadow.rs",
+        "symbol": "CoarseNccBatch"
+      }
+    },
+    {
+      "action": "Submit uploads and the score kernel through the wgpu executor, then read the requested buffer range.",
+      "system": "systems/wgpu.json",
+      "evidence": {
+        "source": "crates/wgpu/storage.rs",
+        "symbol": "execute_with_buffer_readback"
+      }
+    },
+    {
+      "action": "Validate score encodings and match readback rows to the original request order.",
+      "system": "systems/fluxen.json",
+      "evidence": {
+        "source": "crates/fluxen/coarse_ncc_shadow.rs",
+        "symbol": "decode_words"
+      }
+    }
+  ],
+  "checks": [
+    {
+      "source": "crates/fluxen/tests/point_auto_gpu.rs",
+      "symbol": "coarse_graph_admits_only_bounded_and_well_formed_jobs"
+    },
+    {
+      "source": "crates/fluxen/tests/point_auto_gpu.rs",
+      "symbol": "coarse_gpu_submits_three_uploads_and_reads_ordered_partial_group_scores"
+    }
+  ]
+}

@@ -5,7 +5,8 @@
   "inputs": [
     "A decoded source raster, region, candidate count bounds and matching settings",
     "Authored track evidence, an optional repair interval, a frame loader and cancellation check",
-    "Solved camera poses, identified world points, raster measurements, geometry and viewport, ordered floor anchors and an optional measured scale"
+    "Solved camera poses, identified world points, raster measurements, geometry and viewport, ordered floor anchors and an optional measured scale",
+    "A supplied metric two-view pose, centered raster calibration, measured pair IDs and an inclusive pixel cutoff"
   ],
   "controls": [
     "docs/public-api.md",
@@ -14,7 +15,8 @@
   "outputs": [
     "Spatially distributed supported point proposals or explicit failure",
     "An ordered review, complete candidate track or explicit failure",
-    "Diagnostics, world-space geometry, optional card transform and clipped screen coordinates, and a proposed aligned coordinate frame"
+    "Diagnostics, world-space geometry, optional card transform and clipped screen coordinates, and a proposed aligned coordinate frame",
+    "Ordered fixed-pose pair dispositions and endpoint pixel residuals for finite triangulations"
   ],
   "steps": [
     {
@@ -34,6 +36,22 @@
       }
     },
     {
+      "action": "Admit the expanded automatic cohort and reciprocal patch work from the requested maximum before loading any image.",
+      "system": "systems/algorithms.json",
+      "evidence": {
+        "source": "crates/algorithms/analysis/auto.rs",
+        "symbol": "analyze_auto_tracks_with_budget"
+      }
+    },
+    {
+      "action": "Admit an explicit dense tracking profile before loading, reject impossible raster packing before the texture scan and retain the shared reciprocal results.",
+      "system": "systems/algorithms.json",
+      "evidence": {
+        "source": "crates/algorithms/analysis/auto.rs",
+        "symbol": "analyze_dense_auto_tracks_with_budget"
+      }
+    },
+    {
       "action": "Read observations and corrections in frame and ID order, retaining missing rows.",
       "system": "systems/algorithms.json",
       "evidence": {
@@ -47,6 +65,22 @@
       "evidence": {
         "source": "crates/algorithms/analysis/repair.rs",
         "symbol": "repair"
+      }
+    },
+    {
+      "action": "Select a bounded two-view bootstrap from disjoint fit and common ranking groups, then assess terminal confirmation without fallback.",
+      "system": "systems/algorithms.json",
+      "evidence": {
+        "source": "crates/algorithms/scene/bootstrap.rs",
+        "symbol": "select_camera_bootstrap"
+      }
+    },
+    {
+      "action": "Assess bounded measured pairs against a supplied two-view pose, keeping per-endpoint residuals and reporting low parallax, cheirality, numerical or cutoff failures by ID.",
+      "system": "systems/algorithms.json",
+      "evidence": {
+        "source": "crates/algorithms/scene/solve.rs",
+        "symbol": "assess_two_view_pose"
       }
     },
     {
@@ -142,6 +176,14 @@
     {
       "source": "crates/fluxen/tests/scene_alignment.rs",
       "symbol": "tilted_floor_and_pole_poses_keep_held_out_raster_coordinates"
+    },
+    {
+      "source": "crates/fluxen/tests/scene_pair_assessment.rs",
+      "symbol": "known_pose_classifies_each_pair_including_unusable_and_over_cutoff_rows"
+    },
+    {
+      "source": "crates/fluxen/tests/scene_pair_assessment.rs",
+      "symbol": "known_pose_composes_noncommuting_xyz_angles_in_authored_order"
     },
     {
       "source": "crates/fluxen/tests/scene_diagnostics.rs",
