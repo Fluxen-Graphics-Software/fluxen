@@ -52,6 +52,35 @@ impl RasterMapping {
         Some(pixel)
     }
 
+    /// Read the stored sample in meters from a full, tightly packed depth plane.
+    ///
+    /// Zero represents a miss. The clip and image both use half-open display
+    /// bounds. Invalid coordinates, clip bounds, plane length or sample values
+    /// return None. Positive finite meters are returned without conversion.
+    pub fn depth_at(
+        self,
+        meters: &[f32],
+        clip: [f32; 4],
+        point: [f32; 2],
+    ) -> Option<([u32; 2], f32)> {
+        let [left, top, right, bottom] = clip;
+        if !clip.into_iter().all(f32::is_finite)
+            || !(left..right).contains(&point[0])
+            || !(top..bottom).contains(&point[1])
+            || !(self.min[0]..self.max[0]).contains(&point[0])
+            || !(self.min[1]..self.max[1]).contains(&point[1])
+        {
+            return None;
+        }
+        let [x, y] = self.pixel_at(point)?;
+        let [width, height] = self.extent.map(|value| value as usize);
+        if meters.len() != width.checked_mul(height)? {
+            return None;
+        }
+        let sample = meters[y as usize * width + x as usize];
+        (sample.is_finite() && sample >= 0.).then_some(([x, y], sample))
+    }
+
     /// Convert a drag into half-open source bounds `[left, top, right, bottom]`.
     ///
     /// The start must be inside the visible image, including its edges.

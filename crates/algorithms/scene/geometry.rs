@@ -4,6 +4,8 @@ use super::{Camera, Card, Error, RenderSettings, Transform3D, area};
 
 type Vector = [f64; 3];
 
+const MAX_POSITION_M: f32 = 10000.;
+
 fn dot(a: Vector, b: Vector) -> f64 {
     a[0] * b[0] + a[1] * b[1] + a[2] * b[2]
 }
@@ -58,7 +60,7 @@ pub(super) fn located_local(relative: Vector, degrees: Vector) -> Vector {
 }
 
 fn valid_pose(position: [f32; 3], angles: [f32; 3]) -> bool {
-    position.iter().all(|v| v.abs() <= 10000.) && angles.iter().all(|v| v.abs() <= 360.)
+    position.iter().all(|v| v.abs() <= MAX_POSITION_M) && angles.iter().all(|v| v.abs() <= 360.)
 }
 
 /// Orbit an authored camera around world zero at absolute pitch and yaw in degrees.
@@ -123,6 +125,40 @@ pub fn valid_card(card: Card<'_>) -> bool {
 pub fn valid_transform(transform: Transform3D) -> bool {
     valid_pose(transform.translation_m, transform.rotation_deg)
         && transform.scale.iter().all(|v| (0.001..=1000.).contains(v))
+}
+
+impl Transform3D {
+    /// Apply a displacement in the transform's parent coordinates, in meters.
+    ///
+    /// A parentless transform uses world axes. A parented transform requires
+    /// the caller to supply the displacement in that parent's frame.
+    /// The absolute position is checked against ±10000 meters in f64 before
+    /// one f32 conversion. Rotation, scale and untranslated axes keep their
+    /// authored values. A zero displacement returns the valid original pose.
+    ///
+    /// Returns None when the original transform is invalid or the resulting
+    /// coordinate is nonfinite or exceeds the supported range.
+    pub fn translated(mut self, delta_m: [f64; 3]) -> Option<Self> {
+        if !valid_transform(self) {
+            return None;
+        }
+        let position_m = std::array::from_fn(|axis| {
+            let start = f64::from(self.translation_m[axis]);
+            if delta_m[axis] == 0. {
+                start
+            } else {
+                start + delta_m[axis]
+            }
+        });
+        if !position_m
+            .iter()
+            .all(|value| value.abs() <= f64::from(MAX_POSITION_M))
+        {
+            return None;
+        }
+        self.translation_m = position_m.map(|value| value as f32);
+        Some(self)
+    }
 }
 
 pub(super) fn world_basis(card: Card<'_>) -> Option<[Vector; 4]> {

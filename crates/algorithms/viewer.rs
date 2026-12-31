@@ -10,9 +10,34 @@ use super::{
     scene::{CloudBounds, CloudView},
 };
 
+mod floor;
+pub use floor::{FloorAxis, FloorLattice, FloorLine};
+
+pub mod gizmo;
+
+mod picking;
+pub use picking::{RayHit, WorldRay};
+
 type Rect = [f32; 4];
 type Point = [f32; 2];
 type World = [f64; 3];
+
+fn normalized_direction(vector: World) -> Option<World> {
+    if !vector.iter().all(|x| x.is_finite()) {
+        return None;
+    }
+    let scale = vector.iter().map(|v| v.abs()).fold(0., f64::max);
+    if scale == 0. {
+        return None;
+    }
+    let scaled = vector.map(|v| v / scale);
+    let norm = scaled
+        .into_iter()
+        .map(|value| value * value)
+        .sum::<f64>()
+        .sqrt();
+    Some(scaled.map(|v| v / norm))
+}
 
 struct Viewport {
     bounds: Rect,

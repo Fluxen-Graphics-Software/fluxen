@@ -72,3 +72,40 @@ fn mapping_rejects_invalid_geometry_and_empty_selections() {
     assert_eq!(view.project([-1., 0.]), None);
     assert_eq!(view.project([4., f32::NAN]), None);
 }
+
+#[test]
+fn metric_depth_pick_returns_the_stored_sample_or_a_visible_miss() {
+    let plane = [0., 1.5, 3., 4., 5.25, 9.];
+    let view = RasterMapping::new([3, 2], [-30., -10., 30., 30.]).unwrap();
+    let crop = [-15., 0., 22., 25.];
+    for (point, expected) in [
+        ([-15., 0.], Some(([0, 0], 0.))),
+        ([0., 10.], Some(([1, 1], 5.25))),
+        ([21.99, 24.99], Some(([2, 1], 9.))),
+        ([22., 0.], None),
+        ([-16., 0.], None),
+        ([0., 25.], None),
+        ([f32::NAN, 10.], None),
+    ] {
+        assert_eq!(view.depth_at(&plane, crop, point), expected, "{point:?}");
+    }
+    assert_eq!(view.depth_at(&plane[..5], crop, [0., 10.]), None);
+    assert_eq!(view.depth_at(&[1.; 7], crop, [0., 10.]), None);
+    assert_eq!(
+        view.depth_at(&plane, [-1., -1., f32::INFINITY, 25.], [0., 10.]),
+        None
+    );
+    let pixel = RasterMapping::new([1, 1], [0., 0., 1., 1.]).unwrap();
+    for invalid in [f32::NAN, f32::INFINITY, -1.] {
+        assert_eq!(pixel.depth_at(&[invalid], crop, [0., 0.]), None);
+    }
+    let tiny = f32::from_bits(1);
+    assert_eq!(
+        pixel.depth_at(&[tiny], crop, [0., 0.]),
+        Some(([0, 0], tiny))
+    );
+    let wide = RasterMapping::new([1, 1], [0., 0., 4., 4.]).unwrap();
+    assert_eq!(wide.depth_at(&[1.], [-1., -1., 5., 5.], [-tiny, 1.]), None);
+    let (_, negative_zero) = wide.depth_at(&[-0.], [-1., -1., 5., 5.], [0., 1.]).unwrap();
+    assert_eq!(negative_zero.to_bits(), (-0.0_f32).to_bits());
+}

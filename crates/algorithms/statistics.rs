@@ -4,7 +4,8 @@ use std::{collections::BTreeMap, collections::VecDeque, fmt};
 
 mod scopes;
 pub use scopes::{
-    ScopeConfig, ScopeDomain, ScopeError, Scopes, Vectorscope, scopes_rgba8, scopes_rgba32f,
+    ScopeConfig, ScopeDomain, ScopeError, ScopeTrace, Scopes, Vectorscope, scopes_rgba8,
+    scopes_rgba32f,
 };
 
 /// Selects the numeric domain used before histogram binning or brightness measurement.

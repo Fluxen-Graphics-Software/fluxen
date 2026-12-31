@@ -8,6 +8,9 @@ use super::{
 };
 use crate::CropRect;
 
+mod trace;
+pub use trace::ScopeTrace;
+
 /// Scope settings shared across all measurements in one request.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct ScopeConfig {

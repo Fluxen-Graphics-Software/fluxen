@@ -228,3 +228,85 @@ fn custom_range_includes_the_upper_bound_and_does_not_shift_chroma_axes() {
     assert_eq!(scopes.vectorscope.bins[10], 5);
     assert_eq!(scopes.vectorscope.out_of_range, 0);
 }
+
+#[test]
+fn preview_traces_protect_sparse_marks_without_altering_bin_counts() {
+    let input = [0, 0, 0, 255, 255, 255, 255, 255];
+    let scopes = scopes_rgba8(&input, 2, 1, None, config(256)).unwrap();
+    let unchanged = scopes.clone();
+    let wave = scopes.waveform_trace().unwrap();
+    assert_eq!([wave.width, wave.height], [2, 256]);
+    assert_eq!(wave.opacity.len(), 512);
+    assert_eq!(&wave.opacity[..2], &[0, 255]);
+    assert_eq!(&wave.opacity[510..], &[255, 0]);
+    assert!(wave.opacity[3] > 0 && wave.opacity[3] < 255);
+    assert!(wave.opacity[10..500].iter().all(|&value| value == 0));
+    let vector = scopes.vectorscope_trace().unwrap();
+    assert_eq!([vector.width, vector.height], [256, 256]);
+    let neutral = 127 * 256 + 128;
+    assert_eq!(vector.opacity[neutral], 255);
+    assert!(vector.opacity[neutral + 2] > 100);
+    assert_eq!(vector.opacity[neutral + 4], 0);
+    assert_eq!(vector.opacity[neutral - 256], vector.opacity[neutral + 1]);
+    assert_eq!(scopes, unchanged);
+
+    let mut edge = scopes;
+    edge.vectorscope.bins.fill(0);
+    edge.vectorscope.bins[255 * 256] = 1;
+    edge.vectorscope.bins[0] = 3;
+    let vector = edge.vectorscope_trace().unwrap();
+    assert_eq!(vector.opacity[255 * 256], 255);
+    assert!(vector.opacity[0] > 100 && vector.opacity[0] < 255);
+    assert_eq!(vector.opacity[255], 0);
+    assert_eq!(vector.opacity[256 * 256 - 1], 0);
+    edge.vectorscope.bins.pop();
+    edge.waveform[0].bins.pop();
+    assert!(edge.vectorscope_trace().is_none());
+    assert!(edge.waveform_trace().is_none());
+}
+
+#[test]
+fn waveform_minification_keeps_an_isolated_peak_in_the_last_column() {
+    let mut pixels = vec![0; 4096 * 4];
+    pixels[4095 * 4..].copy_from_slice(&[255; 4]);
+    let mut settings = config(256);
+    settings.alpha = HistogramAlphaPolicy::ExcludeTransparent;
+    let visible = scopes_rgba8(&pixels, 4096, 1, None, settings).unwrap();
+    let wave = visible.waveform_trace().unwrap();
+    assert_eq!(wave.width, 512);
+    assert_eq!(wave.opacity[511], 255);
+    assert!(wave.opacity[..511].iter().all(|&value| value == 0));
+    pixels.fill(0);
+    let empty = scopes_rgba8(&pixels, 4096, 1, None, settings).unwrap();
+    for trace in [empty.waveform_trace(), empty.vectorscope_trace()] {
+        assert!(trace.unwrap().opacity.iter().all(|&value| value == 0));
+    }
+}
+
+#[test]
+fn physical_plot_reduction_keeps_sparse_peaks_on_both_axes() {
+    let mut bytes = vec![0; 512 * 4];
+    bytes[511 * 4..].copy_from_slice(&[255; 4]);
+    let mut settings = config(256);
+    settings.alpha = HistogramAlphaPolicy::ExcludeTransparent;
+    let mut scopes = scopes_rgba8(&bytes, 512, 1, None, settings).unwrap();
+
+    let wave = scopes.waveform_trace_at([160, 14]).unwrap();
+    assert_eq!([wave.width, wave.height], [160, 14]);
+    assert_eq!(wave.opacity[159], 255);
+    assert!(wave.opacity[..159].iter().all(|&value| value == 0));
+    assert_eq!(wave.opacity[2 * 160 + 159], 0);
+
+    scopes.vectorscope.bins.fill(0);
+    scopes.vectorscope.bins[255 * 256 + 255] = 3;
+    scopes.vectorscope.bins[255 * 256 + 254] = 2;
+    scopes.vectorscope.bins[0] = 1;
+    let vector = scopes.vectorscope_trace_at([14, 14]).unwrap();
+    assert_eq!([vector.width, vector.height], [14, 14]);
+    assert_eq!(vector.opacity[13], 255);
+    assert_eq!(vector.opacity[13 * 14], 128);
+    assert_eq!(vector.opacity[0], 0);
+    assert_eq!(vector.opacity[13 * 14 + 13], 0);
+    assert!(scopes.waveform_trace_at([0, 14]).is_none());
+    assert!(scopes.vectorscope_trace_at([14, 0]).is_none());
+}

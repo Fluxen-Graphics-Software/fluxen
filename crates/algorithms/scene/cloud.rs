@@ -93,13 +93,17 @@ impl CloudView {
     /// Rotate a finite normalized world direction and project it onto the
     /// diagnostic plane, with X right and Y down. A unit axis is suitable
     /// for a direction indicator. This does not translate or scale the vector.
-    pub fn project_direction(self, [x, y, z]: [f64; 3]) -> [f32; 2] {
+    pub fn project_direction(self, world: [f64; 3]) -> [f32; 2] {
+        let [right, down, _] = self.project_components(world);
+        [right as f32, down as f32]
+    }
+
+    /// World displacement resolved along screen right, down and toward the viewer.
+    pub(crate) fn project_components(self, [x, y, z]: [f64; 3]) -> [f64; 3] {
         let (sy, cy) = self.yaw.sin_cos();
         let (sp, cp) = self.pitch.sin_cos();
-        [
-            (cy * x - sy * z) as f32,
-            (sp * (sy * x + cy * z) - cp * y) as f32,
-        ]
+        let depth = sy * x + cy * z;
+        [cy * x - sy * z, sp * depth - cp * y, cp * depth + sp * y]
     }
 
     /// Center and normalize a fitted world point or camera position in meters,
