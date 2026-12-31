@@ -226,12 +226,33 @@ pub(super) fn euler(m: Matrix) -> Vector {
     angles.map(f64::to_degrees)
 }
 
-fn error(ray: Vector, camera_space: Vector, focal: f64) -> f64 {
-    let delta = |i| camera_space[i] / camera_space[2] - ray[i] / ray[2];
-    focal * delta(0).hypot(delta(1))
+fn normalized_residual(ray: Vector, camera_space: Vector) -> [f64; 2] {
+    std::array::from_fn(|i| camera_space[i] / camera_space[2] - ray[i] / ray[2])
 }
 
-fn triangulate(pose: Pose, pair: &Rays, focal: f64, threshold: f64) -> Option<Point> {
+fn error(ray: Vector, camera_space: Vector, focal: f64) -> f64 {
+    let [dx, dy] = normalized_residual(ray, camera_space);
+    focal * dx.hypot(dy)
+}
+
+enum IntersectionFailure {
+    LowParallax,
+    BehindCamera,
+    Numerical,
+}
+
+struct Intersection {
+    world_m: Vector,
+    residual: [[f64; 2]; 2],
+    error_px: [f64; 2],
+    local_is_finite: bool,
+}
+
+fn intersect_rays(
+    pose: Pose,
+    pair: &Rays,
+    focal: f64,
+) -> Result<Intersection, IntersectionFailure> {
     let a = pair.first;
     let b = multiply(pose.local_to_world, pair.second);
     let normal = cross(a, b);
@@ -239,30 +260,261 @@ fn triangulate(pose: Pose, pair: &Rays, focal: f64, threshold: f64) -> Option<Po
     // A ray intersection with less than 0.1 degrees of separation has
     // poorly constrained depth. Reject both parallel and antiparallel rays.
     if sine_squared < 0.1_f64.to_radians().sin().powi(2) {
-        return None;
+        return Err(IntersectionFailure::LowParallax);
     }
     let first_depth = dot(cross(pose.center, b), normal) / sine_squared;
     let second_depth = dot(cross(pose.center, a), normal) / sine_squared;
+    if !first_depth.is_finite() || !second_depth.is_finite() {
+        return Err(IntersectionFailure::Numerical);
+    }
     if first_depth <= 0. || second_depth <= 0. {
-        return None;
+        return Err(IntersectionFailure::BehindCamera);
     }
     let world_m =
         std::array::from_fn(|i| (a[i] * first_depth + pose.center[i] + b[i] * second_depth) * 0.5);
+    if !world_m.iter().all(|value| value.is_finite()) {
+        return Err(IntersectionFailure::Numerical);
+    }
     let relative = std::array::from_fn(|i| world_m[i] - pose.center[i]);
     let current = multiply(transpose(pose.local_to_world), relative);
+    let local_is_finite = current.iter().all(|value| value.is_finite());
     if world_m[2] >= 0. || current[2] >= 0. {
-        return None;
+        return Err(if local_is_finite {
+            IntersectionFailure::BehindCamera
+        } else {
+            IntersectionFailure::Numerical
+        });
     }
-    let error_px = error(a, world_m, focal).max(error(pair.second, current, focal));
-    if !error_px.is_finite() || !world_m.iter().all(|v| v.is_finite()) {
-        return None;
+    let residual = [
+        normalized_residual(a, world_m),
+        normalized_residual(pair.second, current),
+    ];
+    let error_px = residual.map(|[dx, dy]| focal * dx.hypot(dy));
+    if !error_px[0].max(error_px[1]).is_finite() {
+        return Err(IntersectionFailure::Numerical);
     }
+    Ok(Intersection {
+        world_m,
+        residual,
+        error_px,
+        local_is_finite,
+    })
+}
+
+fn triangulate(pose: Pose, pair: &Rays, focal: f64, threshold: f64) -> Option<Point> {
+    let point = intersect_rays(pose, pair, focal).ok()?;
+    let error_px = point.error_px[0].max(point.error_px[1]);
     Some(Point {
         id: pair.id,
-        world_m,
+        world_m: point.world_m,
         error_px,
         inlier: error_px <= threshold,
     })
+}
+
+/// Largest number of pairs in one fixed-pose assessment.
+pub const MAX_POSE_ASSESSMENT_PAIRS: usize = 128;
+
+/// Invalid input for a fixed-pose assessment. No partial rows are returned.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PairAssessmentError {
+    /// The number of supplied pairs is outside 1 through the assessment limit.
+    PairCount,
+    /// The raster, shared focal length or pixel threshold is invalid.
+    Calibration,
+    /// The second camera has invalid angles or an unsupported metric baseline.
+    Pose,
+    /// A measured endpoint is nonfinite or outside the raster.
+    Pixel {
+        /// ID of the invalid pair.
+        id: u64,
+    },
+    /// The pair duplicates an ID or a position in either corresponding view.
+    Conflict {
+        /// First conflicting ID in canonical order.
+        first: u64,
+        /// Second conflicting ID in canonical order, possibly equal to the first.
+        second: u64,
+    },
+}
+
+impl std::fmt::Display for PairAssessmentError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::PairCount => write!(f, "Expected 1 to {MAX_POSE_ASSESSMENT_PAIRS} pairs"),
+            Self::Calibration => {
+                f.write_str("Invalid assessment raster, focal length or threshold")
+            }
+            Self::Pose => f.write_str(
+                "Expected finite XYZ camera angles and a metric center with a normal component",
+            ),
+            Self::Pixel { id } => write!(f, "Pair {id} has an invalid measured pixel"),
+            Self::Conflict { first, second } => write!(f, "Pairs {first} and {second} conflict"),
+        }
+    }
+}
+
+impl std::error::Error for PairAssessmentError {}
+
+/// Residuals of a finite fixed-pose triangulation, in reference/target order.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct PairResiduals {
+    /// Midpoint of the closest approach of the two camera rays.
+    pub world_m: [f64; 3],
+    /// Measured minus projected coordinates in pixels, with +Y down.
+    pub residual_px: [[f64; 2]; 2],
+    /// Euclidean error in pixels at each endpoint, before taking their maximum.
+    pub error_px: [f64; 2],
+}
+
+/// Outcome of evaluating one pair against a supplied camera pose.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum PairAssessmentKind {
+    /// Ray separation is below the solver's existing angular floor.
+    LowParallax,
+    /// A closest-ray distance or optical depth is nonpositive.
+    BehindCamera,
+    /// Rays, geometry or residuals cannot be represented in binary64.
+    Numerical,
+    /// A valid point exceeds the cutoff at one or both endpoints.
+    ReprojectionRejected(PairResiduals),
+    /// Both endpoint errors are at or below the cutoff.
+    Accepted(PairResiduals),
+}
+
+/// One measured track and its classification against a fixed pose.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct PairAssessment {
+    /// Original unique track ID.
+    pub id: u64,
+    /// Fixed-pose agreement and residuals, when triangulation is reliable.
+    pub kind: PairAssessmentKind,
+}
+
+fn in_raster(pair: &Pair, extent: [u32; 2]) -> bool {
+    [pair.first, pair.second]
+        .iter()
+        .all(|p| (0..2).all(|axis| (0.0..f64::from(extent[axis])).contains(&p[axis])))
+}
+
+fn measured_ray(pixel: [f64; 2], center: [f64; 2], focal_px: f64) -> Vector {
+    unit([
+        (pixel[0] - center[0]) / focal_px,
+        (center[1] - pixel[1]) / focal_px,
+        -1.,
+    ])
+}
+
+/// Assess distinct measured pairs against a known two-view camera pose.
+///
+/// The reference camera is at the origin and looks down -Z. Supply the
+/// second center in meters and local-to-world XYZ angles in degrees, as
+/// returned by [solve]. Both images have a common centered square-pixel
+/// calibration. The result includes every input ID in ascending order.
+/// The point constructed for each pair uses both measured endpoints. This
+/// assesses pose agreement and does not estimate or update the pose.
+///
+/// # Errors
+///
+/// Reject an invalid pair count or calibration, nonfinite center components,
+/// angles outside ±360 degrees, and duplicate or invalid pixels. The center
+/// must have at least one component with a normal binary64 magnitude. A zero
+/// or all-subnormal center is too small for assessed metric triangulation.
+/// For structurally valid input, unavailable geometry remains a classified row.
+pub fn assess_two_view_pose(
+    pairs: &[Pair],
+    extent: [u32; 2],
+    focal_px: f64,
+    (position_m, rotation_deg): ([f64; 3], [f64; 3]),
+    threshold_px: f64,
+) -> Result<Vec<PairAssessment>, PairAssessmentError> {
+    use PairAssessmentError as Error;
+    use PairAssessmentKind as Kind;
+
+    if !(1..=MAX_POSE_ASSESSMENT_PAIRS).contains(&pairs.len()) {
+        return Err(Error::PairCount);
+    }
+    if !super::valid_extent(extent)
+        || ![focal_px, threshold_px]
+            .iter()
+            .all(|x| x.is_finite() && *x > 0.)
+    {
+        return Err(Error::Calibration);
+    }
+    if !position_m.iter().all(|value| value.is_finite())
+        || !position_m.iter().any(|value| value.is_normal())
+        || !rotation_deg
+            .iter()
+            .all(|angle| (-360.0..=360.).contains(angle))
+    {
+        return Err(Error::Pose);
+    }
+    let mut ordered = pairs.to_vec();
+    ordered.sort_by_key(|pair| pair.id);
+    for (index, &pair) in ordered.iter().enumerate() {
+        if !in_raster(&pair, extent) {
+            return Err(Error::Pixel { id: pair.id });
+        }
+        if let Some(other) = ordered[..index].iter().find(|p| pair.conflicts_with(**p)) {
+            return Err(Error::Conflict {
+                first: other.id,
+                second: pair.id,
+            });
+        }
+    }
+
+    let pose = Pose {
+        center: position_m,
+        // Inverse-transforming the world basis gives columns of world-to-local,
+        // which are rows of the local-to-world rotation.
+        local_to_world: [[1., 0., 0.], [0., 1., 0.], [0., 0., 1.]]
+            .map(|axis| super::geometry::located_local(axis, rotation_deg)),
+    };
+    let center = extent.map(|value| f64::from(value) * 0.5);
+    Ok(ordered
+        .into_iter()
+        .map(|pair| {
+            let rays = Rays {
+                id: pair.id,
+                first: measured_ray(pair.first, center, focal_px),
+                second: measured_ray(pair.second, center, focal_px),
+            };
+            let usable = |ray: Vector| ray[2] < 0. && ray.iter().all(|value| value.is_finite());
+            let kind = if !usable(rays.first) || !usable(rays.second) {
+                Kind::Numerical
+            } else {
+                match intersect_rays(pose, &rays, focal_px) {
+                    Err(IntersectionFailure::LowParallax) => Kind::LowParallax,
+                    Err(IntersectionFailure::BehindCamera) => Kind::BehindCamera,
+                    Err(IntersectionFailure::Numerical) => Kind::Numerical,
+                    Ok(point) => {
+                        let residual_px = point
+                            .residual
+                            .map(|[dx, dy]| [focal_px * dx, -focal_px * dy]);
+                        let residuals = PairResiduals {
+                            world_m: point.world_m,
+                            residual_px,
+                            error_px: point.error_px,
+                        };
+                        if !point.local_is_finite
+                            || !point
+                                .error_px
+                                .iter()
+                                .chain(residual_px.iter().flatten())
+                                .all(|value| value.is_finite())
+                        {
+                            Kind::Numerical
+                        } else if point.error_px[0].max(point.error_px[1]) > threshold_px {
+                            Kind::ReprojectionRejected(residuals)
+                        } else {
+                            Kind::Accepted(residuals)
+                        }
+                    }
+                }
+            };
+            PairAssessment { id: pair.id, kind }
+        })
+        .collect())
 }
 
 // A near-planar scene can have a full-rank eight-point system due to
@@ -325,21 +577,11 @@ pub fn solve(
         return Err("Invalid extent, focal length, baseline or threshold");
     }
     let center = extent.map(|v| f64::from(v) * 0.5);
-    let ray = |p: [f64; 2]| {
-        unit([
-            (p[0] - center[0]) / focal_px,
-            (center[1] - p[1]) / focal_px,
-            -1.,
-        ])
-    };
     let mut ordered = pairs.to_vec();
     ordered.sort_by_key(|p| p.id);
     let mut rays = Vec::with_capacity(pairs.len());
     for (index, pair) in ordered.iter().enumerate() {
-        if [pair.first, pair.second]
-            .iter()
-            .any(|p| (0..2).any(|axis| !(0.0..f64::from(extent[axis])).contains(&p[axis])))
-        {
+        if !in_raster(pair, extent) {
             return Err("Camera observations must be inside the source raster");
         }
         if ordered[..index].iter().any(|p| pair.conflicts_with(*p)) {
@@ -347,8 +589,8 @@ pub fn solve(
         }
         rays.push(Rays {
             id: pair.id,
-            first: ray(pair.first),
-            second: ray(pair.second),
+            first: measured_ray(pair.first, center, focal_px),
+            second: measured_ray(pair.second, center, focal_px),
         });
     }
     if rays

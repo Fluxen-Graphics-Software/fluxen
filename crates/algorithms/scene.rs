@@ -10,6 +10,7 @@
 #![forbid(unsafe_code)]
 
 pub mod alignment;
+mod bootstrap;
 mod cloud;
 pub mod diagnostics;
 mod geometry;
@@ -26,6 +27,11 @@ mod solve_tests;
 #[cfg(test)]
 mod tests;
 
+pub use bootstrap::{
+    CameraBootstrap, CameraBootstrapError, CameraBootstrapEvidence, CameraBootstrapRole,
+    CameraBootstrapSettings, MAX_CAMERA_BOOTSTRAP_ATTEMPTS, MAX_CAMERA_BOOTSTRAP_PAIRS,
+    select_camera_bootstrap,
+};
 pub use cloud::{CloudBounds, CloudView};
 pub use geometry::{
     PreparedScene, orbit_camera, prepare, prepare_projected, valid_camera,
@@ -39,7 +45,11 @@ pub use graph::{
 };
 pub use placement::{PlacementError, place_card};
 pub use raster::shade;
-pub use solve::{Pair, Point, Solution, ViewPoint, locate, solve, valid_solve_pair_count};
+pub use solve::{
+    MAX_POSE_ASSESSMENT_PAIRS, Pair, PairAssessment, PairAssessmentError, PairAssessmentKind,
+    PairResiduals, Point, Solution, ViewPoint, assess_two_view_pose, locate, solve,
+    valid_solve_pair_count,
+};
 pub use solve_calibration::{SolveCalibration, SolveCalibrationError, SolveLens};
 
 /// A pinhole camera with square pixels and a horizontal film gate.
