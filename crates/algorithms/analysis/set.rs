@@ -1,5 +1,8 @@
 //! Shared frame traversal and non-destructive replay of named points.
-use super::{Batch, Error, Frame, Observation, Request, Sample, check_cancel, luminance};
+use super::{
+    Batch, Error, Frame, Observation, Request, Sample, auto::ReciprocalCheck, check_cancel,
+    luminance,
+};
 use crate::tracking::{Outcome, Plane, track};
 
 /// One point in a shared source and time domain.
@@ -161,33 +164,27 @@ fn measure(
     current: Plane<'_>,
     frame: i32,
     request: Request,
-    predicted: &mut [f32; 2],
+    predicted: [f32; 2],
     cancelled: &mut impl FnMut() -> bool,
 ) -> Result<Observation, Error> {
     let outcome = track(
         reference,
         current,
         request.center_px,
-        *predicted,
+        predicted,
         request.settings,
         cancelled,
     )
-    .map_err(|reason| match reason {
-        crate::tracking::Error::Cancelled => Error::Cancelled,
-        _ => Error::Solver { frame, reason },
-    })?;
+    .map_err(|reason| solver_error(frame, reason))?;
     Ok(match outcome {
         Outcome::Found {
             center_px,
             confidence,
             ..
-        } => {
-            *predicted = center_px;
-            Observation::Found {
-                center_px,
-                confidence,
-            }
-        }
+        } => Observation::Found {
+            center_px,
+            confidence,
+        },
         Outcome::Uncertain {
             candidate_px,
             confidence,
@@ -197,6 +194,31 @@ fn measure(
         },
         Outcome::Lost(reason) => Observation::Lost(reason),
     })
+}
+
+pub(super) fn solver_error(frame: i32, reason: crate::tracking::Error) -> Error {
+    match reason {
+        crate::tracking::Error::Cancelled => Error::Cancelled,
+        _ => Error::Solver { frame, reason },
+    }
+}
+
+pub(super) fn read_frame<F>(
+    frame: i32,
+    load: &mut impl FnMut(i32) -> Result<Frame<F>, String>,
+    cancelled: &mut impl FnMut() -> bool,
+) -> Result<Frame<F>, Error> {
+    check_cancel(cancelled)?;
+    let result = load(frame);
+    check_cancel(cancelled)?;
+    let image = result.map_err(|message| Error::Load { frame, message })?;
+    if !(1..=4096).contains(&image.width)
+        || !(1..=4096).contains(&image.height)
+        || image.rgba.len() != (image.width * image.height * 4) as usize
+    {
+        return Err(Error::InvalidFrame(frame));
+    }
+    Ok(image)
 }
 
 /// Analyze 1 to 12 named templates from one source, loading each frame once.
@@ -233,25 +255,12 @@ pub fn analyze_set<F>(
         }
         previous = point.id;
     }
-    let mut read = |frame, cancelled: &mut dyn FnMut() -> bool| {
-        check_cancel(cancelled)?;
-        let result = load(frame);
-        check_cancel(cancelled)?;
-        let image = result.map_err(|message| Error::Load { frame, message })?;
-        if !(1..=4096).contains(&image.width)
-            || !(1..=4096).contains(&image.height)
-            || image.rgba.len() != (image.width * image.height * 4) as usize
-        {
-            return Err(Error::InvalidFrame(frame));
-        }
-        Ok(image)
-    };
     let Frame {
         width,
         height,
         rgba,
         fingerprint,
-    } = read(anchor, &mut cancelled)?;
+    } = read_frame(anchor, &mut load, &mut cancelled)?;
     if points.iter().any(|p| !p.request.fits(width, height)) {
         return Err(Error::InvalidAnchor);
     }
@@ -262,6 +271,21 @@ pub fn analyze_set<F>(
         height,
         samples: &template,
     };
+    analyze_from_reference(&points, reference, fingerprint, load, cancelled, None)
+}
+
+pub(super) fn analyze_from_reference<F>(
+    points: &[PointRequest],
+    reference: Plane<'_>,
+    fingerprint: F,
+    mut load: impl FnMut(i32) -> Result<Frame<F>, String>,
+    mut cancelled: impl FnMut() -> bool,
+    mut reciprocal: Option<&mut ReciprocalCheck>,
+) -> Result<SetBatch<F>, Error> {
+    let Request {
+        start, end, anchor, ..
+    } = points[0].request;
+    let Plane { width, height, .. } = reference;
     let mut samples = Vec::with_capacity((end - start + 1) as usize);
     samples.push(SetSample {
         frame: anchor,
@@ -280,7 +304,7 @@ pub fn analyze_set<F>(
         if frame == anchor - 1 {
             predicted.copy_from_slice(&centers);
         }
-        let image = read(frame, &mut cancelled)?;
+        let image = read_frame(frame, &mut load, &mut cancelled)?;
         if (image.width, image.height) != (width, height) {
             return Err(Error::InvalidFrame(frame));
         }
@@ -292,14 +316,20 @@ pub fn analyze_set<F>(
         };
         let mut observations = Vec::with_capacity(points.len());
         for (point, prediction) in points.iter().zip(&mut predicted) {
-            let value = measure(
+            let mut value = measure(
                 reference,
                 current,
                 frame,
                 point.request,
-                prediction,
+                *prediction,
                 &mut cancelled,
             )?;
+            if let Some(check) = reciprocal.as_deref_mut() {
+                value = check.verify(reference, current, frame, *point, value, &mut cancelled)?;
+            }
+            if let Observation::Found { center_px, .. } = value {
+                *prediction = center_px;
+            }
             observations.push((point.id, value));
         }
         samples.push(SetSample {

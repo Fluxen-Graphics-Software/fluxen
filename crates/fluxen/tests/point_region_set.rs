@@ -1,8 +1,9 @@
 //! Public point and interval analysis with generated, independent raster fixtures.
 
 use fluxen::algorithms::analysis::{
-    Error, Frame, Observation, PointEdit, PointRequest, RecoveryError, RegionError, Request,
-    analyze_set, propose_region, reacquire,
+    AutoTrackError, AutoTrackRequest, Error, Frame, Observation, PointEdit, PointRequest,
+    RecoveryError, RegionError, Request, analyze_auto_tracks, analyze_set, propose_region,
+    propose_region_with_limits, reacquire,
 };
 use fluxen::algorithms::tracking::{Loss, Outcome, Plane, Settings, track};
 
@@ -187,6 +188,301 @@ fn load_region(frame: i32) -> Frame<u64> {
         rgba: plate(frame),
         fingerprint: 700 + frame as u64,
     }
+}
+
+#[test]
+fn bounded_region_keeps_nine_points_when_twelve_are_requested() {
+    // Exclude the fourth column from each independent row. Within these bounds
+    // the only fully supported 9×7 opaque patches are the nine known markers.
+    let bounds = [40, 20, 160, 100];
+    let anchor = plate(START);
+    let expected: Vec<_> = EXPECTED_CENTERS
+        .into_iter()
+        .filter(|point| point[0] < 160.)
+        .collect();
+    assert_eq!(expected.len(), 9);
+
+    let actual =
+        propose_region_with_limits(&anchor, EXTENT, bounds, 5..=12, REGION_SETTINGS, || false)
+            .unwrap();
+    assert_eq!(actual, expected);
+    assert_eq!(
+        propose_region(&anchor, EXTENT, bounds, 12, REGION_SETTINGS, || false),
+        Err(RegionError::InsufficientFeatures)
+    );
+    assert_eq!(
+        propose_region(&anchor, EXTENT, bounds, 9, REGION_SETTINGS, || false),
+        Ok(expected)
+    );
+
+    let capped =
+        propose_region_with_limits(&anchor, EXTENT, bounds, 5..=7, REGION_SETTINGS, || false)
+            .unwrap();
+    assert_eq!(capped.len(), 7);
+    assert_eq!(
+        propose_region(&anchor, EXTENT, bounds, 7, REGION_SETTINGS, || false),
+        Ok(capped)
+    );
+
+    assert_eq!(
+        propose_region_with_limits(&anchor, EXTENT, bounds, 10..=12, REGION_SETTINGS, || false),
+        Err(RegionError::InsufficientFeatures)
+    );
+}
+
+#[test]
+fn bounded_region_rejects_invalid_counts_flat_input_and_cancellation() {
+    let anchor = plate(START);
+    let mut exhausted = 5..=5;
+    assert_eq!(exhausted.next(), Some(5));
+    for count in [
+        exhausted,
+        4..=12,
+        5..=13,
+        5..=usize::MAX,
+        std::ops::RangeInclusive::new(7, 6),
+    ] {
+        assert_eq!(
+            propose_region_with_limits(&anchor, EXTENT, BOUNDS, count, REGION_SETTINGS, || {
+                panic!("invalid limits must be rejected before doing proposal work")
+            }),
+            Err(RegionError::InvalidSettings)
+        );
+    }
+
+    let flat = pixels(|_, _| [111, 111, 111, 255]);
+    assert_eq!(
+        propose_region_with_limits(&flat, EXTENT, BOUNDS, 5..=12, REGION_SETTINGS, || false),
+        Err(RegionError::InsufficientFeatures)
+    );
+
+    let mut polls = 0;
+    assert_eq!(
+        propose_region_with_limits(&anchor, EXTENT, BOUNDS, 5..=12, REGION_SETTINGS, || {
+            polls += 1;
+            polls >= 4
+        }),
+        Err(RegionError::Cancelled)
+    );
+    assert!(polls >= 4);
+}
+
+const AUTO_START: i32 = 1001;
+const AUTO_ANCHOR: i32 = 1003;
+const AUTO_BAD: i32 = 1004;
+const AUTO_END: i32 = 1005;
+const AUTO_BOUNDS: [u32; 4] = [53, 20, 200, 100];
+const AUTO_SETTINGS: Settings = Settings {
+    radius_px: 11,
+    ..REGION_SETTINGS
+};
+
+fn reciprocal_request() -> AutoTrackRequest {
+    AutoTrackRequest {
+        start: AUTO_START,
+        end: AUTO_END,
+        anchor: AUTO_ANCHOR,
+        bounds: Some(AUTO_BOUNDS),
+        count: 8..=12,
+        settings: AUTO_SETTINGS,
+        reciprocal_max_error_px: 0.75,
+    }
+}
+
+fn reciprocal_patterns() -> ([u8; 63], [u8; 63]) {
+    let mut positions: [usize; 63] = std::array::from_fn(|index| index);
+    positions.sort_unstable_by_key(|&index| (noise(0x8c1d_173f ^ index as u32), index));
+    let mut anchor = [128; 63];
+    let mut decoy = [128; 63];
+    // Fifteen copies of two orthogonal, balanced sign columns in shuffled
+    // raster order. The three remaining neutral taps preserve both means.
+    for (index, position) in positions.into_iter().take(60).enumerate() {
+        let a = [1, 1, -1, -1][index % 4];
+        let b = [1, -1, 1, -1][index % 4];
+        anchor[position] = (128 + 72 * a) as u8;
+        decoy[position] = (128 + 50 * a + 20 * b) as u8;
+    }
+    (anchor, decoy)
+}
+
+fn paint_reciprocal_patch(rgba: &mut [u8], center: [f32; 2], pattern: &[u8; 63]) {
+    let x = (center[0] - 4.5) as u32;
+    let y = (center[1] - 3.5) as u32;
+    for (index, &v) in pattern.iter().enumerate() {
+        let index = index as u32;
+        let offset = (4 * ((y + index / 9) * EXTENT[0] + x + index % 9)) as usize;
+        rgba[offset..offset + 4].copy_from_slice(&[v, v, v, 255]);
+    }
+}
+
+fn reciprocal_frame(frame: i32) -> Frame<u64> {
+    let offset = match frame {
+        AUTO_START => [-3., 2.],
+        1002 => [-2., 1.],
+        AUTO_ANCHOR => [0., 0.],
+        AUTO_BAD => [2., -1.],
+        AUTO_END => [3., -2.],
+        _ => panic!("unexpected fixture frame {frame}"),
+    };
+    let (pattern, decoy) = reciprocal_patterns();
+    let mut rgba = pixels(|_, _| [0; 4]);
+    for (index, [x, y]) in EXPECTED_CENTERS.into_iter().enumerate() {
+        let [dx, dy] = offset;
+        if index == 0 {
+            if frame == AUTO_BAD {
+                paint_reciprocal_patch(&mut rgba, [x + 5., y - 1.], &decoy);
+            } else {
+                let dx = if frame == AUTO_END { -9. } else { dx };
+                paint_reciprocal_patch(&mut rgba, [x + dx, y + dy], &pattern);
+            }
+            if frame == AUTO_ANCHOR {
+                // Outside the scatter ROI but inside the reverse search.
+                paint_reciprocal_patch(&mut rgba, [x - 10., y], &decoy);
+            }
+            continue;
+        }
+
+        let patch = std::array::from_fn(|tap| noise(0xb32e_419a ^ (index * 63 + tap) as u32));
+        match (frame, index) {
+            (AUTO_BAD, 1) => {} // No target patch in the search rectangle.
+            (AUTO_BAD, 2) => {
+                // A flat, opaque cover fills every supported search patch.
+                for py in 18..=46 {
+                    for px in 123..=153 {
+                        let byte = (4 * (py * EXTENT[0] + px)) as usize;
+                        rgba[byte..byte + 4].copy_from_slice(&[128, 128, 128, 255]);
+                    }
+                }
+            }
+            (AUTO_BAD, 3) => {
+                // Separate identical peaks. This is native NCC ambiguity,
+                // independently of any reciprocal check.
+                for dx in [-6., 6.] {
+                    paint_reciprocal_patch(&mut rgba, [x + dx, y - 1.], &patch);
+                }
+            }
+            _ => paint_reciprocal_patch(&mut rgba, [x + dx, y + dy], &patch),
+        }
+    }
+    Frame {
+        width: EXTENT[0],
+        height: EXTENT[1],
+        rgba,
+        fingerprint: 900 + frame as u64,
+    }
+}
+
+fn near_reciprocal_center(actual: [f32; 2], expected: [f32; 2]) -> bool {
+    (actual[0] - expected[0]).hypot(actual[1] - expected[1]) <= 0.5
+}
+
+#[test]
+fn auto_track_verifies_a_high_ncc_decoy_and_keeps_true_motion() {
+    let raw = analyze_set(
+        &[PointRequest {
+            id: 1,
+            request: Request {
+                start: AUTO_START,
+                end: AUTO_END,
+                anchor: AUTO_ANCHOR,
+                center_px: EXPECTED_CENTERS[0],
+                settings: AUTO_SETTINGS,
+            },
+        }],
+        |frame| Ok(reciprocal_frame(frame)),
+        || false,
+    )
+    .unwrap();
+    let Observation::Found {
+        center_px: false_center,
+        confidence: false_confidence,
+    } = raw.at(AUTO_BAD).unwrap().points[0].1
+    else {
+        panic!("the adversarial patch must be a raw unique forward match");
+    };
+    assert!(near_reciprocal_center(false_center, [63.5, 31.5]));
+    assert!(false_confidence > 0.90);
+
+    let mut reads = Vec::new();
+    let batch = analyze_auto_tracks(
+        reciprocal_request(),
+        |frame| {
+            reads.push(frame);
+            Ok(reciprocal_frame(frame))
+        },
+        || false,
+    )
+    .unwrap();
+    assert_eq!(reads, [AUTO_ANCHOR, AUTO_BAD, AUTO_END, 1002, AUTO_START]);
+    assert_eq!(batch.centers, EXPECTED_CENTERS);
+    for frame in AUTO_START..=AUTO_END {
+        let sample = batch.tracks.at(frame).unwrap();
+        assert_eq!(
+            (sample.frame, sample.fingerprint),
+            (frame, 900 + frame as u64)
+        );
+        assert_eq!(
+            sample
+                .points
+                .iter()
+                .map(|point| point.0)
+                .collect::<Vec<_>>(),
+            (1..=12).collect::<Vec<_>>()
+        );
+    }
+
+    for (frame, target) in [
+        (AUTO_START, [55.5, 34.5]),
+        (1002, [56.5, 33.5]),
+        (AUTO_END, [49.5, 30.5]),
+    ] {
+        let replay = batch.tracks.replay(frame, &[]).unwrap();
+        assert_eq!(replay[0].accepted_px(), Some(target), "frame {frame}");
+    }
+    let bad = batch.tracks.replay(AUTO_BAD, &[]).unwrap();
+    assert_eq!(
+        bad[0].observation,
+        Observation::Uncertain {
+            candidate_px: false_center,
+            confidence: false_confidence,
+        }
+    );
+    assert_eq!(bad[0].accepted_px(), None);
+    for point in &bad[1..=2] {
+        assert!(matches!(point.observation, Observation::Lost(_)));
+        assert_eq!(point.accepted_px(), None);
+    }
+    assert!(matches!(bad[3].observation, Observation::Uncertain { .. }));
+    assert_eq!(bad[3].accepted_px(), None);
+    assert_eq!(bad[4].accepted_px(), Some([60.5, 59.5]));
+
+    assert_eq!(batch.reciprocal_rejections.len(), 1);
+    let rejection = &batch.reciprocal_rejections[0];
+    assert_eq!((rejection.frame, rejection.id), (AUTO_BAD, 1));
+    assert!(near_reciprocal_center(
+        rejection
+            .reverse_center_px
+            .expect("the stronger reverse decoy was found"),
+        [48.5, 32.5]
+    ));
+}
+
+#[test]
+fn auto_track_cancels_after_scatter_without_a_partial_batch() {
+    let reads = std::cell::RefCell::new(Vec::new());
+    let result = analyze_auto_tracks(
+        reciprocal_request(),
+        |frame| {
+            reads.borrow_mut().push(frame);
+            Ok(reciprocal_frame(frame))
+        },
+        || reads.borrow().len() >= 2,
+    );
+    assert!(matches!(
+        result,
+        Err(AutoTrackError::Analysis(Error::Cancelled))
+    ));
+    assert_eq!(*reads.borrow(), [AUTO_ANCHOR, AUTO_BAD]);
 }
 
 #[test]

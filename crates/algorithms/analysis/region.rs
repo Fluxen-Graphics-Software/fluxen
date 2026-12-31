@@ -1,8 +1,9 @@
 //! Bounded proposal of textured patches on a single source frame.
 use super::Settings;
 use crate::tracking::{Outcome, Plane};
+use std::ops::RangeInclusive;
 
-/// A proposal either contains every requested anchor or none.
+/// An error before a bounded proposal meets its acceptance criteria.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum RegionError {
     /// Unsupported dimensions or inconsistent RGBA8 byte count.
@@ -122,6 +123,31 @@ pub fn propose_region(
     bounds: [u32; 4],
     count: usize,
     settings: Settings,
+    cancelled: impl FnMut() -> bool,
+) -> Result<Vec<[f32; 2]>, RegionError> {
+    propose_region_with_limits(rgba, extent, bounds, count..=count, settings, cancelled)
+}
+
+/// Propose a bounded number of source pixel centers, ordered by row then column.
+///
+/// The count range is inclusive and must lie inside 5 through 12. The
+/// selector uses the same spatial shortlist, unique self-match, spacing
+/// and search budget as [propose_region]. If the shortlist or budget runs
+/// out, a noncollinear group that meets the minimum is still returned.
+/// The selector is greedy and is not an exhaustive search for a group.
+///
+/// Use the same top-down straight sRGB RGBA8 input and source bounds as
+/// [propose_region]. The caller owns frame identity and publication.
+///
+/// # Errors
+/// Returns [RegionError] for invalid inputs, cancellation or insufficient
+/// support for the minimum count.
+pub fn propose_region_with_limits(
+    rgba: &[u8],
+    extent: [u32; 2],
+    bounds: [u32; 4],
+    count: RangeInclusive<usize>,
+    settings: Settings,
     mut cancelled: impl FnMut() -> bool,
 ) -> Result<Vec<[f32; 2]>, RegionError> {
     let [width, height] = extent;
@@ -130,23 +156,51 @@ pub fn propose_region(
     {
         return Err(RegionError::InvalidFrame);
     }
-    if !valid_region(extent, bounds) {
-        return Err(RegionError::InvalidRegion);
-    }
-    if !(5..=12).contains(&count) || !super::valid_settings(settings) {
-        return Err(RegionError::InvalidSettings);
-    }
-    poll(&mut cancelled)?;
-    let support =
-        proposal_bounds(extent, bounds, settings).ok_or(RegionError::InsufficientFeatures)?;
+    let support = selection_support(extent, bounds, &count, settings, &mut cancelled)?;
     let samples = super::luminance(rgba, &mut cancelled).map_err(|_| RegionError::Cancelled)?;
     let plane = Plane {
         width,
         height,
         samples: &samples,
     };
-    let cells = shortlist(plane, rgba, support, settings.template_px, &mut cancelled)?;
-    select(plane, cells, count, settings, &mut cancelled)
+    propose_on_plane(rgba, plane, support, count, settings, &mut cancelled)
+}
+
+pub(super) fn valid_proposal_count(count: &RangeInclusive<usize>) -> bool {
+    !count.is_empty() && *count.start() >= 5 && *count.end() <= 12
+}
+
+pub(super) fn selection_support(
+    extent: [u32; 2],
+    bounds: [u32; 4],
+    count: &RangeInclusive<usize>,
+    settings: Settings,
+    cancelled: &mut impl FnMut() -> bool,
+) -> Result<[u32; 4], RegionError> {
+    if !valid_region(extent, bounds) {
+        return Err(RegionError::InvalidRegion);
+    }
+    if !valid_proposal_count(count) || !super::valid_settings(settings) {
+        return Err(RegionError::InvalidSettings);
+    }
+    poll(cancelled)?;
+    proposal_bounds(extent, bounds, settings).ok_or(RegionError::InsufficientFeatures)
+}
+
+pub(super) fn propose_on_plane(
+    rgba: &[u8],
+    plane: Plane<'_>,
+    support: [u32; 4],
+    count: RangeInclusive<usize>,
+    settings: Settings,
+    cancelled: &mut impl FnMut() -> bool,
+) -> Result<Vec<[f32; 2]>, RegionError> {
+    let cells = shortlist(plane, rgba, support, settings.template_px, cancelled)?;
+    let [width, height] = settings.template_px;
+    let diameter = 2 * settings.radius_px + 1;
+    // Integer search grid, reference patch and two six-step 3x3 refinements.
+    let budget = 200_000_000 / ((diameter * diameter + 1 + 108) * width * height);
+    select(plane, cells, count, settings, budget, cancelled)
 }
 
 fn poll(cancelled: &mut impl FnMut() -> bool) -> Result<(), RegionError> {
@@ -243,17 +297,17 @@ fn shortlist(
 fn select(
     plane: Plane<'_>,
     cells: Cells,
-    count: usize,
+    count: RangeInclusive<usize>,
     settings: Settings,
+    mut remaining: u32,
     cancelled: &mut impl FnMut() -> bool,
 ) -> Result<Vec<[f32; 2]>, RegionError> {
+    let (minimum, maximum) = count.into_inner();
     let [w, h] = settings.template_px;
     let diameter = 2 * settings.radius_px + 1;
     let spacing = diameter.max(w).max(h);
-    // Integer search grid, reference patch and two six-step 3x3 refinements.
-    let mut remaining = 200_000_000 / ((diameter * diameter + 1 + 108) * w * h);
-    let mut accepted: Vec<Feature> = Vec::with_capacity(count);
-    for rank in 0..8 {
+    let mut accepted: Vec<Feature> = Vec::with_capacity(maximum);
+    'candidates: for rank in 0..8 {
         // Cover opposite corners before visiting interior cells.
         for cell in [0, 11, 3, 8, 5, 6, 1, 10, 4, 7, 2, 9] {
             let Some(&feature) = cells[cell].get(rank) else {
@@ -266,9 +320,10 @@ fn select(
             {
                 continue;
             }
-            remaining = remaining
-                .checked_sub(1)
-                .ok_or(RegionError::InsufficientFeatures)?;
+            let Some(next) = remaining.checked_sub(1) else {
+                break 'candidates;
+            };
+            remaining = next;
             let center = feature.center();
             match crate::tracking::track(plane, plane, center, center, settings, &mut *cancelled) {
                 Ok(Outcome::Found { center_px, .. }) if center_px == center => {
@@ -277,21 +332,74 @@ fn select(
                 Err(crate::tracking::Error::Cancelled) => return Err(RegionError::Cancelled),
                 _ => continue,
             }
-            if accepted.len() == count {
-                poll(cancelled)?;
-                let [ax, ay] = accepted[0].center();
-                let [bx, by] = accepted[1].center();
-                if accepted.iter().all(|f| {
-                    let [x, y] = f.center();
-                    (x - ax) * (by - ay) == (y - ay) * (bx - ax)
-                }) {
-                    return Err(RegionError::InsufficientFeatures);
-                }
-                accepted.sort_unstable_by_key(|f| [f.pixel[1], f.pixel[0]]);
-                return Ok(accepted.into_iter().map(Feature::center).collect());
+            if accepted.len() == maximum {
+                break 'candidates;
             }
         }
     }
     poll(cancelled)?;
-    Err(RegionError::InsufficientFeatures)
+    if accepted.len() < minimum {
+        return Err(RegionError::InsufficientFeatures);
+    }
+    let [ax, ay] = accepted[0].center();
+    let [bx, by] = accepted[1].center();
+    if accepted.iter().all(|f| {
+        let [x, y] = f.center();
+        (x - ax) * (by - ay) == (y - ay) * (bx - ax)
+    }) {
+        return Err(RegionError::InsufficientFeatures);
+    }
+    accepted.sort_unstable_by_key(|f| [f.pixel[1], f.pixel[0]]);
+    Ok(accepted.into_iter().map(Feature::center).collect())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn exhausted_search_budget_keeps_an_admissible_group() {
+        let mut samples = [0.; 28 * 28];
+        let mut cells: Cells = Default::default();
+        let candidates = [
+            (0, [6, 6]),
+            (11, [20, 20]),
+            (3, [20, 6]),
+            (8, [6, 20]),
+            (5, [12, 12]),
+            (6, [16, 16]),
+        ];
+        let patch = [0.1, 0.7, 0.2, 0.5, 0.3, 0.8, 0.9, 0.4, 0.6];
+        for (cell, [x, y]) in candidates {
+            for (row, values) in patch.chunks_exact(3).enumerate() {
+                let first = ((y as usize - 1 + row) * 28) + x as usize - 1;
+                samples[first..first + 3].copy_from_slice(values);
+            }
+            cells[cell].push(Feature {
+                pixel: [x, y],
+                score: 1.,
+            });
+        }
+        let plane = Plane {
+            width: 28,
+            height: 28,
+            samples: &samples,
+        };
+        let settings = Settings {
+            template_px: [3, 3],
+            radius_px: 1,
+            minimum_confidence: 0.9,
+        };
+        let points = select(plane, cells, 5..=12, settings, 5, &mut || false).unwrap();
+        assert_eq!(
+            points,
+            [
+                [6.5, 6.5],
+                [20.5, 6.5],
+                [12.5, 12.5],
+                [6.5, 20.5],
+                [20.5, 20.5]
+            ]
+        );
+    }
 }

@@ -3,6 +3,7 @@
 #![forbid(unsafe_code)]
 #![deny(missing_docs)]
 
+mod auto;
 /// Versioned observation filter codec and optional bounded interpreter.
 pub mod filter;
 mod recovery;
@@ -13,10 +14,13 @@ pub mod review;
 mod set;
 
 pub use crate::tracking::{Loss, Settings};
+pub use auto::{
+    AutoTrackBatch, AutoTrackError, AutoTrackRequest, ReciprocalRejection, analyze_auto_tracks,
+};
 pub use recovery::{Candidate, RecoveryError, reacquire};
 pub use region::{
-    RegionError, propose_region, region_contains, valid_region, valid_region_proposal,
-    valid_tracker_centers,
+    RegionError, propose_region, propose_region_with_limits, region_contains, valid_region,
+    valid_region_proposal, valid_tracker_centers,
 };
 pub use repair::{RepairAnchor, RepairError, repair};
 pub use set::{PointEdit, PointRequest, ReplayPoint, SetBatch, SetSample, analyze_set};
