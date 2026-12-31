@@ -355,7 +355,8 @@ pub struct ExrScalarPlane {
     pub width: u32,
     /// Plane height in pixels.
     pub height: u32,
-    /// Scalar storage format matching the EXR channel's sample type.
+    /// Scalar payload format. Native extraction preserves the EXR sample type.
+    /// Metric depth selection promotes Half and Float to `R32Float`.
     pub format: PixelFormat,
     /// Tightly packed row-major little-endian samples.
     pub pixels: Vec<u8>,
@@ -1075,6 +1076,81 @@ impl ImageDocument {
             height,
             vec![ImageLayer::new("depth", width, height, vec![channel])],
         )
+    }
+
+    /// Extract a named depth channel as tightly packed little-endian R32Float meters.
+    ///
+    /// The layer name is exact, including an empty name for an unnamed layer.
+    /// The channel must be Z or a nonempty qualified name ending in .Z.
+    /// Half samples are interpreted at their stored precision. The explicit
+    /// positive scale converts source units to meters. Signed zeros become
+    /// positive zero, the no-hit sentinel. No display mapping is applied.
+    ///
+    /// # Errors
+    ///
+    /// Reject invalid documents, missing names, negative stored measurements,
+    /// and scales that are nonfinite, nonpositive, overflow or underflow to zero.
+    /// Use [Self::read_with_limits] before selection to bound the complete
+    /// input, including unrelated channels.
+    pub fn select_depth_meters(
+        &self,
+        layer: &str,
+        channel: &str,
+        meters_per_unit: f32,
+    ) -> Result<ExrScalarPlane> {
+        if !meters_per_unit.is_finite() || meters_per_unit <= 0. {
+            return Err(Error::InvalidArgument(
+                "Expected positive finite meters per unit".into(),
+            ));
+        }
+        if channel != "Z"
+            && !channel
+                .strip_suffix(".Z")
+                .is_some_and(|prefix| !prefix.is_empty())
+        {
+            return Err(Error::InvalidArgument(
+                "Expected Z or a qualified .Z channel".into(),
+            ));
+        }
+        self.validate()?;
+        let source = self
+            .layers
+            .iter()
+            .find(|candidate| candidate.name == layer)
+            .and_then(|layer| {
+                layer
+                    .channels
+                    .iter()
+                    .find(|candidate| candidate.name == channel)
+            })
+            .ok_or_else(|| {
+                Error::InvalidArgument(format!("Missing EXR depth {layer:?}/{channel:?}"))
+            })?;
+        let mut pixels = Vec::with_capacity(source.samples.len() * size_of::<f32>());
+        for (index, &sample) in source.samples.iter().enumerate() {
+            let value = match source.sample_type {
+                ExrSampleType::Float => sample,
+                ExrSampleType::Half => exr::prelude::f16::from_f32(sample).to_f32(),
+            };
+            let meters = if value == 0. {
+                0.
+            } else {
+                value * meters_per_unit
+            };
+            if value < 0. || !meters.is_finite() || (value > 0. && meters == 0.) {
+                return Err(Error::InvalidArgument(format!(
+                    "Invalid EXR depth at sample {index}"
+                )));
+            }
+            pixels.extend_from_slice(&meters.to_le_bytes());
+        }
+        Ok(ExrScalarPlane {
+            channel_name: channel.to_owned(),
+            width: self.width,
+            height: self.height,
+            format: PixelFormat::R32Float,
+            pixels,
+        })
     }
 
     /// Selects named channels without flattening the rest of the document.

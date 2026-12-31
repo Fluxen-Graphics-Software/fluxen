@@ -8,7 +8,7 @@ use fluxen_algorithms::{
     SHUFFLE_WGSL, Saturation, Sharpen, ShuffleError, ShuffleSource, TranslationWarp, Vibrance,
     WhiteBalance,
 };
-use fluxen_core::{Extent, ResourceDimension, TensorLayout, TextureUsage};
+use fluxen_core::{Extent, ImageDesc, ResourceDimension, TensorLayout, TextureUsage};
 use fluxen_fx::{
     AffineWarpEffect, BilinearTranslationWarpEffect, BlendEffect, BloomEffect,
     BrightnessContrastEffect, ColorGradeEffect, CurvesEffect, DeflickerEffect, EffectChain,
@@ -29,6 +29,7 @@ pub struct ShuffleNode {
     primary: TextureId,
     secondary: Option<TextureId>,
     config: ChannelShuffle,
+    mask_to_color: bool,
 }
 
 /// Materializes a compatible texture into an independent graph resource using a native copy pass.
@@ -78,6 +79,26 @@ impl ShuffleNode {
             primary,
             secondary: None,
             config,
+            mask_to_color: false,
+        }
+    }
+
+    /// Display the stored alpha of sampled RGBA8 as opaque sRGB grayscale.
+    ///
+    /// Replicates alpha to RGB and writes 255 to alpha, preserving every
+    /// coverage byte as the corresponding encoded grayscale value. Accepts
+    /// typed and untyped RGBA8 carriers regardless of their RGB metadata.
+    /// The output is a Color image with sRGB and Straight alpha metadata.
+    pub const fn mask_to_image(mask: TextureId) -> Self {
+        let alpha = ShuffleSource::Primary(RgbaChannel::Alpha);
+        let config = ChannelShuffle::identity()
+            .with_red(alpha)
+            .with_green(alpha)
+            .with_blue(alpha)
+            .with_alpha(ShuffleSource::White);
+        Self {
+            mask_to_color: true,
+            ..Self::new(mask, config)
         }
     }
 
@@ -151,7 +172,13 @@ impl GraphNode for ShuffleNode {
         });
         let mut output_desc = primary_desc;
         output_desc.usage |= TextureUsage::SAMPLED | TextureUsage::STORAGE | TextureUsage::COPY_SRC;
-        let output = if let Some(mut image) = graph.image_desc(self.primary).cloned() {
+        let output = if self.mask_to_color {
+            let extent = output_desc.extent;
+            let mut image = ImageDesc::rgba8_color(extent.width, extent.height)
+                .map_err(GraphError::InvalidDescriptor)?;
+            image.texture = output_desc;
+            graph.create_image(image)?
+        } else if let Some(mut image) = graph.image_desc(self.primary).cloned() {
             image.texture = output_desc;
             graph.create_image(image)?
         } else {

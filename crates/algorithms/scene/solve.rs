@@ -63,7 +63,7 @@ fn dot<const N: usize>(a: [f64; N], b: [f64; N]) -> f64 {
     a.into_iter().zip(b).map(|(x, y)| x * y).sum()
 }
 
-fn cross(a: Vector, b: Vector) -> Vector {
+pub(super) fn cross(a: Vector, b: Vector) -> Vector {
     [
         a[1] * b[2] - a[2] * b[1],
         a[2] * b[0] - a[0] * b[2],
@@ -71,7 +71,7 @@ fn cross(a: Vector, b: Vector) -> Vector {
     ]
 }
 
-fn scale(v: Vector, k: f64) -> Vector {
+pub(super) fn scale(v: Vector, k: f64) -> Vector {
     v.map(|x| x * k)
 }
 
@@ -79,15 +79,15 @@ fn unit(v: Vector) -> Vector {
     scale(v, dot(v, v).sqrt().recip())
 }
 
-fn multiply(m: Matrix, v: Vector) -> Vector {
+pub(super) fn multiply(m: Matrix, v: Vector) -> Vector {
     m.map(|row| dot(row, v))
 }
 
-fn transpose(m: Matrix) -> Matrix {
+pub(super) fn transpose(m: Matrix) -> Matrix {
     std::array::from_fn(|i| m.map(|row| row[i]))
 }
 
-fn combine(a: Matrix, b: Matrix) -> Matrix {
+pub(super) fn combine(a: Matrix, b: Matrix) -> Matrix {
     let columns = transpose(b);
     a.map(|row| columns.map(|column| dot(row, column)))
 }
@@ -212,7 +212,7 @@ fn poses(e: Matrix, baseline: f64) -> Option<[Pose; 4]> {
     }))
 }
 
-fn euler(m: Matrix) -> Vector {
+pub(super) fn euler(m: Matrix) -> Vector {
     let horizontal = m[0][0].hypot(m[1][0]);
     let angles = if horizontal > 1e-10 {
         [
@@ -419,7 +419,7 @@ struct Landmark {
     image: [f64; 2],
 }
 
-fn difference(a: Vector, b: Vector) -> Vector {
+pub(super) fn difference(a: Vector, b: Vector) -> Vector {
     std::array::from_fn(|i| a[i] - b[i])
 }
 

@@ -9,6 +9,7 @@
 //! World coordinates are right-handed with +Y up. The camera looks along -Z.
 #![forbid(unsafe_code)]
 
+pub mod alignment;
 mod cloud;
 pub mod diagnostics;
 mod geometry;
@@ -31,8 +32,10 @@ pub use geometry::{
     valid_camera_pose_and_lens, valid_card, valid_card_count, valid_depth_limits, valid_transform,
 };
 pub use graph::{
-    SceneGraphError, SceneOutputs, add_depth_display_to_graph, add_projected_scene_to_graph,
-    add_scene_to_graph, validate_projected_scene_projection, validate_scene_projection,
+    DepthMatte, DepthMatteError, SceneGraphError, SceneOutputs, ZDefocus, ZDefocusError,
+    ZMergeOutputs, add_depth_display_to_graph, add_projected_scene_to_graph, add_scene_to_graph,
+    add_z_defocus_to_graph, add_z_merge_to_graph, validate_projected_scene_projection,
+    validate_scene_projection,
 };
 pub use placement::{PlacementError, place_card};
 pub use raster::shade;

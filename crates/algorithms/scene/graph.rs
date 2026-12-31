@@ -1,4 +1,11 @@
-//! Graph attachment for perspective cards and depth display.
+//! Graph attachment for perspective cards and depth operations.
+
+mod defocus;
+mod depth_matte;
+mod z_merge;
+pub use defocus::{ZDefocus, ZDefocusError, add_z_defocus_to_graph};
+pub use depth_matte::{DepthMatte, DepthMatteError};
+pub use z_merge::{ZMergeOutputs, add_z_merge_to_graph};
 
 use super::{Camera, Card, Error, RenderSettings, Transform3D, area, geometry};
 use fluxen_core::{
@@ -134,7 +141,7 @@ impl Matrix {
     }
 }
 
-fn sampled(
+fn sampled_texture(
     graph: &RenderGraph,
     texture: TextureId,
     format: PixelFormat,
@@ -157,12 +164,26 @@ fn sampled(
         }
         .into());
     }
+    Ok(desc)
+}
+
+fn sampled(
+    graph: &RenderGraph,
+    texture: TextureId,
+    format: PixelFormat,
+) -> Result<TextureDesc, SceneGraphError> {
+    let desc = sampled_texture(graph, texture, format)?;
     if let Some(image) = graph.image_desc(texture) {
         let valid = if format == PixelFormat::R32Float {
             image.kind == ImageKind::Depth && image.channels == [ChannelRole::Depth]
         } else {
+            let color_space = if format == PixelFormat::Rgba32Float {
+                ColorSpace::Linear
+            } else {
+                ColorSpace::Srgb
+            };
             image.kind == ImageKind::Color
-                && image.color.color_space == ColorSpace::Srgb
+                && image.color.color_space == color_space
                 && image.color.alpha_mode == AlphaMode::Straight
                 && image.channels
                     == [
@@ -175,6 +196,19 @@ fn sampled(
         if !valid {
             return Err(SceneGraphError::Texture(texture));
         }
+    }
+    Ok(desc)
+}
+
+fn sampled_metric_depth(
+    graph: &RenderGraph,
+    texture: TextureId,
+) -> Result<TextureDesc, SceneGraphError> {
+    let desc = sampled(graph, texture, PixelFormat::R32Float)?;
+    if graph.image_desc(texture).is_none_or(|image| {
+        image.color.color_space != ColorSpace::Linear || image.color.alpha_mode != AlphaMode::Opaque
+    }) {
+        return Err(SceneGraphError::Texture(texture));
     }
     Ok(desc)
 }

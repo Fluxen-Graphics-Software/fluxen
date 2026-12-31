@@ -873,6 +873,7 @@ impl WgpuBackend {
 
         for (input_format, output_format, max_reads) in [
             (PixelFormat::Rgba8, PixelFormat::R32Float, 4),
+            (PixelFormat::Rgba32Float, PixelFormat::R32Float, 4),
             (PixelFormat::R32Float, PixelFormat::Rgba8, 1),
         ] {
             for extra_count in 0..max_reads {
