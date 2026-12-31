@@ -64,7 +64,7 @@
       "record": "processes/media/stream.json"
     },
     {
-      "when": "Flat EXR admission, scene-linear grading, RGB replacement, metric Z export, scope statistics and display differences.",
+      "when": "Flat EXR admission, scene-linear grading, RGB replacement, named metric Z import and export, scope statistics and display differences.",
       "record": "processes/media/float-composite.json"
     },
     {
@@ -72,7 +72,7 @@
       "record": "processes/render/animation.json"
     },
     {
-      "when": "Review and repair of tracked points, camera diagnostics, scene geometry and independent Viewer navigation.",
+      "when": "Review and repair of tracked points, camera diagnostics, measured floor alignment, scene geometry and independent Viewer navigation.",
       "record": "processes/render/shot-inspection.json"
     },
     {

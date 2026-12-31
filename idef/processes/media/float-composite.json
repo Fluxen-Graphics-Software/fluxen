@@ -4,7 +4,8 @@
   "scope": "Flat named EXR channels, checked memory estimates, graph-owned RGBA32Float operations, preview measurements and explicit layer replacement.",
   "inputs": [
     "An openable EXR file, read limits, a branch budget and requested RGB and alpha channels",
-    "Validated linear float input, per-channel grade controls and optional display previews of equal extent"
+    "Validated linear float input, per-channel grade controls and optional display previews of equal extent",
+    "An exact EXR layer and depth channel with positive meters per source unit"
   ],
   "controls": [
     "docs/public-api.md",
@@ -12,7 +13,8 @@
   ],
   "outputs": [
     "A checked graph result or an explicit rejection before decoding or mutation",
-    "Optional scope statistics, absolute preview differences or an edited document for the caller to write"
+    "Optional scope statistics, absolute preview differences or an edited document for the caller to write",
+    "A selected R32Float depth plane in meters with zero for a miss"
   ],
   "steps": [
     {
@@ -48,6 +50,14 @@
       }
     },
     {
+      "action": "Derive bounded top-down preview opacity from counted waveform and vectorscope bins.",
+      "system": "systems/algorithms.json",
+      "evidence": {
+        "source": "crates/algorithms/statistics/scopes/trace.rs",
+        "symbol": "waveform_trace"
+      }
+    },
+    {
       "action": "Compare equal display rasters across all four components, including hidden RGB. Return the maximum delta per pixel and aggregate statistics.",
       "system": "systems/algorithms.json",
       "evidence": {
@@ -64,6 +74,54 @@
       }
     },
     {
+      "action": "Resolve the exact depth channel, apply the explicit unit scale at stored precision and validate the output before returning packed metric depth.",
+      "system": "systems/io.json",
+      "evidence": {
+        "source": "crates/io/exr.rs",
+        "symbol": "select_depth_meters"
+      }
+    },
+    {
+      "action": "Attach a depth-band matte using typed metric input, optional inward feather and inversion of valid samples. Return straight alpha coverage.",
+      "system": "systems/algorithms.json",
+      "evidence": {
+        "source": "crates/algorithms/scene/graph/depth_matte.rs",
+        "symbol": "DepthMatte"
+      }
+    },
+    {
+      "action": "Apply bounded defocus from registered metric depth with optional alpha coverage. Preserve the source at zero radius or coverage.",
+      "system": "systems/algorithms.json",
+      "evidence": {
+        "source": "crates/algorithms/scene/graph/defocus.rs",
+        "symbol": "add_z_defocus_to_graph"
+      }
+    },
+    {
+      "action": "Composite two registered straight color and metric depth pairs. Return composited color and nearest covered depth as separate textures.",
+      "system": "systems/algorithms.json",
+      "evidence": {
+        "source": "crates/algorithms/scene/graph/z_merge.rs",
+        "symbol": "add_z_merge_to_graph"
+      }
+    },
+    {
+      "action": "Convert mask alpha bytes to opaque grayscale and declare the output as color for downstream sampling.",
+      "system": "systems/algorithms.json",
+      "evidence": {
+        "source": "crates/fluxen/compositing.rs",
+        "symbol": "mask_to_image"
+      }
+    },
+    {
+      "action": "Pick exact stored meters from the full depth raster using the visible clip. Preserve a zero miss and reject invalid samples.",
+      "system": "systems/algorithms.json",
+      "evidence": {
+        "source": "crates/algorithms/raster_mapping.rs",
+        "symbol": "depth_at"
+      }
+    },
+    {
       "action": "Validate dimensions and nonnegative finite meter values. Store the linear R32Float words as a single depth.Z channel with zero for a miss.",
       "system": "systems/io.json",
       "evidence": {
@@ -73,6 +131,34 @@
     }
   ],
   "checks": [
+    {
+      "source": "crates/fluxen/tests/scene_z_defocus.rs",
+      "symbol": "exchange_focus_across_a_thin_foreground_and_reject_misses"
+    },
+    {
+      "source": "crates/fluxen/tests/scene_z_merge.rs",
+      "symbol": "z_merge_rgba32float_preserves_signed_hdr_and_independent_depth_words"
+    },
+    {
+      "source": "crates/fluxen/tests/mask_to_image.rs",
+      "symbol": "typed_alpha_caster_renders_as_an_opaque_srgb_card"
+    },
+    {
+      "source": "crates/fluxen/tests/depth_matte.rs",
+      "symbol": "odd_raster_depth_readback_has_exact_misses_endpoints_and_smooth_edges"
+    },
+    {
+      "source": "crates/fluxen/tests/exr_depth_meters.rs",
+      "symbol": "uploaded_depth_is_read_back_as_the_original_r32float_meter_plane"
+    },
+    {
+      "source": "crates/fluxen/tests/image_scopes.rs",
+      "symbol": "physical_plot_reduction_keeps_sparse_peaks_on_both_axes"
+    },
+    {
+      "source": "crates/fluxen/tests/raster_mapping.rs",
+      "symbol": "metric_depth_pick_returns_the_stored_sample_or_a_visible_miss"
+    },
     {
       "source": "crates/fluxen/tests/exr_admission.rs",
       "symbol": "validated_header_precedes_chunks_for_scanline_and_tiled_files"

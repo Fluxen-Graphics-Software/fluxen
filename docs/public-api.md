@@ -143,6 +143,28 @@ both. The graph returns optional texture IDs for RGBA8 and metric R32Float.
 Use `scene::add_depth_display_to_graph` to map a depth plane to a grayscale
 image. See the [GPU consumer](../crates/fluxen/tests/scene_projection.rs).
 
+Use `scene::DepthMatte::new(near_m, far_m, feather_m, invert)` and
+`add_to_graph` to select a distance band from typed camera depth. A hard
+matte includes both endpoints. Feather softens coverage inward from each
+edge. The output is a straight-alpha mask with zero RGB. Zero depth has
+no coverage, including with inversion. Provide finite depth values for
+portable results. See
+the [graph and GPU fixtures](../crates/fluxen/tests/depth_matte.rs).
+
+Use `scene::add_z_merge_to_graph` for two pixel-aligned pairs of straight
+color and metric depth. Both pairs must describe the same camera,
+projection, raster and time. Use matching sRGB RGBA8 or linear RGBA32Float
+color formats. The graph returns the composited color and the nearest
+covered depth in separate typed textures. The depth stays in meters.
+See the [public ZMerge fixtures](../crates/fluxen/tests/scene_z_merge.rs).
+
+Use `scene::ZDefocus::new(focus_m, max_radius_px)` with
+`scene::add_z_defocus_to_graph` to apply bounded defocus to straight
+sRGB RGBA8 color and aligned typed metric depth. The optional RGBA8
+mask uses alpha. Zero radius or zero mask coverage copies source
+bytes. The gather separates foreground and background bands. See the
+[public defocus fixtures](../crates/fluxen/tests/scene_z_defocus.rs).
+
 Use `scene::validate_projected_scene_projection` to validate a view, cards and
 projectors before allocating graph resources.
 
@@ -179,6 +201,20 @@ cursor position. Use `SceneSeed` and `FreeCamera` for an orthographic inspection
 view with independent orbit, pan and magnification. These operations leave the
 render camera unchanged. See the [navigation tests](../crates/fluxen/tests/viewer.rs).
 
+For an origin-anchored floor guide, call `FreeCamera::floor_lattice` with the
+full logical viewport. It returns an optional XZ lattice at world Y = 0,
+with metric spacing, center indices and clipped logical-point endpoints.
+The lattice does not change the camera. `FreeCamera::cursor_ray` and
+`WorldRay::intersect_plane` provide reusable world-space inspection
+intersection with an explicit front distance and plane.
+
+Use `viewer::gizmo::axis_translation` for a world-axis drag in the free
+orthographic view. Pass the original press, current cursor and frozen
+viewport. The result is an unsnapped displacement in meters. Use
+`Transform3D::translated` to check the absolute destination in its
+parent coordinate frame before publishing the candidate. A parentless
+transform's axes are world axes. See [axis and pose cases](../crates/fluxen/tests/viewer_gizmo.rs).
+
 Use `scene::inspection::card_corners` for the transformed UV corners and
 `camera_frustum` for the four outer sensor edges at a specified optical depth.
 Use `scene::diagnostics::diagnose` to compare a supplied pose with measured
@@ -187,6 +223,15 @@ positive X to the right and positive Y down. Missing poses and observations
 remain visible. A comparison point can be independent of the fit. See the
 [geometry](../crates/fluxen/tests/scene_inspection.rs) and
 [reprojection](../crates/fluxen/tests/scene_diagnostics.rs) cases.
+
+Use `scene::alignment::Alignment::new` to define a floor from the current
+reconstruction. Supply accepted tracker IDs in origin, +X, then floor
+toward −Z order. An optional positive length in meters calibrates the
+origin-to-X segment. The transform maps landmarks and both camera poses
+with the same positive scale and exposes point, direction and pose inverses.
+The authored camera adapter scales its clipping interval and retains optics.
+Call `validate` before reusing an alignment on a new solve. The host owns
+document, media and calibration revision checks. See the [alignment cases](../crates/fluxen/tests/scene_alignment.rs).
 
 For a proposed placement, pass three distinct accepted IDs to `scene::place_card`
 in center, right and up-hint order. The resulting metric transform has unit
@@ -217,6 +262,12 @@ samples. Both take a `ScopeConfig` and an optional crop. Read per-channel
 histograms, luminance columns and chroma density separately. The mask for
 transparent pixels and the handling of nonfinite values are documented in
 [scope tests](../crates/fluxen/tests/image_scopes.rs).
+For display, `Scopes::waveform_trace` and `Scopes::vectorscope_trace` derive
+top-down opacity planes from the counts. Peak-relative logarithmic coverage
+and a bounded halo distinguish sparse marks. Long waveform rows are reduced
+to at most 512 columns. Use the `*_trace_at` methods to reduce to a
+physical plot extent while keeping the strongest count in each display bin.
+The underlying counts stay available for inspection.
 `compare_rgba8` reports the maximum component difference at each pixel,
 the changed pixel count, peak, sum and mean across all four components.
 
@@ -245,7 +296,10 @@ to source pixels. Supply the full image rectangle in display units, even
 when a smaller clip is visible. `pixel_at` returns a pixel index for
 `raw_rgba8_pixel`. `source_bounds` converts a clipped drag to the half-open
 bounds accepted by `analysis::propose_region`. Use `project` for raster
-centers and edges. See the [mapping fixture](../crates/fluxen/tests/raster_mapping.rs).
+centers and edges. Use `depth_at` with a full row-major plane and the visible
+clip to retrieve a pixel and its exact stored meters. Zero remains a valid
+sample for a miss. Invalid or hidden samples return `None`.
+See the [mapping fixture](../crates/fluxen/tests/raster_mapping.rs).
 
 ## Point motion and analysis
 
@@ -270,6 +324,22 @@ for manual corrections. Use `valid_region`, `region_contains` and
 `valid_tracker_centers` for source-space region proposals. A recovery
 `Candidate::reviewable` checks support and confidence independently of
 the host's stale-result checks. See the [review consumer](../crates/fluxen/tests/point_review.rs).
+
+Use `analysis::propose_region_with_limits` for automatic scattering when
+an admissible group smaller than the preferred count is useful. The
+inclusive minimum and maximum both lie in 5 through 12. The bounded
+selector keeps the same geometric support, unique self-match and sorting
+as the exact-count tool. It returns an error when the minimum cannot
+be met. See the [bounded proposal fixtures](../crates/fluxen/tests/point_region_set.rs).
+
+Use `analysis::analyze_auto_tracks` to scatter and track one bounded shot
+with the same anchor image. The loader is called once per requested
+frame. Each accepted forward observation has a unique reverse match
+within the stated pixel error from the original center. Look up rejected
+cycles separately from ordinary tracking losses. A rejected candidate
+does not seed the next search. The batch exposes the stable slot IDs and
+original per-frame fingerprints for the caller's publication checks.
+See the [reciprocal fixture](../crates/fluxen/tests/point_region_set.rs).
 
 Use `valid_region_proposal` for region review with the original settings.
 It checks the same template and search margins as `propose_region`.
@@ -598,6 +668,15 @@ retains its existing behavior. See the [round-trip tests](../crates/fluxen/tests
 Flat `ImageDocument` channels must remain finite at their declared precision. A finite f32
 that overflows to infinity in binary16 is rejected for a Half channel. Use a Float channel
 to preserve the value. `replace_plane` validates every destination before applying any edits.
+
+Use `image.select_depth_meters("camera", "front.Z", 0.01)` to select an
+explicit depth channel stored in centimeters. Layer and channel names are
+case-sensitive. An empty layer name selects an unnamed layer. The channel
+must be `Z` or a qualified name ending in `.Z`. The result is a tightly
+packed little-endian `R32Float` plane in meters, with zero for a miss. Half
+samples are converted at their stored precision. The output has no display
+mapping and can be uploaded with `ImageKind::Depth` and `ChannelRole::Depth`.
+Select admission limits for the complete flat document before decoding.
 
 The U16 OME-TIFF adapter uses one calibration unit for all spatial axes. It writes that unit
 for each spacing and position. Normalize mixed units before import. Differing explicit units
@@ -1880,6 +1959,11 @@ The current graph texture model is RGBA8, so this node does not represent arbitr
 custom channel names, deep channels, or more than four output components. It copies stored values
 exactly. The output preserves the primary image descriptor; callers must update or avoid asserting
 `Premultiplied` alpha metadata when the mapping makes that declaration false.
+
+Use `ShuffleNode::mask_to_image(mask)` to visualize the stored alpha of a
+sampled RGBA8 carrier. It copies alpha bytes into all three RGB components,
+sets alpha to 255 and declares an sRGB Color output with straight alpha.
+The output can feed color consumers such as a 3D card.
 
 For changing sources, bind both imported textures once with ordered `GraphInputs` and create the
 session with `GraphSession::new_with_inputs`. Submit one `GraphSessionInput` per named binding via

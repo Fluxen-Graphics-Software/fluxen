@@ -3,18 +3,36 @@
   "name": "Review tracked points and inspect a camera solution",
   "scope": "Independent CPU operations for measured shots, projected geometry and read-only Viewer navigation.",
   "inputs": [
+    "A decoded source raster, region, candidate count bounds and matching settings",
     "Authored track evidence, an optional repair interval, a frame loader and cancellation check",
-    "Solved camera poses, identified world points, raster measurements, geometry and viewport"
+    "Solved camera poses, identified world points, raster measurements, geometry and viewport, ordered floor anchors and an optional measured scale"
   ],
   "controls": [
     "docs/public-api.md",
     "docs/numerical-validation.md"
   ],
   "outputs": [
+    "Spatially distributed supported point proposals or explicit failure",
     "An ordered review, complete candidate track or explicit failure",
-    "Diagnostics, world-space geometry, optional card transform and clipped screen coordinates"
+    "Diagnostics, world-space geometry, optional card transform and clipped screen coordinates, and a proposed aligned coordinate frame"
   ],
   "steps": [
+    {
+      "action": "Propose a bounded noncollinear group of textured source centers with unique self-matches, or report insufficient support.",
+      "system": "systems/algorithms.json",
+      "evidence": {
+        "source": "crates/algorithms/analysis/region.rs",
+        "symbol": "propose_region_with_limits"
+      }
+    },
+    {
+      "action": "Track the scattered points over one loaded shot. Require reciprocal correspondence and retain rejected candidates without updating the prediction.",
+      "system": "systems/algorithms.json",
+      "evidence": {
+        "source": "crates/algorithms/analysis/auto.rs",
+        "symbol": "analyze_auto_tracks"
+      }
+    },
     {
       "action": "Read observations and corrections in frame and ID order, retaining missing rows.",
       "system": "systems/algorithms.json",
@@ -37,6 +55,14 @@
       "evidence": {
         "source": "crates/algorithms/scene/diagnostics.rs",
         "symbol": "diagnose"
+      }
+    },
+    {
+      "action": "Validate the ordered inliers and derive a right-handed metric frame with reversible point, direction and camera conversions.",
+      "system": "systems/algorithms.json",
+      "evidence": {
+        "source": "crates/algorithms/scene/alignment.rs",
+        "symbol": "new"
       }
     },
     {
@@ -70,9 +96,33 @@
         "source": "crates/algorithms/viewer.rs",
         "symbol": "project_segment"
       }
+    },
+    {
+      "action": "Intersect the free view with the origin-indexed world floor and return bounded clipped lattice lines.",
+      "system": "systems/algorithms.json",
+      "evidence": {
+        "source": "crates/algorithms/viewer/floor.rs",
+        "symbol": "floor_lattice"
+      }
+    },
+    {
+      "action": "Resolve a fixed-view world-axis displacement and validate the destination transform before the caller previews or commits it.",
+      "system": "systems/algorithms.json",
+      "evidence": {
+        "source": "crates/algorithms/viewer/gizmo.rs",
+        "symbol": "axis_translation"
+      }
     }
   ],
   "checks": [
+    {
+      "source": "crates/fluxen/tests/point_region_set.rs",
+      "symbol": "auto_track_verifies_a_high_ncc_decoy_and_keeps_true_motion"
+    },
+    {
+      "source": "crates/fluxen/tests/point_region_set.rs",
+      "symbol": "bounded_region_keeps_nine_points_when_twelve_are_requested"
+    },
     {
       "source": "crates/fluxen/tests/point_timeline.rs",
       "symbol": "saved_six_frame_track_retains_evidence_and_gap_endpoints"
@@ -90,12 +140,24 @@
       "symbol": "held_out_wall_corners_match_in_world_space_and_two_reference_rasters"
     },
     {
+      "source": "crates/fluxen/tests/scene_alignment.rs",
+      "symbol": "tilted_floor_and_pole_poses_keep_held_out_raster_coordinates"
+    },
+    {
       "source": "crates/fluxen/tests/scene_diagnostics.rs",
       "symbol": "measured_minus_projected_uses_right_and_down_pixel_axes"
     },
     {
       "source": "crates/fluxen/tests/point_repair.rs",
       "symbol": "nearest_anchor_partitions_the_interval_and_ties_use_the_earlier_template"
+    },
+    {
+      "source": "crates/fluxen/tests/viewer_floor.rs",
+      "symbol": "near_top_floor_matches_independent_origin_index_and_clipped_axes"
+    },
+    {
+      "source": "crates/fluxen/tests/viewer_gizmo.rs",
+      "symbol": "world_y_drag_preserves_authored_basis_and_translates_actual_card_corners"
     }
   ]
 }
