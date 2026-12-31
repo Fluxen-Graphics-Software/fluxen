@@ -122,6 +122,23 @@ the whole action. A group exposes real ports and can be opened to inspect
 the wiring. Analysis is explicit, cancellable and revision-bound. Playback
 uses accepted results. Opening a project or seeking never starts a solve.
 
+### Connections and collections
+
+An operation gets its inputs from the visible graph. For example, wire
+Read Video to Auto Tracker, then its Tracks output to Camera Solve. The
+Viewer may display another branch. A command that promises to connect a
+node either makes that connection in one edit or identifies the incompatible
+input without creating a node. A deliberately placed draft remains editable.
+
+Use a single wide input for interchangeable contributions. Camera Solve
+should accept both individual Tracker outputs and Auto Tracker collections
+on **Tracks**. Show source and usable track counts, reveal each producer,
+and support removing one connection without replacing the others. Explain
+duplicates, incompatible clocks and capacity limits. Named corners, foreground
+and background keep their own sockets because swapping them changes the result.
+Verify saved legacy edges, mixed sources, undo, reordering where meaningful,
+and the connected result through the Inspector, Viewer and Write.
+
 ## 1. Redesign the entire interface
 
 Prototype the new interaction model in the existing native shell. Keep

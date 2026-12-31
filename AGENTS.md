@@ -145,6 +145,29 @@ verify downstream parity and remove the duplicate before extending it.
 Integration, acceptance and release require matching library and Studio
 evidence for every capability. This rule overrides earlier assignments.
 
+### Explicit Studio graph inputs
+
+Specify each operation's input types, roles, units, cardinality, optional
+defaults and invalidation before implementing its Studio binding. A consumer
+must obtain every required dependency through visible, persisted, typed
+connections. Selection, a Viewer, cached output and a previous run cannot
+supply a missing input. Publish derived data only against its connected
+source and revision. Reject missing or stale dependencies at the affected
+node and socket before starting work. Keep unrelated branches usable.
+
+Treat interchangeable inputs as a collection. Provide one wide, labeled,
+additive inlet for individual producers and compatible collections, with
+visible counts, source inspection and per-source removal. Keep distinct
+roles such as foreground/background or named corners on separate ports.
+Specify order, duplicate handling, limits and compatibility in the public
+operation contract. Keep port presentation and undoable wiring in Studio.
+
+Require a connected example and downstream tests for insertion, an unrelated
+Viewer, disconnection, undo and reopening. Test mixed individual and batch
+sources, duplicate rejection, limits and independent removal for collections.
+An explicit draft can be saved. Automatic insertion must connect as advertised
+or leave the graph intact and explain how to connect it.
+
 ### Required compute parity check
 
 For every new, changed or migrated computation, keep a reproducible fixture
