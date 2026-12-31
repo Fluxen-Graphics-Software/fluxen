@@ -63,12 +63,94 @@ pub fn valid_tracker_centers(
     template_px: [u32; 2],
     centers: &[[f32; 2]],
 ) -> bool {
-    (5..=12).contains(&centers.len())
-        && centers.iter().enumerate().all(|(i, &point)| {
-            super::template_fits(point, extent, template_px)
-                && point.iter().all(|v| v.fract() == 0.5)
-                && !centers[..i].contains(&point)
+    (5..=12).contains(&centers.len()) && valid_centers(extent, template_px, centers)
+}
+
+fn valid_centers(extent: [u32; 2], template_px: [u32; 2], centers: &[[f32; 2]]) -> bool {
+    centers.iter().enumerate().all(|(i, &point)| {
+        super::template_fits(point, extent, template_px)
+            && point.iter().all(|v| v.fract() == 0.5)
+            && !centers[..i].contains(&point)
+    })
+}
+
+/// Check a returned expanded automatic cohort against its source geometry.
+///
+/// The cohort has 5 to [super::MAX_EXPANDED_AUTO_TRACK_POINTS] distinct
+/// pixel centers, full template/search support, matching half-open bounds,
+/// minimum separation and noncollinearity. This checks geometry only.
+/// The caller verifies the requested count and source identity.
+pub fn valid_expanded_auto_centers(
+    extent: [u32; 2],
+    bounds: [u32; 4],
+    settings: Settings,
+    centers: &[[f32; 2]],
+) -> bool {
+    valid_budgeted_centers(
+        extent,
+        bounds,
+        settings,
+        centers,
+        super::MAX_EXPANDED_AUTO_TRACK_POINTS,
+    )
+}
+
+/// Check geometry and coverage support for the dense automatic tracking profile.
+///
+/// Validates the dense count limit, pixel centers, raster and optional region
+/// support, minimum spacing and noncollinearity. This does not verify source
+/// identity, texture quality or the requested minimum.
+pub fn valid_dense_auto_centers(
+    extent: [u32; 2],
+    bounds: [u32; 4],
+    settings: Settings,
+    centers: &[[f32; 2]],
+) -> bool {
+    valid_budgeted_centers(
+        extent,
+        bounds,
+        settings,
+        centers,
+        super::MAX_DENSE_AUTO_TRACK_POINTS,
+    )
+}
+
+fn valid_budgeted_centers(
+    extent: [u32; 2],
+    bounds: [u32; 4],
+    settings: Settings,
+    centers: &[[f32; 2]],
+    maximum: usize,
+) -> bool {
+    (5..=maximum).contains(&centers.len())
+        && super::valid_settings(settings)
+        && valid_region(extent, bounds)
+        && valid_centers(extent, settings.template_px, centers)
+        && proposal_bounds(extent, bounds, settings)
+            .is_some_and(|support| region_contains(extent, support, centers))
+        && centers.iter().enumerate().all(|(i, &[x, y])| {
+            let spacing = minimum_spacing(settings) as f32;
+            centers[..i]
+                .iter()
+                .all(|&[a, b]| (x - a).abs().max((y - b).abs()) >= spacing)
         })
+        && noncollinear(centers)
+}
+
+fn noncollinear(centers: &[[f32; 2]]) -> bool {
+    let [a, b, points @ ..] = centers else {
+        return false;
+    };
+    let [ax, ay] = *a;
+    let [bx, by] = *b;
+    points
+        .iter()
+        .any(|&[x, y]| (x - ax) * (by - ay) != (y - ay) * (bx - ax))
+}
+
+fn minimum_spacing(settings: Settings) -> u32 {
+    let [w, h] = settings.template_px;
+    (2 * settings.radius_px + 1).max(w).max(h)
 }
 
 // Work in half-open pixel indices. Only the source must hold the full search.
@@ -170,6 +252,18 @@ pub(super) fn valid_proposal_count(count: &RangeInclusive<usize>) -> bool {
     !count.is_empty() && *count.start() >= 5 && *count.end() <= 12
 }
 
+const LEGACY_CELL_ORDER: [usize; 12] = [0, 11, 3, 8, 5, 6, 1, 10, 4, 7, 2, 9];
+const EXPANDED_CELL_ORDER: [usize; 36] = [
+    0, 35, 5, 30, 14, 21, 15, 20, 2, 33, 3, 32, 12, 23, 17, 18, 7, 28, 10, 25, 1, 34, 4, 31, 6, 29,
+    11, 24, 13, 22, 16, 19, 8, 27, 9, 26,
+];
+const DENSE_GRID: [u32; 2] = [24, 16];
+const DENSE_CELLS: usize = DENSE_GRID[0] as usize * DENSE_GRID[1] as usize;
+const CELL_CANDIDATES: usize = 8;
+const EXPANDED_SHORTLIST_CANDIDATES: usize = EXPANDED_CELL_ORDER.len() * CELL_CANDIDATES;
+pub(super) const SCATTER_SCORE_WORK: u32 = 32_000_000;
+const SCATTER_UNIQUENESS_WORK: u32 = 200_000_000;
+
 pub(super) fn selection_support(
     extent: [u32; 2],
     bounds: [u32; 4],
@@ -183,6 +277,15 @@ pub(super) fn selection_support(
     if !valid_proposal_count(count) || !super::valid_settings(settings) {
         return Err(RegionError::InvalidSettings);
     }
+    bounded_support(extent, bounds, settings, cancelled)
+}
+
+pub(super) fn bounded_support(
+    extent: [u32; 2],
+    bounds: [u32; 4],
+    settings: Settings,
+    cancelled: &mut impl FnMut() -> bool,
+) -> Result<[u32; 4], RegionError> {
     poll(cancelled)?;
     proposal_bounds(extent, bounds, settings).ok_or(RegionError::InsufficientFeatures)
 }
@@ -195,12 +298,108 @@ pub(super) fn propose_on_plane(
     settings: Settings,
     cancelled: &mut impl FnMut() -> bool,
 ) -> Result<Vec<[f32; 2]>, RegionError> {
-    let cells = shortlist(plane, rgba, support, settings.template_px, cancelled)?;
+    let cells = shortlist(
+        plane,
+        rgba,
+        support,
+        settings.template_px,
+        [4, 3],
+        cancelled,
+    )?;
     let [width, height] = settings.template_px;
     let diameter = 2 * settings.radius_px + 1;
-    // Integer search grid, reference patch and two six-step 3x3 refinements.
-    let budget = 200_000_000 / ((diameter * diameter + 1 + 108) * width * height);
-    select(plane, cells, count, settings, budget, cancelled)
+    // Preserve the legacy selector's candidate budget.
+    let budget = SCATTER_UNIQUENESS_WORK / ((diameter * diameter + 1 + 108) * width * height);
+    select(
+        plane,
+        cells,
+        &LEGACY_CELL_ORDER,
+        count,
+        settings,
+        budget,
+        cancelled,
+    )
+}
+
+pub(super) fn expanded_match_work(settings: Settings) -> u32 {
+    let [width, height] = settings.template_px;
+    // A fractional window includes its endpoints plus up to 2r interior
+    // grid centers on each axis. Then charge reference and both refinements.
+    let diameter = 2 * settings.radius_px + 2;
+    (diameter * diameter + 1 + 108) * width * height
+}
+
+pub(super) fn expanded_max_unique_checks(settings: Settings) -> usize {
+    EXPANDED_SHORTLIST_CANDIDATES
+        .min((SCATTER_UNIQUENESS_WORK / expanded_match_work(settings)) as usize)
+}
+
+/// Upper bound from one permitted center per spacing-sized raster bin.
+pub(super) fn support_capacity([left, top, right, bottom]: [u32; 4], settings: Settings) -> usize {
+    let spacing = minimum_spacing(settings);
+    ((right - left).div_ceil(spacing) * (bottom - top).div_ceil(spacing)) as usize
+}
+
+pub(super) fn dense_max_unique_checks(settings: Settings) -> usize {
+    (DENSE_CELLS * CELL_CANDIDATES)
+        .min((SCATTER_UNIQUENESS_WORK / expanded_match_work(settings)) as usize)
+}
+
+pub(super) fn propose_dense_on_plane(
+    rgba: &[u8],
+    plane: Plane<'_>,
+    support: [u32; 4],
+    count: RangeInclusive<usize>,
+    settings: Settings,
+    cancelled: &mut impl FnMut() -> bool,
+) -> Result<Vec<[f32; 2]>, RegionError> {
+    let cells = shortlist(
+        plane,
+        rgba,
+        support,
+        settings.template_px,
+        DENSE_GRID,
+        cancelled,
+    )?;
+    // A stride coprime with 384 visits each cell once without filling a row first.
+    let order: [usize; DENSE_CELLS] = std::array::from_fn(|index| index * 89 % DENSE_CELLS);
+    select(
+        plane,
+        cells,
+        &order,
+        count,
+        settings,
+        dense_max_unique_checks(settings) as u32,
+        cancelled,
+    )
+}
+
+pub(super) fn propose_expanded_on_plane(
+    rgba: &[u8],
+    plane: Plane<'_>,
+    support: [u32; 4],
+    count: RangeInclusive<usize>,
+    settings: Settings,
+    cancelled: &mut impl FnMut() -> bool,
+) -> Result<Vec<[f32; 2]>, RegionError> {
+    let cells = shortlist(
+        plane,
+        rgba,
+        support,
+        settings.template_px,
+        [6, 6],
+        cancelled,
+    )?;
+    let budget = expanded_max_unique_checks(settings) as u32;
+    select(
+        plane,
+        cells,
+        &EXPANDED_CELL_ORDER,
+        count,
+        settings,
+        budget,
+        cancelled,
+    )
 }
 
 fn poll(cancelled: &mut impl FnMut() -> bool) -> Result<(), RegionError> {
@@ -252,22 +451,23 @@ fn strength(plane: Plane<'_>, rgba: &[u8], [x, y]: [u32; 2], [w, h]: [u32; 2]) -
     Some(determinant / trace)
 }
 
-type Cells = [Vec<Feature>; 12];
+type Cells<const N: usize> = [Vec<Feature>; N];
 
-fn shortlist(
+fn shortlist<const N: usize>(
     plane: Plane<'_>,
     rgba: &[u8],
     [left, top, right, bottom]: [u32; 4],
     template: [u32; 2],
+    [columns, rows]: [u32; 2],
     cancelled: &mut impl FnMut() -> bool,
-) -> Result<Cells, RegionError> {
+) -> Result<Cells<N>, RegionError> {
     let (width, height) = (right - left, bottom - top);
-    let limit = 65_536.min(32_000_000 / (template[0] * template[1]));
+    let limit = 65_536.min(SCATTER_SCORE_WORK / (template[0] * template[1]));
     let mut step = 1;
     while width.div_ceil(step) * height.div_ceil(step) > limit {
         step += 1;
     }
-    let mut cells: Cells = std::array::from_fn(|_| Vec::with_capacity(9));
+    let mut cells: Cells<N> = std::array::from_fn(|_| Vec::with_capacity(CELL_CANDIDATES + 1));
     for y in (top..bottom).step_by(step as usize) {
         for (index, x) in (left..right).step_by(step as usize).enumerate() {
             if index.is_multiple_of(64) {
@@ -276,10 +476,10 @@ fn shortlist(
             let Some(score) = strength(plane, rgba, [x, y], template) else {
                 continue;
             };
-            let cell = (y - top) * 3 / height * 4 + (x - left) * 4 / width;
+            let cell = (y - top) * rows / height * columns + (x - left) * columns / width;
             let bucket = &mut cells[cell as usize];
             let rank = bucket.partition_point(|f| f.score >= score);
-            if rank < 8 {
+            if rank < CELL_CANDIDATES {
                 bucket.insert(
                     rank,
                     Feature {
@@ -287,29 +487,27 @@ fn shortlist(
                         score,
                     },
                 );
-                bucket.truncate(8);
+                bucket.truncate(CELL_CANDIDATES);
             }
         }
     }
     Ok(cells)
 }
 
-fn select(
+fn select<const N: usize>(
     plane: Plane<'_>,
-    cells: Cells,
+    cells: Cells<N>,
+    cell_order: &[usize; N],
     count: RangeInclusive<usize>,
     settings: Settings,
     mut remaining: u32,
     cancelled: &mut impl FnMut() -> bool,
 ) -> Result<Vec<[f32; 2]>, RegionError> {
     let (minimum, maximum) = count.into_inner();
-    let [w, h] = settings.template_px;
-    let diameter = 2 * settings.radius_px + 1;
-    let spacing = diameter.max(w).max(h);
+    let spacing = minimum_spacing(settings);
     let mut accepted: Vec<Feature> = Vec::with_capacity(maximum);
-    'candidates: for rank in 0..8 {
-        // Cover opposite corners before visiting interior cells.
-        for cell in [0, 11, 3, 8, 5, 6, 1, 10, 4, 7, 2, 9] {
+    'candidates: for rank in 0..CELL_CANDIDATES {
+        for &cell in cell_order {
             let Some(&feature) = cells[cell].get(rank) else {
                 continue;
             };
@@ -341,16 +539,12 @@ fn select(
     if accepted.len() < minimum {
         return Err(RegionError::InsufficientFeatures);
     }
-    let [ax, ay] = accepted[0].center();
-    let [bx, by] = accepted[1].center();
-    if accepted.iter().all(|f| {
-        let [x, y] = f.center();
-        (x - ax) * (by - ay) == (y - ay) * (bx - ax)
-    }) {
+    accepted.sort_unstable_by_key(|f| [f.pixel[1], f.pixel[0]]);
+    let centers: Vec<_> = accepted.into_iter().map(Feature::center).collect();
+    if !noncollinear(&centers) {
         return Err(RegionError::InsufficientFeatures);
     }
-    accepted.sort_unstable_by_key(|f| [f.pixel[1], f.pixel[0]]);
-    Ok(accepted.into_iter().map(Feature::center).collect())
+    Ok(centers)
 }
 
 #[cfg(test)]
@@ -360,7 +554,7 @@ mod tests {
     #[test]
     fn exhausted_search_budget_keeps_an_admissible_group() {
         let mut samples = [0.; 28 * 28];
-        let mut cells: Cells = Default::default();
+        let mut cells: Cells<12> = Default::default();
         let candidates = [
             (0, [6, 6]),
             (11, [20, 20]),
@@ -390,7 +584,16 @@ mod tests {
             radius_px: 1,
             minimum_confidence: 0.9,
         };
-        let points = select(plane, cells, 5..=12, settings, 5, &mut || false).unwrap();
+        let points = select(
+            plane,
+            cells,
+            &LEGACY_CELL_ORDER,
+            5..=12,
+            settings,
+            5,
+            &mut || false,
+        )
+        .unwrap();
         assert_eq!(
             points,
             [
