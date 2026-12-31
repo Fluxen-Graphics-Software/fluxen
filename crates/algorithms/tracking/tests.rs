@@ -311,3 +311,175 @@ fn smooth_single_peak_is_not_its_own_rival() {
     .unwrap();
     assert_eq!(found(outcome).1, [0., 0.]);
 }
+
+// The reference evaluates the former four-operand separable interpolation.
+// Its output is built by tap index, independently of the production row gather.
+fn interpolation_reference(
+    plane: Plane<'_>,
+    center: [f64; 2],
+    size: [usize; 2],
+) -> Result<(Vec<f64>, f64), Error> {
+    let [left, top] = [0, 1].map(|axis| center[axis] - size[axis] as f64 / 2.);
+    let [fx, fy] = [left.fract(), top.fract()];
+    let stride = plane.width as usize;
+    let at = |x, y| f64::from(plane.samples[y * stride + x]);
+    let mut taps = (0..size[0] * size[1])
+        .map(|index| {
+            let x = left as usize + index % size[0];
+            let y = top as usize + index / size[0];
+            let u = x + usize::from(fx != 0.);
+            let v = y + usize::from(fy != 0.);
+            let upper = at(x, y) * (1. - fx) + at(u, y) * fx;
+            let lower = at(x, v) * (1. - fx) + at(u, v) * fx;
+            upper * (1. - fy) + lower * fy
+        })
+        .collect::<Vec<_>>();
+    let sum = taps.iter().fold(0., |sum, &tap| sum + tap);
+    if !sum.is_finite() {
+        return Err(Error::NonFiniteSample);
+    }
+    let count = taps.len() as f64;
+    let mean = sum / count;
+    for sample in &mut taps {
+        *sample -= mean;
+    }
+    let energy = taps.iter().fold(0., |sum, &sample| sum + sample * sample);
+    let norm = if energy <= count * 1e-10 {
+        0.
+    } else {
+        energy.sqrt()
+    };
+    Ok((taps, norm))
+}
+
+fn check_patch_bits(plane: Plane<'_>, center: [f64; 2], size: [usize; 2]) -> Vec<f64> {
+    let mut actual = vec![f64::NAN; size[0] * size[1]];
+    let result = patch(plane, center, size, &mut actual);
+    match interpolation_reference(plane, center, size) {
+        Err(error) => assert_eq!(result, Err(error), "center {center:?}, size {size:?}"),
+        Ok((expected, norm)) => {
+            assert_eq!(
+                result.unwrap().to_bits(),
+                norm.to_bits(),
+                "norm at {center:?}"
+            );
+            for (index, (&a, &b)) in actual.iter().zip(&expected).enumerate() {
+                assert_eq!(a.to_bits(), b.to_bits(), "tap {index} at {center:?}");
+            }
+        }
+    }
+    actual
+}
+
+fn parity_plane(samples: &[f32], width: u32, height: u32) -> Plane<'_> {
+    Plane {
+        width,
+        height,
+        samples,
+    }
+}
+
+#[test]
+fn integral_patch_bits_keep_signed_zero_and_sequential_cancellation() {
+    let center = [1.5, 1.5];
+    let size = [3, 3];
+    let zeros = [-0., 0., 1., -1., 0., -0., 0., -0., 0.];
+    let values = check_patch_bits(parity_plane(&zeros, 3, 3), center, size);
+    assert_eq!(values[0].to_bits(), (-0_f64).to_bits());
+    assert_eq!(values[1].to_bits(), 0_f64.to_bits());
+    check_patch_bits(
+        parity_plane(&[-0., 0., -0., 0., 0., -0., 0., -0., 0.], 3, 3),
+        center,
+        size,
+    );
+
+    let big = 2_f32.powi(60);
+    let sensitive = [big, 0., 0., -big, 1., 0., 0., 0., 0.];
+    let values = check_patch_bits(parity_plane(&sensitive, 3, 3), center, size);
+    assert_eq!(values[1].to_bits(), (-1_f64 / 9.).to_bits());
+
+    let extremes = [
+        f32::MAX,
+        -f32::MAX,
+        f32::MIN_POSITIVE,
+        -f32::MIN_POSITIVE,
+        f32::from_bits(1),
+        -f32::from_bits(1),
+        0.,
+        -0.,
+        1.,
+    ];
+    check_patch_bits(parity_plane(&extremes, 3, 3), center, size);
+}
+
+#[test]
+fn integral_and_one_axis_fractional_patches_touch_only_the_required_samples() {
+    let mut samples = [f32::NAN; 6 * 5];
+    for row in 2..5 {
+        for col in 3..6 {
+            samples[row * 6 + col] = (row * 3 + col * col) as f32;
+        }
+    }
+    let size = [3, 3];
+    let edge = [4.5, 3.5];
+    check_patch_bits(parity_plane(&samples, 6, 5), edge, size);
+    for invalid in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+        let mut poisoned = samples;
+        poisoned[4 * 6 + 5] = invalid;
+        let mut scratch = [0.; 9];
+        assert_eq!(
+            patch(parity_plane(&poisoned, 6, 5), edge, size, &mut scratch),
+            Err(Error::NonFiniteSample)
+        );
+        check_patch_bits(parity_plane(&poisoned, 6, 5), edge, size);
+    }
+    for center in [[4.25, 3.5], [4.5, 3.25]] {
+        let mut scratch = [0.; 9];
+        assert_eq!(
+            patch(parity_plane(&samples, 6, 5), center, size, &mut scratch),
+            Err(Error::NonFiniteSample)
+        );
+    }
+    for row in 2..5 {
+        samples[row * 6 + 2] = (row * row + 5) as f32;
+    }
+    for col in 3..6 {
+        samples[6 + col] = (2 * col + col * col) as f32;
+    }
+    // Extra poison at the unused corner distinguishes single-axis support.
+    for center in [[4.25, 3.5], [4.5, 3.25], edge] {
+        check_patch_bits(parity_plane(&samples, 6, 5), center, size);
+    }
+}
+
+#[test]
+fn one_position_search_preserves_exact_outcome_and_poll_boundary() {
+    let samples = [-0., 0., 1., -1., 0.25, -0.25, 0.5, -0.5, -0.];
+    let plane = Plane {
+        width: 3,
+        height: 3,
+        samples: &samples,
+    };
+    let center = [1.5; 2];
+    let settings = Settings {
+        template_px: [3; 2],
+        radius_px: 1,
+        minimum_confidence: 1.,
+    };
+    for stop in [None, Some(1), Some(2), Some(3)] {
+        let mut polls = 0;
+        let result = track(plane, plane, center, center, settings, || {
+            polls += 1;
+            stop == Some(polls)
+        });
+        assert_eq!(polls, stop.unwrap_or(3));
+        if stop.is_some() {
+            assert_eq!(result, Err(Error::Cancelled));
+        } else {
+            let (actual, shift, confidence) = found(result.unwrap());
+            assert_eq!(actual.map(f32::to_bits), center.map(f32::to_bits));
+            assert_eq!(shift.map(f32::to_bits), [0_f32.to_bits(); 2]);
+            assert_eq!(confidence.to_bits(), 1_f32.to_bits());
+        }
+    }
+}

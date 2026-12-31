@@ -225,18 +225,29 @@ fn patch(
     let y = center[1] - height as f64 * 0.5;
     let (fx, fy) = (x.fract(), y.fract());
     let stride = plane.width as usize;
-    let right = usize::from(fx != 0.);
-    let down = if fy != 0. { stride } else { 0 };
-    let row_value = |index: usize| {
-        f64::from(plane.samples[index]) * (1. - fx) + f64::from(plane.samples[index + right]) * fx
-    };
     let mut sum = 0.;
-    for (row, line) in values.chunks_exact_mut(width).enumerate() {
-        let first = (y as usize + row) * stride + x as usize;
-        for (col, value) in line.iter_mut().enumerate() {
-            let index = first + col;
-            *value = row_value(index) * (1. - fy) + row_value(index + down) * fy;
-            sum += *value;
+    if fx == 0. && fy == 0. {
+        for (row, line) in values.chunks_exact_mut(width).enumerate() {
+            let first = (y as usize + row) * stride + x as usize;
+            for (value, &sample) in line.iter_mut().zip(&plane.samples[first..first + width]) {
+                *value = f64::from(sample);
+                sum += *value;
+            }
+        }
+    } else {
+        let right = usize::from(fx != 0.);
+        let down = if fy != 0. { stride } else { 0 };
+        let row_value = |index: usize| {
+            f64::from(plane.samples[index]) * (1. - fx)
+                + f64::from(plane.samples[index + right]) * fx
+        };
+        for (row, line) in values.chunks_exact_mut(width).enumerate() {
+            let first = (y as usize + row) * stride + x as usize;
+            for (col, value) in line.iter_mut().enumerate() {
+                let index = first + col;
+                *value = row_value(index) * (1. - fy) + row_value(index + down) * fy;
+                sum += *value;
+            }
         }
     }
     if !sum.is_finite() {
