@@ -13,7 +13,7 @@ const MAX_PER_REFERENCE: usize = 33 * 33;
 const MAX_CANDIDATES: usize = MAX_REFERENCES * MAX_PER_REFERENCE;
 const WORKGROUP: u32 = 32;
 const OUTPUT_WORDS: usize = 4;
-const JOB_WORDS: usize = 6;
+pub(super) const JOB_WORDS: usize = 6;
 const SHADER: &str = include_str!("coarse_ncc_shadow.wgsl");
 
 /// A row-major, 11 × 11 template already sampled by the caller.
@@ -185,48 +185,17 @@ impl CoarseNccBatch {
     /// Returns a typed admission failure before building a graph, or a graph
     /// error if the declared passes cannot be compiled.
     pub fn prepare(
-        [width, height]: [u32; 2],
+        extent: [u32; 2],
         current: &[f32],
         references: &[CoarseReference<'_>],
         candidates: &[CoarseCandidate],
     ) -> Result<Self, CoarseNccError> {
-        if !(SIDE..=640).contains(&width) || !(SIDE..=480).contains(&height) {
-            return Err(CoarseNccError::Extent);
-        }
-        if current.len() != (width * height) as usize {
-            return Err(CoarseNccError::PlaneLength);
-        }
-        if !(1..=MAX_REFERENCES).contains(&references.len()) {
-            return Err(CoarseNccError::ReferenceCount);
-        }
-        if !(1..=MAX_CANDIDATES).contains(&candidates.len()) {
-            return Err(CoarseNccError::CandidateCount);
-        }
-
-        let mut ids = HashSet::with_capacity(references.len());
-        for (index, reference) in references.iter().enumerate() {
-            if reference.id == 0 || !ids.insert(reference.id) {
-                return Err(CoarseNccError::ReferenceId { index });
-            }
-        }
-        let mut seen = HashSet::with_capacity(candidates.len());
-        let mut counts = [0; MAX_REFERENCES];
-        for (index, candidate) in candidates.iter().enumerate() {
-            let [x, y] = candidate.origin;
-            if candidate.reference >= references.len()
-                || x > width - SIDE
-                || y > height - SIDE
-                || !seen.insert((candidate.reference, candidate.ordinal))
-            {
-                return Err(CoarseNccError::Candidate { index });
-            }
-            counts[candidate.reference] += 1;
-            if counts[candidate.reference] > MAX_PER_REFERENCE {
-                return Err(CoarseNccError::ReferenceWork {
-                    index: candidate.reference,
-                });
-            }
-        }
+        let ids = validate_layout(
+            extent,
+            current.len(),
+            references.iter().map(|r| r.id),
+            candidates,
+        )?;
         if let Some(index) = current
             .iter()
             .position(|value| !(0.0..=1.0).contains(value))
@@ -246,7 +215,6 @@ impl CoarseNccBatch {
             }
         }
 
-        let mut graph = RenderGraph::new();
         let current_bytes = current
             .iter()
             .flat_map(|value| value.to_le_bytes())
@@ -256,48 +224,25 @@ impl CoarseNccBatch {
             .flat_map(|item| item.samples.iter())
             .flat_map(|value| value.to_le_bytes())
             .collect();
-        let mut job_bytes = Vec::with_capacity(candidates.len() * JOB_WORDS * 4);
-        let mut identities = Vec::with_capacity(candidates.len());
-        for candidate in candidates {
-            let [x, y] = candidate.origin;
-            let id = references[candidate.reference].id;
-            for word in [
-                width,
-                x,
-                y,
-                candidate.reference as u32,
-                id,
-                candidate.ordinal,
-            ] {
-                job_bytes.extend_from_slice(&word.to_le_bytes());
-            }
-            identities.push([id, candidate.ordinal]);
-        }
-        let current = upload(&mut graph, current_bytes)?;
-        let references = upload(&mut graph, reference_bytes)?;
-        let jobs = upload(&mut graph, job_bytes)?;
-        let output = graph.create_buffer(BufferDesc::new(
-            (candidates.len() * OUTPUT_WORDS * 4) as u64,
-            BufferUsage::STORAGE | BufferUsage::COPY_SRC,
-        ))?;
-        let shader = ShaderId::new("motionforge.tracking.coarse-ncc-shadow");
-        graph.register_wgsl(shader.clone(), SHADER)?;
-        graph.add_buffer_compute_pass(BufferComputePass {
-            label: "Coarse NCC shadow".into(),
-            shader,
-            reads: vec![current, references, jobs],
-            writes: vec![output],
-            bindings: vec![
-                BufferBinding::storage(0, current, Access::Read),
-                BufferBinding::storage(1, references, Access::Read),
-                BufferBinding::storage(2, jobs, Access::Read),
-                BufferBinding::storage(3, output, Access::Write),
-            ],
-            workgroups: [(candidates.len() as u32).div_ceil(WORKGROUP), 1, 1],
-            parameters: Vec::new(),
-        })?;
+        let CoarsePlan {
+            plan,
+            output,
+            identities,
+        } = build_plan(
+            extent[0],
+            current_bytes,
+            reference_bytes,
+            &ids,
+            candidates,
+            CoarseKernel {
+                id: "motionforge.tracking.coarse-ncc-shadow",
+                label: "Coarse NCC shadow",
+                wgsl: SHADER,
+                output_words: OUTPUT_WORDS,
+            },
+        )?;
         Ok(Self {
-            plan: graph.finish()?,
+            plan,
             output,
             identities,
         })
@@ -352,6 +297,146 @@ impl CoarseNccBatch {
             })
             .collect()
     }
+}
+
+pub(super) enum CoarseLayoutError {
+    Extent,
+    PlaneLength,
+    ReferenceCount,
+    CandidateCount,
+    ReferenceId { index: usize },
+    ReferenceWork { index: usize },
+    Candidate { index: usize },
+}
+
+pub(super) fn validate_layout(
+    [width, height]: [u32; 2],
+    plane_len: usize,
+    reference_ids: impl ExactSizeIterator<Item = u32>,
+    candidates: &[CoarseCandidate],
+) -> Result<Vec<u32>, CoarseLayoutError> {
+    if !(SIDE..=640).contains(&width) || !(SIDE..=480).contains(&height) {
+        return Err(CoarseLayoutError::Extent);
+    }
+    if plane_len != (width * height) as usize {
+        return Err(CoarseLayoutError::PlaneLength);
+    }
+    if !(1..=MAX_REFERENCES).contains(&reference_ids.len()) {
+        return Err(CoarseLayoutError::ReferenceCount);
+    }
+    if !(1..=MAX_CANDIDATES).contains(&candidates.len()) {
+        return Err(CoarseLayoutError::CandidateCount);
+    }
+
+    let reference_ids: Vec<_> = reference_ids.collect();
+    let mut ids = HashSet::with_capacity(reference_ids.len());
+    for (index, &id) in reference_ids.iter().enumerate() {
+        if id == 0 || !ids.insert(id) {
+            return Err(CoarseLayoutError::ReferenceId { index });
+        }
+    }
+    let mut seen = HashSet::with_capacity(candidates.len());
+    let mut counts = [0; MAX_REFERENCES];
+    for (index, candidate) in candidates.iter().enumerate() {
+        let [x, y] = candidate.origin;
+        if candidate.reference >= reference_ids.len()
+            || x > width - SIDE
+            || y > height - SIDE
+            || !seen.insert((candidate.reference, candidate.ordinal))
+        {
+            return Err(CoarseLayoutError::Candidate { index });
+        }
+        counts[candidate.reference] += 1;
+        if counts[candidate.reference] > MAX_PER_REFERENCE {
+            return Err(CoarseLayoutError::ReferenceWork {
+                index: candidate.reference,
+            });
+        }
+    }
+    Ok(reference_ids)
+}
+
+impl From<CoarseLayoutError> for CoarseNccError {
+    fn from(error: CoarseLayoutError) -> Self {
+        match error {
+            CoarseLayoutError::Extent => Self::Extent,
+            CoarseLayoutError::PlaneLength => Self::PlaneLength,
+            CoarseLayoutError::ReferenceCount => Self::ReferenceCount,
+            CoarseLayoutError::CandidateCount => Self::CandidateCount,
+            CoarseLayoutError::ReferenceId { index } => Self::ReferenceId { index },
+            CoarseLayoutError::ReferenceWork { index } => Self::ReferenceWork { index },
+            CoarseLayoutError::Candidate { index } => Self::Candidate { index },
+        }
+    }
+}
+
+pub(super) struct CoarseKernel {
+    pub(super) id: &'static str,
+    pub(super) label: &'static str,
+    pub(super) wgsl: &'static str,
+    pub(super) output_words: usize,
+}
+
+pub(super) struct CoarsePlan {
+    pub(super) plan: RenderPlan,
+    pub(super) output: BufferId,
+    pub(super) identities: Vec<[u32; 2]>,
+}
+
+pub(super) fn build_plan(
+    width: u32,
+    current_bytes: Vec<u8>,
+    reference_bytes: Vec<u8>,
+    reference_ids: &[u32],
+    candidates: &[CoarseCandidate],
+    kernel: CoarseKernel,
+) -> Result<CoarsePlan, GraphError> {
+    let mut graph = RenderGraph::new();
+    let mut job_bytes = Vec::with_capacity(candidates.len() * JOB_WORDS * 4);
+    let mut identities = Vec::with_capacity(candidates.len());
+    for candidate in candidates {
+        let [x, y] = candidate.origin;
+        let id = reference_ids[candidate.reference];
+        for word in [
+            width,
+            x,
+            y,
+            candidate.reference as u32,
+            id,
+            candidate.ordinal,
+        ] {
+            job_bytes.extend_from_slice(&word.to_le_bytes());
+        }
+        identities.push([id, candidate.ordinal]);
+    }
+    let current = upload(&mut graph, current_bytes)?;
+    let references = upload(&mut graph, reference_bytes)?;
+    let jobs = upload(&mut graph, job_bytes)?;
+    let output = graph.create_buffer(BufferDesc::new(
+        (candidates.len() * kernel.output_words * 4) as u64,
+        BufferUsage::STORAGE | BufferUsage::COPY_SRC,
+    ))?;
+    let shader = ShaderId::new(kernel.id);
+    graph.register_wgsl(shader.clone(), kernel.wgsl)?;
+    graph.add_buffer_compute_pass(BufferComputePass {
+        label: kernel.label.into(),
+        shader,
+        reads: vec![current, references, jobs],
+        writes: vec![output],
+        bindings: vec![
+            BufferBinding::storage(0, current, Access::Read),
+            BufferBinding::storage(1, references, Access::Read),
+            BufferBinding::storage(2, jobs, Access::Read),
+            BufferBinding::storage(3, output, Access::Write),
+        ],
+        workgroups: [(candidates.len() as u32).div_ceil(WORKGROUP), 1, 1],
+        parameters: Vec::new(),
+    })?;
+    Ok(CoarsePlan {
+        plan: graph.finish()?,
+        output,
+        identities,
+    })
 }
 
 fn upload(graph: &mut RenderGraph, bytes: Vec<u8>) -> Result<BufferId, GraphError> {

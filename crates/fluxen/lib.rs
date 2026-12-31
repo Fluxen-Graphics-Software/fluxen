@@ -443,6 +443,8 @@ pub mod metal {
 
 mod algorithm_nodes;
 #[cfg(feature = "internal-candidate-tests")]
+mod coarse_moments;
+#[cfg(feature = "internal-candidate-tests")]
 mod coarse_ncc_shadow;
 mod compositing;
 mod preview_cache;
@@ -488,6 +490,10 @@ pub mod graph {
         PhaseCorrelationNode, RollingShutterNode, StabilizationNode, TemporalBlendNode,
         TemporalDenoiseNode, UnaryAlgorithmNode, UnaryGraphOperation, WatershedNode,
         WatershedOutput,
+    };
+    #[cfg(feature = "internal-candidate-tests")]
+    pub use crate::coarse_moments::{
+        CoarseMomentsBatch, CoarseMomentsError, CoarseMomentsReference, CoarseMomentsRow,
     };
     #[cfg(feature = "internal-candidate-tests")]
     pub use crate::coarse_ncc_shadow::{
